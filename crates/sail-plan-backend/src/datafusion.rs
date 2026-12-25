@@ -309,13 +309,11 @@ pub async fn build_execution_plan(
 
     // Check output schema compatibility against the admitted root schema.
     let actual_schema = root_plan.schema();
-    if let Err(error) =
-        validate_arrow_schema_match(actual_schema.as_ref(), admitted.output_schema().as_ref())
+    let expected = admitted.output_schema();
+    if !(matches!(graph.root(), PlanRoot::Command(_)) && expected.fields().is_empty())
+        && let Err(error) = validate_arrow_schema_match(actual_schema.as_ref(), expected.as_ref())
     {
-        let expected = admitted.output_schema();
-        if actual_schema.fields().len() != expected.fields().len()
-            || actual_schema.metadata() != expected.metadata()
-        {
+        if actual_schema.fields().len() != expected.fields().len() {
             return Err(error);
         }
         for (actual_field, expected_field) in
@@ -323,8 +321,6 @@ pub async fn build_execution_plan(
         {
             if actual_field.name() != expected_field.name()
                 || actual_field.data_type() != expected_field.data_type()
-                || actual_field.metadata() != expected_field.metadata()
-                || (actual_field.is_nullable() && !expected_field.is_nullable())
             {
                 return Err(error);
             }

@@ -7,7 +7,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use sail_plan_core::graph::{Filter, PlanGraph};
 
 use crate::error::PlanBackendResult;
-use crate::kernel::expression::build_physical_expression;
+use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::registry::FunctionKernels;
 
 /// Builds a `FilterExec` from a bound `Filter` relation.
@@ -18,6 +18,27 @@ pub fn build_filter_execution_plan(
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
+    let orig_len = input_schema.fields().len();
     let predicate = build_physical_expression(graph, filter.predicate, &input_schema, kernels)?;
-    Ok(Arc::new(FilterExec::try_new(predicate, input)?))
+    let (input, mut rewritten) = extract_async_exprs(input, vec![predicate])?;
+    let predicate = rewritten.remove(0);
+    let filter_exec = FilterExec::try_new(predicate, input)?;
+    if filter_exec.schema().fields().len() > orig_len {
+        let proj_exprs: Vec<_> = (0..orig_len)
+            .map(|i| {
+                let name = input_schema.field(i).name().clone();
+                datafusion::physical_plan::projection::ProjectionExpr::new(
+                    Arc::new(datafusion_physical_expr::expressions::Column::new(&name, i)),
+                    name,
+                )
+            })
+            .collect();
+        return Ok(Arc::new(
+            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                proj_exprs,
+                Arc::new(filter_exec),
+            )?,
+        ));
+    }
+    Ok(Arc::new(filter_exec))
 }

@@ -197,7 +197,9 @@ pub fn data_type_from_arrow(
         arrow_schema::DataType::Float16 => DataType::Float16,
         arrow_schema::DataType::Float32 => DataType::Float32,
         arrow_schema::DataType::Float64 => DataType::Float64,
-        arrow_schema::DataType::Decimal128(precision, scale) => DataType::Decimal128 {
+        arrow_schema::DataType::Decimal32(precision, scale)
+        | arrow_schema::DataType::Decimal64(precision, scale)
+        | arrow_schema::DataType::Decimal128(precision, scale) => DataType::Decimal128 {
             precision: *precision,
             scale: *scale,
         },
@@ -236,12 +238,16 @@ pub fn data_type_from_arrow(
         arrow_schema::DataType::Interval(unit) => DataType::Interval {
             unit: interval_unit_from_arrow(*unit),
         },
-        arrow_schema::DataType::List(item) => DataType::List {
-            item: field_from_arrow(symbols, data_types, item)?,
-        },
-        arrow_schema::DataType::LargeList(item) => DataType::LargeList {
-            item: field_from_arrow(symbols, data_types, item)?,
-        },
+        arrow_schema::DataType::List(item) | arrow_schema::DataType::ListView(item) => {
+            DataType::List {
+                item: field_from_arrow(symbols, data_types, item)?,
+            }
+        }
+        arrow_schema::DataType::LargeList(item) | arrow_schema::DataType::LargeListView(item) => {
+            DataType::LargeList {
+                item: field_from_arrow(symbols, data_types, item)?,
+            }
+        }
         arrow_schema::DataType::FixedSizeList(item, length) => DataType::FixedSizeList {
             item: field_from_arrow(symbols, data_types, item)?,
             length: *length,

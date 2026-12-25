@@ -7849,6 +7849,7 @@ dependencies = [
  "sail-logical-plan",
  "sail-physical-plan",
  "sail-plan-core",
+ "sail-python-udf",
  "thiserror",
 ]
 
@@ -7892,8 +7893,6 @@ dependencies = [
  "sail-common",
  "sail-common-datafusion",
  "sail-function",
- "sail-logical-optimizer",
- "sail-logical-plan",
  "sail-physical-plan",
  "sail-plan-backend",
  "sail-plan-core",
@@ -7930,17 +7929,19 @@ dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
+ "chrono",
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
  "futures",
  "parquet",
+ "sail-cache",
  "sail-catalog",
  "sail-catalog-memory",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",
- "sail-logical-plan",
+ "sail-physical-optimizer",
  "sail-physical-plan",
  "sail-plan-analyzer",
  "sail-plan-backend",
@@ -7953,6 +7954,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

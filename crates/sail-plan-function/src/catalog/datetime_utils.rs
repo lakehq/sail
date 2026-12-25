@@ -3,30 +3,88 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
+use datafusion_common::ScalarValue;
+use datafusion_expr::{Operator, ScalarUDF};
 use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
+use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
-use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ntz_to_ltz, session_wall_clock,
-};
 
 use crate::catalog::common::ScalarFunctionInput;
 use crate::catalog::error::PlanResult;
+use crate::expr::{FunctionExpr, TypeEvalContext, call_udf, cast, lit};
 
-/// Spark's TIMESTAMP +/- INTERVAL, which adds the months and days of the interval to the
-/// wall-clock time in the session time zone (`DateTimeUtils.timestampAddInterval`). Arrow adds a
-/// day-time interval as a duration, and the months and days of other intervals in the time zone of
-/// the label. Returns `None` when they agree, or when the operands are not a TIMESTAMP and an
-/// interval.
+/// Spark cast of TIMESTAMP_NTZ to TIMESTAMP, which reads the value as a wall-clock time in
+/// `timezone` and resolves DST gaps and overlaps like Spark.
+pub(crate) fn cast_timestamp_ntz_to_ltz(
+    expression: FunctionExpr,
+    timezone: &Arc<str>,
+    is_try: bool,
+) -> FunctionExpr {
+    let label: Arc<str> =
+        Arc::from(sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone).as_ref());
+    if is_fixed_zero_offset_timezone(timezone) {
+        let micros = cast(
+            cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
+            DataType::Int64,
+        );
+        return cast(
+            micros,
+            DataType::Timestamp(TimeUnit::Microsecond, Some(label)),
+        );
+    }
+    call_udf(
+        ScalarUDF::from(ConvertTz::cast(is_try).with_output_timezone(Some(label))),
+        vec![
+            lit(timezone.to_string()),
+            lit("UTC"),
+            cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
+        ],
+    )
+}
+
+/// Spark cast of TIMESTAMP to TIMESTAMP_NTZ, which takes the wall-clock time of the value in
+/// `timezone`. Arrow would take the wall-clock time in UTC.
+pub(crate) fn cast_timestamp_ltz_to_ntz(
+    expression: FunctionExpr,
+    timezone: &str,
+    is_try: bool,
+) -> FunctionExpr {
+    let utc = cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None));
+    if is_fixed_zero_offset_timezone(timezone) {
+        return utc;
+    }
+    call_udf(
+        ScalarUDF::from(ConvertTz::cast(is_try)),
+        vec![lit("UTC"), lit(timezone), utc],
+    )
+}
+
+/// Spark cast of TIMESTAMP to TIMESTAMP_NTZ `data_type`, which takes the wall-clock time of the
+/// value in the session time zone.
+pub(crate) fn session_wall_clock(
+    expr: FunctionExpr,
+    data_type: &DataType,
+    timezone: &str,
+) -> FunctionExpr {
+    let wall = cast_timestamp_ltz_to_ntz(expr, timezone, false);
+    if *data_type == DataType::Timestamp(TimeUnit::Microsecond, None) {
+        wall
+    } else {
+        cast(wall, data_type.clone())
+    }
+}
+
+/// Spark TIMESTAMP +/- INTERVAL, which adds the months and days of the interval to the
+/// wall-clock time in the session time zone (`DateTimeUtils.timestampAddInterval`).
 pub(crate) fn session_timestamp_interval_arithmetic(
-    left: &expr::Expr,
+    left: &FunctionExpr,
     left_type: &DataType,
     op: Operator,
-    right: &expr::Expr,
+    right: &FunctionExpr,
     right_type: &DataType,
     session_timezone: &Arc<str>,
-) -> Option<expr::Expr> {
+    ctx: &TypeEvalContext<'_>,
+) -> Option<FunctionExpr> {
     let (timestamp, label, interval, interval_type) = match (op, left_type, right_type) {
         (
             Operator::Plus | Operator::Minus,
@@ -40,13 +98,11 @@ pub(crate) fn session_timestamp_interval_arithmetic(
         }
         _ => return None,
     };
-    // Without DST changes, days are 24 hours, and months agree in the same time zone.
     if has_constant_offset(session_timezone)
         && (matches!(interval_type, DataType::Duration(_)) || label == session_timezone)
     {
         return None;
     }
-    // The result is labelled with the session time zone, which functions such as `hour` read it in.
     let timestamp = if label == session_timezone {
         timestamp.clone()
     } else {
@@ -55,8 +111,7 @@ pub(crate) fn session_timestamp_interval_arithmetic(
             DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(session_timezone))),
         )
     };
-    // A day-time interval shorter than a day only adds to the instant.
-    if let expr::Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _) = interval
+    if let Some(ScalarValue::DurationMicrosecond(Some(micros))) = interval.as_literal(ctx)
         && micros.unsigned_abs() < 86_400_000_000
     {
         return Some(if op == Operator::Minus {
@@ -73,33 +128,32 @@ pub(crate) fn session_timestamp_interval_arithmetic(
     ))
 }
 
-/// Adds an interval to a TIMESTAMP like Spark: the months and then the days on the wall-clock time
-/// in the session time zone, and the rest on the instant. A day-time interval adds its whole days
-/// as days. The result keeps the zone label of the TIMESTAMP.
+/// Adds an interval to a TIMESTAMP like Spark.
 pub(crate) fn add_interval_in_session_timezone(
-    timestamp: expr::Expr,
-    interval: expr::Expr,
+    timestamp: FunctionExpr,
+    interval: FunctionExpr,
     negated: bool,
     session_timezone: &Arc<str>,
-) -> expr::Expr {
-    ScalarUDF::from(TimestampAddInterval::new()).call(vec![
-        timestamp,
-        interval,
-        lit(session_timezone.as_ref()),
-        lit(negated),
-    ])
+) -> FunctionExpr {
+    call_udf(
+        ScalarUDF::from(TimestampAddInterval::new()),
+        vec![
+            timestamp,
+            interval,
+            lit(session_timezone.as_ref()),
+            lit(negated),
+        ],
+    )
 }
 
-/// Spark's TIMESTAMP - TIMESTAMP, which subtracts the wall-clock times in the session time zone
-/// (`DateTimeUtils.subtractTimestamps`). Arrow subtracts the instants. Returns `None` when they
-/// agree, or when the operands are not both TIMESTAMP.
+/// Spark TIMESTAMP - TIMESTAMP, which subtracts the wall-clock times in the session time zone.
 pub(crate) fn session_timestamp_subtraction(
-    left: &expr::Expr,
+    left: &FunctionExpr,
     left_type: &DataType,
-    right: &expr::Expr,
+    right: &FunctionExpr,
     right_type: &DataType,
     session_timezone: &Arc<str>,
-) -> Option<expr::Expr> {
+) -> Option<FunctionExpr> {
     match (left_type, right_type) {
         (
             DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
@@ -115,9 +169,7 @@ pub(crate) fn session_timestamp_subtraction(
     }
 }
 
-/// Whether a time zone label is UTC or a fixed offset, in which days are 24 hours. Spark's short IDs
-/// EST, MST and HST are fixed offsets (`java.time.ZoneId.SHORT_IDS`), unlike the zones of the same
-/// names in the time zone database.
+/// Whether a time zone label is UTC or a fixed offset, in which days are 24 hours.
 pub(crate) fn has_constant_offset(timezone: &str) -> bool {
     is_fixed_zero_offset_timezone(timezone)
         || timezone.starts_with(['+', '-'])
@@ -132,18 +184,16 @@ pub(super) fn is_interval(data_type: &DataType) -> bool {
     )
 }
 
-/// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP values is TIMESTAMP, which Sail labels with
-/// the session time zone. DataFusion would read TIMESTAMP_NTZ values as UTC and keep the TIMESTAMP
-/// values' own zone label, which other functions read them in.
+/// Coerces mixed TIMESTAMP_NTZ and TIMESTAMP values to TIMESTAMP in the session time zone.
 pub(crate) fn coerce_timestamp_ntz_values(
-    values: Vec<expr::Expr>,
-    schema: &DFSchema,
+    values: Vec<FunctionExpr>,
+    ctx: &TypeEvalContext<'_>,
     session_timezone: &Arc<str>,
-) -> PlanResult<Vec<expr::Expr>> {
+) -> PlanResult<Vec<FunctionExpr>> {
     let types = values
         .iter()
-        .map(|value| value.get_type(schema))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|value| value.data_type(ctx))
+        .collect::<PlanResult<Vec<_>>>()?;
     if is_timestamp_ntz_mix(&types) {
         return Ok(values
             .into_iter()
@@ -153,7 +203,6 @@ pub(crate) fn coerce_timestamp_ntz_values(
             })
             .collect());
     }
-    // Nested values mix TIMESTAMP_NTZ and TIMESTAMP in the same position.
     let mut common = None::<(DataType, bool)>;
     for data_type in types.iter().filter(|data_type| !data_type.is_null()) {
         common = Some(match common {
@@ -190,13 +239,12 @@ pub(crate) fn is_timestamp_ntz_mix(types: &[DataType]) -> bool {
             .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
 }
 
-/// Casts a TIMESTAMP_NTZ or TIMESTAMP value to TIMESTAMP in the session time zone, leaving other
-/// values to type coercion.
+/// Casts a TIMESTAMP_NTZ or TIMESTAMP value to TIMESTAMP in the session time zone.
 pub(crate) fn cast_to_session_timestamp(
-    value: expr::Expr,
+    value: FunctionExpr,
     data_type: &DataType,
     session_timezone: &Arc<str>,
-) -> expr::Expr {
+) -> FunctionExpr {
     let target = session_timestamp_type(session_timezone);
     match data_type {
         DataType::Timestamp(_, None) => cast_timestamp_ntz_to_ltz(value, session_timezone, false),
@@ -213,9 +261,9 @@ fn session_timestamp_type(session_timezone: &str) -> DataType {
 /// A variadic function whose TIMESTAMP_NTZ and TIMESTAMP arguments are cast to their common type.
 pub(crate) fn with_timestamp_ntz_coercion<F>(
     f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
+) -> impl Fn(ScalarFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync + 'static
 where
-    F: Fn(Vec<expr::Expr>) -> expr::Expr + Send + Sync + 'static,
+    F: Fn(Vec<FunctionExpr>) -> FunctionExpr + Send + Sync + 'static,
 {
     move |ScalarFunctionInput {
               arguments,
@@ -223,15 +271,13 @@ where
           }| {
         Ok(f(coerce_timestamp_ntz_values(
             arguments,
-            function_context.schema,
+            function_context.type_ctx,
             &function_context.plan_config.session_timezone,
         )?))
     }
 }
 
-/// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP values in the same position of two types,
-/// such as the elements of two arrays, which is TIMESTAMP in the session time zone. Returns `None`
-/// when no position mixes them.
+/// Spark common type for TIMESTAMP_NTZ and TIMESTAMP values in the same position of two types.
 pub(crate) fn common_timestamp_ntz_type(
     left: &DataType,
     right: &DataType,
@@ -243,8 +289,6 @@ pub(crate) fn common_timestamp_ntz_type(
     }
 }
 
-/// The common type of two types whose TIMESTAMP values are in the session time zone, and whether
-/// a position mixes TIMESTAMP_NTZ and TIMESTAMP.
 fn common_timestamp_type(
     left: &DataType,
     right: &DataType,
@@ -304,10 +348,6 @@ fn common_timestamp_type(
     }
 }
 
-/// The types to cast two values to so that they agree on the TIMESTAMP_NTZ and TIMESTAMP values in
-/// the same positions: their common type, or, when other positions differ too, the types with
-/// their TIMESTAMP_NTZ and TIMESTAMP values in the session time zone, which leaves the other
-/// positions to type coercion. Returns `None` when no position mixes them.
 pub(crate) fn session_timestamp_targets(
     left: &DataType,
     right: &DataType,
@@ -323,13 +363,11 @@ pub(crate) fn session_timestamp_targets(
     }
 }
 
-/// Casts the TIMESTAMP_NTZ and TIMESTAMP values of values that mix them in the same position to
-/// TIMESTAMP in the session time zone, leaving the other positions to type coercion.
 fn cast_session_timestamps(
-    values: Vec<expr::Expr>,
+    values: Vec<FunctionExpr>,
     types: &[DataType],
     session_timezone: &Arc<str>,
-) -> Vec<expr::Expr> {
+) -> Vec<FunctionExpr> {
     let mixed = types.iter().enumerate().any(|(i, left)| {
         types[i + 1..]
             .iter()
@@ -358,8 +396,6 @@ fn cast_session_timestamps(
         .collect()
 }
 
-/// Whether two types mix TIMESTAMP_NTZ and TIMESTAMP values in the same position, whatever their
-/// other positions are.
 fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
     match (left, right) {
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_)))
@@ -381,8 +417,6 @@ fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
     }
 }
 
-/// The type with its TIMESTAMP values, and the TIMESTAMP_NTZ values in the positions where another
-/// type has TIMESTAMP values, as TIMESTAMP in the session time zone.
 fn with_session_timestamps(
     data_type: &DataType,
     others: &[&DataType],
@@ -446,13 +480,12 @@ fn with_session_timestamps(
     }
 }
 
-/// Casts a value to its common type with TIMESTAMP_NTZ and TIMESTAMP values.
 pub(crate) fn cast_to_common_timestamp_type(
-    value: expr::Expr,
+    value: FunctionExpr,
     data_type: &DataType,
     target: &DataType,
     session_timezone: &Arc<str>,
-) -> expr::Expr {
+) -> FunctionExpr {
     match data_type {
         DataType::Timestamp(_, _) => cast_to_session_timestamp(value, data_type, session_timezone),
         _ if data_type == target => value,
@@ -460,14 +493,13 @@ pub(crate) fn cast_to_common_timestamp_type(
     }
 }
 
-/// Casts two arrays whose elements mix TIMESTAMP_NTZ and TIMESTAMP values to their common type.
 pub(crate) fn coerce_timestamp_ntz_arrays(
-    left: expr::Expr,
-    right: expr::Expr,
-    schema: &DFSchema,
+    left: FunctionExpr,
+    right: FunctionExpr,
+    ctx: &TypeEvalContext<'_>,
     session_timezone: &Arc<str>,
-) -> PlanResult<(expr::Expr, expr::Expr)> {
-    let (left_type, right_type) = (left.get_type(schema)?, right.get_type(schema)?);
+) -> PlanResult<(FunctionExpr, FunctionExpr)> {
+    let (left_type, right_type) = (left.data_type(ctx)?, right.data_type(ctx)?);
     let Some((left_target, right_target)) =
         session_timestamp_targets(&left_type, &right_type, session_timezone)
     else {
@@ -479,18 +511,17 @@ pub(crate) fn coerce_timestamp_ntz_arrays(
     ))
 }
 
-/// Casts an array and an element that mix TIMESTAMP_NTZ and TIMESTAMP values to their common type.
 pub(crate) fn coerce_timestamp_ntz_array_element(
-    array: expr::Expr,
-    element: expr::Expr,
-    schema: &DFSchema,
+    array: FunctionExpr,
+    element: FunctionExpr,
+    ctx: &TypeEvalContext<'_>,
     session_timezone: &Arc<str>,
-) -> PlanResult<(expr::Expr, expr::Expr)> {
-    let array_type = array.get_type(schema)?;
+) -> PlanResult<(FunctionExpr, FunctionExpr)> {
+    let array_type = array.data_type(ctx)?;
     let (DataType::List(field) | DataType::LargeList(field)) = &array_type else {
         return Ok((array, element));
     };
-    let element_type = element.get_type(schema)?;
+    let element_type = element.data_type(ctx)?;
     let Some((target, element_target)) =
         session_timestamp_targets(field.data_type(), &element_type, session_timezone)
     else {
@@ -509,11 +540,11 @@ pub(crate) fn coerce_timestamp_ntz_array_element(
 
 /// Labels a TIMESTAMP value with the session time zone, in which Spark reads its fields.
 pub(crate) fn with_session_timezone_label(
-    value: expr::Expr,
-    schema: &DFSchema,
+    value: FunctionExpr,
+    ctx: &TypeEvalContext<'_>,
     session_timezone: &Arc<str>,
-) -> PlanResult<expr::Expr> {
-    Ok(match value.get_type(schema)? {
+) -> PlanResult<FunctionExpr> {
+    Ok(match value.data_type(ctx)? {
         DataType::Timestamp(unit, Some(timezone)) if timezone != *session_timezone => cast(
             value,
             DataType::Timestamp(unit, Some(Arc::clone(session_timezone))),

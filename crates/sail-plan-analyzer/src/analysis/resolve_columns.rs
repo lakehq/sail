@@ -8,11 +8,11 @@ use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, CallArgument, CastExpression, CastNaming,
     ColumnReference, DataType, DataTypeId, Deferred, Distinct, Expression, ExpressionId,
     ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate, GetStructField, Join,
-    JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LateralJoin, Limit, Metadata,
-    MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension, RelationId, RelationKind,
-    RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot, SeededRandom, SelectItem,
-    SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail, TypedValue, UnaryOperator,
-    Value, Values, WindowItem, WindowRelation,
+    JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LambdaId, LateralJoin, Limit,
+    Metadata, MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension, RelationId,
+    RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot, SeededRandom,
+    SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail, TypedValue,
+    UnaryOperator, Value, Values, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -42,6 +42,7 @@ pub struct ResolveColumns;
 impl ResolveColumns {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
         let case_sensitive = graph.context().semantic.case_sensitive;
+        bind_lambda_vars_in_graph(&mut graph, case_sensitive);
         let has_subqueries = graph_contains_subqueries(&graph);
         let rel_count = graph.relations().len();
         let placeholder_null_type = graph.add_data_type(DataType::Null)?;
@@ -65,6 +66,261 @@ impl ResolveColumns {
         }
         Ok(graph)
     }
+}
+
+fn bind_lambda_vars_in_graph(graph: &mut PlanGraph, case_sensitive: bool) {
+    if !graph_has_lambda(graph) {
+        return;
+    }
+    let roots = collect_all_root_expressions(graph);
+    let mut scope: Vec<(SymbolId, LambdaId)> = Vec::new();
+    let mut stack: Vec<(ExpressionId, usize, bool)> = Vec::new();
+    let mut i = 0;
+    while i < roots.len() {
+        stack.push((roots[i], 0, false));
+        i += 1;
+    }
+    let max_steps = graph.expressions().len() * 4 + 16;
+    let mut steps = 0usize;
+    let mut running = true;
+    while running && steps < max_steps {
+        match stack.pop() {
+            None => {
+                running = false;
+            }
+            Some((expr_id, restore_len, is_exit)) => {
+                steps += 1;
+                if is_exit {
+                    while scope.len() > restore_len {
+                        scope.pop();
+                    }
+                } else {
+                    step_bind_lambda_expr(graph, expr_id, case_sensitive, &mut scope, &mut stack);
+                }
+            }
+        }
+    }
+}
+
+fn graph_has_lambda(graph: &PlanGraph) -> bool {
+    let mut has_lambda = false;
+    let expressions = graph.expressions();
+    let mut e = 0;
+    while e < expressions.len() {
+        if matches!(expressions[e].kind, ExpressionKind::Lambda(_)) {
+            has_lambda = true;
+        }
+        e += 1;
+    }
+    has_lambda
+}
+
+fn collect_all_root_expressions(graph: &PlanGraph) -> Vec<ExpressionId> {
+    let mut roots = Vec::new();
+    let relations = graph.relations();
+    let mut r = 0;
+    while r < relations.len() {
+        relations[r].kind.push_root_expressions(&mut roots);
+        r += 1;
+    }
+    roots
+}
+
+enum LambdaBindAction {
+    RewriteVar(SymbolId, LambdaId),
+    RewriteStructPath(SymbolId, LambdaId, Vec<SymbolId>, Origin),
+    EnterLambda(Vec<(SymbolId, LambdaId)>, ExpressionId),
+    VisitChildren(Vec<ExpressionId>),
+}
+
+fn slice_last_symbol(syms: &[SymbolId]) -> Option<SymbolId> {
+    if syms.is_empty() {
+        None
+    } else {
+        Some(syms[syms.len() - 1])
+    }
+}
+
+fn push_lambda_param(
+    params: &mut Vec<(SymbolId, LambdaId)>,
+    param_sym: Option<SymbolId>,
+    param_id: LambdaId,
+) {
+    if let Some(sym) = param_sym {
+        params.push((sym, param_id));
+    }
+}
+
+fn classify_lambda_expr(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    scope: &[(SymbolId, LambdaId)],
+    case_sensitive: bool,
+) -> LambdaBindAction {
+    let Some(expr) = graph.expression(expr_id) else {
+        return LambdaBindAction::VisitChildren(Vec::new());
+    };
+    let expr_origin = expr.origin;
+    match &expr.kind {
+        ExpressionKind::Lambda(lambda) => {
+            let mut params = Vec::new();
+            let mut p = 0;
+            while p < lambda.parameters.len() {
+                let param_sym = slice_last_symbol(lambda.parameters[p].name.as_slice());
+                let param_id = lambda.parameters[p].id;
+                push_lambda_param(&mut params, param_sym, param_id);
+                p += 1;
+            }
+            LambdaBindAction::EnterLambda(params, lambda.body)
+        }
+        ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+            if scope.is_empty() {
+                LambdaBindAction::VisitChildren(Vec::new())
+            } else if u.qualifier.is_empty() {
+                match find_lambda_param(graph, scope, u.name, case_sensitive) {
+                    Some(lid) => LambdaBindAction::RewriteVar(u.name, lid),
+                    None => LambdaBindAction::VisitChildren(Vec::new()),
+                }
+            } else {
+                match u.qualifier.first() {
+                    Some(&head) => match find_lambda_param(graph, scope, head, case_sensitive) {
+                        Some(lid) => {
+                            let mut fields = Vec::with_capacity(u.qualifier.len());
+                            let mut q = 1;
+                            while q < u.qualifier.len() {
+                                fields.push(u.qualifier[q]);
+                                q += 1;
+                            }
+                            fields.push(u.name);
+                            LambdaBindAction::RewriteStructPath(head, lid, fields, expr_origin)
+                        }
+                        None => LambdaBindAction::VisitChildren(Vec::new()),
+                    },
+                    None => LambdaBindAction::VisitChildren(Vec::new()),
+                }
+            }
+        }
+        ExpressionKind::LambdaVariable { name, id: None } => {
+            if scope.is_empty() {
+                LambdaBindAction::VisitChildren(Vec::new())
+            } else {
+                match name.last() {
+                    Some(&sym) => match find_lambda_param(graph, scope, sym, case_sensitive) {
+                        Some(lid) => LambdaBindAction::RewriteVar(sym, lid),
+                        None => LambdaBindAction::VisitChildren(Vec::new()),
+                    },
+                    None => LambdaBindAction::VisitChildren(Vec::new()),
+                }
+            }
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr.push_children(&mut children);
+            LambdaBindAction::VisitChildren(children)
+        }
+    }
+}
+
+fn step_bind_lambda_expr(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    case_sensitive: bool,
+    scope: &mut Vec<(SymbolId, LambdaId)>,
+    stack: &mut Vec<(ExpressionId, usize, bool)>,
+) {
+    match classify_lambda_expr(graph, expr_id, scope.as_slice(), case_sensitive) {
+        LambdaBindAction::RewriteVar(sym, lid) => {
+            if let Some(slot) = graph.expression_mut(expr_id) {
+                slot.kind = ExpressionKind::LambdaVariable {
+                    name: vec![sym],
+                    id: Some(lid),
+                };
+            }
+        }
+        LambdaBindAction::RewriteStructPath(head, lid, fields, expr_origin) => {
+            rewrite_lambda_struct_path(graph, expr_id, head, lid, fields.as_slice(), expr_origin);
+        }
+        LambdaBindAction::EnterLambda(params, body) => {
+            let saved = scope.len();
+            let mut p = 0;
+            while p < params.len() {
+                scope.push(params[p]);
+                p += 1;
+            }
+            stack.push((expr_id, saved, true));
+            stack.push((body, saved, false));
+        }
+        LambdaBindAction::VisitChildren(children) => {
+            let cur_len = scope.len();
+            let mut c = 0;
+            while c < children.len() {
+                stack.push((children[c], cur_len, false));
+                c += 1;
+            }
+        }
+    }
+}
+
+fn rewrite_lambda_struct_path(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    head: SymbolId,
+    lid: LambdaId,
+    fields: &[SymbolId],
+    expr_origin: Origin,
+) {
+    let base = graph.add_expression(Expression::new(
+        ExpressionKind::LambdaVariable {
+            name: vec![head],
+            id: Some(lid),
+        },
+        expr_origin,
+    ));
+    let Ok(mut current_expr) = base else {
+        return;
+    };
+    let mut f = 0;
+    while f + 1 < fields.len() {
+        let next = graph.add_expression(Expression::new(
+            ExpressionKind::GetStructField(GetStructField {
+                expression: current_expr,
+                field_name: fields[f],
+                field_index: 0,
+            }),
+            expr_origin,
+        ));
+        if let Ok(next_expr) = next {
+            current_expr = next_expr;
+        }
+        f += 1;
+    }
+    if let Some(&last_field) = fields.last()
+        && let Some(slot) = graph.expression_mut(expr_id)
+    {
+        slot.kind = ExpressionKind::GetStructField(GetStructField {
+            expression: current_expr,
+            field_name: last_field,
+            field_index: 0,
+        });
+    }
+}
+
+fn find_lambda_param(
+    graph: &PlanGraph,
+    scope: &[(SymbolId, LambdaId)],
+    name: SymbolId,
+    case_sensitive: bool,
+) -> Option<LambdaId> {
+    let mut i = scope.len();
+    let mut found = None;
+    while i > 0 && found.is_none() {
+        i -= 1;
+        let (param_sym, param_id) = scope[i];
+        if graph.symbols().matches(param_sym, name, case_sensitive) {
+            found = Some(param_id);
+        }
+    }
+    found
 }
 
 struct ResolveColumnsRelationRewriter {

@@ -467,7 +467,12 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for temporary views",
                     ));
                 }
-                let plan = Box::pin(self.resolve_stored_view_plan(plan, status, state)).await?;
+                let plan = plan.as_logical().cloned().ok_or_else(|| {
+                    PlanError::unsupported(
+                        "unified temporary view cannot be read by legacy planner",
+                    )
+                })?;
+                let plan = Box::pin(self.resolve_stored_view_plan(&plan, status, state)).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
                 let plan = rename_logical_plan(plan, &names)?;
                 // The stored plan's internal field IDs belong to another resolver

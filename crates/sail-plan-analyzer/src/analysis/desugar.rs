@@ -713,9 +713,11 @@ impl DesugarPlanRelationRewriter {
             ))?,
             None => agg_id,
         };
+        let (windowed, proj_items) =
+            extract_windows_from_project(graph, filtered, proj_items, origin)?;
         let project = graph.add_relation_detached(Relation::new(
             RelationKind::Project(Project {
-                input: filtered,
+                input: windowed,
                 items: proj_items,
             }),
             origin,
@@ -1056,12 +1058,13 @@ impl DesugarPlanRelationRewriter {
         let (input, desugared) =
             extract_partition_ops_from_project(graph, input, desugared, origin)?;
 
-        // Extract window expressions inside projection items into a `WindowRelation` below `Project`.
-        let (input, desugared) = extract_windows_from_project(graph, input, desugared, origin)?;
-
-        // Extract global aggregate calls from `Project` (e.g. `SELECT count(*) FROM t`).
+        // Extract global aggregate calls from `Project` BEFORE windows
+        // (e.g. `SELECT sum(count(*)) OVER () FROM t`).
         let (input, desugared) =
             extract_global_aggregates_from_project(graph, input, desugared, origin)?;
+
+        // Extract window expressions inside projection items into a `WindowRelation` below `Project`.
+        let (input, desugared) = extract_windows_from_project(graph, input, desugared, origin)?;
 
         let out_scope = build_project_output_scope(
             graph,
@@ -4664,15 +4667,44 @@ fn derive_expression_name(
     graph.intern_generated_column_name(position)
 }
 
+fn bytes_has_prefix(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut matched = true;
+    while i < prefix.len() {
+        if s[i] != prefix[i] {
+            matched = false;
+        }
+        i += 1;
+    }
+    matched
+}
+
+fn is_inline_udaf_name(name: &str) -> bool {
+    bytes_has_prefix(name.as_bytes(), b"__sail_inline_udaf_")
+}
+
 #[expect(clippy::single_char_add_str)]
 fn format_desugar_call_name(graph: &PlanGraph, call: &FunctionCall) -> Option<String> {
     let Deferred::Pending(syntax) = &call.function else {
         return None;
     };
-    if syntax.name.len() != 1 {
+    let fn_name = if syntax.name.len() == 1 {
+        graph.symbols().get(syntax.name[0])?
+    } else if syntax.name.len() == 2 {
+        let last = graph.symbols().get(syntax.name[1])?;
+        if bytes_has_prefix(last.as_bytes(), b"__sail_inline_udaf_")
+            || bytes_has_prefix(last.as_bytes(), b"__sail_inline_udf_")
+        {
+            graph.symbols().get(syntax.name[0])?
+        } else {
+            return None;
+        }
+    } else {
         return None;
-    }
-    let fn_name = graph.symbols().get(syntax.name[0])?;
+    };
     let mut out = String::from(fn_name);
     out.push_str("(");
     let ok = append_desugar_call_args(graph, call.arguments.as_slice(), &mut out);
@@ -4785,11 +4817,48 @@ fn is_misc_aggregate_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("grouping_id")
 }
 
+fn is_sketch_and_variant_aggregate_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("schema_of_variant_agg")
+        || name.eq_ignore_ascii_case("theta_sketch_agg")
+        || name.eq_ignore_ascii_case("theta_union_agg")
+        || name.eq_ignore_ascii_case("theta_intersection_agg")
+        || name.eq_ignore_ascii_case("hll_sketch_agg")
+        || name.eq_ignore_ascii_case("hll_union_agg")
+        || name.eq_ignore_ascii_case("count_min_sketch")
+        || name.eq_ignore_ascii_case("histogram_numeric")
+}
+
+fn is_bitmap_and_vector_aggregate_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("bitmap_and_agg")
+        || name.eq_ignore_ascii_case("bitmap_construct_agg")
+        || name.eq_ignore_ascii_case("bitmap_or_agg")
+        || name.eq_ignore_ascii_case("vector_sum")
+        || name.eq_ignore_ascii_case("vector_avg")
+        || name.eq_ignore_ascii_case("percentile_cont")
+        || name.eq_ignore_ascii_case("percentile_disc")
+}
+
+fn is_regr_aggregate_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("regr_avgx")
+        || name.eq_ignore_ascii_case("regr_avgy")
+        || name.eq_ignore_ascii_case("regr_count")
+        || name.eq_ignore_ascii_case("regr_intercept")
+        || name.eq_ignore_ascii_case("regr_r2")
+        || name.eq_ignore_ascii_case("regr_slope")
+        || name.eq_ignore_ascii_case("regr_sxx")
+        || name.eq_ignore_ascii_case("regr_sxy")
+        || name.eq_ignore_ascii_case("regr_syy")
+}
+
 fn is_aggregate_function_name(name: &str) -> bool {
-    is_basic_aggregate_name(name)
+    is_inline_udaf_name(name)
+        || is_basic_aggregate_name(name)
         || is_collection_aggregate_name(name)
         || is_stat_aggregate_name(name)
         || is_misc_aggregate_name(name)
+        || is_sketch_and_variant_aggregate_name(name)
+        || is_bitmap_and_vector_aggregate_name(name)
+        || is_regr_aggregate_name(name)
 }
 
 fn is_aggregate_call(graph: &PlanGraph, id: ExpressionId) -> bool {
@@ -4807,6 +4876,12 @@ fn is_aggregate_call(graph: &PlanGraph, id: ExpressionId) -> bool {
     };
     if syntax.is_distinct || syntax.filter.is_some() || !syntax.order_by.is_empty() {
         return true;
+    }
+    if syntax.name.len() == 2 {
+        return match graph.symbols().get(syntax.name[1]) {
+            Some(name) => is_inline_udaf_name(name),
+            None => false,
+        };
     }
     if syntax.name.len() != 1 {
         return false;
@@ -4826,7 +4901,40 @@ fn all_bare_aggregate_calls(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
     true
 }
 
+fn collect_window_function_ids(graph: &PlanGraph, root: ExpressionId) -> Vec<ExpressionId> {
+    let mut result = Vec::new();
+    let mut stack = vec![root];
+    let max_visits = graph.expressions().len() + 1;
+    let mut visits = 0;
+    while let Some(id) = stack.pop() {
+        if visits >= max_visits {
+            return result;
+        }
+        visits += 1;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        if let ExpressionKind::Window(win) = &expr.kind {
+            result.push(win.function);
+        }
+        expr.push_children(&mut stack);
+    }
+    result
+}
+
+fn contains_expression_id(ids: &[ExpressionId], target: ExpressionId) -> bool {
+    let mut i = 0;
+    while i < ids.len() {
+        if ids[i].0 == target.0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn expression_contains_aggregate(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let window_fns = collect_window_function_ids(graph, root);
     let mut stack = vec![root];
     let max_visits = graph.expressions().len() + 1;
     let mut visits = 0;
@@ -4838,10 +4946,7 @@ fn expression_contains_aggregate(graph: &PlanGraph, root: ExpressionId) -> bool 
         let Some(expr) = graph.expression(id) else {
             continue;
         };
-        if matches!(expr.kind, ExpressionKind::Window(_)) {
-            continue;
-        }
-        if is_aggregate_call(graph, id) {
+        if !contains_expression_id(window_fns.as_slice(), id) && is_aggregate_call(graph, id) {
             return true;
         }
         expr.push_children(&mut stack);
@@ -4859,6 +4964,7 @@ struct ExtractAggregateRewriter {
     pure_aggs: Vec<ExpressionId>,
     pure_aliases: Vec<Option<SymbolId>>,
     base_index: usize,
+    window_fn_ids: Vec<ExpressionId>,
 }
 
 impl ExpressionRewriter for ExtractAggregateRewriter {
@@ -4870,7 +4976,9 @@ impl ExpressionRewriter for ExtractAggregateRewriter {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        if is_aggregate_call(graph, id) {
+        if !contains_expression_id(self.window_fn_ids.as_slice(), id)
+            && is_aggregate_call(graph, id)
+        {
             let agg_alias = intern_agg_column_name(graph, self.base_index + self.pure_aggs.len())?;
             self.pure_aggs.push(id);
             self.pure_aliases.push(Some(agg_alias));
@@ -4894,10 +5002,12 @@ fn replace_aggregates_with_columns(
     pure_aliases: &mut Vec<Option<SymbolId>>,
     _origin: Origin,
 ) -> PlanResult<ExpressionId> {
+    let window_fn_ids = collect_window_function_ids(graph, root);
     let mut rewriter = ExtractAggregateRewriter {
         pure_aggs: Vec::new(),
         pure_aliases: Vec::new(),
         base_index: pure_aggs.len(),
+        window_fn_ids,
     };
     let rewritten = rewrite_expression(graph, root, true, &mut rewriter)?;
     for agg in rewriter.pure_aggs {

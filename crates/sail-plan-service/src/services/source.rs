@@ -10,18 +10,22 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source_as_provider;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner};
 use datafusion::prelude::SessionContext;
-use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{
-    LogicalPlan, TableProviderFilterPushDown, TableScanBuilder, TableSource, UNNAMED_TABLE,
+use datafusion_expr::{TableProviderFilterPushDown, TableSource};
+use sail_catalog::error::CatalogError;
+use sail_catalog::lakehouse::{
+    LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
 use sail_common::spec;
-use sail_common_datafusion::catalog::{TableKind, TableStatus};
-use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
+use sail_common_datafusion::catalog::{LakehouseOperation, TableKind, TableStatus};
+use sail_common_datafusion::datasource::{DataSource, DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_data_source::listing::planner::ListingPhysicalPlanner;
+use sail_common_datafusion::lakerelation::{
+    LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
+    LakeRelationTimeTravel,
+};
 use sail_plan_analyzer::analysis::{
     ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,
     ResolvedSourcePayload,
@@ -41,7 +45,7 @@ use sail_sql_analyzer::statement::from_ast_statement;
 
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::{TranslationAttachments, translate_plan};
+use crate::migration::{TranslationAttachments, translate_plan_with_attachments};
 use crate::services::command::resolve_command_action;
 
 /// Resolves one `SourceLookupRequest`, pinning providers/local relations/command builders inside
@@ -49,8 +53,8 @@ use crate::services::command::resolve_command_action;
 pub async fn resolve_source_request(
     context: &SessionContext,
     config: &ServicePlanConfig,
-    kernels: &dyn FunctionKernels,
-    attachments: &TranslationAttachments,
+    kernels: Arc<dyn FunctionKernels>,
+    attachments: &mut TranslationAttachments,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     request: &SourceLookupRequest,
@@ -60,6 +64,7 @@ pub async fn resolve_source_request(
         config,
         scope_id,
         selector_key: selector_tag(&request.selector),
+        selector: &request.selector,
     };
     match &request.syntax {
         SourceLookupSyntax::DataSource {
@@ -101,7 +106,7 @@ pub async fn resolve_source_request(
             }
 
             resolution
-                .resolve_named_table(registry, name.clone(), options)
+                .resolve_named_table(registry, attachments, name.clone(), options)
                 .await
         }
         SourceLookupSyntax::LocalRelation { binding_id } => {
@@ -143,17 +148,630 @@ pub async fn resolve_source_request(
             Ok(ResolvedSourcePayload::Schema(desc))
         }
         SourceLookupSyntax::TableFunction { name, .. } => {
-            Err(PlanServiceError::Unsupported(format!(
-                "table function {} is not yet supported in unified planner",
-                name.join(".")
-            )))
+            resolve_table_function_source(
+                context,
+                config,
+                kernels,
+                attachments,
+                registry,
+                request.site.0,
+                name,
+            )
+            .await
         }
         SourceLookupSyntax::DynamicTable { .. } => Err(PlanServiceError::Unsupported(
             "dynamic table identifiers are not yet supported".to_string(),
         )),
-        SourceLookupSyntax::Extension { kind, .. } => Err(PlanServiceError::Unsupported(format!(
+        SourceLookupSyntax::Extension { kind, .. } => {
+            resolve_relation_extension(
+                context,
+                config,
+                kernels,
+                attachments,
+                registry,
+                request.site.0,
+                kind,
+            )
+            .await
+        }
+    }
+}
+
+async fn resolve_relation_extension(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    attachments: &TranslationAttachments,
+    registry: &mut ResourceRegistry,
+    site: u32,
+    kind: &str,
+) -> PlanServiceResult<ResolvedSourcePayload> {
+    let node = attachments.extensions.get(&site).ok_or_else(|| {
+        PlanServiceError::Unsupported(format!(
+            "relation extension {kind} is not yet supported in unified planner"
+        ))
+    })?;
+    match node {
+        spec::QueryNode::CachedRemoteRelation { relation_id } => {
+            let checkpoint_registry =
+                context.extension::<sail_cache::remote_checkpoint::RemoteCheckpointRegistry>()?;
+            let descriptor = checkpoint_registry.get(relation_id)?.ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "remote checkpoint relation does not exist: {relation_id}"
+                ))
+            })?;
+            let logical_schema = Arc::clone(&descriptor.logical_schema);
+            let builder: Arc<dyn sail_plan_backend::registry::PinnedPlanBuilder> =
+                Arc::new(RemoteCheckpointScanBuilder {
+                    relation_id: relation_id.clone(),
+                    logical_schema: Arc::clone(&logical_schema),
+                });
+            registry.register_site_builder(site, builder);
+            let mut symbols = SymbolTable::new();
+            let mut data_types = Vec::new();
+            let schema = schema_from_arrow(&mut symbols, &mut data_types, logical_schema.as_ref())?;
+            Ok(ResolvedSourcePayload::Schema(ExternalSchemaDescription {
+                symbols,
+                data_types,
+                schema,
+                effect: CommandEffect::ReadOnly,
+            }))
+        }
+        spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => {
+            resolve_inline_udtf_extension(context, config, kernels, registry, site, udtf).await
+        }
+        spec::QueryNode::MapPartitions { function, .. } => {
+            let spec::CommonInlineUserDefinedFunction {
+                function_name,
+                is_distinct,
+                function: fn_def,
+                ..
+            } = function;
+            if *is_distinct {
+                return Err(PlanServiceError::InvalidInput(
+                    "distinct MapPartitions UDF".to_string(),
+                ));
+            }
+            let spec::FunctionDefinition::PythonUdf {
+                output_type,
+                eval_type,
+                command,
+                python_version,
+                ..
+            } = fn_def
+            else {
+                return Err(PlanServiceError::InvalidInput(
+                    "MapPartitions requires a Python UDF".to_string(),
+                ));
+            };
+            let resolver = sail_common_datafusion::data_type::DataTypeResolver {
+                session_timezone: Arc::from("UTC"),
+                default_timestamp_ltz: true,
+                use_large_var_types: true,
+            };
+            let arrow_output_type = resolver.resolve_data_type(output_type)?;
+            let output_schema = match arrow_output_type {
+                arrow_schema::DataType::Struct(fields) => {
+                    Arc::new(arrow_schema::Schema::new(fields))
+                }
+                _ => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "MapPartitions UDF output type must be struct".to_string(),
+                    ));
+                }
+            };
+            let map_kind = match eval_type {
+                spec::PySparkUdfType::MapPandasIter => {
+                    sail_python_udf::udf::pyspark_map_iter_udf::PySparkMapIterKind::Pandas
+                }
+                spec::PySparkUdfType::MapArrowIter => {
+                    sail_python_udf::udf::pyspark_map_iter_udf::PySparkMapIterKind::Arrow
+                }
+                _ => {
+                    return Err(PlanServiceError::InvalidInput(
+                        "only MapPandasIter or MapArrowIter UDF is supported in MapPartitions"
+                            .to_string(),
+                    ));
+                }
+            };
+            let udf_config = Arc::new(sail_python_udf::config::PySparkUdfConfig::default());
+            let payload = sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload::build(
+                python_version,
+                command,
+                *eval_type,
+                &[0],
+                &[],
+                &[],
+                &udf_config,
+            )
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+            let fn_name: String = function_name.clone().into();
+            let builder: Arc<dyn sail_plan_backend::registry::PinnedPlanBuilder> =
+                Arc::new(MapPartitionsBuilder {
+                    kind: map_kind,
+                    name: fn_name,
+                    payload,
+                    output_schema: Arc::clone(&output_schema),
+                    config: udf_config,
+                });
+            registry.register_site_builder(site, builder);
+            let mut symbols = SymbolTable::new();
+            let mut data_types = Vec::new();
+            let schema = schema_from_arrow(&mut symbols, &mut data_types, output_schema.as_ref())?;
+            Ok(ResolvedSourcePayload::Schema(ExternalSchemaDescription {
+                symbols,
+                data_types,
+                schema,
+                effect: CommandEffect::ReadOnly,
+            }))
+        }
+        _ => Err(PlanServiceError::Unsupported(format!(
             "relation extension {kind} is not yet supported in unified planner"
         ))),
+    }
+}
+
+struct MapPartitionsBuilder {
+    kind: sail_python_udf::udf::pyspark_map_iter_udf::PySparkMapIterKind,
+    name: String,
+    payload: Vec<u8>,
+    output_schema: Arc<arrow_schema::Schema>,
+    config: Arc<sail_python_udf::config::PySparkUdfConfig>,
+}
+
+#[async_trait]
+impl sail_plan_backend::registry::PinnedPlanBuilder for MapPartitionsBuilder {
+    async fn build(
+        &self,
+        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        _state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let Some(input) = inputs.into_iter().next() else {
+            return Err(PlanBackendError::Admission(
+                "MapPartitions requires one input plan".to_string(),
+            ));
+        };
+        let input_names: Vec<String> = input
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let udf = sail_python_udf::udf::pyspark_map_iter_udf::PySparkMapIterUDF::new(
+            self.kind,
+            self.name.clone(),
+            self.payload.clone(),
+            input_names,
+            Arc::clone(&self.output_schema),
+            Arc::clone(&self.config),
+        );
+        Ok(Arc::new(
+            sail_physical_plan::map_partitions::MapPartitionsExec::new(
+                input,
+                Arc::new(udf),
+                Arc::clone(&self.output_schema),
+            ),
+        ))
+    }
+}
+
+struct RemoteCheckpointScanBuilder {
+    relation_id: String,
+    logical_schema: Arc<arrow_schema::Schema>,
+}
+
+#[async_trait]
+impl sail_plan_backend::registry::PinnedPlanBuilder for RemoteCheckpointScanBuilder {
+    async fn build(
+        &self,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        use arrow::record_batch::RecordBatchOptions;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::{DataSource as _, DataSourceExec};
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+        use datafusion::physical_plan::Partitioning;
+        use datafusion::physical_plan::projection::{ProjectionExpr, ProjectionExprs};
+        use datafusion_common::config::TableParquetOptions;
+        use datafusion_common::stats::Precision;
+        use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+        use datafusion_common::{DataFusionError, Statistics};
+        use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
+        use sail_physical_plan::remote_checkpoint::CheckpointDataSource;
+
+        let checkpoint_registry = state.extension::<RemoteCheckpointRegistry>()?;
+        let descriptor = checkpoint_registry.get(&self.relation_id)?.ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "checkpoint relation is not available: {}",
+                self.relation_id
+            ))
+        })?;
+        let remap_expr = |expr: Arc<dyn PhysicalExpr>,
+                          schema: &arrow_schema::Schema|
+         -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
+            expr.transform_down(|node| {
+                let Some(col) = node.downcast_ref::<Column>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let field = schema.fields().get(col.index()).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "checkpoint column {} out of bounds",
+                        col.index()
+                    ))
+                })?;
+                Ok(Transformed::yes(
+                    Arc::new(Column::new(field.name(), col.index())) as Arc<dyn PhysicalExpr>,
+                ))
+            })
+            .data()
+        };
+        let remap_ordering = |ordering: &LexOrdering,
+                              schema: &arrow_schema::Schema|
+         -> datafusion_common::Result<LexOrdering> {
+            let exprs = ordering
+                .iter()
+                .map(|sort| {
+                    Ok(PhysicalSortExpr::new(
+                        remap_expr(Arc::clone(&sort.expr), schema)?,
+                        sort.options,
+                    ))
+                })
+                .collect::<datafusion_common::Result<Vec<_>>>()?;
+            LexOrdering::new(exprs)
+                .ok_or_else(|| DataFusionError::Internal("empty checkpoint ordering".to_string()))
+        };
+        let output_partitioning = match &descriptor.output_partitioning {
+            Partitioning::RoundRobinBatch(n) => Partitioning::RoundRobinBatch(*n),
+            Partitioning::Hash(exprs, n) => Partitioning::Hash(
+                exprs
+                    .iter()
+                    .map(|e| remap_expr(Arc::clone(e), self.logical_schema.as_ref()))
+                    .collect::<datafusion_common::Result<Vec<_>>>()?,
+                *n,
+            ),
+            Partitioning::Range(range) => {
+                Partitioning::Range(datafusion::physical_plan::RangePartitioning::try_new(
+                    remap_ordering(range.ordering(), self.logical_schema.as_ref())?,
+                    range.split_points().to_vec(),
+                )?)
+            }
+            Partitioning::UnknownPartitioning(n) => Partitioning::UnknownPartitioning(*n),
+        };
+        let storage_output_ordering = descriptor
+            .output_ordering
+            .as_ref()
+            .map(|o| remap_ordering(o, descriptor.storage_schema.as_ref()))
+            .transpose()?;
+
+        if descriptor.storage_schema.fields().is_empty() {
+            let partitions = descriptor
+                .partitions
+                .iter()
+                .map(|partition| {
+                    let row_count = usize::try_from(partition.row_count).map_err(|_| {
+                        DataFusionError::Plan("checkpoint row count is too large".to_string())
+                    })?;
+                    let batch = RecordBatch::try_new_with_options(
+                        Arc::clone(&descriptor.storage_schema),
+                        vec![],
+                        &RecordBatchOptions::new().with_row_count(Some(row_count)),
+                    )?;
+                    Ok(vec![batch])
+                })
+                .collect::<datafusion_common::Result<Vec<_>>>()?;
+            let source = MemorySourceConfig::try_new(
+                &partitions,
+                Arc::clone(&descriptor.storage_schema),
+                None,
+            )?
+            .try_with_sort_information(storage_output_ordering.into_iter().collect())?;
+            return Ok(Arc::new(DataSourceExec::new(Arc::new(
+                CheckpointDataSource::new(Arc::new(source), output_partitioning),
+            ))));
+        }
+
+        let parquet_options = TableParquetOptions {
+            global: state.config_options().execution.parquet.clone(),
+            ..Default::default()
+        };
+        let source = ParquetSource::new(TableSchema::from(Arc::clone(&descriptor.storage_schema)))
+            .with_table_parquet_options(parquet_options);
+        let file_groups = descriptor
+            .partitions
+            .iter()
+            .map(|partition| {
+                let files = partition
+                    .file
+                    .as_ref()
+                    .map(|file| {
+                        let mut statistics =
+                            Statistics::new_unknown(descriptor.storage_schema.as_ref());
+                        statistics.num_rows = Precision::Exact(
+                            usize::try_from(partition.row_count).map_err(|_| {
+                                DataFusionError::Plan(
+                                    "checkpoint row count is too large".to_string(),
+                                )
+                            })?,
+                        );
+                        Ok(PartitionedFile::new(file.location.to_string(), file.size)
+                            .with_statistics(Arc::new(statistics)))
+                    })
+                    .into_iter()
+                    .collect::<datafusion_common::Result<Vec<_>>>()?;
+                Ok(FileGroup::new(files))
+            })
+            .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let total_rows = descriptor
+            .partitions
+            .iter()
+            .try_fold(0_u64, |total, p| total.checked_add(p.row_count))
+            .ok_or_else(|| DataFusionError::Plan("checkpoint row count overflow".to_string()))?;
+        let mut statistics = Statistics::new_unknown(descriptor.storage_schema.as_ref());
+        statistics.num_rows =
+            Precision::Exact(usize::try_from(total_rows).map_err(|_| {
+                DataFusionError::Plan("checkpoint row count is too large".to_string())
+            })?);
+        let scan =
+            FileScanConfigBuilder::new(descriptor.object_store_url.clone(), Arc::new(source))
+                .with_file_groups(file_groups)
+                .with_statistics(statistics)
+                .with_output_ordering(storage_output_ordering.into_iter().collect())
+                .with_preserve_order(true)
+                .build();
+        let projection = descriptor
+            .storage_schema
+            .fields()
+            .iter()
+            .zip(self.logical_schema.fields())
+            .enumerate()
+            .map(|(index, (storage, logical))| {
+                ProjectionExpr::new(
+                    Arc::new(Column::new(storage.name(), index)) as Arc<dyn PhysicalExpr>,
+                    logical.name(),
+                )
+            })
+            .collect::<ProjectionExprs>();
+        let projected_source =
+            scan.try_swapping_with_projection(&projection)?
+                .ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "checkpoint Parquet source rejected its column projection".to_string(),
+                    )
+                })?;
+        Ok(Arc::new(DataSourceExec::new(Arc::new(
+            CheckpointDataSource::new(projected_source, output_partitioning),
+        ))))
+    }
+}
+
+async fn resolve_inline_udtf_extension(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    registry: &mut ResourceRegistry,
+    site: u32,
+    udtf: &spec::CommonInlineUserDefinedTableFunction,
+) -> PlanServiceResult<ResolvedSourcePayload> {
+    use arrow::record_batch::RecordBatchOptions;
+    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+    use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use datafusion_common::ScalarValue;
+    use sail_common_datafusion::udf::StreamUDF;
+    use sail_plan_backend::kernel::build_physical_expression;
+    use sail_plan_core::graph::{PlanRoot, RelationKind, SelectItem};
+    use sail_python_udf::cereal::pyspark_udtf::PySparkUdtfPayload;
+    use sail_python_udf::config::PySparkUdfConfig;
+    use sail_python_udf::get_udf_name;
+    use sail_python_udf::udf::pyspark_udtf::{PySparkUDTF, PySparkUdtfKind};
+
+    let spec::TableFunctionDefinition::PythonUdtf {
+        return_type,
+        eval_type,
+        command,
+        python_version,
+    } = &udtf.function;
+    let kind = match eval_type {
+        spec::PySparkUdfType::Table => PySparkUdtfKind::Table,
+        spec::PySparkUdfType::ArrowTable | spec::PySparkUdfType::ArrowUdtf => {
+            PySparkUdtfKind::ArrowTable
+        }
+        _ => {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "unsupported PySpark UDTF eval type: {eval_type:?}"
+            )));
+        }
+    };
+
+    let mut arg_exprs = Vec::with_capacity(udtf.arguments.len());
+    let mut kwargs = Vec::with_capacity(udtf.arguments.len());
+    for arg in &udtf.arguments {
+        match arg {
+            spec::Expr::NamedArgument { key, value } => {
+                kwargs.push(Some(key.clone()));
+                arg_exprs.push((**value).clone());
+            }
+            other => {
+                kwargs.push(None);
+                arg_exprs.push(other.clone());
+            }
+        }
+    }
+
+    let empty_schema = Arc::new(arrow_schema::Schema::empty());
+    let one_row_batch = RecordBatch::try_new_with_options(
+        Arc::clone(&empty_schema),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .map_err(PlanBackendError::from)?;
+
+    let mut physical_args = Vec::with_capacity(arg_exprs.len());
+    let mut input_names = Vec::with_capacity(arg_exprs.len());
+    let mut input_types = Vec::with_capacity(arg_exprs.len());
+    let mut arg_literals: Vec<Option<ScalarValue>> = Vec::with_capacity(arg_exprs.len());
+    if !arg_exprs.is_empty() {
+        let proj_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
+                produce_one_row: true,
+            }))),
+            expressions: arg_exprs,
+        }));
+        let (analyzed, _) = Box::pin(crate::compile::analyze_spec(
+            context,
+            config,
+            Arc::clone(&kernels),
+            &proj_plan,
+        ))
+        .await?;
+        let graph = analyzed.graph();
+        let PlanRoot::Relation(root) = graph.root() else {
+            return Err(PlanServiceError::InvalidInput(
+                "invalid UDTF argument plan".to_string(),
+            ));
+        };
+        let Some(rel) = graph.relation(root) else {
+            return Err(PlanServiceError::InvalidInput(
+                "invalid UDTF argument relation".to_string(),
+            ));
+        };
+        let RelationKind::Project(proj) = &rel.kind else {
+            return Err(PlanServiceError::InvalidInput(
+                "invalid UDTF argument projection".to_string(),
+            ));
+        };
+        for (idx, item) in proj.items.iter().enumerate() {
+            let SelectItem::Expression {
+                expression, alias, ..
+            } = item
+            else {
+                return Err(PlanServiceError::InvalidInput(
+                    "invalid UDTF argument item".to_string(),
+                ));
+            };
+            let phys =
+                build_physical_expression(graph, *expression, &empty_schema, kernels.as_ref())?;
+            let dt = phys
+                .data_type(empty_schema.as_ref())
+                .map_err(PlanBackendError::from)?;
+            let name = alias
+                .and_then(|sym| graph.symbols().get(sym))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("arg_{idx}"));
+            let lit = phys.evaluate(&one_row_batch).ok().and_then(|cv| match cv {
+                datafusion_expr::ColumnarValue::Scalar(s) => Some(s),
+                datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+                    ScalarValue::try_from_array(&arr, 0).ok()
+                }
+                _ => None,
+            });
+            physical_args.push(phys);
+            input_names.push(name);
+            input_types.push(dt);
+            arg_literals.push(lit);
+        }
+    }
+
+    let udf_config = Arc::new(PySparkUdfConfig::default());
+    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
+        session_timezone: Arc::from(config.session_timezone.as_str()),
+        default_timestamp_ltz: true,
+        use_large_var_types: true,
+    };
+    let resolved_return_type = match return_type {
+        Some(rt) => resolver.resolve_data_type(rt)?,
+        None => {
+            let argument_is_tables = vec![false; input_types.len()];
+            PySparkUdtfPayload::analyze(
+                python_version,
+                command,
+                *eval_type,
+                &input_types,
+                &arg_literals,
+                &kwargs,
+                &argument_is_tables,
+                udf_config.arrow_use_large_var_types,
+            )
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+        }
+    };
+    let fn_name: String = udtf.function_name.clone().into();
+    let payload = PySparkUdtfPayload::build(
+        python_version,
+        command,
+        *eval_type,
+        input_types.len(),
+        &input_types,
+        0,
+        &kwargs,
+        &resolved_return_type,
+        &udf_config,
+    )
+    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    let udtf_exec = PySparkUDTF::try_new(
+        kind,
+        get_udf_name(&fn_name, &payload),
+        payload,
+        input_names.clone(),
+        input_types,
+        0,
+        resolved_return_type,
+        None,
+        udtf.deterministic,
+        udf_config,
+    )
+    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    let output_schema = udtf_exec.output_schema();
+
+    let base: Arc<dyn ExecutionPlan> = Arc::new(PlaceholderRowExec::new(empty_schema));
+    let input_plan: Arc<dyn ExecutionPlan> = if physical_args.is_empty() {
+        base
+    } else {
+        let proj_exprs: Vec<ProjectionExpr> = physical_args
+            .into_iter()
+            .zip(input_names)
+            .map(|(expr, name)| ProjectionExpr::new(expr, name))
+            .collect();
+        Arc::new(ProjectionExec::try_new(proj_exprs, base).map_err(PlanBackendError::from)?)
+    };
+    let map_exec: Arc<dyn ExecutionPlan> =
+        Arc::new(sail_physical_plan::map_partitions::MapPartitionsExec::new(
+            input_plan,
+            Arc::new(udtf_exec),
+            Arc::clone(&output_schema),
+        ));
+    registry.register_site_builder(
+        site,
+        Arc::new(PrebuiltExecutionPlanBuilder { plan: map_exec }),
+    );
+    let mut symbols = SymbolTable::new();
+    let mut data_types = Vec::new();
+    let schema = schema_from_arrow(&mut symbols, &mut data_types, output_schema.as_ref())?;
+    Ok(ResolvedSourcePayload::Schema(ExternalSchemaDescription {
+        symbols,
+        data_types,
+        schema,
+        effect: CommandEffect::ReadOnly,
+    }))
+}
+
+struct PrebuiltExecutionPlanBuilder {
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+#[async_trait]
+impl sail_plan_backend::registry::PinnedPlanBuilder for PrebuiltExecutionPlanBuilder {
+    async fn build(
+        &self,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        _state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::clone(&self.plan))
     }
 }
 
@@ -180,121 +798,12 @@ fn decode_local_relation(
 }
 
 fn spec_schema_to_arrow(schema: &spec::Schema) -> PlanServiceResult<arrow_schema::Schema> {
-    let fields = schema
-        .fields
-        .iter()
-        .map(|f| {
-            let dt = spec_data_type_to_arrow(&f.data_type)?;
-            Ok(Arc::new(arrow_schema::Field::new(&f.name, dt, f.nullable)))
-        })
-        .collect::<PlanServiceResult<Vec<_>>>()?;
-    Ok(arrow_schema::Schema::new(fields))
-}
-
-fn spec_data_type_to_arrow(dt: &spec::DataType) -> PlanServiceResult<arrow_schema::DataType> {
-    match dt {
-        spec::DataType::Null => Ok(arrow_schema::DataType::Null),
-        spec::DataType::Boolean => Ok(arrow_schema::DataType::Boolean),
-        spec::DataType::Int8 => Ok(arrow_schema::DataType::Int8),
-        spec::DataType::Int16 => Ok(arrow_schema::DataType::Int16),
-        spec::DataType::Int32 => Ok(arrow_schema::DataType::Int32),
-        spec::DataType::Int64 => Ok(arrow_schema::DataType::Int64),
-        spec::DataType::UInt8 => Ok(arrow_schema::DataType::UInt8),
-        spec::DataType::UInt16 => Ok(arrow_schema::DataType::UInt16),
-        spec::DataType::UInt32 => Ok(arrow_schema::DataType::UInt32),
-        spec::DataType::UInt64 => Ok(arrow_schema::DataType::UInt64),
-        spec::DataType::Float16 => Ok(arrow_schema::DataType::Float16),
-        spec::DataType::Float32 => Ok(arrow_schema::DataType::Float32),
-        spec::DataType::Float64 => Ok(arrow_schema::DataType::Float64),
-        spec::DataType::Decimal128 { precision, scale } => {
-            Ok(arrow_schema::DataType::Decimal128(*precision, *scale))
-        }
-        spec::DataType::Decimal256 { precision, scale } => {
-            Ok(arrow_schema::DataType::Decimal256(*precision, *scale))
-        }
-        spec::DataType::Utf8 => Ok(arrow_schema::DataType::Utf8),
-        spec::DataType::LargeUtf8 => Ok(arrow_schema::DataType::LargeUtf8),
-        spec::DataType::Utf8View => Ok(arrow_schema::DataType::Utf8View),
-        spec::DataType::Binary => Ok(arrow_schema::DataType::Binary),
-        spec::DataType::LargeBinary => Ok(arrow_schema::DataType::LargeBinary),
-        spec::DataType::BinaryView => Ok(arrow_schema::DataType::BinaryView),
-        spec::DataType::FixedSizeBinary { size } => {
-            Ok(arrow_schema::DataType::FixedSizeBinary(*size))
-        }
-        spec::DataType::Date32 => Ok(arrow_schema::DataType::Date32),
-        spec::DataType::Date64 => Ok(arrow_schema::DataType::Date64),
-        spec::DataType::Timestamp {
-            time_unit,
-            timestamp_type,
-        } => {
-            let unit = match time_unit {
-                spec::TimeUnit::Second => arrow_schema::TimeUnit::Second,
-                spec::TimeUnit::Millisecond => arrow_schema::TimeUnit::Millisecond,
-                spec::TimeUnit::Microsecond => arrow_schema::TimeUnit::Microsecond,
-                spec::TimeUnit::Nanosecond => arrow_schema::TimeUnit::Nanosecond,
-            };
-            let tz = match timestamp_type {
-                spec::TimestampType::WithoutTimeZone => None,
-                spec::TimestampType::Configured | spec::TimestampType::WithLocalTimeZone => {
-                    Some(Arc::from("UTC"))
-                }
-            };
-            Ok(arrow_schema::DataType::Timestamp(unit, tz))
-        }
-        spec::DataType::List {
-            data_type,
-            nullable,
-        } => Ok(arrow_schema::DataType::List(Arc::new(
-            arrow_schema::Field::new(
-                spec::SAIL_LIST_FIELD_NAME,
-                spec_data_type_to_arrow(data_type)?,
-                *nullable,
-            ),
-        ))),
-        spec::DataType::Struct { fields } => {
-            let arrow_fields = fields
-                .iter()
-                .map(|f| {
-                    Ok(Arc::new(arrow_schema::Field::new(
-                        &f.name,
-                        spec_data_type_to_arrow(&f.data_type)?,
-                        f.nullable,
-                    )))
-                })
-                .collect::<PlanServiceResult<Vec<_>>>()?;
-            Ok(arrow_schema::DataType::Struct(arrow_fields.into()))
-        }
-        spec::DataType::Map {
-            key_type,
-            value_type,
-            value_type_nullable,
-            keys_sorted,
-        } => {
-            let entry = Arc::new(arrow_schema::Field::new(
-                spec::SAIL_MAP_FIELD_NAME,
-                arrow_schema::DataType::Struct(
-                    vec![
-                        Arc::new(arrow_schema::Field::new(
-                            spec::SAIL_MAP_KEY_FIELD_NAME,
-                            spec_data_type_to_arrow(key_type)?,
-                            false,
-                        )),
-                        Arc::new(arrow_schema::Field::new(
-                            spec::SAIL_MAP_VALUE_FIELD_NAME,
-                            spec_data_type_to_arrow(value_type)?,
-                            *value_type_nullable,
-                        )),
-                    ]
-                    .into(),
-                ),
-                false,
-            ));
-            Ok(arrow_schema::DataType::Map(entry, *keys_sorted))
-        }
-        other => Err(PlanServiceError::Unsupported(format!(
-            "local relation schema data type {other:?}"
-        ))),
-    }
+    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
+        session_timezone: Arc::from("UTC"),
+        default_timestamp_ltz: true,
+        use_large_var_types: false,
+    };
+    Ok(resolver.resolve_schema(schema.clone())?)
 }
 
 struct SourceResolutionContext<'a> {
@@ -302,16 +811,50 @@ struct SourceResolutionContext<'a> {
     config: &'a ServicePlanConfig,
     scope_id: u32,
     selector_key: String,
+    selector: &'a SnapshotLookupSelector,
 }
 
 impl SourceResolutionContext<'_> {
+    fn selector_options(&self, format: &str) -> PlanServiceResult<Vec<(String, String)>> {
+        match self.selector {
+            SnapshotLookupSelector::Latest => Ok(Vec::new()),
+            SnapshotLookupSelector::Version(version) => {
+                let key = if format.eq_ignore_ascii_case("iceberg") {
+                    "snapshotId"
+                } else {
+                    "versionAsOf"
+                };
+                Ok(vec![(key.to_string(), version.to_string())])
+            }
+            SnapshotLookupSelector::TimestampMicroseconds(micros) => {
+                let seconds = micros.div_euclid(1_000_000);
+                let nanos = (micros.rem_euclid(1_000_000) * 1_000) as u32;
+                let dt = chrono::DateTime::from_timestamp(seconds, nanos).ok_or_else(|| {
+                    PlanServiceError::InvalidInput(format!(
+                        "invalid time travel timestamp: {micros}"
+                    ))
+                })?;
+                Ok(vec![(
+                    "timestampAsOf".to_string(),
+                    dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                )])
+            }
+            SnapshotLookupSelector::BranchOrTag(reference) => {
+                Ok(vec![("branch".to_string(), reference.clone())])
+            }
+            SnapshotLookupSelector::VersionExpression { .. }
+            | SnapshotLookupSelector::TimestampExpression { .. } => Ok(Vec::new()),
+        }
+    }
+
     async fn resolve_data_source_by_path(
         &self,
         registry: &mut ResourceRegistry,
         format: String,
         paths: Vec<String>,
-        options: Vec<(String, String)>,
+        mut options: Vec<(String, String)>,
     ) -> PlanServiceResult<ExternalSourceDescription> {
+        options.extend(self.selector_options(&format)?);
         let identifier = paths.join(",");
         let acquisition_key = SnapshotAcquisitionKey {
             format: format.clone(),
@@ -339,7 +882,8 @@ impl SourceResolutionContext<'_> {
             let table_source = data_source
                 .create_source(&self.context.state(), source_info)
                 .await?;
-            let provider = TableSourceScanAdapter::into_pinned_provider(table_source);
+            let provider =
+                DataSourceScanAdapter::into_pinned_provider(Arc::clone(&data_source), table_source);
             let arrow_schema = provider.schema();
             let binding_key = ResourceBindingKey {
                 format,
@@ -359,22 +903,100 @@ impl SourceResolutionContext<'_> {
         build_external_description(&pinned)
     }
 
+    async fn lookup_catalog_object(
+        catalog_manager: &CatalogManager,
+        parts: &[String],
+    ) -> Result<(TableStatus, Option<LakehouseResolvedTable>), CatalogError> {
+        if let Some(view) = catalog_manager.find_temporary_view(parts).await? {
+            return Ok((view, None));
+        }
+        let fqn = catalog_manager.resolve_fully_qualified_object_name(parts)?;
+        let request = ResolveLakehouseTableRequest {
+            catalog_table: fqn.clone(),
+            operation: LakehouseOperation::Read,
+            requested_format: None,
+            options: Vec::new(),
+        };
+        catalog_manager
+            .get_catalog_lakehouse_table_or_view(&fqn, request)
+            .await
+    }
+
     async fn resolve_named_table(
         &self,
         registry: &mut ResourceRegistry,
+        attachments: &mut TranslationAttachments,
         parts: Vec<String>,
         options: Vec<(String, String)>,
     ) -> PlanServiceResult<ResolvedSourcePayload> {
         let catalog_manager = self.context.extension::<CatalogManager>()?;
-        let status = catalog_manager.get_table_or_view(&parts).await?;
-        self.resolve_catalog_table_status(registry, status, options)
-            .await
+        let lookup = Self::lookup_catalog_object(&catalog_manager, &parts).await;
+        let ((status, resolved), lake_relation) = match lookup {
+            Ok(found) => (found, None),
+            Err(error @ CatalogError::NotFound(_, _))
+            | Err(error @ CatalogError::NotSupported(_))
+            | Err(error @ CatalogError::InvalidNamespace(_)) => {
+                let Some((candidate_name, base_parts)) = parts.split_last() else {
+                    return Err(error.into());
+                };
+                if base_parts.is_empty() {
+                    return Err(error.into());
+                }
+                let base_lookup =
+                    match Self::lookup_catalog_object(&catalog_manager, base_parts).await {
+                        Ok(found) => found,
+                        Err(
+                            CatalogError::NotFound(_, _)
+                            | CatalogError::NotSupported(_)
+                            | CatalogError::InvalidNamespace(_)
+                            | CatalogError::InvalidArgument(_),
+                        ) => {
+                            return Err(error.into());
+                        }
+                        Err(base_error) => return Err(base_error.into()),
+                    };
+                let TableKind::Table { format, .. } = &base_lookup.0.kind else {
+                    return Err(error.into());
+                };
+                let data_source_registry = self.context.extension::<DataSourceRegistry>()?;
+                let Some(lake_source) =
+                    data_source_registry.get_lake_source_if_supported(format.as_str())?
+                else {
+                    return Err(error.into());
+                };
+                let Some(relation_provider) = lake_source.relation_provider() else {
+                    return Err(error.into());
+                };
+                match relation_provider.resolve_relation(candidate_name) {
+                    LakeRelationResolution::Unrecognized => return Err(error.into()),
+                    LakeRelationResolution::Unsupported { reason } => {
+                        return Err(PlanServiceError::Unsupported(reason));
+                    }
+                    LakeRelationResolution::Supported(relation) => {
+                        (base_lookup, Some((relation_provider, relation)))
+                    }
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        self.resolve_catalog_table_status(
+            registry,
+            attachments,
+            status,
+            resolved,
+            lake_relation,
+            options,
+        )
+        .await
     }
 
     async fn resolve_catalog_table_status(
         &self,
         registry: &mut ResourceRegistry,
+        attachments: &mut TranslationAttachments,
         status: TableStatus,
+        resolved: Option<LakehouseResolvedTable>,
+        lake_relation: Option<(Arc<dyn LakeRelationProvider>, LakeRelation)>,
         options: Vec<(String, String)>,
     ) -> PlanServiceResult<ResolvedSourcePayload> {
         let mut full_parts = Vec::new();
@@ -383,6 +1005,9 @@ impl SourceResolutionContext<'_> {
         }
         full_parts.extend(status.database.clone());
         full_parts.push(status.name.clone());
+        if let Some((_, relation)) = &lake_relation {
+            full_parts.push(relation.name().to_string());
+        }
         let identifier = full_parts.join(".");
 
         match status.kind {
@@ -398,7 +1023,20 @@ impl SourceResolutionContext<'_> {
                 properties,
                 is_external: _,
             } => {
+                if let Some((_, relation)) = &lake_relation
+                    && relation.time_travel() == LakeRelationTimeTravel::Unsupported
+                    && !matches!(self.selector, SnapshotLookupSelector::Latest)
+                {
+                    if let Some(reason) = relation.time_travel_error() {
+                        return Err(PlanServiceError::InvalidInput(reason.to_string()));
+                    }
+                    return Err(PlanServiceError::Unsupported(format!(
+                        "SQL time travel is not supported for lake relation '{}'",
+                        relation.name()
+                    )));
+                }
                 let format = format.to_ascii_lowercase();
+                let temporal_options = self.selector_options(&format)?;
                 let acquisition_key = SnapshotAcquisitionKey {
                     format: format.clone(),
                     identifier: identifier.clone(),
@@ -415,9 +1053,41 @@ impl SourceResolutionContext<'_> {
                             .map(|column| column.field())
                             .collect::<Vec<_>>(),
                     );
+                    let access_purpose = match &lake_relation {
+                        Some((_, relation)) => match relation.access() {
+                            LakeRelationAccess::MetadataRead => TableAccessPurpose::MetadataRead,
+                            LakeRelationAccess::DataRead => TableAccessPurpose::DataRead,
+                        },
+                        None => TableAccessPurpose::DataRead,
+                    };
+                    let lakehouse_table = if let Some(resolved) = resolved {
+                        let catalog_table = resolved.execution.catalog_table.clone();
+                        Some(
+                            begin_table_access_and_install_credentials(
+                                self.context,
+                                &catalog_table,
+                                None,
+                                resolved.execution,
+                                access_purpose,
+                                resolved.initial_credentials,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut option_layers = vec![
+                        OptionLayer::TablePropertyList { items: properties },
+                        OptionLayer::OptionList { items: options },
+                    ];
+                    if !temporal_options.is_empty() {
+                        option_layers.push(OptionLayer::OptionList {
+                            items: temporal_options,
+                        });
+                    }
                     let source_info = SourceInfo {
                         paths: location.into_iter().collect(),
-                        lakehouse_table: None,
+                        lakehouse_table,
                         schema: Some(schema),
                         constraints: Default::default(),
                         partition_by: partition_by
@@ -426,17 +1096,23 @@ impl SourceResolutionContext<'_> {
                             .collect(),
                         bucket_by: bucket_by.map(Into::into),
                         sort_order: sort_by.into_iter().map(Into::into).collect(),
-                        options: vec![
-                            OptionLayer::TablePropertyList { items: properties },
-                            OptionLayer::OptionList { items: options },
-                        ],
+                        options: option_layers,
                         read_case_sensitive: self.config.case_sensitive,
                         snapshot_pins: None,
                     };
-                    let table_source = data_source
-                        .create_source(&self.context.state(), source_info)
-                        .await?;
-                    let provider = TableSourceScanAdapter::into_pinned_provider(table_source);
+                    let table_source = if let Some((provider, relation)) = lake_relation {
+                        provider
+                            .create_relation(&self.context.state(), source_info, relation)
+                            .await?
+                    } else {
+                        data_source
+                            .create_source(&self.context.state(), source_info)
+                            .await?
+                    };
+                    let provider = DataSourceScanAdapter::into_pinned_provider(
+                        Arc::clone(&data_source),
+                        table_source,
+                    );
                     let arrow_schema = provider.schema();
                     let binding_key = ResourceBindingKey {
                         format,
@@ -471,8 +1147,9 @@ impl SourceResolutionContext<'_> {
                         "failed to analyze view '{identifier}' SQL AST: {e}"
                     ))
                 })?;
-                let (mut fragment, _) =
-                    translate_plan(&spec_plan, self.config.next_plan_context())?;
+                let (mut fragment, _, sub_attachments) =
+                    translate_plan_with_attachments(&spec_plan, self.config.next_plan_context())?;
+                merge_translation_attachments(attachments, sub_attachments);
                 let alias = Some(
                     fragment
                         .intern_symbol(&status.name)
@@ -492,99 +1169,242 @@ impl SourceResolutionContext<'_> {
                     column_names,
                 }))
             }
-            TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
-                let arrow_schema = plan.schema().inner().clone();
-                let provider: Arc<dyn PinnedScanProvider> = Arc::new(LogicalPlanScanAdapter {
-                    plan,
-                    schema: Arc::clone(&arrow_schema),
-                });
-                let binding_key = ResourceBindingKey {
-                    format: "temp_view".to_string(),
-                    identifier,
-                    snapshot_version: None,
+            TableKind::TemporaryView { plan, columns, .. }
+            | TableKind::GlobalTemporaryView { plan, columns, .. } => {
+                if let Some(provider) = plan.as_table_provider() {
+                    let adapter: Arc<dyn PinnedScanProvider> =
+                        Arc::new(TableProviderScanAdapter::new(Arc::clone(provider)));
+                    let arrow_schema = adapter.schema();
+                    let binding_key = ResourceBindingKey {
+                        format: "system".to_string(),
+                        identifier: identifier.clone(),
+                        snapshot_version: None,
+                    };
+                    let pinned = PinnedSource {
+                        binding_key,
+                        provider: adapter,
+                        arrow_schema,
+                        snapshot_version: None,
+                    };
+                    registry.register_source(self.scope_id, pinned.clone());
+                    return Ok(ResolvedSourcePayload::Table(build_external_description(
+                        &pinned,
+                    )?));
+                }
+                let Some((plan, _)) = plan.as_unified() else {
+                    return Err(PlanServiceError::Unsupported(format!(
+                        "temporary view '{identifier}' was not created by the unified planner"
+                    )));
                 };
-                let pinned = PinnedSource {
-                    binding_key,
-                    provider,
-                    arrow_schema,
-                    snapshot_version: None,
-                };
-                registry.register_source(self.scope_id, pinned.clone());
-                Ok(ResolvedSourcePayload::Table(build_external_description(
-                    &pinned,
-                )?))
+                let (mut fragment, _, sub_attachments) = translate_plan_with_attachments(
+                    plan.as_ref(),
+                    self.config.next_plan_context(),
+                )?;
+                merge_translation_attachments(attachments, sub_attachments);
+                let alias = Some(
+                    fragment
+                        .intern_symbol(&status.name)
+                        .map_err(PlanBackendError::from)?,
+                );
+                let column_names = columns
+                    .iter()
+                    .map(|c| {
+                        fragment
+                            .intern_symbol(&c.name)
+                            .map_err(PlanBackendError::from)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ResolvedSourcePayload::View(ExternalViewDescription {
+                    fragment: Box::new(fragment),
+                    alias,
+                    column_names,
+                }))
             }
         }
     }
 }
 
-struct LogicalPlanScanAdapter {
-    plan: Arc<LogicalPlan>,
-    schema: Arc<arrow_schema::Schema>,
+fn merge_translation_attachments(target: &mut TranslationAttachments, sub: TranslationAttachments) {
+    target.local_relations.extend(sub.local_relations);
+    target.inline_udfs.extend(sub.inline_udfs);
+    target.commands.extend(sub.commands);
+    target.extensions.extend(sub.extensions);
+    target.table_functions.extend(sub.table_functions);
 }
 
-#[async_trait]
-impl PinnedScanProvider for LogicalPlanScanAdapter {
-    fn schema(&self) -> Arc<arrow_schema::Schema> {
-        Arc::clone(&self.schema)
+async fn resolve_table_function_source(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    attachments: &mut TranslationAttachments,
+    registry: &mut ResourceRegistry,
+    site: u32,
+    name: &[String],
+) -> PlanServiceResult<ResolvedSourcePayload> {
+    let Some(read_udtf) = attachments.table_functions.get(&site).cloned() else {
+        return Err(PlanServiceError::Unsupported(format!(
+            "table function {} is not yet supported in unified planner",
+            name.join(".")
+        )));
+    };
+    let leaf = name
+        .last()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 1. Built-in SQL generator table functions (`explode`, `variant_explode`, `inline`, etc.).
+    let is_builtin_generator = matches!(
+        leaf.as_str(),
+        "explode"
+            | "explode_outer"
+            | "posexplode"
+            | "posexplode_outer"
+            | "inline"
+            | "inline_outer"
+            | "variant_explode"
+            | "variant_explode_outer"
+            | "stack"
+    );
+    if is_builtin_generator {
+        let gen_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
+                produce_one_row: true,
+            }))),
+            expressions: vec![spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::from([leaf.clone()]),
+                arguments: read_udtf.arguments.clone(),
+                named_arguments: read_udtf.named_arguments.clone(),
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            })],
+        }));
+        let (fragment, _, sub_attachments) =
+            translate_plan_with_attachments(&gen_plan, config.next_plan_context())?;
+        merge_translation_attachments(attachments, sub_attachments);
+        return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
+            fragment: Box::new(fragment),
+            alias: None,
+            column_names: Vec::new(),
+        }));
     }
 
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&datafusion_expr::Expr],
-    ) -> PlanBackendResult<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![
-            TableProviderFilterPushDown::Unsupported;
-            filters.len()
-        ])
-    }
-
-    async fn scan(
-        &self,
-        state: &SessionState,
-        projection: Option<&[usize]>,
-        _filters: &[datafusion_expr::Expr],
-    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        let mut plan = state.create_physical_plan(self.plan.as_ref()).await?;
-        if let Some(indices) = projection {
-            let schema = plan.schema();
-            let exprs: Vec<_> = indices
-                .iter()
-                .map(|&idx| {
-                    let f = schema.field(idx);
-                    datafusion::physical_plan::projection::ProjectionExpr::new(
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            f.name(),
-                            idx,
-                        )),
-                        f.name().clone(),
-                    )
-                })
-                .collect();
-            plan = Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            );
+    // 2. Registered catalog Python UDTFs (`spark.udtf.register(...)`).
+    if let Ok(manager) = context.extension::<CatalogManager>()
+        && let Ok(Some(func)) = manager.get_function(&leaf)
+        && let Some(unresolved) = func
+            .inner()
+            .downcast_ref::<sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF>(
+        )
+        && matches!(
+            unresolved.eval_type(),
+            spec::PySparkUdfType::Table
+                | spec::PySparkUdfType::ArrowTable
+                | spec::PySparkUdfType::ArrowUdtf
+        )
+    {
+        let mut all_args = read_udtf.arguments.clone();
+        for (k, v) in read_udtf.named_arguments {
+            all_args.push(spec::Expr::NamedArgument {
+                key: k.into(),
+                value: Box::new(v),
+            });
         }
-        Ok(plan)
+        let return_type = unresolved
+            .output_type()
+            .map(arrow_type_to_spec_simple)
+            .transpose()?;
+        let inline = spec::CommonInlineUserDefinedTableFunction {
+            function_name: spec::Identifier::from(leaf),
+            deterministic: unresolved.deterministic(),
+            arguments: all_args,
+            function: spec::TableFunctionDefinition::PythonUdtf {
+                return_type,
+                eval_type: unresolved.eval_type(),
+                command: unresolved.command().to_vec(),
+                python_version: unresolved.python_version().to_string(),
+            },
+        };
+        return resolve_inline_udtf_extension(context, config, kernels, registry, site, &inline)
+            .await;
+    }
+
+    Err(PlanServiceError::Unsupported(format!(
+        "table function {} is not yet supported in unified planner",
+        name.join(".")
+    )))
+}
+
+fn arrow_type_to_spec_simple(dt: &arrow_schema::DataType) -> PlanServiceResult<spec::DataType> {
+    use arrow_schema::DataType;
+    match dt {
+        DataType::Null => Ok(spec::DataType::Null),
+        DataType::Boolean => Ok(spec::DataType::Boolean),
+        DataType::Int8 => Ok(spec::DataType::Int8),
+        DataType::Int16 => Ok(spec::DataType::Int16),
+        DataType::Int32 => Ok(spec::DataType::Int32),
+        DataType::Int64 => Ok(spec::DataType::Int64),
+        DataType::UInt8 => Ok(spec::DataType::UInt8),
+        DataType::UInt16 => Ok(spec::DataType::UInt16),
+        DataType::UInt32 => Ok(spec::DataType::UInt32),
+        DataType::UInt64 => Ok(spec::DataType::UInt64),
+        DataType::Float16 => Ok(spec::DataType::Float16),
+        DataType::Float32 => Ok(spec::DataType::Float32),
+        DataType::Float64 => Ok(spec::DataType::Float64),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(spec::DataType::Utf8),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            Ok(spec::DataType::Binary)
+        }
+        DataType::Date32 => Ok(spec::DataType::Date32),
+        DataType::Date64 => Ok(spec::DataType::Date64),
+        DataType::List(f) | DataType::LargeList(f) => Ok(spec::DataType::List {
+            data_type: Box::new(arrow_type_to_spec_simple(f.data_type())?),
+            nullable: f.is_nullable(),
+        }),
+        DataType::Struct(fields) => Ok(spec::DataType::Struct {
+            fields: fields
+                .iter()
+                .map(|f| {
+                    Ok(spec::Field {
+                        name: f.name().clone(),
+                        data_type: arrow_type_to_spec_simple(f.data_type())?,
+                        nullable: f.is_nullable(),
+                        metadata: Vec::new(),
+                    })
+                })
+                .collect::<PlanServiceResult<Vec<_>>>()?
+                .into(),
+        }),
+        _ => Ok(spec::DataType::Utf8),
     }
 }
 
-struct TableSourceScanAdapter {
+struct DataSourceScanAdapter {
+    data_source: Arc<dyn DataSource>,
     table_source: Arc<dyn TableSource>,
 }
 
-impl TableSourceScanAdapter {
-    fn into_pinned_provider(table_source: Arc<dyn TableSource>) -> Arc<dyn PinnedScanProvider> {
+impl DataSourceScanAdapter {
+    fn into_pinned_provider(
+        data_source: Arc<dyn DataSource>,
+        table_source: Arc<dyn TableSource>,
+    ) -> Arc<dyn PinnedScanProvider> {
         if let Ok(provider) = source_as_provider(&table_source) {
             Arc::new(TableProviderScanAdapter::new(provider))
         } else {
-            Arc::new(Self { table_source })
+            Arc::new(Self {
+                data_source,
+                table_source,
+            })
         }
     }
 }
 
 #[async_trait]
-impl PinnedScanProvider for TableSourceScanAdapter {
+impl PinnedScanProvider for DataSourceScanAdapter {
     fn schema(&self) -> Arc<arrow_schema::Schema> {
         self.table_source.schema()
     }
@@ -602,20 +1422,16 @@ impl PinnedScanProvider for TableSourceScanAdapter {
         projection: Option<&[usize]>,
         filters: &[datafusion_expr::Expr],
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        let scan = TableScanBuilder::new(UNNAMED_TABLE, Arc::clone(&self.table_source))
-            .with_projection(projection.map(<[usize]>::to_vec))
-            .with_filters(filters.to_vec())
-            .build()?;
-        let planner = DefaultPhysicalPlanner::default();
-        let planning_context = PhysicalPlanningContext::default();
-        let plan = ListingPhysicalPlanner
-            .plan_table_scan(&planner, &scan, state, &planning_context)
-            .await?
-            .ok_or_else(|| {
-                PlanBackendError::Unsupported(
-                    "table source is neither a TableProvider nor a ListingTableSource".to_string(),
-                )
-            })?;
+        let plan = self
+            .data_source
+            .create_physical_scan(
+                state,
+                Arc::clone(&self.table_source),
+                projection,
+                filters,
+                None,
+            )
+            .await?;
         Ok(plan)
     }
 }

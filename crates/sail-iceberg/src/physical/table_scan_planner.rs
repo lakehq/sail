@@ -124,9 +124,14 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
                     "IcebergWriteNode requires exactly one physical input"
                 );
             };
-            return plan_iceberg_write(session, logical_input, physical_input.clone(), node)
-                .await
-                .map(Some);
+            return plan_iceberg_write(
+                session,
+                logical_input.schema(),
+                physical_input.clone(),
+                node.options(),
+            )
+            .await
+            .map(Some);
         }
 
         if let Some(node) = node.as_any().downcast_ref::<MergeCardinalityCheckNode>() {
@@ -163,28 +168,49 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(source) = scan.source.downcast_ref::<IcebergChangelogTableSource>() {
-            let filters = unnormalize_cols(scan.filters.clone());
-            let plan = source
-                .scan()
-                .create_physical_plan(session, scan.projection.as_ref(), &filters, scan.fetch)
-                .await?;
-            return Ok(Some(plan));
-        }
-        let Some(source) = scan.source.downcast_ref::<IcebergTableSource>() else {
-            return Ok(None);
-        };
-        let filters = unnormalize_cols(scan.filters.clone());
+        plan_iceberg_table_scan(
+            session,
+            &scan.source,
+            scan.projection.as_deref(),
+            &scan.filters,
+            scan.fetch,
+        )
+        .await
+    }
+}
+
+/// Plans a physical scan for an Iceberg [`TableSource`] directly, without requiring a DataFusion
+/// `TableScan` logical node.
+pub(crate) async fn plan_iceberg_table_scan(
+    session: &dyn Session,
+    table_source: &Arc<dyn datafusion::logical_expr::TableSource>,
+    projection: Option<&[usize]>,
+    filters: &[datafusion_expr::Expr],
+    limit: Option<usize>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(source) = table_source.downcast_ref::<IcebergChangelogTableSource>() {
+        let filters = unnormalize_cols(filters.to_vec());
+        let projection = projection.map(<[usize]>::to_vec);
         let plan = source
             .scan()
-            .create_physical_plan(
-                session,
-                scan.projection.as_ref(),
-                &filters,
-                scan.fetch,
-                source.prepared(&filters, scan.fetch),
-            )
+            .create_physical_plan(session, projection.as_ref(), &filters, limit)
             .await?;
-        Ok(Some(plan))
+        return Ok(Some(plan));
     }
+    let Some(source) = table_source.downcast_ref::<IcebergTableSource>() else {
+        return Ok(None);
+    };
+    let filters = unnormalize_cols(filters.to_vec());
+    let projection = projection.map(<[usize]>::to_vec);
+    let plan = source
+        .scan()
+        .create_physical_plan(
+            session,
+            projection.as_ref(),
+            &filters,
+            limit,
+            source.prepared(&filters, limit),
+        )
+        .await?;
+    Ok(Some(plan))
 }

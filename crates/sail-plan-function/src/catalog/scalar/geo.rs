@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use datafusion_expr::ScalarUDF;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::geo::st_asbinary::StAsBinary;
 use sail_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
 use sail_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
 
 use crate::catalog::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
+use crate::catalog::error::PlanResult;
+use crate::expr::{FunctionExpr, call_udf};
 
 pub(super) fn list_built_in_geo_functions() -> Vec<(&'static str, ScalarFunction)> {
     vec![
@@ -17,50 +20,17 @@ pub(super) fn list_built_in_geo_functions() -> Vec<(&'static str, ScalarFunction
     ]
 }
 
-fn st_geomfromwkb(
-    input: ScalarFunctionInput,
-) -> crate::catalog::error::PlanResult<datafusion_expr::Expr> {
-    use datafusion_expr::{Expr, ScalarUDF};
-
+fn st_geomfromwkb(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = input.arguments.one()?;
-
-    let func = StGeomFromWKB::new();
-    Ok(Expr::ScalarFunction(
-        datafusion_expr::expr::ScalarFunction {
-            func: std::sync::Arc::new(ScalarUDF::from(func)),
-            args: vec![arg],
-        },
-    ))
+    Ok(call_udf(ScalarUDF::from(StGeomFromWKB::new()), vec![arg]))
 }
 
-fn st_geogfromwkb(
-    input: ScalarFunctionInput,
-) -> crate::catalog::error::PlanResult<datafusion_expr::Expr> {
-    use datafusion_expr::{Expr, ScalarUDF};
-
+fn st_geogfromwkb(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = input.arguments.one()?;
-
-    let func = StGeogFromWKB::new();
-    Ok(Expr::ScalarFunction(
-        datafusion_expr::expr::ScalarFunction {
-            func: std::sync::Arc::new(ScalarUDF::from(func)),
-            args: vec![arg],
-        },
-    ))
+    Ok(call_udf(ScalarUDF::from(StGeogFromWKB::new()), vec![arg]))
 }
 
-fn st_asbinary(
-    input: ScalarFunctionInput,
-) -> crate::catalog::error::PlanResult<datafusion_expr::Expr> {
-    use datafusion_expr::{Expr, ScalarUDF};
-
+fn st_asbinary(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = input.arguments.one()?;
-
-    let func = StAsBinary::new();
-    Ok(Expr::ScalarFunction(
-        datafusion_expr::expr::ScalarFunction {
-            func: std::sync::Arc::new(ScalarUDF::from(func)),
-            args: vec![arg],
-        },
-    ))
+    Ok(call_udf(ScalarUDF::from(StAsBinary::new()), vec![arg]))
 }

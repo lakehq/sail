@@ -135,19 +135,33 @@ pub fn build_generate_execution_plan(
         }
         sail_plan_core::graph::Deferred::Pending(_) => "explode".to_string(),
     };
+    let is_inline_wrapped =
+        gen_name == "variant_explode" || gen_name == "variant_explode_outer" || gen_name == "stack";
     let kind = if gen_name == "posexplode" || gen_name == "posexplode_outer" {
         GenerateKind::PosExplode
-    } else if gen_name == "inline" || gen_name == "inline_outer" {
+    } else if gen_name == "inline" || gen_name == "inline_outer" || is_inline_wrapped {
         GenerateKind::Inline
     } else {
         GenerateKind::Explode
     };
-    let Some(first_arg) = call.arguments.first() else {
-        return Err(PlanBackendError::Admission(
-            "generator function requires at least one argument".to_string(),
-        ));
+    let arg_expr = if is_inline_wrapped {
+        let gen_expr =
+            build_physical_expression(graph, generate.generator, &input_schema, kernels)?;
+        if let Some(sf) = gen_expr.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+            && let Some(inner) = sf.args().first()
+        {
+            Arc::clone(inner)
+        } else {
+            gen_expr
+        }
+    } else {
+        let Some(first_arg) = call.arguments.first() else {
+            return Err(PlanBackendError::Admission(
+                "generator function requires at least one argument".to_string(),
+            ));
+        };
+        build_physical_expression(graph, first_arg.expression, &input_schema, kernels)?
     };
-    let arg_expr = build_physical_expression(graph, first_arg.expression, &input_schema, kernels)?;
     Ok(Arc::new(SparkGenerateExec::new(
         input,
         arg_expr,

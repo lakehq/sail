@@ -277,6 +277,8 @@ pub struct FunctionBindInput<'a> {
     pub argument_constants: Vec<Option<ScalarValue>>,
     pub argument_names: Vec<String>,
     pub argument_aliases: Vec<Option<String>>,
+    pub argument_lambdas: Vec<Option<Vec<String>>>,
+    pub order_by_fields: Vec<Arc<arrow_schema::Field>>,
     pub is_distinct: bool,
     pub is_user_defined: bool,
     pub is_internal: Option<bool>,
@@ -310,6 +312,7 @@ pub struct ScalarFunctionKernelContext {
     pub argument_constants: Vec<Option<ScalarValue>>,
     pub argument_names: Vec<String>,
     pub argument_aliases: Vec<Option<String>>,
+    pub argument_lambdas: Vec<Option<Vec<String>>>,
     pub return_field: Arc<arrow_schema::Field>,
     pub ansi_mode: bool,
     pub session_timezone: String,
@@ -338,9 +341,9 @@ pub struct AggregateFunctionKernelContext {
 
 /// Executable physical aggregate function kernel.
 pub struct AggregateFunctionKernel {
-    pub aggregate: Arc<AggregateFunctionExpr>,
+    pub aggregate: Option<Arc<AggregateFunctionExpr>>,
     pub filter: Option<Arc<dyn PhysicalExpr>>,
-    pub coalesce_empty_list: Option<Arc<arrow_schema::Field>>,
+    pub post_expr: Option<Arc<dyn PhysicalExpr>>,
 }
 
 /// Inputs passed to a window function kernel factory during execution plan assembly.
@@ -363,7 +366,8 @@ pub struct WindowFunctionKernelContext {
 
 /// Executable physical window function kernel.
 pub struct WindowFunctionKernel {
-    pub window_expr: Arc<dyn WindowExpr>,
+    pub window_expr: Option<Arc<dyn WindowExpr>>,
+    pub post_expr: Option<Arc<dyn PhysicalExpr>>,
 }
 
 /// Backend kernel lookup interface implemented by `FunctionPrimitiveRegistry` in `sail-plan-function`.

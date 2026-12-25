@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::arrow::datatypes::DataType;
-use datafusion::functions::expr_fn;
-use datafusion::functions::regex::expr_fn as regex_fn;
 use datafusion::functions::regex::regexpcount::RegexpCountFunc;
+use datafusion_common::ScalarValue;
 use datafusion_common::types::NativeType;
-use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit, try_cast, when};
-use datafusion_functions_nested::expr_fn::array_element;
-use datafusion_spark::function::math::expr_fn as math_fn;
+use datafusion_expr::{HigherOrderUDF, ScalarUDF};
 use datafusion_spark::function::string::elt::SparkElt;
-use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use regex_syntax::hir::Look;
@@ -50,17 +43,18 @@ use crate::catalog::common::{FunctionContextInput, ScalarFunction, ScalarFunctio
 use crate::catalog::error::{PlanError, PlanResult};
 use crate::catalog::scalar::datetime::date_format;
 use crate::catalog::scalar::lambda::lambda_with_fresh_parameter;
+use crate::expr::{
+    FunctionExpr, TypeEvalContext, call_higher_order, call_udf, cast, lit, try_cast, udf_fn, when,
+};
 
-fn is_single_capture_extract(pattern: &expr::Expr, replacement: &expr::Expr) -> bool {
-    let (expr::Expr::Literal(pattern, _), expr::Expr::Literal(replacement, _)) =
-        (pattern, replacement)
+fn is_single_capture_extract(
+    pattern: &FunctionExpr,
+    replacement: &FunctionExpr,
+    ctx: &TypeEvalContext<'_>,
+) -> bool {
+    let (Some(pattern), Some("$1")) =
+        (pattern.as_str_literal(ctx), replacement.as_str_literal(ctx))
     else {
-        return false;
-    };
-    let (Some(pattern), Some("$1")) = (
-        pattern.try_as_str().flatten(),
-        replacement.try_as_str().flatten(),
-    ) else {
         return false;
     };
     if !pattern.starts_with('^') {
@@ -70,7 +64,6 @@ fn is_single_capture_extract(pattern: &expr::Expr, replacement: &expr::Expr) -> 
         return false;
     };
 
-    // Absolute start anchoring makes global and single replacement equivalent.
     regex_syntax::parse(short_pattern).is_ok_and(|pattern| {
         let properties = pattern.properties();
         properties.look_set_prefix().contains(Look::Start)
@@ -78,25 +71,31 @@ fn is_single_capture_extract(pattern: &expr::Expr, replacement: &expr::Expr) -> 
     })
 }
 
-fn regexp_replace(string: expr::Expr, pattern: expr::Expr, replacement: expr::Expr) -> expr::Expr {
-    if is_single_capture_extract(&pattern, &replacement) {
-        regex_fn::regexp_replace(string, pattern, lit("${1}"), None)
+fn regexp_replace(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    let (string, pattern, replacement) = input.arguments.three()?;
+    if is_single_capture_extract(&pattern, &replacement, input.function_context.type_ctx) {
+        Ok(udf_fn::regexp_replace(vec![string, pattern, lit("${1}")]))
     } else {
-        regex_fn::regexp_replace(string, pattern, replacement, Some(lit("g")))
+        Ok(udf_fn::regexp_replace(vec![
+            string,
+            pattern,
+            replacement,
+            lit("g"),
+        ]))
     }
 }
 
-fn regexp_substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn regexp_substr(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let (string, pattern) = input
         .arguments
         .two()
         .map_err(|_| PlanError::invalid("regexp_substr requires 2 arguments"))?;
-    let wrapped_pattern = expr_fn::concat_ws(lit(""), vec![lit("("), pattern, lit(")")]);
-    let matches = regex_fn::regexp_match(string, wrapped_pattern, None);
-    Ok(array_element(matches, lit(1i64)))
+    let wrapped_pattern = udf_fn::concat_ws(lit(""), vec![lit("("), pattern, lit(")")]);
+    let matches = udf_fn::regexp_match(vec![string, wrapped_pattern]);
+    Ok(udf_fn::array_element(matches, lit(1i64)))
 }
 
-fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let (string, pattern, index) = match input.arguments.len() {
         2 => {
             let (string, pattern) = input.arguments.two()?;
@@ -109,15 +108,15 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             ));
         }
     };
-    let schema = input.function_context.schema;
+    let ctx = input.function_context.type_ctx;
     for arg in [&string, &pattern] {
-        if arg.get_type(schema)?.is_nested() {
+        if arg.data_type(ctx)?.is_nested() {
             return Err(PlanError::analysis(
                 "regexp_instr requires string arguments",
             ));
         }
     }
-    let index_type = index.get_type(schema)?;
+    let index_type = index.data_type(ctx)?;
     if !(index_type.is_numeric() || index_type.is_string() || index_type.is_null()) {
         return Err(PlanError::analysis(
             "regexp_instr requires an integer index",
@@ -125,108 +124,96 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
     let ansi_mode = input.function_context.plan_config.ansi_mode;
     let index = if index_type.is_string() && !ansi_mode {
-        ScalarUDF::from(CastStringToInt32::new()).call(vec![index])
+        call_udf(ScalarUDF::from(CastStringToInt32::new()), vec![index])
     } else {
-        // ANSI conversion is deferred until the search arguments are evaluated.
-        // Non-ANSI numeric narrowing preserves NULLs, and the converted value is unused.
         index
     };
-    Ok(expr::Expr::HigherOrderFunction(
-        expr::HigherOrderFunction::new(
-            Arc::new(HigherOrderUDF::new_from_impl(RegexpInstr::new(ansi_mode))),
-            vec![
-                cast(string, DataType::Utf8),
-                cast(pattern, DataType::Utf8),
-                lambda_with_fresh_parameter(index, "_regexp_instr")?,
-            ],
-        ),
+    Ok(call_higher_order(
+        HigherOrderUDF::new_from_impl(RegexpInstr::new(ansi_mode)),
+        vec![
+            cast(string, DataType::Utf8),
+            cast(pattern, DataType::Utf8),
+            lambda_with_fresh_parameter(index, "_regexp_instr"),
+        ],
     ))
 }
 
-fn substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn substr(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         mut arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
     let length_opt = (arguments.len() == 3).then(|| arguments.pop()).flatten();
     let (string, position) = arguments
         .two()
         .map_err(|_| PlanError::invalid("substr requires 2 or 3 arguments"))?;
-    let string = cast_to_logical_string_or_try(string, function_context.schema, false)?;
-    // Spark uses 1-based indexing, but treats pos=0 the same as pos=1 (start of string).
-    // For negative positions, Spark counts from the end of the string.
-    // DataFusion follows the SQL standard where pos=0 reduces the effective length by 1,
-    // and pos<0 reduces even more. We convert Spark's semantics to DataFusion's:
-    // - pos > 0: use as-is (1-based from start)
-    // - pos = 0: use 1 (same behavior as pos=1 in Spark)
-    // - pos < 0: use greatest(char_length(str) + pos + 1, 1) (absolute position from end)
-    // For literal positive positions (the common case), we skip the CASE WHEN to keep plans clean.
-    let position = match &position {
-        expr::Expr::Literal(ScalarValue::Int64(Some(n)), _) if *n > 0 => position,
-        expr::Expr::Literal(ScalarValue::Int32(Some(n)), _) if *n > 0 => position,
-        expr::Expr::Literal(ScalarValue::Int64(Some(0)), _)
-        | expr::Expr::Literal(ScalarValue::Int32(Some(0)), _) => lit(1i64),
+    let string = cast_to_logical_string_or_try(string, ctx, false)?;
+    let position = match position.as_literal(ctx) {
+        Some(ScalarValue::Int64(Some(n))) if *n > 0 => position,
+        Some(ScalarValue::Int32(Some(n))) if *n > 0 => position,
+        Some(ScalarValue::Int64(Some(0))) | Some(ScalarValue::Int32(Some(0))) => lit(1i64),
         _ => when(position.clone().gt(lit(0i64)), position.clone())
             .when(position.clone().eq(lit(0i64)), lit(1i64))
-            .otherwise(expr_fn::greatest(vec![
-                cast(expr_fn::char_length(string.clone()), DataType::Int64)
-                    + position.clone()
+            .otherwise(udf_fn::greatest(vec![
+                cast(udf_fn::character_length(string.clone()), DataType::Int64)
+                    + position
                     + lit(1i64),
                 lit(1i64),
             ]))?,
     };
     let substr_res = match length_opt {
-        Some(length) => expr_fn::substring(string, position, length),
-        None => expr_fn::substr(string, position),
+        Some(length) => udf_fn::substring(string, position, length),
+        None => udf_fn::substr(string, position),
     };
-    // TODO: Spark client throws "UNEXPECTED EXCEPTION: ArrowInvalid('Unrecognized type: 24')"
-    //  when the return type is Utf8View.
     Ok(cast(substr_res, DataType::Utf8))
 }
 
-fn overlay(mut args: Vec<expr::Expr>) -> PlanResult<expr::Expr> {
+fn overlay(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    let mut args = input.arguments;
+    let ctx = input.function_context.type_ctx;
     if args.len() == 4
         && matches!(
-            args[3],
-            expr::Expr::Literal(ScalarValue::Int64(Some(-1)), _)
-                | expr::Expr::Literal(ScalarValue::Int32(Some(-1)), _)
+            args[3].as_literal(ctx),
+            Some(ScalarValue::Int64(Some(-1)) | ScalarValue::Int32(Some(-1)))
         )
     {
         args.pop();
     }
-    Ok(expr_fn::overlay(args))
+    Ok(udf_fn::overlay(args))
 }
 
-fn position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn position(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         mut arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
     let start_opt = (arguments.len() == 3).then(|| arguments.pop()).flatten();
-    let (substr, str) = arguments
+    let (substr, str_val) = arguments
         .into_iter()
-        .map(|expr| cast_to_logical_string_or_try(expr, function_context.schema, false))
+        .map(|expr| cast_to_logical_string_or_try(expr, ctx, false))
         .collect::<PlanResult<Vec<_>>>()?
         .two()
         .map_err(|_| PlanError::invalid("position requires 2 or 3 arguments"))?;
     Ok(match start_opt {
         Some(start) => {
-            let str_from_pos = expr_fn::substr(str, start.clone());
-            let pos = expr_fn::strpos(str_from_pos, substr);
+            let str_from_pos = udf_fn::substr(str_val, start.clone());
+            let pos = udf_fn::strpos(str_from_pos, substr);
             when(start.clone().lt_eq(lit(0)), lit(0))
                 .when(pos.clone().eq(lit(0)), lit(0))
                 .when(pos.clone().gt(lit(0)), start + pos - lit(1))
                 .end()?
         }
-        None => expr_fn::strpos(str, substr),
+        None => udf_fn::strpos(str_val, substr),
     })
 }
 
-fn space(n: expr::Expr) -> expr::Expr {
-    expr_fn::repeat(lit(" "), n)
+fn space(n: FunctionExpr) -> FunctionExpr {
+    udf_fn::repeat(lit(" "), n)
 }
 
-fn replace(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn replace(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         mut arguments,
         function_context,
@@ -235,63 +222,64 @@ fn replace(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .then(|| arguments.pop())
         .flatten()
         .unwrap_or_else(|| lit(""));
-    let (str, substr) = arguments
+    let (str_val, substr) = arguments
         .two()
         .map_err(|_| PlanError::invalid("replace requires 2 or 3 arguments"))?;
-    let arguments = [str, substr, replacement]
+    let arguments = [str_val, substr, replacement]
         .into_iter()
         .map(|arg| implicit_string_argument(arg, &function_context))
         .collect::<PlanResult<Vec<_>>>()?;
-    Ok(ScalarUDF::from(ReplaceFunc::new()).call(arguments))
+    Ok(call_udf(ScalarUDF::from(ReplaceFunc::new()), arguments))
 }
 
-/// Like Spark's `upper` and `lower`, binary input becomes a string with each invalid UTF-8
-/// sequence replaced by U+FFFD, and non-null input stays non-null.
-fn case_conversion_argument(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let schema = input.function_context.schema;
+fn case_conversion_argument(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    let ctx = input.function_context.type_ctx;
     let arg = input.arguments.one()?;
-    match arg.get_type(schema)? {
+    match arg.data_type(ctx)? {
         DataType::Binary
         | DataType::LargeBinary
         | DataType::BinaryView
-        | DataType::FixedSizeBinary(_) => {
-            Ok(ScalarUDF::from(MakeValidUtf8::preserving_nullability()).call(vec![arg]))
-        }
-        _ => cast_to_logical_string_or_try(arg, schema, false),
+        | DataType::FixedSizeBinary(_) => Ok(call_udf(
+            ScalarUDF::from(MakeValidUtf8::preserving_nullability()),
+            vec![arg],
+        )),
+        _ => cast_to_logical_string_or_try(arg, ctx, false),
     }
 }
 
-fn lower(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    Ok(ScalarUDF::from(LowerFunc::new()).call(vec![case_conversion_argument(input)?]))
+fn lower(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    Ok(call_udf(
+        ScalarUDF::from(LowerFunc::new()),
+        vec![case_conversion_argument(input)?],
+    ))
 }
 
-fn upper(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    Ok(ScalarUDF::from(UpperFunc::new()).call(vec![case_conversion_argument(input)?]))
+fn upper(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    Ok(call_udf(
+        ScalarUDF::from(UpperFunc::new()),
+        vec![case_conversion_argument(input)?],
+    ))
 }
 
-fn startswith(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    in_str_str_out_bool(expr_fn::starts_with)(input)
+fn startswith(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    in_str_str_out_bool(udf_fn::starts_with)(input)
 }
 
-fn endswith(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    in_str_str_out_bool(expr_fn::ends_with)(input)
+fn endswith(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    in_str_str_out_bool(udf_fn::ends_with)(input)
 }
 
-fn contains(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    in_str_str_out_bool(expr_fn::contains)(input)
+fn contains(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    in_str_str_out_bool(udf_fn::contains)(input)
 }
 
-/// Spark measures the character length of string data and the byte length of binary data,
-/// so binary must reach the function as-is. Any other type is measured as its string form,
-/// via the Spark-compatible cast rather than the Arrow one, which renders a timestamp with
-/// a time zone suffix. Collections have no string form in Spark and are rejected.
-fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<expr::Expr> {
+fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
     let arg = arguments.one()?;
-    let data_type = arg.get_type(function_context.schema)?;
+    let data_type = arg.data_type(function_context.type_ctx)?;
     match data_type {
         DataType::Utf8
         | DataType::LargeUtf8
@@ -311,46 +299,47 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<expr::E
         | DataType::Union(_, _) => Err(PlanError::invalid(format!(
             "`{name}` does not support {data_type} input"
         ))),
-        _ => Ok(ScalarUDF::from(
-            ToUtf8::new()
-                .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
-        )
-        .call(vec![arg])),
+        _ => Ok(call_udf(
+            ScalarUDF::from(
+                ToUtf8::new()
+                    .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
+            ),
+            vec![arg],
+        )),
     }
 }
 
-fn length(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn length(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = length_argument(input, "length")?;
-    Ok(ScalarUDF::from(SparkLengthFunc::new()).call(vec![arg]))
+    Ok(call_udf(ScalarUDF::from(SparkLengthFunc::new()), vec![arg]))
 }
 
-fn bit_length(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn bit_length(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = length_argument(input, "bit_length")?;
-    Ok(ScalarUDF::from(BitLength::new()).call(vec![arg]))
+    Ok(call_udf(ScalarUDF::from(BitLength::new()), vec![arg]))
 }
 
-fn octet_length(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn octet_length(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = length_argument(input, "octet_length")?;
-    Ok(ScalarUDF::from(OctetLength::new()).call(vec![arg]))
+    Ok(call_udf(ScalarUDF::from(OctetLength::new()), vec![arg]))
 }
 
-fn ascii(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    in_str_out_i32(expr_fn::ascii)(input)
+fn ascii(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    in_str_out_i32(udf_fn::ascii)(input)
 }
 
-fn btrim(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn btrim(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arguments = input
         .arguments
         .into_iter()
         .map(|arg| implicit_string_argument(arg, &input.function_context))
         .collect::<PlanResult<Vec<_>>>()?;
-    Ok(ScalarUDF::from(BTrimFunc::new()).call(arguments))
+    Ok(call_udf(ScalarUDF::from(BTrimFunc::new()), arguments))
 }
 
-/// `trim`, `ltrim` and `rtrim` take the trim string first, unlike the native functions.
 fn trim_function(
-    func: impl Fn(Vec<expr::Expr>) -> expr::Expr + Send + Sync + 'static,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static {
+    func: impl Fn(Vec<FunctionExpr>) -> FunctionExpr + Send + Sync + 'static,
+) -> impl Fn(ScalarFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync + 'static {
     move |input: ScalarFunctionInput| {
         let ScalarFunctionInput {
             arguments,
@@ -365,17 +354,12 @@ fn trim_function(
     }
 }
 
-/// Spark implicitly casts an atomic argument of a string function, such as `trim` or `replace`,
-/// to a string in both ANSI modes (`ImplicitCastInputTypes`, where `Cast.canANSIStoreAssign`
-/// accepts any atomic type for a string). A value is cast like `CAST(value AS STRING)`, and binary
-/// is cast like it is for `upper` and `lower`. Nested values are left as they are, so the function
-/// signature rejects them like Spark does.
 fn implicit_string_argument(
-    arg: expr::Expr,
+    arg: FunctionExpr,
     function_context: &FunctionContextInput,
-) -> PlanResult<expr::Expr> {
-    let schema = function_context.schema;
-    let (_, field) = arg.to_field(schema)?;
+) -> PlanResult<FunctionExpr> {
+    let ctx = function_context.type_ctx;
+    let field = arg.infer_field(ctx)?;
     Ok(match NativeType::from(field.data_type()) {
         NativeType::Null
         | NativeType::String
@@ -384,34 +368,33 @@ fn implicit_string_argument(
         | NativeType::Struct(_)
         | NativeType::Union(_)
         | NativeType::Map(_) => arg,
-        NativeType::Binary => cast_to_logical_string_or_try(arg, schema, false)?,
+        NativeType::Binary => cast_to_logical_string_or_try(arg, ctx, false)?,
         NativeType::FixedSizeBinary(_) => cast(cast(arg, DataType::Binary), DataType::Utf8),
         _ => {
-            // TODO: Match Spark's scientific notation for non-ANSI decimals
-            //  once the shared numeric formatter supports it.
             let mut arguments = vec![arg];
             if let Some(interval) = field
                 .metadata()
                 .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
             {
-                // Physical expression serialization does not preserve intermediate field metadata.
                 arguments.push(lit(interval.clone()));
             }
-            ScalarUDF::new_from_impl(
-                ToUtf8::new()
-                    .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
+            call_udf(
+                ScalarUDF::new_from_impl(
+                    ToUtf8::new()
+                        .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
+                ),
+                arguments,
             )
-            .call(arguments)
         }
     })
 }
 
 fn cast_to_logical_string_or_try(
-    arg: expr::Expr,
-    schema: &DFSchema,
+    arg: FunctionExpr,
+    ctx: &TypeEvalContext<'_>,
     is_try: bool,
-) -> PlanResult<expr::Expr> {
-    let data_type = match arg.get_type(schema)? {
+) -> PlanResult<FunctionExpr> {
+    let data_type = match arg.data_type(ctx)? {
         DataType::LargeBinary | DataType::LargeUtf8 => DataType::LargeUtf8,
         DataType::Utf8View => DataType::Utf8View,
         _ => DataType::Utf8,
@@ -423,34 +406,35 @@ fn cast_to_logical_string_or_try(
     })
 }
 
-fn validate_utf8_or_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<expr::Expr> {
+fn validate_utf8_or_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<FunctionExpr> {
     cast_to_logical_string_or_try(
         input.arguments.one()?,
-        input.function_context.schema,
+        input.function_context.type_ctx,
         is_try,
     )
 }
 
-fn validate_utf8(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn validate_utf8(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     validate_utf8_or_try(input, false)
 }
 
-fn try_validate_utf8(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn try_validate_utf8(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     validate_utf8_or_try(input, true)
 }
 
-fn is_valid_utf8(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn is_valid_utf8(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     Ok(try_validate_utf8(input)?.is_not_null())
 }
 
 fn in_str_str_out_bool(
-    func: impl Fn(expr::Expr, expr::Expr) -> expr::Expr,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    func: impl Fn(FunctionExpr, FunctionExpr) -> FunctionExpr,
+) -> impl Fn(ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     move |input: ScalarFunctionInput| {
+        let ctx = input.function_context.type_ctx;
         let (arg1, arg2) = input
             .arguments
             .into_iter()
-            .map(|expr| cast_to_logical_string_or_try(expr, input.function_context.schema, false))
+            .map(|expr| cast_to_logical_string_or_try(expr, ctx, false))
             .collect::<PlanResult<Vec<_>>>()?
             .two()?;
         Ok(func(arg1, arg2))
@@ -458,24 +442,21 @@ fn in_str_str_out_bool(
 }
 
 fn in_str_out_i32(
-    func: impl Fn(expr::Expr) -> expr::Expr,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    func: impl Fn(FunctionExpr) -> FunctionExpr,
+) -> impl Fn(ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     move |input: ScalarFunctionInput| Ok(cast(func(validate_utf8(input)?), DataType::Int32))
 }
 
-/// Dispatch for `to_char(expr, format)` and its alias `to_varchar`, following Spark's
-/// `ToCharacterBuilder`: datetime input formats like `date_format`, binary input is
-/// converted to a base64, hexadecimal, or UTF-8 string, and any other input is
-/// formatted as a decimal value according to a number format.
-fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn to_char(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
     let (value, format) = arguments
         .two()
         .map_err(|_| PlanError::invalid("to_char requires 2 arguments"))?;
-    match value.get_type(function_context.schema)? {
+    match value.data_type(ctx)? {
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
             date_format(value, format, &function_context)
         }
@@ -483,18 +464,19 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         | DataType::LargeBinary
         | DataType::BinaryView
         | DataType::FixedSizeBinary(_) => {
-            // Spark requires a foldable format for binary input since the format
-            // determines the conversion function.
-            let expr::Expr::Literal(scalar, _) = &format else {
+            let Some(scalar) = format.as_literal(ctx) else {
                 return Err(PlanError::invalid(
                     "to_char: the `format` parameter must be a string literal for binary input",
                 ));
             };
             match scalar.try_as_str() {
                 Some(Some(name)) => match name.trim().to_lowercase().as_str() {
-                    "base64" => Ok(ScalarUDF::from(Base64::new()).call(vec![value])),
-                    "hex" => Ok(math_fn::hex(value)),
-                    "utf-8" => Ok(ScalarUDF::from(Decode::new()).call(vec![value, format])),
+                    "base64" => Ok(call_udf(ScalarUDF::from(Base64::new()), vec![value])),
+                    "hex" => Ok(udf_fn::spark_hex(value)),
+                    "utf-8" => Ok(call_udf(
+                        ScalarUDF::from(Decode::new()),
+                        vec![value, format],
+                    )),
                     invalid => Err(PlanError::invalid(format!(
                         "to_char: the value of the `format` parameter expects one of binary formats 'base64', 'hex', 'utf-8', but got '{invalid}'"
                     ))),
@@ -509,7 +491,10 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         }
         _ => {
             let ansi_mode = function_context.plan_config.ansi_mode;
-            Ok(ScalarUDF::from(ToChar::new(ansi_mode)).call(vec![value, format]))
+            Ok(call_udf(
+                ScalarUDF::from(ToChar::new(ansi_mode)),
+                vec![value, format],
+            ))
         }
     }
 }
@@ -522,10 +507,10 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("base64", F::udf(Base64::new())),
         ("bit_length", F::custom(bit_length)),
         ("btrim", F::custom(btrim)),
-        ("char", F::unary(expr_fn::chr)),
+        ("char", F::unary(udf_fn::chr)),
         ("char_length", F::custom(length)),
         ("character_length", F::custom(length)),
-        ("chr", F::unary(expr_fn::chr)),
+        ("chr", F::unary(udf_fn::chr)),
         ("collate", F::unknown("collate")),
         ("collation", F::unknown("collation")),
         ("concat_ws", F::udf(ConcatWs::new())),
@@ -534,17 +519,17 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("elt", F::udf(SparkElt::new())),
         ("encode", F::udf(Encode::new())),
         ("endswith", F::custom(endswith)),
-        ("find_in_set", F::binary(expr_fn::find_in_set)),
+        ("find_in_set", F::binary(udf_fn::find_in_set)),
         ("format_number", F::udf(FormatNumber::new())),
         ("format_string", F::udf(FormatStringFunc::new())),
         ("from_base32", F::udf(FromBase32::new())),
-        ("initcap", F::unary(expr_fn::initcap)),
+        ("initcap", F::unary(udf_fn::initcap)),
         (
             "instr",
             F::custom(|input| match input.arguments.len() {
                 2 => {
                     let (string, substring) = input.arguments.two()?;
-                    Ok(expr_fn::instr(string, substring))
+                    Ok(udf_fn::instr(string, substring))
                 }
                 3 | 4 => Err(PlanError::todo("function: instr with start or occurrence")),
                 _ => Err(PlanError::invalid("instr requires 2, 3, or 4 arguments")),
@@ -556,24 +541,24 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
             F::udf(JaroWinklerSimilarity::new()),
         ),
         ("lcase", F::custom(lower)),
-        ("left", F::binary(expr_fn::left)),
+        ("left", F::binary(udf_fn::left)),
         ("len", F::custom(length)),
         ("length", F::custom(length)),
         ("levenshtein", F::udf(Levenshtein::new())),
         ("locate", F::custom(position)),
         ("lower", F::custom(lower)),
-        ("lpad", F::var_arg(expr_fn::lpad)),
+        ("lpad", F::var_arg(udf_fn::lpad)),
         (
             "ltrim",
             F::custom(trim_function(|args| {
-                ScalarUDF::from(LtrimFunc::new()).call(args)
+                call_udf(ScalarUDF::from(LtrimFunc::new()), args)
             })),
         ),
-        ("luhn_check", F::unary(string_fn::luhn_check)),
+        ("luhn_check", F::unary(udf_fn::spark_luhn_check)),
         ("make_valid_utf8", F::udf(MakeValidUtf8::new())),
         ("mask", F::udf(Mask::new())),
         ("octet_length", F::custom(octet_length)),
-        ("overlay", F::var_arg(overlay)),
+        ("overlay", F::custom(overlay)),
         ("position", F::custom(position)),
         ("printf", F::udf(FormatStringFunc::new())),
         ("quote", F::udf(Quote::new())),
@@ -582,37 +567,37 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("regexp_extract", F::udf(RegexpExtract::new())),
         ("regexp_extract_all", F::udf(RegexpExtractAll::new())),
         ("regexp_instr", F::custom(regexp_instr)),
-        ("regexp_replace", F::ternary(regexp_replace)),
+        ("regexp_replace", F::custom(regexp_replace)),
         ("regexp_substr", F::custom(regexp_substr)),
-        ("repeat", F::binary(expr_fn::repeat)),
+        ("repeat", F::binary(udf_fn::repeat)),
         ("replace", F::custom(replace)),
-        ("right", F::binary(expr_fn::right)),
-        ("rpad", F::var_arg(expr_fn::rpad)),
+        ("right", F::binary(udf_fn::right)),
+        ("rpad", F::var_arg(udf_fn::rpad)),
         (
             "rtrim",
             F::custom(trim_function(|args| {
-                ScalarUDF::from(RtrimFunc::new()).call(args)
+                call_udf(ScalarUDF::from(RtrimFunc::new()), args)
             })),
         ),
         ("sentences", F::udf(Sentences::new())),
         ("soundex", F::udf(Soundex::new())),
         ("space", F::unary(space)),
         ("split", F::udf(Split::new())),
-        ("split_part", F::ternary(expr_fn::split_part)),
+        ("split_part", F::ternary(udf_fn::split_part)),
         ("startswith", F::custom(startswith)),
         ("substr", F::custom(substr)),
         ("substring", F::custom(substr)),
-        ("substring_index", F::ternary(expr_fn::substr_index)),
+        ("substring_index", F::ternary(udf_fn::substr_index)),
         ("to_base32", F::udf(ToBase32::new())),
         ("to_binary", F::udf(ToBinary::new())),
         ("to_char", F::custom(to_char)),
         ("to_number", F::udf(ToNumber::new(false))),
         ("to_varchar", F::custom(to_char)),
-        ("translate", F::ternary(expr_fn::translate)),
+        ("translate", F::ternary(udf_fn::translate)),
         (
             "trim",
             F::custom(trim_function(|args| {
-                ScalarUDF::from(BTrimFunc::new()).call(args)
+                call_udf(ScalarUDF::from(BTrimFunc::new()), args)
             })),
         ),
         ("try_to_binary", F::udf(TryToBinary::new())),
@@ -622,6 +607,6 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("unbase64", F::udf(Unbase64::new())),
         ("upper", F::custom(upper)),
         ("validate_utf8", F::custom(validate_utf8)),
-        ("strpos", F::binary(expr_fn::strpos)),
+        ("strpos", F::binary(udf_fn::strpos)),
     ]
 }

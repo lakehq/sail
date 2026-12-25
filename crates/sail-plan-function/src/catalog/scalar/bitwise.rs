@@ -1,23 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::functions::expr_fn::abs;
-use datafusion_expr::{ExprSchemable, Operator, cast, expr, lit, when};
-use datafusion_spark::function::bitwise::expr_fn as bitwise_fn;
+use datafusion_expr::Operator;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::catalog::common::{ScalarFunction, ScalarFunctionInput};
 use crate::catalog::error::{PlanError, PlanResult};
+use crate::expr::{FunctionExpr, cast, lit, udf_fn, when};
 
-fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
 
     let (value, shift) = arguments.two()?;
-
-    let input_type = value.clone().get_type(function_context.schema)?;
+    let input_type = value.data_type(function_context.type_ctx)?;
 
     let (unsigned_type, max_const) = match input_type.clone() {
         DataType::Int32 => Ok((DataType::UInt32, u32::MAX as u64)),
@@ -29,9 +27,9 @@ fn shiftrightunsigned(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
     let unsigned = when(
         value.clone().lt(lit(0)),
-        lit(max_const) - (abs(value.clone()) - lit(1)),
+        lit(max_const) - (udf_fn::abs(value.clone()) - lit(1)),
     )
-    .otherwise(value.clone())?;
+    .otherwise(value)?;
 
     Ok(cast(cast(unsigned, unsigned_type) >> shift, input_type))
 }
@@ -42,10 +40,10 @@ pub(super) fn list_built_in_bitwise_functions() -> Vec<(&'static str, ScalarFunc
     vec![
         ("&", F::binary_op(Operator::BitwiseAnd)),
         ("^", F::binary_op(Operator::BitwiseXor)),
-        ("bit_count", F::unary(bitwise_fn::bit_count)),
-        ("bitwise_not", F::unary(bitwise_fn::bitwise_not)),
-        ("bit_get", F::binary(bitwise_fn::bit_get)),
-        ("getbit", F::binary(bitwise_fn::bit_get)),
+        ("bit_count", F::unary(udf_fn::spark_bit_count)),
+        ("bitwise_not", F::unary(udf_fn::spark_bitwise_not)),
+        ("bit_get", F::binary(udf_fn::spark_bit_get)),
+        ("getbit", F::binary(udf_fn::spark_bit_get)),
         ("shiftleft", F::binary_op(Operator::BitwiseShiftLeft)),
         ("<<", F::binary_op(Operator::BitwiseShiftLeft)),
         ("shiftright", F::binary_op(Operator::BitwiseShiftRight)),

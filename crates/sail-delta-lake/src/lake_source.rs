@@ -35,8 +35,9 @@ use sail_common_datafusion::column_features::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaAppendPredicate, DeltaCheckConstraintExpr,
-    DeltaConstraintViolation, LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode,
-    SourceInfo, TableDefinitionReplace, create_sort_order, find_path_in_options, find_write_option,
+    DeltaConstraintViolation, LakeSnapshotPins, OptionLayer, PhysicalSinkInfo, PhysicalSinkMode,
+    SinkInfo, SinkMode, SourceInfo, TableDefinitionReplace, create_sort_order,
+    find_path_in_options, find_write_option,
 };
 use sail_common_datafusion::error::NonRetryableError;
 use sail_common_datafusion::lakesource::{
@@ -286,6 +287,135 @@ impl DataSource for DeltaLakeSource {
                 },
             )),
         }))
+    }
+
+    async fn create_physical_scan(
+        &self,
+        ctx: &dyn Session,
+        source: Arc<dyn TableSource>,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        crate::physical::table_scan_planner::plan_delta_table_scan(
+            ctx, &source, projection, filters, limit,
+        )
+        .await?
+        .ok_or_else(|| datafusion_common::plan_datafusion_err!("expected DeltaTableSource"))
+    }
+
+    async fn create_physical_writer(
+        &self,
+        ctx: &dyn Session,
+        info: PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let path = match find_path_in_options(&info.options) {
+            Some(path) => path,
+            None => match &info.mode {
+                SinkMode::CreateStagedTable { info: create, .. } => create.path.clone(),
+                _ => return plan_err!("missing path in Delta table options"),
+            },
+        };
+        let PhysicalSinkInfo {
+            input,
+            identity_columns_to_track,
+            delta_append_predicate,
+            sql_insert,
+            metadata_only,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            cluster_by,
+            options,
+            lakehouse_table,
+            snapshot_pins,
+            overwrite_static_partition: _,
+            catalog_commit: _,
+        } = info;
+        if matches!(mode, SinkMode::ReplaceTable { .. }) {
+            return plan_err!("staged table replacement is not supported for Delta format");
+        }
+        if bucket_by.is_some() {
+            return not_impl_err!("bucketing for Delta format");
+        }
+        if partition_by.iter().any(|field| field.transform.is_some()) {
+            return not_impl_err!("partition transforms for Delta format");
+        }
+        match &mode {
+            SinkMode::ReplaceTableDefinition(replace) => {
+                if replace
+                    .partition_by
+                    .iter()
+                    .any(|field| field.transform.is_some())
+                {
+                    return not_impl_err!("partition transforms for Delta format");
+                }
+                if replace.replace_metadata {
+                    let (clean_options, _, _) =
+                        split_delta_write_option_layers(options.clone(), None)?;
+                    let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
+                    reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+                    if delta_options.overwrite_schema.is_none() {
+                        validate_replace_overwrite_schema_properties(&replace.properties)?;
+                    }
+                }
+            }
+            SinkMode::CreateStagedTable { info: create, .. } => {
+                if create
+                    .partition_by
+                    .iter()
+                    .any(|field| field.transform.is_some())
+                {
+                    return not_impl_err!("partition transforms for Delta format");
+                }
+                if create.replace {
+                    let required_properties = create
+                        .delta_create
+                        .as_ref()
+                        .map(|delta| &delta.required_properties);
+                    let (clean_options, _, _) =
+                        split_delta_write_option_layers(options.clone(), required_properties)?;
+                    let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
+                    reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+                    if delta_options.overwrite_schema.is_none() {
+                        validate_replace_overwrite_schema_properties(&create.properties)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let replace_where_check = if let SinkMode::OverwriteIf { condition } = &mode
+            && session_replace_where_constraint_check(ctx.config())?
+            && let constraints = replace_where_constraints(condition)
+            && !constraints.is_empty()
+        {
+            Some(delta_check_constraint_predicate(&constraints, None)?)
+        } else {
+            None
+        };
+        let node_options = DeltaWriteNodeOptions {
+            replace_where_check,
+            append_predicate: delta_append_predicate,
+            identity_columns_to_track,
+            output: if sql_insert {
+                CommandOutput::Empty
+            } else {
+                CommandOutput::Count
+            },
+            metadata_only,
+            path,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            cluster_by,
+            options,
+            lakehouse_table,
+            snapshot_pins,
+        };
+        let input_df_schema = Arc::new(DFSchema::try_from(input.schema())?);
+        plan_delta_write(ctx, &input_df_schema, input, &node_options).await
     }
 }
 
@@ -847,9 +977,9 @@ impl UserDefinedLogicalNodeCore for DeltaWriteNode {
 
 pub(crate) async fn plan_delta_write(
     ctx: &dyn Session,
-    logical_input: &LogicalPlan,
+    input_df_schema: &Arc<DFSchema>,
     physical_input: Arc<dyn ExecutionPlan>,
-    node: &DeltaWriteNode,
+    node_options: &DeltaWriteNodeOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let DeltaWriteNodeOptions {
         replace_where_check,
@@ -866,9 +996,9 @@ pub(crate) async fn plan_delta_write(
         options,
         mut lakehouse_table,
         snapshot_pins,
-    } = node.options().clone();
+    } = node_options.clone();
 
-    if is_flow_event_schema(logical_input.schema().as_arrow()) {
+    if is_flow_event_schema(input_df_schema.as_arrow()) {
         return not_impl_err!("writing streaming data to Delta table");
     }
 
@@ -876,7 +1006,7 @@ pub(crate) async fn plan_delta_write(
     // A barrier prevents filter pushdown from evaluating the assertion on rows
     // that the source query has filtered out.
     let physical_input = if let Some(predicate) = replace_where_check {
-        let check = ctx.create_physical_expr(predicate, logical_input.schema())?;
+        let check = ctx.create_physical_expr(predicate, input_df_schema)?;
         let input = Arc::new(BarrierExec::new(vec![], physical_input));
         Arc::new(FilterExec::try_new(check, input)?) as Arc<dyn ExecutionPlan>
     } else {
@@ -980,7 +1110,7 @@ pub(crate) async fn plan_delta_write(
     let enforces_non_cm_replace_schema = existing_catalog_schema.is_some()
         || (table_definition_replace.is_some()
             && resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some());
-    let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
+    let physical_sort = create_sort_order(ctx, sort_order, input_df_schema)?;
     let requested_partition_columns = match &table_definition_replace {
         Some(replace) if !replace.partition_by.is_empty() => replace
             .partition_by
@@ -1388,7 +1518,7 @@ pub(crate) async fn plan_delta_write(
     }
 
     // Predicate-only source values must never enter the table schema.
-    let mut logical_schema = logical_input.schema().clone();
+    let mut logical_schema = Arc::clone(input_df_schema);
     let mut write_schema = physical_input.schema();
     if predicate_columns > 0 {
         let width = write_schema

@@ -55,6 +55,20 @@ impl DataSource for NoopDataSource {
             node: Arc::new(NoopWriteNode::new(Arc::new(input))),
         }))
     }
+
+    async fn create_physical_writer(
+        &self,
+        _ctx: &dyn Session,
+        info: sail_common_datafusion::datasource::PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if info.bucket_by.is_some() {
+            return not_impl_err!("bucketing for noop write format");
+        }
+        if !info.partition_by.is_empty() {
+            return not_impl_err!("partitioning for noop write format");
+        }
+        Ok(Arc::new(NoopSinkExec::new(info.input)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]

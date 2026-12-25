@@ -2,7 +2,7 @@
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
-use datafusion_expr::{Expr, ScalarUDF, lit};
+use datafusion_expr::ScalarUDF;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
@@ -11,11 +11,12 @@ use sail_function::scalar::variant::variant_explode::VariantExplodeUdf;
 
 use crate::catalog::common::{ScalarFunction, ScalarFunctionInput};
 use crate::catalog::error::{PlanError, PlanResult};
+use crate::expr::{FunctionExpr, call_udf, lit};
 
-fn stack(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn stack(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
-        function_context: _,
+        function_context,
     } = input;
 
     let (n_expr, mut args) = arguments.at_least_one()?;
@@ -26,7 +27,7 @@ fn stack(input: ScalarFunctionInput) -> PlanResult<Expr> {
         ))
     };
 
-    let Expr::Literal(n_scalar, _) = n_expr else {
+    let Some(n_scalar) = n_expr.as_literal(function_context.type_ctx) else {
         return err_int();
     };
 
@@ -50,19 +51,25 @@ fn stack(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let arrays = (0..num_cols)
         .map(|i| args.iter().skip(i).step_by(num_cols).cloned().collect())
-        .map(|col| ScalarUDF::from(ArrayFromValues::new()).call(col))
+        .map(|col| call_udf(ScalarUDF::from(ArrayFromValues::new()), col))
         .collect::<Vec<_>>();
 
-    let zipped = ScalarUDF::from(ArraysZip::new(field_names)).call(arrays);
+    let zipped = call_udf(ScalarUDF::from(ArraysZip::new(field_names)), arrays);
 
-    Ok(ScalarUDF::from(Explode::new(ExplodeKind::Inline)).call(vec![zipped]))
+    Ok(call_udf(
+        ScalarUDF::from(Explode::new(ExplodeKind::Inline)),
+        vec![zipped],
+    ))
 }
 
-fn variant_explode(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn variant_explode(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arg = arguments.one()?;
-    let explode_arr = ScalarUDF::from(VariantExplodeUdf::new()).call(vec![arg]);
-    Ok(ScalarUDF::from(Explode::new(ExplodeKind::Inline)).call(vec![explode_arr]))
+    let explode_arr = call_udf(ScalarUDF::from(VariantExplodeUdf::new()), vec![arg]);
+    Ok(call_udf(
+        ScalarUDF::from(Explode::new(ExplodeKind::Inline)),
+        vec![explode_arr],
+    ))
 }
 
 pub(super) fn list_built_in_generator_functions() -> Vec<(&'static str, ScalarFunction)> {
@@ -88,14 +95,4 @@ pub(super) fn list_built_in_generator_functions() -> Vec<(&'static str, ScalarFu
         ("variant_explode", F::custom(variant_explode)),
         ("variant_explode_outer", F::custom(variant_explode)),
     ]
-}
-
-pub fn get_outer_built_in_generator_functions(name: &str) -> &str {
-    match name.to_lowercase().as_str() {
-        "explode" => "explode_outer",
-        "inline" => "inline_outer",
-        "posexplode" => "posexplode_outer",
-        "variant_explode" => "variant_explode_outer",
-        _ => name,
-    }
 }

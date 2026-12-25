@@ -5,13 +5,15 @@ use std::sync::{Arc, OnceLock};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
+pub use sail_catalog::error::CatalogError;
 use sail_common::config::PlannerMode;
 use sail_common::spec;
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
+pub use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 pub use sail_plan_service::config::ServicePlanConfig;
-use sail_plan_service::error::PlanServiceResult;
+pub use sail_plan_service::error::{PlanServiceError, PlanServiceResult};
 use sail_plan_service::execute::{analyze_schema, build_physical_plan};
 use sail_plan_service::explain::explain_plan;
 

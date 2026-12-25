@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion_expr::{Expr, ScalarUDF, expr};
-use sail_common_datafusion::literal::LiteralEvaluator;
+use datafusion_expr::ScalarUDF;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::xml::from_xml::FromXml;
 use sail_function::scalar::xml::schema_of_xml::SchemaOfXml;
@@ -11,55 +10,36 @@ use sail_function::scalar::xml::xpath_typed::{XpathTyped, XpathTypedKind};
 
 use crate::catalog::common::{ScalarFunction, ScalarFunctionInput};
 use crate::catalog::error::PlanResult;
+use crate::expr::{FunctionExpr, call_udf};
 
-fn xpath(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn xpath(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let (xml, path) = input.arguments.two()?;
-    let func = Xpath::new();
-    Ok(Expr::ScalarFunction(expr::ScalarFunction {
-        func: std::sync::Arc::new(ScalarUDF::from(func)),
-        args: vec![xml, path],
-    }))
+    Ok(call_udf(ScalarUDF::from(Xpath::new()), vec![xml, path]))
 }
 
-fn xpath_typed(kind: XpathTypedKind) -> impl Fn(ScalarFunctionInput) -> PlanResult<Expr> {
+fn xpath_typed(kind: XpathTypedKind) -> impl Fn(ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     move |input: ScalarFunctionInput| {
         let (xml, path) = input.arguments.two()?;
-        let func = XpathTyped::new(kind);
-        Ok(Expr::ScalarFunction(expr::ScalarFunction {
-            func: std::sync::Arc::new(ScalarUDF::from(func)),
-            args: vec![xml, path],
-        }))
+        Ok(call_udf(
+            ScalarUDF::from(XpathTyped::new(kind)),
+            vec![xml, path],
+        ))
     }
 }
 
-fn to_xml(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn to_xml(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let tz = input.function_context.plan_config.session_timezone.clone();
-    let udf = ScalarUDF::from(ToXml::new(tz));
-    Ok(udf.call(input.arguments))
+    Ok(call_udf(ScalarUDF::from(ToXml::new(tz)), input.arguments))
 }
 
 fn from_xml(
     ScalarFunctionInput {
-        mut arguments,
+        arguments,
         function_context,
     }: ScalarFunctionInput,
-) -> PlanResult<Expr> {
+) -> PlanResult<FunctionExpr> {
     let tz = function_context.plan_config.session_timezone.clone();
-    if arguments.len() >= 2 && !matches!(&arguments[1], expr::Expr::Literal(_, _)) {
-        let evaluator = LiteralEvaluator::new();
-        if let Ok(scalar) = evaluator.evaluate(&arguments[1]) {
-            let scalar = match scalar {
-                datafusion_common::ScalarValue::Utf8View(v)
-                | datafusion_common::ScalarValue::LargeUtf8(v) => {
-                    datafusion_common::ScalarValue::Utf8(v)
-                }
-                other => other,
-            };
-            arguments[1] = expr::Expr::Literal(scalar, None);
-        }
-    }
-    let udf = ScalarUDF::from(FromXml::new(tz));
-    Ok(udf.call(arguments))
+    Ok(call_udf(ScalarUDF::from(FromXml::new(tz)), arguments))
 }
 
 pub(super) fn list_built_in_xml_functions() -> Vec<(&'static str, ScalarFunction)> {
@@ -78,7 +58,7 @@ pub(super) fn list_built_in_xml_functions() -> Vec<(&'static str, ScalarFunction
                         crate::catalog::config::DefaultTimestampType::TimestampNtz
                     ),
                 ));
-                Ok(udf.call(input.arguments))
+                Ok(call_udf(udf, input.arguments))
             }),
         ),
         ("to_xml", F::custom(to_xml)),

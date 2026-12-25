@@ -4,12 +4,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit, i256};
 use datafusion::arrow::error::ArrowError;
-use datafusion::functions::expr_fn;
-use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, cast, expr, lit, try_cast, when,
-};
-use datafusion_spark::function::math::expr_fn as math_fn;
+use datafusion_common::ScalarValue;
+use datafusion_expr::{Operator, ScalarUDF};
 use half::f16;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
@@ -46,12 +42,14 @@ use crate::catalog::datetime_utils::{
     with_timestamp_ntz_coercion,
 };
 use crate::catalog::error::{PlanError, PlanResult};
+use crate::expr::{FunctionExpr, TypeEvalContext, call_udf, cast, lit, try_cast, udf_fn, when};
 
-fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<Expr> {
+fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<FunctionExpr> {
     let (left, right) = input.arguments.two()?;
     let context = input.function_context;
-    let left_type = left.get_type(context.schema)?;
-    let right_type = right.get_type(context.schema)?;
+    let ctx = context.type_ctx;
+    let left_type = left.data_type(ctx)?;
+    let right_type = right.data_type(ctx)?;
     let (timestamp, label, interval) = match (&left_type, &right_type) {
         (DataType::Timestamp(TimeUnit::Microsecond, label), ty) if is_interval(ty) => {
             (left, label, right)
@@ -65,7 +63,7 @@ fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanRe
             } else {
                 ScalarUDF::from(TryAdd::new())
             };
-            return Ok(udf.call(vec![left, right]));
+            return Ok(call_udf(udf, vec![left, right]));
         }
     };
     let zone = if label.is_some() {
@@ -73,57 +71,43 @@ fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanRe
     } else {
         "UTC"
     };
-    Ok(
-        ScalarUDF::from(TimestampAddInterval::try_variant()).call(vec![
-            timestamp,
-            interval,
-            lit(zone),
-            lit(subtract),
-        ]),
-    )
+    Ok(call_udf(
+        ScalarUDF::from(TimestampAddInterval::try_variant()),
+        vec![timestamp, interval, lit(zone), lit(subtract)],
+    ))
 }
 
 fn add_day_time_interval_to_string(
-    string: Expr,
-    interval: Expr,
+    string: FunctionExpr,
+    interval: FunctionExpr,
     string_type: DataType,
     session_timezone: Arc<str>,
     ansi_mode: bool,
-) -> PlanResult<Expr> {
-    let timestamp = ScalarUDF::from(Timestamp::try_new(
-        Some(session_timezone),
-        ansi_mode,
-        false,
-    )?)
-    .call(vec![string]);
-    let calendar_interval =
-        ScalarUDF::from(DayTimeIntervalToCalendarInterval::new()).call(vec![interval]);
+) -> PlanResult<FunctionExpr> {
+    let timestamp = call_udf(
+        ScalarUDF::from(Timestamp::try_new(
+            Some(session_timezone),
+            ansi_mode,
+            false,
+        )?),
+        vec![string],
+    );
+    let calendar_interval = call_udf(
+        ScalarUDF::from(DayTimeIntervalToCalendarInterval::new()),
+        vec![interval],
+    );
     let shifted = timestamp + calendar_interval;
     match string_type {
-        DataType::Utf8 => Ok(ScalarUDF::from(ToUtf8::new()).call(vec![shifted])),
-        DataType::LargeUtf8 => Ok(ScalarUDF::from(ToLargeUtf8::new()).call(vec![shifted])),
-        DataType::Utf8View => Ok(ScalarUDF::from(ToUtf8View::new()).call(vec![shifted])),
+        DataType::Utf8 => Ok(call_udf(ScalarUDF::from(ToUtf8::new()), vec![shifted])),
+        DataType::LargeUtf8 => Ok(call_udf(ScalarUDF::from(ToLargeUtf8::new()), vec![shifted])),
+        DataType::Utf8View => Ok(call_udf(ScalarUDF::from(ToUtf8View::new()), vec![shifted])),
         data_type => Err(PlanError::internal(format!(
             "expected string type for interval arithmetic, got {data_type}"
         ))),
     }
 }
 
-/// Arguments:
-///   - left: A numeric, STRING, DATE, TIMESTAMP, or INTERVAL expression.
-///   - right: If left is a numeric right must be numeric expression, or an INTERVAL otherwise.
-///
-/// Returns:
-///   - If left is a numeric, the common maximum type of the arguments.
-///   - If one expression is a STRING and the other is a day-time interval, the result is a STRING.
-///   - If left is a DATE and right is a day-time interval the result is a TIMESTAMP.
-///   - If both expressions are interval they must be of the same class.
-///   - Otherwise, the result type matches left.
-///
-/// Most of the above conditions are handled by DataFusion. Spark-specific coercion differences are
-/// rewritten here before constructing the DataFusion expression. For DataFusion's rules, see:
-///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
-fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_plus(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -131,11 +115,9 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
     if arguments.len() < 2 {
         Ok(arguments.one()?)
     } else {
+        let ctx = function_context.type_ctx;
         let (left, right) = arguments.two()?;
-        let (left_type, right_type) = (
-            left.get_type(function_context.schema),
-            right.get_type(function_context.schema),
-        );
+        let (left_type, right_type) = (left.data_type(ctx), right.data_type(ctx));
         if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
             && let Some(expr) = session_timestamp_interval_arithmetic(
                 &left,
@@ -144,6 +126,7 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 &right,
                 right_type,
                 &function_context.plan_config.session_timezone_label(),
+                ctx,
             )
         {
             return Ok(expr);
@@ -181,50 +164,27 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
                 cast(cast(left, DataType::Int32) + right, DataType::Date32)
             }
-            // TODO: In case getting the type fails, we don't want to fail the query.
-            //  Future work is needed here, ideally we create something like `Operator::SparkPlus`.
             (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left + right,
         })
     }
 }
 
-/// Arguments:
-///   - left: A numeric, DATE, TIMESTAMP, or INTERVAL expression.
-///   - right: The accepted type depends on the type of expr:
-///     - If left is a numeric right must be numeric expression.
-///     - If left is a year-month or day-time interval, right must be the same class.
-///     - Otherwise right must be a DATE or TIMESTAMP.
-///
-/// Returns:
-///   - If left is a numeric, the result is common maximum type of the arguments.
-///   - If left is a DATE and right is a day-time interval the result is a TIMESTAMP.
-///   - If left is a TIMESTAMP and right is an interval the result is a TIMESTAMP.
-///   - If left and right are DATEs the result is an INTERVAL DAYS.
-///   - If left or right are TIMESTAMP the result is an INTERVAL DAY TO SECOND.
-///   - If both expressions are interval they must be of the same class.
-///   - Otherwise, the result type matches left.
-///
-/// All of the above conditions should be handled by the DataFusion.
-/// If there is a discrepancy in parity, check the link below and adjust Sail's logic accordingly:
-///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
-fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_minus(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
     if arguments.len() < 2 {
         let arg = arguments.one()?;
         Ok(spark_unary_negate(
             arg,
             function_context.plan_config.ansi_mode,
-            function_context.schema,
+            ctx,
         ))
     } else {
         let (left, right) = arguments.two()?;
-        let (left_type, right_type) = (
-            left.get_type(function_context.schema),
-            right.get_type(function_context.schema),
-        );
+        let (left_type, right_type) = (left.data_type(ctx), right.data_type(ctx));
         if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
             && let Some(expr) = session_timestamp_interval_arithmetic(
                 &left,
@@ -233,6 +193,7 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 &right,
                 right_type,
                 &function_context.plan_config.session_timezone_label(),
+                ctx,
             )
         {
             return Ok(expr);
@@ -255,66 +216,34 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
                 cast(cast(left, DataType::Int32) - right, DataType::Date32)
             }
-            // TODO: In case getting the type fails, we don't want to fail the query.
-            //  Future work is needed here, ideally we create something like `Operator::SparkMinus`.
             (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left - right,
         })
     }
 }
 
-/// Arguments:
-///   - left: A numeric or INTERVAL expression.
-///   - right: A numeric expression or INTERVAL expression.
-///
-/// You may not specify an INTERVAL for both arguments.
-///
-/// Returns:
-///   - If both left and right are DECIMAL, the result is DECIMAL.
-///   - If left or right is an INTERVAL, the result is of the same type.
-///   - If both left and right are integral numeric types, the result is the larger of the two types.
-///   - In all other cases the result is a DOUBLE.
-///
-/// All of the above conditions should be handled by the DataFusion.
-/// If there is a discrepancy in parity, check the link below and adjust Sail's logic accordingly:
-///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
-fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
 
     let (left, right) = arguments.two()?;
-    let (left_type, right_type) = (
-        left.get_type(function_context.schema),
-        right.get_type(function_context.schema),
-    );
+    let (left_type, right_type) = (left.data_type(ctx), right.data_type(ctx));
     Ok(match (left_type, right_type) {
-        // TODO: Casting DataType::Interval(_) to DataType::Int64 is not supported yet.
-        //  Seems to be a bug in DataFusion.
-        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                cast(left, DataType::Int64) * right,
-                DataType::Duration(TimeUnit::Microsecond),
-            )
-        }
-        (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                left * cast(right, DataType::Int64),
-                DataType::Duration(TimeUnit::Microsecond),
-            )
-        }
-        // TODO: In case getting the type fails, we don't want to fail the query.
-        //  Future work is needed here, ideally we create something like `Operator::SparkMultiply`.
+        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => cast(
+            cast(left, DataType::Int64) * right,
+            DataType::Duration(TimeUnit::Microsecond),
+        ),
+        (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => cast(
+            left * cast(right, DataType::Int64),
+            DataType::Duration(TimeUnit::Microsecond),
+        ),
         (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left * right,
     })
 }
 
-/// Check if an expression represents a zero literal value.
-/// Handles both direct literals and CAST expressions wrapping literals.
-fn is_zero_literal(expr: &Expr) -> bool {
-    // Helper to check if a ScalarValue is zero
+fn is_zero_literal(expr: &FunctionExpr, ctx: &TypeEvalContext<'_>) -> bool {
     fn is_scalar_zero(scalar: &ScalarValue) -> bool {
         match scalar {
             ScalarValue::Int8(Some(0))
@@ -334,98 +263,59 @@ fn is_zero_literal(expr: &Expr) -> bool {
         }
     }
 
+    if let Some(scalar) = expr.as_literal(ctx) {
+        return is_scalar_zero(scalar);
+    }
     match expr {
-        // Direct literal
-        Expr::Literal(scalar, _) => is_scalar_zero(scalar),
-        // CAST(literal AS type) - unwrap the cast and check the inner literal
-        Expr::Cast(cast_expr) => {
-            if let Expr::Literal(scalar, _) = cast_expr.expr.as_ref() {
-                is_scalar_zero(scalar)
-            } else {
-                false
-            }
-        }
-        // TryCast is similar to Cast
-        Expr::TryCast(try_cast_expr) => {
-            if let Expr::Literal(scalar, _) = try_cast_expr.expr.as_ref() {
-                is_scalar_zero(scalar)
-            } else {
-                false
-            }
-        }
+        FunctionExpr::Cast { expr: inner, .. } => inner.as_literal(ctx).is_some_and(is_scalar_zero),
         _ => false,
     }
 }
 
-/// Returns a guarded divisor expression that handles division by zero at runtime.
-///
-/// In non-ANSI mode: returns `nullif(divisor, 0)` — evaluates to NULL when divisor is zero.
-/// In ANSI mode: returns `CASE WHEN divisor = 0 THEN raise_error(msg) ELSE divisor END`.
-///
-/// This wraps the divisor itself (not the entire division expression) to avoid
-/// duplicating complex divisor expressions (e.g., window functions) in the plan.
 fn make_safe_divisor(
-    divisor: Expr,
+    divisor: FunctionExpr,
     divisor_type: &DataType,
     ansi_mode: bool,
     error_message: &str,
-) -> Expr {
-    // Skip wrapping for Interval/Duration types (cannot be compared to lit(0)).
+) -> FunctionExpr {
     if matches!(divisor_type, DataType::Interval(_) | DataType::Duration(_)) {
         return divisor;
     }
 
     if ansi_mode {
         let zero_check = divisor.clone().eq(lit(0));
-        let raise = Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(ScalarUDF::from(RaiseError::new())),
-            args: vec![lit(error_message)],
-        });
-        Expr::Case(expr::Case {
+        let raise = call_udf(ScalarUDF::from(RaiseError::new()), vec![lit(error_message)]);
+        FunctionExpr::Case {
             expr: None,
-            when_then_expr: vec![(Box::new(zero_check), Box::new(raise))],
+            when_then: vec![(zero_check, raise)],
             else_expr: Some(Box::new(divisor)),
-        })
+        }
     } else {
-        expr_fn::nullif(divisor, lit(0))
+        udf_fn::nullif(divisor, lit(0))
     }
 }
 
-/// Arguments:
-///   - dividend: A numeric or INTERVAL expression.
-///   - divisor: A numeric expression.
-///
-/// Returns:
-///   - If both dividend and divisor are DECIMAL, the result is DECIMAL.
-///   - If dividend is a year-month interval, the result is an INTERVAL YEAR TO MONTH.
-///   - If dividend is a day-time interval, the result is an INTERVAL DAY TO SECOND.
-///   - In all other cases, a DOUBLE.
-///
-/// All of the above conditions should be handled by the DataFusion.
-/// If there is a discrepancy in parity, check the link below and adjust Sail's logic accordingly:
-///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
-fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_divide(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors (fast path, better error UX).
-    if is_zero_literal(&divisor) {
+    if is_zero_literal(&divisor, ctx) {
         if function_context.plan_config.ansi_mode {
             return Err(PlanError::ArrowError(ArrowError::DivideByZero));
         } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
+            return Ok(lit(ScalarValue::Null));
         }
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
-    let dividend_type = dividend.get_type(function_context.schema);
-    let divisor_type = divisor.get_type(function_context.schema);
+    let dividend_type = dividend.data_type(ctx);
+    let divisor_type = divisor.data_type(ctx);
 
-    // Apply runtime zero-divisor guard to the divisor before building the division expression.
     let effective_divisor_type = divisor_type.as_ref().cloned().unwrap_or(DataType::Int32);
     let divisor = make_safe_divisor(
         divisor,
@@ -435,63 +325,44 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     );
 
     let div_expr = match (&dividend_type, &divisor_type) {
-        // TODO: Casting DataType::Interval(_) to DataType::Int64 is not supported yet.
-        //  Seems to be a bug in DataFusion.
-        // TODO: Cast the precision and scale that matches the Spark's behavior after the division.
-        //  See `test_divide` in python/pysail/tests/spark/test_math.py
         (Ok(DataType::Decimal128(_, _)), Ok(_))
         | (Ok(_), Ok(DataType::Decimal128(_, _)))
         | (Ok(DataType::Decimal256(_, _)), Ok(_))
         | (Ok(_), Ok(DataType::Decimal256(_, _)))
         | (Ok(DataType::Interval(IntervalUnit::YearMonth)), Ok(_))
         | (Ok(DataType::Interval(IntervalUnit::DayTime)), Ok(_)) => dividend / divisor,
-        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                cast(dividend, DataType::Int64) / divisor,
-                DataType::Duration(TimeUnit::Microsecond),
-            )
-        }
+        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => cast(
+            cast(dividend, DataType::Int64) / divisor,
+            DataType::Duration(TimeUnit::Microsecond),
+        ),
         (Ok(_), Ok(_)) => cast(dividend, DataType::Float64) / cast(divisor, DataType::Float64),
-        // TODO: In case getting the type fails, we don't want to fail the query.
-        //  Future work is needed here, ideally we create something like `Operator::SparkDivide`.
         (Err(_), _) | (_, Err(_)) => dividend / divisor,
     };
 
     Ok(div_expr)
 }
 
-/// Returns the integral part of the division of dividend by divisor.
-///
-/// Arguments:
-///   - dividend: An expression that evaluates to a numeric or interval.
-///   - divisor: A matching interval type if dividend is an interval, a numeric otherwise.
-///
-/// Returns:
-///   A BIGINT
-///
-fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_div(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
+    if is_zero_literal(&divisor, ctx) {
         if function_context.plan_config.ansi_mode {
             return Err(PlanError::ArrowError(ArrowError::DivideByZero));
         } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
+            return Ok(lit(ScalarValue::Null));
         }
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
-    let dividend_type = dividend.get_type(function_context.schema);
-    let divisor_type = divisor.get_type(function_context.schema);
+    let dividend_type = dividend.data_type(ctx);
+    let divisor_type = divisor.data_type(ctx);
 
-    // Apply runtime zero-divisor guard to the divisor before building the division expression.
     let effective_divisor_type = divisor_type.as_ref().cloned().unwrap_or(DataType::Int32);
     let divisor = make_safe_divisor(
         divisor,
@@ -501,187 +372,157 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
     );
 
     let div_expr = match (&dividend_type, &divisor_type) {
-        // TODO: Casting DataType::Interval(_) to DataType::Int64 is not supported yet.
-        //  Seems to be a bug in DataFusion.
         (Ok(DataType::Duration(_)), Ok(DataType::Duration(_))) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
             cast(dividend, DataType::Int64) / cast(divisor, DataType::Int64)
         }
-        // Keep the original operands intact through grouping and aggregate extraction.
-        // Div's normal argument coercion handles resolved numeric and interval types.
-        _ => ScalarUDF::from(Div::new()).call(vec![dividend, divisor]),
+        _ => call_udf(ScalarUDF::from(Div::new()), vec![dividend, divisor]),
     };
 
     Ok(cast(div_expr, DataType::Int64))
 }
 
-fn power(base: Expr, exponent: Expr) -> Expr {
-    cast(expr_fn::power(base, exponent), DataType::Float64)
+fn power(base: FunctionExpr, exponent: FunctionExpr) -> FunctionExpr {
+    cast(udf_fn::power(base, exponent), DataType::Float64)
 }
 
-fn hypot(expr1: Expr, expr2: Expr) -> Expr {
+fn hypot(expr1: FunctionExpr, expr2: FunctionExpr) -> FunctionExpr {
     let sum_squared = expr1.clone() * expr1 + expr2.clone() * expr2;
-    cast(expr_fn::sqrt(sum_squared), DataType::Float64)
+    cast(udf_fn::sqrt(sum_squared), DataType::Float64)
 }
 
-fn positive(expr: Expr) -> Expr {
+fn positive(expr: FunctionExpr) -> FunctionExpr {
     expr
 }
 
-fn rint(expr: Expr) -> Expr {
-    cast(expr_fn::round(vec![expr]), DataType::Float64)
+fn rint(expr: FunctionExpr) -> FunctionExpr {
+    cast(udf_fn::round(vec![expr]), DataType::Float64)
 }
 
-fn positive_or_null(expr: Expr) -> Expr {
-    Expr::Case(expr::Case {
+fn positive_or_null(expr: FunctionExpr) -> FunctionExpr {
+    FunctionExpr::Case {
         expr: None,
-        when_then_expr: vec![(Box::new(expr.clone().gt(lit(0_f64))), Box::new(expr))],
+        when_then: vec![(expr.clone().gt(lit(0_f64)), expr)],
         else_expr: None,
-    })
+    }
 }
 
 #[inline]
-fn eulers_constant() -> Expr {
+fn eulers_constant() -> FunctionExpr {
     lit(std::f64::consts::E)
 }
 
-fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanResult<Expr> {
+fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
     let ansi_mode = function_context.plan_config.ansi_mode;
-    // DataFusion bug: `ReturnTypeArgs.scalar_arguments` is None if scalar argument is nested
     let arguments = if arguments.len() == 2 {
         let (arg, target_scale) = arguments.two()?;
-        let target_scale = match target_scale {
-            Expr::Literal(_, _) => Ok(target_scale),
-            Expr::Negative(negative) => {
-                if let Expr::Literal(scalar, metadata) = *negative {
-                    match scalar {
-                        ScalarValue::Int8(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -v as i32)),
-                            metadata,
-                        )),
-                        ScalarValue::Int16(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -v as i32)),
-                            metadata,
-                        )),
-                        ScalarValue::Int32(v) => {
-                            Ok(Expr::Literal(ScalarValue::Int32(v.map(|v| -v)), metadata))
-                        }
-                        ScalarValue::Int64(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt8(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt16(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt32(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        ScalarValue::UInt64(v) => Ok(Expr::Literal(
-                            ScalarValue::Int32(v.map(|v| -(v as i32))),
-                            metadata,
-                        )),
-                        other => Err(generic_exec_err(
-                            "ceil",
-                            format!("Target scale must be Integer literal, got {other}").as_str(),
-                        )),
-                    }
-                } else {
-                    Err(generic_exec_err(
+        let target_scale = if let Some(scalar) = target_scale.as_literal(ctx) {
+            Ok(lit(scalar.clone()))
+        } else if let FunctionExpr::Negative(negative) = &target_scale {
+            if let Some(scalar) = negative.as_literal(ctx) {
+                match scalar {
+                    ScalarValue::Int8(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -v as i32)))),
+                    ScalarValue::Int16(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -v as i32)))),
+                    ScalarValue::Int32(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -v)))),
+                    ScalarValue::Int64(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
+                    ScalarValue::UInt8(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
+                    ScalarValue::UInt16(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
+                    ScalarValue::UInt32(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
+                    ScalarValue::UInt64(v) => Ok(lit(ScalarValue::Int32(v.map(|v| -(v as i32))))),
+                    other => Err(generic_exec_err(
                         "ceil",
-                        format!("Target scale must be Integer literal, got {negative}").as_str(),
-                    ))
+                        format!("Target scale must be Integer literal, got {other}").as_str(),
+                    )),
                 }
+            } else {
+                Err(generic_exec_err(
+                    "ceil",
+                    format!("Target scale must be Integer literal, got {negative:?}").as_str(),
+                ))
             }
-            _ => Err(generic_exec_err(
+        } else {
+            Err(generic_exec_err(
                 "ceil",
-                format!("Target scale must be Integer literal, got {target_scale}").as_str(),
-            )),
+                format!("Target scale must be Integer literal, got {target_scale:?}").as_str(),
+            ))
         }?;
         vec![arg, target_scale]
     } else {
         arguments
     };
     let func = if matches!(name.to_lowercase().trim(), "ceil") {
-        Arc::new(ScalarUDF::from(Ceil::new(ansi_mode)))
+        ScalarUDF::from(Ceil::new(ansi_mode))
     } else {
-        Arc::new(ScalarUDF::from(Floor::new(ansi_mode)))
+        ScalarUDF::from(Floor::new(ansi_mode))
     };
-    Ok(Expr::ScalarFunction(expr::ScalarFunction {
-        func,
-        args: arguments,
-    }))
+    Ok(call_udf(func, arguments))
 }
 
-fn ln(expr: Expr) -> Expr {
-    expr_fn::ln(positive_or_null(expr))
+fn ln(expr: FunctionExpr) -> FunctionExpr {
+    udf_fn::ln(positive_or_null(expr))
 }
 
-fn log(base: Expr, num: Expr) -> Expr {
-    expr_fn::log(base, positive_or_null(num))
+fn log(base: FunctionExpr, num: FunctionExpr) -> FunctionExpr {
+    udf_fn::log(base, positive_or_null(num))
 }
 
-fn log10(expr: Expr) -> Expr {
-    expr_fn::log10(positive_or_null(expr))
+fn log10(expr: FunctionExpr) -> FunctionExpr {
+    udf_fn::log10(positive_or_null(expr))
 }
 
-fn log1p(expr: Expr) -> Expr {
-    expr_fn::ln(positive_or_null(expr + lit(1.0_f64)))
+fn log1p(expr: FunctionExpr) -> FunctionExpr {
+    udf_fn::ln(positive_or_null(expr + lit(1.0_f64)))
 }
 
-fn log2(expr: Expr) -> Expr {
-    expr_fn::log2(positive_or_null(expr))
+fn log2(expr: FunctionExpr) -> FunctionExpr {
+    udf_fn::log2(positive_or_null(expr))
 }
 
-fn double(func: impl Fn(Expr) -> Expr) -> impl Fn(Expr) -> Expr {
-    move |arg: Expr| func(cast(arg, DataType::Float64))
+fn double(func: impl Fn(FunctionExpr) -> FunctionExpr) -> impl Fn(FunctionExpr) -> FunctionExpr {
+    move |arg: FunctionExpr| func(cast(arg, DataType::Float64))
 }
 
-fn double2(func: impl Fn(Expr, Expr) -> Expr) -> impl Fn(Expr, Expr) -> Expr {
-    move |arg1: Expr, arg2| func(cast(arg1, DataType::Float64), cast(arg2, DataType::Float64))
+fn double2(
+    func: impl Fn(FunctionExpr, FunctionExpr) -> FunctionExpr,
+) -> impl Fn(FunctionExpr, FunctionExpr) -> FunctionExpr {
+    move |arg1: FunctionExpr, arg2: FunctionExpr| {
+        func(cast(arg1, DataType::Float64), cast(arg2, DataType::Float64))
+    }
 }
 
-fn spark_sqrt(arg: Expr) -> Expr {
-    ScalarUDF::from(Sqrt::new()).call(vec![cast(arg, DataType::Float64)])
+fn spark_sqrt(arg: FunctionExpr) -> FunctionExpr {
+    call_udf(
+        ScalarUDF::from(Sqrt::new()),
+        vec![cast(arg, DataType::Float64)],
+    )
 }
 
-/// Modulo operation with division-by-zero handling.
-///
-/// In ANSI mode: raises error for integral/decimal modulo by zero.
-/// In non-ANSI mode: returns NULL for modulo by zero.
-/// Float/double modulo by zero returns NaN (IEEE 754).
-fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
+    if is_zero_literal(&divisor, ctx) {
         if function_context.plan_config.ansi_mode {
             return Err(PlanError::ArrowError(ArrowError::ArithmeticOverflow(
                 "Remainder by zero".to_string(),
             )));
         } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
+            return Ok(lit(ScalarValue::Null));
         }
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
-    let divisor_type = divisor.get_type(function_context.schema);
+    let divisor_type = divisor.data_type(ctx);
 
-    // Apply runtime zero-divisor guard to the divisor before building the modulo expression.
     let effective_divisor_type = divisor_type.unwrap_or(DataType::Int32);
     let divisor = make_safe_divisor(
         divisor,
@@ -690,40 +531,35 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
         "Remainder by zero",
     );
 
-    Ok(Expr::BinaryExpr(BinaryExpr {
-        left: Box::new(dividend),
-        op: Operator::Modulo,
-        right: Box::new(divisor),
-    }))
+    Ok(dividend % divisor)
 }
 
-fn spark_abs(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_abs(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ansi_mode = input.function_context.plan_config.ansi_mode;
-    let udf = ScalarUDF::from(Abs::new(ansi_mode));
-    Ok(udf.call(input.arguments))
+    Ok(call_udf(
+        ScalarUDF::from(Abs::new(ansi_mode)),
+        input.arguments,
+    ))
 }
 
-fn spark_bin(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_bin(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ansi_mode = input.function_context.plan_config.ansi_mode;
-    let udf = ScalarUDF::from(Bin::new(ansi_mode));
-    Ok(udf.call(input.arguments))
+    Ok(call_udf(
+        ScalarUDF::from(Bin::new(ansi_mode)),
+        input.arguments,
+    ))
 }
 
-fn spark_pmod(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_pmod(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ansi_mode = input.function_context.plan_config.ansi_mode;
-    let udf = ScalarUDF::from(Pmod::new(ansi_mode));
-    Ok(udf.call(input.arguments))
+    Ok(call_udf(
+        ScalarUDF::from(Pmod::new(ansi_mode)),
+        input.arguments,
+    ))
 }
 
-/// Negate a numeric literal at planning time so a constant operand stays a
-/// literal (some functions, e.g. `ceil`/`floor` target scale, require a literal
-/// argument and run before the optimizer would fold a `Negative` call).
-/// Returns `None` when the value is not a foldable numeric literal or the
-/// negation overflows (e.g. `-INT_MIN`), leaving such cases to the runtime UDF.
-fn negate_literal(arg: &Expr) -> Option<Expr> {
-    let Expr::Literal(value, _) = arg else {
-        return None;
-    };
+fn negate_literal(arg: &FunctionExpr, ctx: &TypeEvalContext<'_>) -> Option<FunctionExpr> {
+    let value = arg.as_literal(ctx)?;
     let negated = match value {
         ScalarValue::Int8(Some(v)) => ScalarValue::Int8(Some(v.checked_neg()?)),
         ScalarValue::Int16(Some(v)) => ScalarValue::Int16(Some(v.checked_neg()?)),
@@ -736,7 +572,7 @@ fn negate_literal(arg: &Expr) -> Option<Expr> {
     Some(lit(negated))
 }
 
-fn string_to_double(arg: Expr, ansi_mode: bool) -> Expr {
+fn string_to_double(arg: FunctionExpr, ansi_mode: bool) -> FunctionExpr {
     if ansi_mode {
         cast(arg, DataType::Float64)
     } else {
@@ -744,70 +580,49 @@ fn string_to_double(arg: Expr, ansi_mode: bool) -> Expr {
     }
 }
 
-// TODO: Spark rounds a DOUBLE via `BigDecimal(d).setScale(scale, HALF_UP)` on the shortest
-//  decimal representation, while DataFusion computes `(x * 10^scale).round() / 10^scale`,
-//  so inexact binary ties differ (e.g. `round('1.005', 2)` is 1.01 in Spark but 1.0 in Sail).
-fn spark_round(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_round(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         mut arguments,
         function_context,
     } = input;
+    let ctx = function_context.type_ctx;
     let scale = arguments.get(1).cloned().unwrap_or_else(|| lit(0));
-    // TODO: A SQL parameter marker (`:p` or `?`) is resolved as an untyped placeholder whose
-    //  value is bound after planning, so a STRING parameter is not cast here and `round(:p)`
-    //  still fails to plan, while Spark binds parameters before analysis.
-    // TODO: The common type of mixed CASE branches does not yet follow Spark's ANSI rules.
     if let Some(value) = arguments.first_mut()
         && matches!(
-            value.get_type(function_context.schema),
+            value.data_type(ctx),
             Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
         )
     {
-        // Guard the string before casting so a NULL scale skips malformed literals too.
-        // TODO: Shared expression resolution raises literal division-by-zero errors before
-        //  this guard; defer those errors so a NULL scale can skip the entire value.
         let guarded =
             when(scale.is_null(), lit(ScalarValue::Utf8(None))).otherwise(value.clone())?;
-        // Preserve Spark's nullable result; the inner ANSI cast still propagates errors.
         *value = try_cast(
             string_to_double(guarded, function_context.plan_config.ansi_mode),
             DataType::Float64,
         );
     }
-    Ok(expr_fn::round(arguments))
+    Ok(udf_fn::round(arguments))
 }
 
-/// Spark unary minus / `negative(x)`. Duration negation goes through
-/// `NegateDuration`; everything else uses `Negative`, which honors the ANSI
-/// overflow semantics with `ansi_mode` baked at planning time.
-fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> Expr {
-    match arg.get_type(schema) {
-        // DataFusion's `Negative` doesn't support Duration types, so route those
-        // to the dedicated UDF.
-        Ok(DataType::Duration(_)) => ScalarUDF::from(NegateDuration::new()).call(vec![arg]),
-        // Spark's unary minus coerces strings to DOUBLE before negating. The
-        // cast honors ANSI mode: an invalid string is NULL under ANSI off and
-        // errors under ANSI on. (Without this, the `Negative` signature
-        // would coerce the string to an interval instead.)
-        Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => {
-            ScalarUDF::from(Negative::new(ansi_mode)).call(vec![string_to_double(arg, ansi_mode)])
-        }
-        // Floating-point negation never overflows and is identical in both ANSI
-        // modes, so use the native (vectorized, foldable) operator.
-        Ok(DataType::Float16 | DataType::Float32 | DataType::Float64) => {
-            Expr::Negative(Box::new(arg))
-        }
-        // A negated numeric literal folds to a literal so constant-arg functions
-        // (e.g. `ceil`/`floor` target scale) still see a constant; overflow
-        // (`-INT_MIN`) can't fold and falls through to the runtime UDF.
-        _ => match negate_literal(&arg) {
+fn spark_unary_negate(
+    arg: FunctionExpr,
+    ansi_mode: bool,
+    ctx: &TypeEvalContext<'_>,
+) -> FunctionExpr {
+    match arg.data_type(ctx) {
+        Ok(DataType::Duration(_)) => call_udf(ScalarUDF::from(NegateDuration::new()), vec![arg]),
+        Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => call_udf(
+            ScalarUDF::from(Negative::new(ansi_mode)),
+            vec![string_to_double(arg, ansi_mode)],
+        ),
+        Ok(DataType::Float16 | DataType::Float32 | DataType::Float64) => -arg,
+        _ => match negate_literal(&arg, ctx) {
             Some(folded) => folded,
-            None => ScalarUDF::from(Negative::new(ansi_mode)).call(vec![arg]),
+            None => call_udf(ScalarUDF::from(Negative::new(ansi_mode)), vec![arg]),
         },
     }
 }
 
-fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn spark_negative(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -816,7 +631,7 @@ fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
     Ok(spark_unary_negate(
         arg,
         function_context.plan_config.ansi_mode,
-        function_context.schema,
+        function_context.type_ctx,
     ))
 }
 
@@ -830,39 +645,39 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("-", F::custom(spark_minus)),
         ("/", F::custom(spark_divide)),
         ("abs", F::custom(spark_abs)),
-        ("acos", F::unary(double(expr_fn::acos))),
-        ("acosh", F::unary(double(expr_fn::acosh))),
-        ("asin", F::unary(double(expr_fn::asin))),
-        ("asinh", F::unary(double(expr_fn::asinh))),
-        ("atan", F::unary(double(expr_fn::atan))),
-        ("atan2", F::binary(double2(expr_fn::atan2))),
-        ("atanh", F::unary(double(expr_fn::atanh))),
+        ("acos", F::unary(double(udf_fn::acos))),
+        ("acosh", F::unary(double(udf_fn::acosh))),
+        ("asin", F::unary(double(udf_fn::asin))),
+        ("asinh", F::unary(double(udf_fn::asinh))),
+        ("atan", F::unary(double(udf_fn::atan))),
+        ("atan2", F::binary(double2(udf_fn::atan2))),
+        ("atanh", F::unary(double(udf_fn::atanh))),
         ("bin", F::custom(spark_bin)),
         ("bround", F::udf(BRound::new())),
-        ("cbrt", F::unary(double(expr_fn::cbrt))),
+        ("cbrt", F::unary(double(udf_fn::cbrt))),
         ("ceil", F::custom(|arg| ceil_floor(arg, "ceil"))),
         ("ceiling", F::custom(|arg| ceil_floor(arg, "ceil"))),
         ("conv", F::udf(Conv::new())),
-        ("cos", F::unary(double(expr_fn::cos))),
-        ("cosh", F::unary(double(expr_fn::cosh))),
-        ("cot", F::unary(double(expr_fn::cot))),
-        ("csc", F::unary(double(|arg| lit(1.0) / expr_fn::sin(arg)))),
-        ("degrees", F::unary(double(expr_fn::degrees))),
+        ("cos", F::unary(double(udf_fn::cos))),
+        ("cosh", F::unary(double(udf_fn::cosh))),
+        ("cot", F::unary(double(udf_fn::cot))),
+        ("csc", F::unary(double(|arg| lit(1.0) / udf_fn::sin(arg)))),
+        ("degrees", F::unary(double(udf_fn::degrees))),
         ("div", F::custom(spark_div)),
         ("e", F::nullary(eulers_constant)),
-        ("exp", F::unary(double(expr_fn::exp))),
-        ("expm1", F::unary(math_fn::expm1)),
-        ("factorial", F::unary(expr_fn::factorial)),
+        ("exp", F::unary(double(udf_fn::exp))),
+        ("expm1", F::unary(udf_fn::spark_expm1)),
+        ("factorial", F::unary(udf_fn::factorial)),
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
         (
             "greatest",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::greatest)),
+            F::custom(with_timestamp_ntz_coercion(udf_fn::greatest)),
         ),
-        ("hex", F::unary(math_fn::hex)),
+        ("hex", F::unary(udf_fn::spark_hex)),
         ("hypot", F::binary(hypot)),
         (
             "least",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::least)),
+            F::custom(with_timestamp_ntz_coercion(udf_fn::least)),
         ),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),
@@ -871,26 +686,26 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("log2", F::unary(double(log2))),
         ("mod", F::custom(spark_modulo)),
         ("negative", F::custom(spark_negative)),
-        ("pi", F::nullary(expr_fn::pi)),
+        ("pi", F::nullary(udf_fn::pi)),
         ("pmod", F::custom(spark_pmod)),
         ("positive", F::unary(positive)),
         ("pow", F::binary(power)),
         ("power", F::binary(power)),
-        ("radians", F::unary(double(expr_fn::radians))),
+        ("radians", F::unary(double(udf_fn::radians))),
         ("rand", F::udf(Random::new())),
         ("random_poisson", F::udf(RandPoisson::new())),
         ("randn", F::udf(Randn::new())),
         ("random", F::udf(Random::new())),
         ("rint", F::unary(rint)),
         ("round", F::custom(spark_round)),
-        ("sec", F::unary(double(|arg| lit(1.0) / expr_fn::cos(arg)))),
+        ("sec", F::unary(double(|arg| lit(1.0) / udf_fn::cos(arg)))),
         ("sign", F::udf(Signum::new())),
         ("signum", F::udf(Signum::new())),
-        ("sin", F::unary(double(expr_fn::sin))),
-        ("sinh", F::unary(double(expr_fn::sinh))),
+        ("sin", F::unary(double(udf_fn::sin))),
+        ("sinh", F::unary(double(udf_fn::sinh))),
         ("sqrt", F::unary(spark_sqrt)),
-        ("tan", F::unary(double(expr_fn::tan))),
-        ("tanh", F::unary(double(expr_fn::tanh))),
+        ("tan", F::unary(double(udf_fn::tan))),
+        ("tanh", F::unary(double(udf_fn::tanh))),
         (
             "try_add",
             F::custom(|input| try_interval_arithmetic(input, false)),
@@ -904,6 +719,6 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         ("unhex", F::udf(UnHex::new())),
         ("uniform", F::udf(Uniform::new())),
-        ("width_bucket", F::quaternary(math_fn::width_bucket)),
+        ("width_bucket", F::quaternary(udf_fn::spark_width_bucket)),
     ]
 }

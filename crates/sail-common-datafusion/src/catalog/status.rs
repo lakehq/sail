@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
-use datafusion::arrow::datatypes::{DataType, Field, Fields};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, SchemaRef};
+use datafusion::datasource::TableProvider;
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::LogicalPlan;
+use sail_common::spec;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::display::PropertyRedactor;
@@ -151,7 +153,7 @@ pub enum TableKind {
         properties: Vec<(String, String)>,
     },
     TemporaryView {
-        plan: Arc<LogicalPlan>,
+        plan: TemporaryViewPlan,
         columns: Vec<TableColumnStatus>,
         comment: Option<String>,
         properties: Vec<(String, String)>,
@@ -159,13 +161,92 @@ pub enum TableKind {
         source: Option<TemporaryViewSource>,
     },
     GlobalTemporaryView {
-        plan: Arc<LogicalPlan>,
+        plan: TemporaryViewPlan,
         columns: Vec<TableColumnStatus>,
         comment: Option<String>,
         properties: Vec<(String, String)>,
         /// The data source backing the view, if it was created with `USING`.
         source: Option<TemporaryViewSource>,
     },
+}
+
+/// Stored definition of a temporary or global temporary view.
+///
+/// The unified planner stores a lazy `spec::Plan` with its analyzed Arrow schema so that
+/// temporary views compose natively into `PlanGraph` without materializing into `MemTable`
+/// or bridging through DataFusion `LogicalPlan`.
+#[derive(Debug, Clone)]
+pub enum TemporaryViewPlan {
+    Logical(Arc<LogicalPlan>),
+    TableProvider {
+        logical: Arc<LogicalPlan>,
+        provider: Arc<dyn TableProvider>,
+    },
+    Unified {
+        plan: Arc<spec::Plan>,
+        schema: SchemaRef,
+    },
+}
+
+impl PartialEq for TemporaryViewPlan {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Logical(a), Self::Logical(b)) => a == b,
+            (Self::TableProvider { logical: a, .. }, Self::TableProvider { logical: b, .. }) => {
+                a == b
+            }
+            (
+                Self::Unified {
+                    plan: p1,
+                    schema: s1,
+                },
+                Self::Unified {
+                    plan: p2,
+                    schema: s2,
+                },
+            ) => p1 == p2 && s1 == s2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TemporaryViewPlan {}
+
+impl TemporaryViewPlan {
+    pub fn schema(&self) -> SchemaRef {
+        match self {
+            Self::Logical(plan) => Arc::clone(plan.schema().inner()),
+            Self::TableProvider { provider, .. } => provider.schema(),
+            Self::Unified { schema, .. } => Arc::clone(schema),
+        }
+    }
+
+    pub fn as_logical(&self) -> Option<&Arc<LogicalPlan>> {
+        match self {
+            Self::Logical(plan) | Self::TableProvider { logical: plan, .. } => Some(plan),
+            Self::Unified { .. } => None,
+        }
+    }
+
+    pub fn as_table_provider(&self) -> Option<&Arc<dyn TableProvider>> {
+        match self {
+            Self::TableProvider { provider, .. } => Some(provider),
+            _ => None,
+        }
+    }
+
+    pub fn as_unified(&self) -> Option<(&Arc<spec::Plan>, &SchemaRef)> {
+        match self {
+            Self::Unified { plan, schema } => Some((plan, schema)),
+            _ => None,
+        }
+    }
+}
+
+impl From<Arc<LogicalPlan>> for TemporaryViewPlan {
+    fn from(plan: Arc<LogicalPlan>) -> Self {
+        Self::Logical(plan)
+    }
 }
 
 /// The data source backing a temporary view created with

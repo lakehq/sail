@@ -11,6 +11,8 @@ static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub struct ServicePlanConfig {
     pub default_table_file_format: String,
+    pub default_warehouse_directory: String,
+    pub session_user_id: String,
     pub case_sensitive: bool,
     pub ansi_mode: bool,
     pub session_timezone: String,
@@ -29,6 +31,8 @@ impl Default for ServicePlanConfig {
         let semantic = SemanticOptions::default();
         Self {
             default_table_file_format: "parquet".to_string(),
+            default_warehouse_directory: "spark-warehouse".to_string(),
+            session_user_id: String::new(),
             case_sensitive: semantic.case_sensitive,
             ansi_mode: semantic.ansi_mode,
             session_timezone: semantic.session_timezone,

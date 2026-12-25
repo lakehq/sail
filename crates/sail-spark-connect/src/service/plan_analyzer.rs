@@ -47,8 +47,7 @@ async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc:
         let spec_plan = spec::Plan::Query(plan.try_into()?);
         let schema = unified
             .analyze_schema_with_config(ctx, &service_config, &spec_plan)
-            .await
-            .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
+            .await?;
         return to_spark_schema(schema);
     }
     let spark = ctx.extension::<SparkSession>()?;
@@ -113,8 +112,7 @@ pub(crate) async fn handle_analyze_explain(
         let spec_plan = spec::Plan::Query(plan.try_into()?);
         let output = unified
             .explain_with_config(ctx, &service_config, &spec_plan, spec_mode)
-            .await
-            .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
+            .await?;
         return Ok(ExplainResponse {
             explain_string: output,
         });

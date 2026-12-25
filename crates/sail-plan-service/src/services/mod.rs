@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod command;
+mod dml;
 mod function;
+mod procedure;
 mod pushdown;
 mod source;
 

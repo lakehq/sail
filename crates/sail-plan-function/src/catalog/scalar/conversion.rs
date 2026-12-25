@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion_expr::{ExprSchemable, ScalarUDF, expr};
+use datafusion_expr::ScalarUDF;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
@@ -12,54 +12,35 @@ use sail_function::scalar::datetime::time::Time;
 use super::datetime::to_timestamp;
 use crate::catalog::common::{ScalarFunction, ScalarFunctionInput};
 use crate::catalog::error::PlanResult;
+use crate::expr::{FunctionExpr, call_udf, cast};
 
-pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = input.arguments.one()?;
-    let data_type = arg
-        .to_field(input.function_context.schema)?
-        .1
-        .data_type()
-        .clone();
+    let data_type = arg.data_type(input.function_context.type_ctx)?;
     if matches!(
         data_type,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     ) {
-        Ok(expr::Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(ScalarUDF::from(Date::new(false))),
-            args: vec![arg],
-        }))
+        Ok(call_udf(ScalarUDF::from(Date::new(false)), vec![arg]))
     } else {
-        Ok(expr::Expr::Cast(expr::Cast::new(
-            Box::new(arg),
-            DataType::Date32,
-        )))
+        Ok(cast(arg, DataType::Date32))
     }
 }
 
-fn cast_to_time(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn cast_to_time(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arg = input.arguments.one()?;
-    let data_type = arg
-        .to_field(input.function_context.schema)?
-        .1
-        .data_type()
-        .clone();
+    let data_type = arg.data_type(input.function_context.type_ctx)?;
     if matches!(
         data_type,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     ) {
-        Ok(expr::Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(ScalarUDF::from(Time::new(false))),
-            args: vec![arg],
-        }))
+        Ok(call_udf(ScalarUDF::from(Time::new(false)), vec![arg]))
     } else {
-        Ok(expr::Expr::Cast(expr::Cast::new(
-            Box::new(arg),
-            DataType::Time64(TimeUnit::Microsecond),
-        )))
+        Ok(cast(arg, DataType::Time64(TimeUnit::Microsecond)))
     }
 }
 
-fn cast_to_timestamp(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn cast_to_timestamp(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     if input.arguments.len() != 1 {
         return Err(crate::catalog::error::PlanError::invalid(
             "timestamp requires 1 argument",
@@ -68,9 +49,9 @@ fn cast_to_timestamp(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     to_timestamp(input, false)
 }
 
-fn cast_to_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn cast_to_string(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let value = input.arguments.one()?;
-    let data_type = value.get_type(input.function_context.schema)?;
+    let data_type = value.data_type(input.function_context.type_ctx)?;
     if matches!(
         data_type,
         DataType::Timestamp(_, _)
@@ -81,9 +62,12 @@ fn cast_to_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             | DataType::Map(_, _)
     ) {
         let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
-        Ok(ScalarUDF::from(ToUtf8::new().with_timezone(Some(timezone))).call(vec![value]))
+        Ok(call_udf(
+            ScalarUDF::from(ToUtf8::new().with_timezone(Some(timezone))),
+            vec![value],
+        ))
     } else {
-        Ok(datafusion_expr::cast(value, DataType::Utf8))
+        Ok(cast(value, DataType::Utf8))
     }
 }
 

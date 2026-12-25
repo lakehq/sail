@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
-use datafusion::catalog::Session;
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::datasource::{TableType, provider_as_source};
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::logical_expr::{LogicalPlan, TableSource};
-use datafusion_common::{Result, not_impl_err};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, TableSource};
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion_common::{DFSchema, Result, TableReference, not_impl_err};
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 use crate::catalog::{
@@ -18,10 +20,13 @@ use crate::catalog::{
 };
 use crate::column_features::ColumnFeatures;
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
+    DataSource, DeleteInfo, MergeInfo, MergeIntoOptions, MergeMatchedClause,
+    MergeNotMatchedBySourceClause, MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget,
+    SourceInfo, UpdateAssignment, UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
+use crate::logical_expr::ExprWithSource;
 
 /// A scan extended with the metadata fields requested by a query.
 /// Ordinary data columns keep their original names and positions.
@@ -88,6 +93,106 @@ pub struct LakeSourceClone {
     pub publish: futures::future::BoxFuture<'static, Result<()>>,
     /// Best-effort storage maintenance to run after successful publication.
     pub post_commit: LakeSourcePostCommit,
+}
+
+/// Physical request for a lakehouse `DELETE` operation without requiring callers to construct a
+/// DataFusion `LogicalPlan`.
+#[derive(Debug, Clone)]
+pub struct PhysicalDeleteRequest {
+    pub source_info: SourceInfo,
+    pub target: RowLevelTarget,
+    pub table_alias: Option<String>,
+    pub condition: Option<ExprWithSource>,
+    pub case_sensitive: bool,
+}
+
+/// Physical request for a lakehouse `UPDATE` operation without requiring callers to construct a
+/// DataFusion `LogicalPlan`.
+#[derive(Debug, Clone)]
+pub struct PhysicalUpdateRequest {
+    pub source_info: SourceInfo,
+    pub target: RowLevelTarget,
+    pub table_alias: Option<String>,
+    pub assignments: Vec<UpdateAssignment>,
+    pub condition: Option<ExprWithSource>,
+    pub case_sensitive: bool,
+}
+
+/// Physical request for a lakehouse `TRUNCATE TABLE` operation.
+#[derive(Debug, Clone)]
+pub struct PhysicalTruncateRequest {
+    pub source_info: SourceInfo,
+    pub target: RowLevelTarget,
+}
+
+/// Physical request for a lakehouse `MERGE INTO` operation without requiring callers to construct a
+/// DataFusion `LogicalPlan`.
+#[derive(Debug, Clone)]
+pub struct PhysicalMergeRequest {
+    pub target_source_info: SourceInfo,
+    pub target: RowLevelTarget,
+    pub target_alias: Option<String>,
+    pub source_alias: Option<String>,
+    pub source_plan: Arc<dyn ExecutionPlan>,
+    pub with_schema_evolution: bool,
+    pub case_sensitive: bool,
+    pub session_timezone: Arc<str>,
+    pub source_column_aliases: Vec<(String, String)>,
+    pub on_condition: ExprWithSource,
+    pub matched_clauses: Vec<MergeMatchedClause>,
+    pub not_matched_by_source_clauses: Vec<MergeNotMatchedBySourceClause>,
+    pub not_matched_by_target_clauses: Vec<MergeNotMatchedByTargetClause>,
+    pub join_key_pairs: Vec<(Expr, Expr)>,
+    pub residual_predicates: Vec<Expr>,
+    pub target_only_predicates: Vec<Expr>,
+}
+
+#[derive(Debug)]
+struct StreamingExecTableProvider {
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+#[async_trait]
+impl TableProvider for StreamingExecTableProvider {
+    fn schema(&self) -> SchemaRef {
+        self.plan.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Temporary
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Some(indices) = projection {
+            let schema = self.plan.schema();
+            let exprs: Vec<_> = indices
+                .iter()
+                .map(|&idx| {
+                    let name = schema.field(idx).name().clone();
+                    datafusion::physical_plan::projection::ProjectionExpr::new(
+                        Arc::new(datafusion::physical_expr::expressions::Column::new(
+                            &name, idx,
+                        )),
+                        name,
+                    )
+                })
+                .collect();
+            Ok(Arc::new(
+                datafusion::physical_plan::projection::ProjectionExec::try_new(
+                    exprs,
+                    Arc::clone(&self.plan),
+                )?,
+            ))
+        } else {
+            Ok(Arc::clone(&self.plan))
+        }
+    }
 }
 
 /// Information needed by a lake source to convert an existing Parquet table
@@ -611,6 +716,207 @@ pub trait LakeSource: DataSource {
                 self.name()
             ),
         }
+    }
+
+    /// Plans a physical execution plan for a row-level `DELETE` operation.
+    async fn plan_physical_delete(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalDeleteRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table_source = self.create_source(ctx, request.source_info).await?;
+        let table_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let mut target_plan = LogicalPlanBuilder::scan(table_name, table_source, None)?.build()?;
+        if let Some(alias) = request.table_alias {
+            target_plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(target_plan),
+                TableReference::Bare {
+                    table: Arc::from(alias),
+                },
+            )?);
+        }
+        let input_schema = target_plan.schema().clone();
+        let resolved_target_field_names: Vec<String> = input_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let delete_info = DeleteInfo {
+            target_plan: Arc::new(target_plan),
+            target: request.target,
+            condition: request.condition,
+            input_schema,
+            resolved_target_field_names,
+            case_sensitive: request.case_sensitive,
+        };
+        let plan = self
+            .plan_row_level_operation(ctx, RowLevelOperation::Delete(Box::new(delete_info)))
+            .await?;
+        ctx.create_physical_plan(&plan).await
+    }
+
+    /// Plans a physical execution plan for a row-level `UPDATE` operation.
+    async fn plan_physical_update(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalUpdateRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table_source = self.create_source(ctx, request.source_info).await?;
+        let table_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let mut target_plan = LogicalPlanBuilder::scan(table_name, table_source, None)?.build()?;
+        if let Some(alias) = request.table_alias {
+            target_plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(target_plan),
+                TableReference::Bare {
+                    table: Arc::from(alias),
+                },
+            )?);
+        }
+        let input_schema = target_plan.schema().clone();
+        let resolved_target_field_names: Vec<String> = input_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let update_info = UpdateInfo {
+            target_plan: Arc::new(target_plan),
+            target: request.target,
+            condition: request.condition,
+            assignments: request.assignments,
+            input_schema,
+            resolved_target_field_names,
+            case_sensitive: request.case_sensitive,
+            generated_column_exprs: Vec::new(),
+            check_constraint_exprs: Vec::new(),
+        };
+        let plan = self
+            .plan_row_level_operation(ctx, RowLevelOperation::Update(Box::new(update_info)))
+            .await?;
+        ctx.create_physical_plan(&plan).await
+    }
+
+    /// Plans a physical execution plan for a row-level `TRUNCATE TABLE` operation.
+    async fn plan_physical_truncate(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalTruncateRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table_source = self.create_source(ctx, request.source_info).await?;
+        let table_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let target_plan = LogicalPlanBuilder::scan(table_name, table_source, None)?.build()?;
+        let plan = self
+            .plan_row_level_operation(
+                ctx,
+                RowLevelOperation::Truncate {
+                    target_plan: Arc::new(target_plan),
+                    target: Box::new(request.target),
+                },
+            )
+            .await?;
+        ctx.create_physical_plan(&plan).await
+    }
+
+    /// Plans a physical execution plan for a row-level `MERGE INTO` operation.
+    async fn plan_physical_merge(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalMergeRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let target_source = self.create_source(ctx, request.target_source_info).await?;
+        let target_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let mut target_plan =
+            LogicalPlanBuilder::scan(target_name, target_source, None)?.build()?;
+        if let Some(alias) = &request.target_alias {
+            target_plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(target_plan),
+                TableReference::Bare {
+                    table: Arc::from(alias.as_str()),
+                },
+            )?);
+        }
+        let source_provider = provider_as_source(Arc::new(StreamingExecTableProvider {
+            plan: request.source_plan,
+        }));
+        let source_table_name = request
+            .source_alias
+            .clone()
+            .unwrap_or_else(|| "__sail_merge_source".to_string());
+        let source_plan =
+            LogicalPlanBuilder::scan(source_table_name, source_provider, None)?.build()?;
+        let resolved_target_schema = target_plan.schema().clone();
+        let resolved_source_schema = source_plan.schema().clone();
+        let resolved_target_field_names: Vec<String> = resolved_target_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let resolved_source_field_names: Vec<String> = resolved_source_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let write_fields = resolved_target_schema.inner().fields().clone();
+        let mut combined_fields = resolved_target_schema.inner().fields().to_vec();
+        combined_fields.extend(resolved_source_schema.inner().fields().iter().cloned());
+        let input_schema = Arc::new(DFSchema::try_from(arrow_schema::Schema::new(
+            combined_fields,
+        ))?);
+        let options = MergeIntoOptions {
+            target_alias: request.target_alias,
+            source_alias: request.source_alias,
+            target: request.target,
+            with_schema_evolution: request.with_schema_evolution,
+            merge_nested_type_coercion: false,
+            case_sensitive: request.case_sensitive,
+            session_timezone: request.session_timezone,
+            resolved_target_schema,
+            resolved_source_schema,
+            resolved_target_field_names,
+            resolved_source_field_names,
+            write_fields,
+            source_column_aliases: request.source_column_aliases,
+            on_condition: request.on_condition,
+            matched_clauses: request.matched_clauses,
+            not_matched_by_source_clauses: request.not_matched_by_source_clauses,
+            not_matched_by_target_clauses: request.not_matched_by_target_clauses,
+            join_key_pairs: request.join_key_pairs,
+            residual_predicates: request.residual_predicates,
+            target_only_predicates: request.target_only_predicates,
+            generated_column_exprs: Vec::new(),
+            identity_columns: Vec::new(),
+            default_column_exprs: Vec::new(),
+            check_constraint_exprs: Vec::new(),
+        };
+        let info = MergeInfo {
+            target: Arc::new(target_plan),
+            source: Arc::new(source_plan),
+            options,
+            input_schema,
+        };
+        let plan = self
+            .plan_row_level_operation(ctx, RowLevelOperation::Merge(Box::new(info)))
+            .await?;
+        ctx.create_physical_plan(&plan).await
     }
 
     /// Alters storage metadata for an existing lake source.

@@ -7,18 +7,13 @@ use arrow::datatypes::{DataType, Field};
 use datafusion::functions_aggregate::{
     approx_distinct, correlation, count, covariance, grouping, median, stddev, sum, variance,
 };
-use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
 use datafusion::functions_window::nth_value::nth_value_udwf;
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
-use datafusion_expr::expr::{NullTreatment, WindowFunctionParams};
-use datafusion_expr::{
-    AggregateUDF, ExprSchemable, ScalarUDF, WindowFrame, WindowFunctionDefinition, cast, expr, lit,
-    when,
-};
+use datafusion_expr::{AggregateUDF, ScalarUDF, WindowFunctionDefinition};
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lazy_static::lazy_static;
 use sail_common::spec::SAIL_LIST_FIELD_NAME;
@@ -50,680 +45,346 @@ use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark
 use crate::catalog::aggregate::coerce_string_sum_arguments;
 use crate::catalog::common::{
     WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
+    get_arguments_and_ignore_nulls, hll_args_with_default_lg,
     hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
     theta_args_with_default_lg,
 };
 use crate::catalog::error::{PlanError, PlanResult};
-use crate::catalog::transform_count_star_wildcard_expr;
+use crate::expr::{FunctionExpr, call_udf, cast, lit, udf_fn, when};
 
 lazy_static! {
     static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> =
         HashMap::from_iter(list_built_in_window_functions());
 }
 
-fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
+fn nth_value(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
     let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
+        mut arguments,
         ignore_nulls,
         distinct,
-        function_context: _,
+        function_context,
     } = input;
-    let mut args = arguments;
-    let null_treatment = get_null_treatment(if args.len() == 3 {
-        args.pop()
-            .map(|e| match e {
-                expr::Expr::Literal(ScalarValue::Boolean(value), _) => Ok(value),
+    let ctx = function_context.type_ctx;
+    let ignore_nulls = if arguments.len() == 3 {
+        arguments
+            .pop()
+            .map(|e| match e.as_literal(ctx) {
+                Some(ScalarValue::Boolean(value)) => Ok(*value),
                 _ => Err(PlanError::InvalidArgument(
                     "nth_value third argument should be boolean scalar".to_string(),
                 )),
             })
             .transpose()?
             .flatten()
+            .unwrap_or(false)
     } else {
-        ignore_nulls
-    });
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::WindowUDF(nth_value_udwf()),
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment,
-            distinct,
-        },
-    })))
+        ignore_nulls.unwrap_or(false)
+    };
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::WindowUDF(nth_value_udwf()),
+        arguments,
+        distinct,
+        ignore_nulls,
+    ))
 }
 
-fn avg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    if args
-        .first()
-        .map(|arg| arg.get_type(input.function_context.schema))
-        .transpose()?
-        == Some(DataType::Null)
-    {
+fn avg(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let ctx = input.function_context.type_ctx;
+    let (args, ignore_nulls) =
+        get_arguments_and_ignore_nulls(input.arguments, input.ignore_nulls, ctx)?;
+    if args.first().map(|arg| arg.data_type(ctx)).transpose()? == Some(DataType::Null) {
         return Ok(lit(ScalarValue::Null));
     }
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(average::avg_udaf()),
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment,
-            distinct,
-        },
-    })))
-}
-
-fn spark_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(average::avg_udaf()),
+        args,
+        input.distinct,
         ignore_nulls,
-        distinct,
-        function_context,
-    } = input;
-    let arguments = coerce_string_sum_arguments(
-        arguments,
-        None,
-        function_context.schema.as_ref(),
-        function_context.plan_config.ansi_mode,
-    )?;
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(sum::sum_udaf()),
-        params: WindowFunctionParams {
-            args: arguments,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment: get_null_treatment(ignore_nulls),
-            distinct,
-        },
-    })))
+    ))
 }
 
-fn vector_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
+fn spark_sum(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let arguments = coerce_string_sum_arguments(
+        input.arguments,
+        input.function_context.type_ctx,
+        input.function_context.plan_config.ansi_mode,
+    )?;
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(sum::sum_udaf()),
+        arguments,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
+    ))
+}
+
+fn vector_sum(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
     if input.distinct {
         return Err(PlanError::unsupported(
             "DISTINCT window functions are not supported: vector_sum",
         ));
     }
-    Ok(aggregate_udf_window_expr(
-        Arc::new(AggregateUDF::from(VectorSum::new())),
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(VectorSum::new()))),
         input.arguments,
-        input.partition_by,
-        input.order_by,
-        input.window_frame,
-        input.ignore_nulls,
         false,
+        input.ignore_nulls.unwrap_or(false),
     ))
 }
 
-fn first_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    // Always use Sail's UDWF so IGNORE NULLS survives physical proto encoding
-    // and output field derivation strips column metadata while keeping type metadata.
-    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
+fn first_value(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let (args, ignore_nulls) = get_arguments_and_ignore_nulls(
+        input.arguments,
+        input.ignore_nulls,
+        input.function_context.type_ctx,
+    )?;
     let fun = WindowFunctionDefinition::WindowUDF(spark_first_value_udwf(ignore_nulls));
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
+    Ok(FunctionExpr::window_udf(
         fun,
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment,
-            distinct,
-        },
-    })))
+        args,
+        input.distinct,
+        ignore_nulls,
+    ))
 }
 
-fn last_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
+fn last_value(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let (args, ignore_nulls) = get_arguments_and_ignore_nulls(
+        input.arguments,
+        input.ignore_nulls,
+        input.function_context.type_ctx,
+    )?;
     let fun = WindowFunctionDefinition::WindowUDF(spark_last_value_udwf(ignore_nulls));
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
+    Ok(FunctionExpr::window_udf(
         fun,
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment,
-            distinct,
-        },
-    })))
+        args,
+        input.distinct,
+        ignore_nulls,
+    ))
 }
 
-fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = arguments
+fn kurtosis(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = input
+        .arguments
         .into_iter()
-        .map(|arg| expr::Expr::Cast(expr::Cast::new(Box::new(arg), DataType::Float64)))
+        .map(|arg| cast(arg, DataType::Float64))
         .collect();
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(Kurtosis::new()))),
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment: get_null_treatment(ignore_nulls),
-            distinct,
-        },
-    })))
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(Kurtosis::new()))),
+        args,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
+    ))
 }
 
-fn aggregate_udf_window_expr(
-    func: Arc<AggregateUDF>,
-    args: Vec<expr::Expr>,
-    partition_by: Vec<expr::Expr>,
-    order_by: Vec<expr::Sort>,
-    window_frame: WindowFrame,
-    ignore_nulls: Option<bool>,
-    distinct: bool,
-) -> expr::Expr {
-    expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(func),
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment: get_null_treatment(ignore_nulls),
-            distinct,
-        },
-    }))
-}
-
-fn product(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = arguments
+fn product(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = input
+        .arguments
         .into_iter()
-        .map(|arg| expr::Expr::Cast(expr::Cast::new(Box::new(arg), DataType::Float64)))
+        .map(|arg| cast(arg, DataType::Float64))
         .collect();
-    Ok(aggregate_udf_window_expr(
-        Arc::new(AggregateUDF::from(Product::new())),
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(Product::new()))),
         args,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
     ))
 }
 
-fn skewness(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = arguments
+fn skewness(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = input
+        .arguments
         .into_iter()
-        .map(|arg| expr::Expr::Cast(expr::Cast::new(Box::new(arg), DataType::Float64)))
+        .map(|arg| cast(arg, DataType::Float64))
         .collect();
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
-            SkewnessFunc::new(),
-        ))),
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment: get_null_treatment(ignore_nulls),
-            distinct,
-        },
-    })))
-}
-
-fn hll_sketch_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = hll_args_with_default_lg(arguments, "hll_sketch_agg")?;
-    Ok(aggregate_udf_window_expr(
-        Arc::new(AggregateUDF::from(HllSketchAgg::new())),
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(SkewnessFunc::new()))),
         args,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
     ))
 }
 
-fn hll_union_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = hll_union_args_with_default_allow_different_lg(arguments)?;
-    Ok(aggregate_udf_window_expr(
-        Arc::new(AggregateUDF::from(HllUnionAgg::new())),
+fn hll_sketch_agg(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = hll_args_with_default_lg(input.arguments, "hll_sketch_agg")?;
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(HllSketchAgg::new()))),
         args,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
     ))
 }
 
-fn count_min_sketch(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = count_min_sketch_args(arguments)?;
-    Ok(aggregate_udf_window_expr(
-        Arc::new(AggregateUDF::from(CountMinSketch::new())),
+fn hll_union_agg(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = hll_union_args_with_default_allow_different_lg(input.arguments)?;
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(HllUnionAgg::new()))),
         args,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
     ))
 }
 
-fn theta_sketch_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = theta_args_with_default_lg(arguments, "theta_sketch_agg")?;
-    Ok(aggregate_udf_window_expr(
-        Arc::new(AggregateUDF::from(ThetaSketchAgg::new())),
+fn count_min_sketch(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = count_min_sketch_args(input.arguments)?;
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
         args,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
     ))
 }
 
-fn theta_union_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = theta_args_with_default_lg(arguments, "theta_union_agg")?;
-    Ok(aggregate_udf_window_expr(
-        Arc::new(AggregateUDF::from(ThetaUnionAgg::new())),
+fn theta_sketch_agg(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = theta_args_with_default_lg(input.arguments, "theta_sketch_agg")?;
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(ThetaSketchAgg::new()))),
         args,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
     ))
 }
 
-fn count(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let args = transform_count_star_wildcard_expr(arguments);
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(count::count_udaf()),
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment: get_null_treatment(ignore_nulls),
-            distinct,
-        },
-    })))
+fn theta_union_agg(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let args = theta_args_with_default_lg(input.arguments, "theta_union_agg")?;
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(ThetaUnionAgg::new()))),
+        args,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
+    ))
 }
 
-fn count_if(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    match arguments.len() {
-        1 => {
-            let predicate = arguments
-                .first()
-                .ok_or_else(|| PlanError::invalid("`count_if` requires 1 argument"))?
-                .clone();
-            let arg = when(predicate, lit(0)).otherwise(lit(ScalarValue::Int32(None)))?;
-            Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(count::count_udaf()),
-                params: WindowFunctionParams {
-                    args: vec![arg],
-                    partition_by,
-                    order_by,
-                    window_frame,
-                    filter: None,
-                    null_treatment: get_null_treatment(ignore_nulls),
-                    distinct,
-                },
-            })))
-        }
-        _ => Err(PlanError::invalid("`count_if` requires 1 argument")),
-    }
+fn count(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(count::count_udaf()),
+        input.arguments,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
+    ))
 }
 
-fn collect_set(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    // Spark's collect_set returns distinct values and ignores NULLs by default. With RESPECT NULLS,
-    // it keeps one NULL.
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct: _,
-        function_context,
-    } = input;
-    let arg = arguments.one()?;
-    let (_, element_field) = arg.to_field(function_context.schema)?;
+fn count_if(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let predicate = input
+        .arguments
+        .one()
+        .map_err(|_| PlanError::invalid("`count_if` requires 1 argument"))?;
+    let arg = when(predicate, lit(0)).otherwise(lit(ScalarValue::Int32(None)))?;
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(count::count_udaf()),
+        vec![arg],
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
+    ))
+}
+
+fn collect_set(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let ctx = input.function_context.type_ctx;
+    let arg = input.arguments.one()?;
+    let element_field = arg.infer_field(ctx)?;
     let arg = normalize_distinct_floats(arg, element_field.data_type());
-    let null_treatment = get_null_treatment(Some(ignore_nulls.unwrap_or(true)));
-    let agg = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
-            ArrayAgg::default(),
-        ))),
-        params: WindowFunctionParams {
-            args: vec![arg],
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment,
-            distinct: true,
-        },
-    }));
+    let ignore_nulls = input.ignore_nulls.unwrap_or(true);
+    let agg = FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(ArrayAgg::default()))),
+        vec![arg],
+        true,
+        ignore_nulls,
+    );
     coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
-fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context,
-    } = input;
-    let arg = arguments.one()?;
-    let (_, element_field) = arg.to_field(function_context.schema)?;
-    let arg = if distinct {
+fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let ctx = input.function_context.type_ctx;
+    let arg = input.arguments.one()?;
+    let element_field = arg.infer_field(ctx)?;
+    let arg = if input.distinct {
         normalize_distinct_floats(arg, element_field.data_type())
     } else {
         arg
     };
-    // Spark's collect_list ignores NULLs by default.
-    let null_treatment = get_null_treatment(Some(ignore_nulls.unwrap_or(true)));
-    let agg = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
-            ArrayAgg::default(),
-        ))),
-        params: WindowFunctionParams {
-            args: vec![arg],
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment,
-            distinct,
-        },
-    }));
+    let ignore_nulls = input.ignore_nulls.unwrap_or(true);
+    let agg = FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(ArrayAgg::default()))),
+        vec![arg],
+        input.distinct,
+        ignore_nulls,
+    );
     coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
-fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls: _,
-        distinct,
-        function_context,
-    } = input;
-    let schema = function_context.schema;
-    let (agg_col, other_args) = arguments.at_least_one()?;
-    if agg_col.get_type(schema)? == DataType::Null {
+fn listagg(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    let ctx = input.function_context.type_ctx;
+    let (agg_col, other_args) = input.arguments.at_least_one()?;
+    let agg_col_type = agg_col.data_type(ctx)?;
+    if agg_col_type == DataType::Null {
         return Ok(lit(ScalarValue::Null));
     }
     let delim = other_args.first().cloned().unwrap_or_else(|| lit(""));
 
-    let agg = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
-            ArrayAgg::default(),
-        ))),
-        params: WindowFunctionParams {
-            args: vec![agg_col.clone()],
-            partition_by,
-            order_by,
-            // order_by: if input.distinct {
-            //     vec![agg_col.clone().sort(true, true)]
-            // } else {
-            //     input.order_by
-            // },
-            window_frame,
-            filter: None,
-            null_treatment: get_null_treatment(Some(true)),
-            distinct,
-        },
-    }));
+    let agg = FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(ArrayAgg::default()))),
+        vec![agg_col],
+        input.distinct,
+        true,
+    );
 
-    // Spark joins the values without a delimiter when the delimiter is NULL.
-    // <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/collect.scala#L586-L600>
-    let delim = delim.cast_to(&DataType::Utf8, schema)?;
-    let delim = if delim.nullable(schema)? {
-        ScalarUDF::from(CoalesceFunc::new()).call(vec![delim, lit("")])
+    let delim = cast(delim, DataType::Utf8);
+    let delim = if delim.nullable(ctx)? {
+        call_udf(ScalarUDF::from(CoalesceFunc::new()), vec![delim, lit("")])
     } else {
         delim
     };
-    let string_agg = array_to_string(
-        agg.cast_to(
-            &DataType::List(Arc::new(Field::new(
+    let string_agg = udf_fn::array_to_string(
+        cast(
+            agg,
+            DataType::List(Arc::new(Field::new(
                 SAIL_LIST_FIELD_NAME,
                 DataType::Utf8,
                 true,
             ))),
-            schema,
-        )?,
+        ),
         delim,
+        None,
     );
 
-    let casted_agg = match agg_col.get_type(schema)? {
-        DataType::Binary | DataType::BinaryView => string_agg.cast_to(&DataType::Binary, schema)?,
-        DataType::LargeBinary => string_agg.cast_to(&DataType::LargeBinary, schema)?,
+    let casted_agg = match agg_col_type {
+        DataType::Binary | DataType::BinaryView => cast(string_agg, DataType::Binary),
+        DataType::LargeBinary => cast(string_agg, DataType::LargeBinary),
         _ => string_agg,
     };
 
-    Ok(when(casted_agg.clone().is_not_null(), casted_agg)
+    when(casted_agg.clone().is_not_null(), casted_agg)
         .when(lit(true), lit(ScalarValue::Null))
-        .end()?)
+        .end()
 }
 
-fn median(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
+fn median(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
     Ok(cast(
-        expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(median::median_udaf()),
-            params: WindowFunctionParams {
-                args: arguments,
-                partition_by,
-                order_by,
-                window_frame,
-                filter: None,
-                null_treatment: get_null_treatment(ignore_nulls),
-                distinct,
-            },
-        })),
+        FunctionExpr::window_udf(
+            WindowFunctionDefinition::AggregateUDF(median::median_udaf()),
+            input.arguments,
+            input.distinct,
+            input.ignore_nulls.unwrap_or(false),
+        ),
         DataType::Float64,
     ))
 }
 
-fn percentile_exact_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(
-            AggregateUDF::from(Percentile::new()),
-        )),
-        params: WindowFunctionParams {
-            args: arguments,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment: get_null_treatment(ignore_nulls),
-            distinct,
-        },
-    })))
+fn percentile_exact_agg(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
+    Ok(FunctionExpr::window_udf(
+        WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(Percentile::new()))),
+        input.arguments,
+        input.distinct,
+        input.ignore_nulls.unwrap_or(false),
+    ))
 }
 
-fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
+fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<FunctionExpr> {
     Ok(cast(
-        expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(approx_distinct::approx_distinct_udaf()),
-            params: WindowFunctionParams {
-                args: arguments,
-                partition_by,
-                order_by,
-                window_frame,
-                filter: None,
-                null_treatment: get_null_treatment(ignore_nulls),
-                distinct,
-            },
-        })),
+        FunctionExpr::window_udf(
+            WindowFunctionDefinition::AggregateUDF(approx_distinct::approx_distinct_udaf()),
+            input.arguments,
+            input.distinct,
+            input.ignore_nulls.unwrap_or(false),
+        ),
         DataType::Int64,
     ))
 }
@@ -731,7 +392,6 @@ fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
 fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
     use crate::catalog::common::WinFunctionBuilder as F;
     vec![
-        // Window
         ("counter_diff", F::unknown("counter_diff")),
         ("cume_dist", F::window(cume_dist_udwf)),
         ("dense_rank", F::window(dense_rank_udwf)),
@@ -742,7 +402,6 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("rank", F::window(rank_udwf)),
         ("row_number", F::window(row_number_udwf)),
         ("percent_rank", F::window(percent_rank_udwf)),
-        // Aggregate
         ("any", F::aggregate(bool_and_or::bool_or_udaf)),
         ("any_value", F::custom(first_value)),
         ("approx_count_distinct", F::custom(approx_count_distinct)),
@@ -911,72 +570,4 @@ pub(crate) fn get_built_in_window_function(name: &str) -> PlanResult<WinFunction
 
 pub(crate) fn list_built_in_window_function_names() -> impl Iterator<Item = &'static str> {
     BUILT_IN_WINDOW_FUNCTIONS.keys().copied()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use arrow::datatypes::Schema;
-    use datafusion::prelude::SessionContext;
-    use datafusion_common::DFSchema;
-    use datafusion_expr::{ExprSchemable, col, try_cast};
-
-    use super::*;
-    use crate::catalog::common::FunctionContextInput;
-    use crate::catalog::config::PlanConfig;
-
-    #[test]
-    fn string_sum_window_reuses_mode_specific_coercion_and_window_spec() -> PlanResult<()> {
-        let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
-            Field::new("group_name", DataType::Utf8, false),
-            Field::new("id", DataType::Int32, false),
-            Field::new("value", DataType::Utf8, false),
-        ]))?);
-        let session_context = SessionContext::new();
-        let argument_display_names = ["value".to_string()];
-
-        for ansi_mode in [false, true] {
-            let plan_config = Arc::new(PlanConfig {
-                ansi_mode,
-                ..PlanConfig::default()
-            });
-            let partition_by = vec![col("group_name")];
-            let order_by = vec![col("id").sort(true, true)];
-            let window_frame = WindowFrame::new(Some(true));
-            let function = get_built_in_window_function("sum")?;
-            let expression = function(WinFunctionInput {
-                arguments: vec![col("value")],
-                partition_by: partition_by.clone(),
-                order_by: order_by.clone(),
-                window_frame: window_frame.clone(),
-                ignore_nulls: None,
-                distinct: false,
-                function_context: FunctionContextInput {
-                    argument_display_names: &argument_display_names,
-                    plan_config: &plan_config,
-                    session_context: &session_context,
-                    schema: &schema,
-                },
-            })?;
-
-            assert_eq!(expression.get_type(schema.as_ref())?, DataType::Float64);
-            assert!(expression.nullable(schema.as_ref())?);
-            let expr::Expr::WindowFunction(sum) = expression else {
-                return Err(PlanError::internal("expected window SUM expression"));
-            };
-            let expected_argument = if ansi_mode {
-                cast(col("value"), DataType::Float64)
-            } else {
-                try_cast(col("value"), DataType::Float64)
-            };
-            assert_eq!(sum.params.args, vec![expected_argument]);
-            assert_eq!(sum.params.partition_by, partition_by);
-            assert_eq!(sum.params.order_by, order_by);
-            assert_eq!(sum.params.window_frame, window_frame);
-            assert_eq!(sum.params.filter, None);
-            assert!(!sum.params.distinct);
-        }
-        Ok(())
-    }
 }

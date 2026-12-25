@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
-use datafusion_expr::ScalarUDF;
+use datafusion_expr::{AggregateUDF, ScalarUDF};
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -19,6 +19,9 @@ use sail_plan_core::graph::{
 use sail_plan_engine::runtime::FunctionBindLookupRequest;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
 use sail_python_udf::config::PySparkUdfConfig;
+use sail_python_udf::udf::pyspark_udaf::{
+    PySparkAggregateMode, PySparkGroupAggKind, PySparkGroupAggregateUDF,
+};
 use sail_python_udf::udf::pyspark_udf::{PySparkUDF, PySparkUdfKind};
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
@@ -53,6 +56,7 @@ pub fn bind_function_request(
     let mut argument_constants = Vec::with_capacity(call.arguments.len());
     let mut argument_names = Vec::with_capacity(call.arguments.len());
     let mut argument_aliases = Vec::with_capacity(call.arguments.len());
+    let mut argument_lambdas = Vec::with_capacity(call.arguments.len());
 
     for arg in &call.arguments {
         let arg_node = graph.expression(arg.expression).ok_or_else(|| {
@@ -75,14 +79,34 @@ pub fn bind_function_request(
         argument_names.push(alias.clone().unwrap_or_else(|| arrow_field.name().clone()));
         argument_aliases.push(alias);
         argument_fields.push(Arc::new(arrow_field));
+        let lambda_params = match &arg_node.kind {
+            ExpressionKind::Lambda(lambda) => Some(
+                lambda
+                    .parameters
+                    .iter()
+                    .map(|p| {
+                        p.name
+                            .last()
+                            .map(|sym| require_symbol(graph.symbols(), *sym))
+                            .transpose()
+                            .map(|opt| opt.unwrap_or_else(|| "_".to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            _ => None,
+        };
+        argument_lambdas.push(lambda_params);
         let constant = match &arg_node.kind {
             ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
-            _ => None,
+            _ => try_evaluate_constant_expression(graph, arg.expression, kernels),
         };
         argument_constants.push(constant);
     }
 
-    // Materialize inline or catalog-registered Python UDFs on demand and register them in the
+    let is_window = is_expression_used_as_window(graph, request.expression);
+    let is_generator = is_expression_used_as_generator(graph, request.expression);
+
+    // Materialize inline or catalog-registered Python UDFs/UDAFs on demand and register them in the
     // session context so `kernels.bind_function` binds and caches them seamlessly.
     if let Some(raw_name) = request.name.last() {
         let input_types: Vec<arrow_schema::DataType> = argument_fields
@@ -90,21 +114,55 @@ pub fn bind_function_request(
             .map(|f| f.data_type().clone())
             .collect();
         if let Some(inline_udf) = attachments.inline_udfs.get(raw_name) {
-            let udf =
-                build_inline_python_udf(raw_name, inline_udf, &input_types, &argument_aliases)?;
-            context.register_udf(udf);
+            match build_inline_python_udf(
+                raw_name,
+                inline_udf,
+                &input_types,
+                &argument_names,
+                &argument_aliases,
+                is_window,
+            )? {
+                BuiltPythonUdf::Scalar(udf) => {
+                    context.register_udf(udf);
+                }
+                BuiltPythonUdf::Aggregate(udaf) => {
+                    context.register_udaf(udaf);
+                }
+            }
         } else if let Ok(catalog_manager) = context.extension::<CatalogManager>()
             && let Ok(Some(catalog_udf)) = catalog_manager.get_function(raw_name)
             && let Some(unresolved) = catalog_udf.inner().downcast_ref::<PySparkUnresolvedUDF>()
         {
-            let udf =
-                build_catalog_python_udf(raw_name, unresolved, &input_types, &argument_aliases)?;
-            context.register_udf(udf);
+            match build_catalog_python_udf(
+                raw_name,
+                unresolved,
+                &input_types,
+                &argument_names,
+                &argument_aliases,
+                is_window,
+            )? {
+                BuiltPythonUdf::Scalar(udf) => {
+                    context.register_udf(udf);
+                }
+                BuiltPythonUdf::Aggregate(udaf) => {
+                    context.register_udaf(udaf);
+                }
+            }
         }
     }
-
-    let is_window = is_expression_used_as_window(graph, request.expression);
-    let is_generator = is_expression_used_as_generator(graph, request.expression);
+    let mut order_by_fields = Vec::new();
+    if let Some(expr_node) = graph.expression(request.expression)
+        && let ExpressionKind::FunctionCall(call) = &expr_node.kind
+    {
+        for sort_order in &call.order_by {
+            if let Some(sort_node) = graph.expression(sort_order.expression)
+                && let Deferred::Ready(f) = &sort_node.field
+                && let Ok(arrow_field) = field_to_arrow(graph.symbols(), graph.data_types(), f)
+            {
+                order_by_fields.push(Arc::new(arrow_field));
+            }
+        }
+    }
 
     let bind_input = FunctionBindInput {
         session: context,
@@ -113,6 +171,8 @@ pub fn bind_function_request(
         argument_constants,
         argument_names,
         argument_aliases,
+        argument_lambdas,
+        order_by_fields,
         is_distinct: request.is_distinct,
         is_user_defined: request.is_user_defined,
         is_internal: request.is_internal,
@@ -161,12 +221,19 @@ pub fn bind_function_request(
     })
 }
 
+enum BuiltPythonUdf {
+    Scalar(ScalarUDF),
+    Aggregate(AggregateUDF),
+}
+
 fn build_inline_python_udf(
     registered_name: &str,
     inline_udf: &spec::CommonInlineUserDefinedFunction,
     input_types: &[arrow_schema::DataType],
+    argument_names: &[String],
     kwarg_names: &[Option<String>],
-) -> PlanServiceResult<ScalarUDF> {
+    is_window: bool,
+) -> PlanServiceResult<BuiltPythonUdf> {
     let spec::FunctionDefinition::PythonUdf {
         output_type,
         eval_type,
@@ -181,68 +248,64 @@ fn build_inline_python_udf(
         )));
     };
     let arrow_output_type = spec_data_type_to_arrow(output_type)?;
-    let kind = match eval_type {
-        spec::PySparkUdfType::Batched => PySparkUdfKind::Batch,
-        spec::PySparkUdfType::ArrowBatched => PySparkUdfKind::ArrowBatch,
-        spec::PySparkUdfType::ScalarPandas => PySparkUdfKind::ScalarPandas,
-        spec::PySparkUdfType::ScalarPandasIter => PySparkUdfKind::ScalarPandasIter,
-        other => {
-            return Err(PlanServiceError::Unsupported(format!(
-                "unsupported Python UDF eval type: {other:?}"
-            )));
-        }
-    };
-    let udf_config = Arc::new(PySparkUdfConfig::default());
-    let arg_offsets: Vec<usize> = (0..input_types.len()).collect();
-    let payload = PySparkUdfPayload::build(
+    build_python_udf_common(
+        registered_name,
         python_version,
         command,
         *eval_type,
-        &arg_offsets,
-        input_types,
-        kwarg_names,
-        &udf_config,
-    )
-    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-    let udf = PySparkUDF::new(
-        kind,
-        registered_name.to_string(),
-        payload,
         inline_udf.deterministic,
-        input_types.to_vec(),
+        input_types,
+        argument_names,
+        kwarg_names,
         arrow_output_type,
-        udf_config,
-    );
-    Ok(ScalarUDF::from(udf))
+        is_window,
+    )
 }
 
 fn build_catalog_python_udf(
     registered_name: &str,
     unresolved: &PySparkUnresolvedUDF,
     input_types: &[arrow_schema::DataType],
+    argument_names: &[String],
     kwarg_names: &[Option<String>],
-) -> PlanServiceResult<ScalarUDF> {
+    is_window: bool,
+) -> PlanServiceResult<BuiltPythonUdf> {
     let arrow_output_type = unresolved
         .output_type()
         .cloned()
         .unwrap_or(arrow_schema::DataType::Utf8);
-    let eval_type = unresolved.eval_type();
-    let kind = match eval_type {
-        spec::PySparkUdfType::Batched => PySparkUdfKind::Batch,
-        spec::PySparkUdfType::ArrowBatched => PySparkUdfKind::ArrowBatch,
-        spec::PySparkUdfType::ScalarPandas => PySparkUdfKind::ScalarPandas,
-        spec::PySparkUdfType::ScalarPandasIter => PySparkUdfKind::ScalarPandasIter,
-        other => {
-            return Err(PlanServiceError::Unsupported(format!(
-                "unsupported Python UDF eval type: {other:?}"
-            )));
-        }
-    };
+    build_python_udf_common(
+        registered_name,
+        unresolved.python_version(),
+        unresolved.command(),
+        unresolved.eval_type(),
+        unresolved.deterministic(),
+        input_types,
+        argument_names,
+        kwarg_names,
+        arrow_output_type,
+        is_window,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_python_udf_common(
+    registered_name: &str,
+    python_version: &str,
+    command: &[u8],
+    eval_type: spec::PySparkUdfType,
+    deterministic: bool,
+    input_types: &[arrow_schema::DataType],
+    argument_names: &[String],
+    kwarg_names: &[Option<String>],
+    arrow_output_type: arrow_schema::DataType,
+    is_window: bool,
+) -> PlanServiceResult<BuiltPythonUdf> {
     let udf_config = Arc::new(PySparkUdfConfig::default());
     let arg_offsets: Vec<usize> = (0..input_types.len()).collect();
     let payload = PySparkUdfPayload::build(
-        unresolved.python_version(),
-        unresolved.command(),
+        python_version,
+        command,
         eval_type,
         &arg_offsets,
         input_types,
@@ -250,16 +313,132 @@ fn build_catalog_python_udf(
         &udf_config,
     )
     .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+
+    let group_agg_kind = match eval_type {
+        spec::PySparkUdfType::GroupedAggPandas | spec::PySparkUdfType::GroupedAggPandasIter => {
+            Some(PySparkGroupAggKind::Pandas)
+        }
+        spec::PySparkUdfType::GroupedAggArrow | spec::PySparkUdfType::GroupedAggArrowIter => {
+            Some(PySparkGroupAggKind::Arrow)
+        }
+        _ => None,
+    };
+    if let Some(agg_kind) = group_agg_kind {
+        let actual_arg_count = input_types.len();
+        let effective_input_types = if input_types.is_empty() {
+            vec![arrow_schema::DataType::Int64]
+        } else {
+            input_types.to_vec()
+        };
+        let mode = if is_window {
+            PySparkAggregateMode::Window
+        } else {
+            PySparkAggregateMode::Grouped
+        };
+        let udaf = PySparkGroupAggregateUDF::new(
+            agg_kind,
+            mode,
+            registered_name.to_string(),
+            payload,
+            deterministic,
+            argument_names.to_vec(),
+            effective_input_types,
+            arrow_output_type,
+            udf_config,
+            actual_arg_count,
+        );
+        return Ok(BuiltPythonUdf::Aggregate(AggregateUDF::from(udaf)));
+    }
+
+    let kind = match eval_type {
+        spec::PySparkUdfType::Batched => PySparkUdfKind::Batch,
+        spec::PySparkUdfType::ArrowBatched => PySparkUdfKind::ArrowBatch,
+        spec::PySparkUdfType::ScalarPandas => PySparkUdfKind::ScalarPandas,
+        spec::PySparkUdfType::ScalarPandasIter => PySparkUdfKind::ScalarPandasIter,
+        spec::PySparkUdfType::ScalarArrow => PySparkUdfKind::ScalarArrow,
+        spec::PySparkUdfType::ScalarArrowIter => PySparkUdfKind::ScalarArrowIter,
+        other => {
+            return Err(PlanServiceError::Unsupported(format!(
+                "unsupported Python UDF eval type: {other:?}"
+            )));
+        }
+    };
     let udf = PySparkUDF::new(
         kind,
         registered_name.to_string(),
         payload,
-        unresolved.deterministic(),
+        deterministic,
         input_types.to_vec(),
         arrow_output_type,
         udf_config,
     );
-    Ok(ScalarUDF::from(udf))
+    Ok(BuiltPythonUdf::Scalar(ScalarUDF::from(udf)))
+}
+
+fn expression_is_foldable_constant(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 1024 {
+            return false;
+        }
+        let Some(expr) = graph.expression(id) else {
+            return false;
+        };
+        match &expr.kind {
+            ExpressionKind::Column(_)
+            | ExpressionKind::OuterReference { .. }
+            | ExpressionKind::Lambda(_)
+            | ExpressionKind::LambdaVariable { .. }
+            | ExpressionKind::Window(_)
+            | ExpressionKind::ScalarSubquery { .. }
+            | ExpressionKind::Exists { .. }
+            | ExpressionKind::InSubquery { .. }
+            | ExpressionKind::Wildcard { .. }
+            | ExpressionKind::UnresolvedRegex { .. }
+            | ExpressionKind::TableArgument { .. } => return false,
+            ExpressionKind::FunctionCall(call) => {
+                if !matches!(call.function, Deferred::Ready(_)) {
+                    return false;
+                }
+                expr.push_children(&mut stack);
+            }
+            _ => expr.push_children(&mut stack),
+        }
+    }
+    true
+}
+
+fn try_evaluate_constant_expression(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    kernels: &dyn FunctionKernels,
+) -> Option<datafusion_common::ScalarValue> {
+    if !expression_is_foldable_constant(graph, expr_id) {
+        return None;
+    }
+    let empty_schema = Arc::new(arrow_schema::Schema::empty());
+    let phys = sail_plan_backend::kernel::build_physical_expression(
+        graph,
+        expr_id,
+        &empty_schema,
+        kernels,
+    )
+    .ok()?;
+    let batch = arrow::record_batch::RecordBatch::try_new_with_options(
+        empty_schema,
+        Vec::new(),
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .ok()?;
+    match phys.evaluate(&batch).ok()? {
+        datafusion_expr::ColumnarValue::Scalar(s) => Some(s),
+        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+            datafusion_common::ScalarValue::try_from_array(&arr, 0).ok()
+        }
+        _ => None,
+    }
 }
 
 fn is_expression_used_as_window(graph: &PlanGraph, target: ExpressionId) -> bool {

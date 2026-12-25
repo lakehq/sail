@@ -24,8 +24,13 @@ use sail_plan_core::graph::{
     WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
     WithCtes, WithParameters, WithRelations,
 };
-use sail_plan_core::rewrite::{RelationRewriter, require_mapped_relation, rewrite_relations};
+use sail_plan_core::rewrite::{
+    ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
+    rewrite_expression, rewrite_relations,
+};
 use sail_plan_macro::rule;
+
+use crate::analysis::bind_scopes::rebuild_expression_with_mapped_children;
 
 /// Pending scan source, local relation, extension, or command metadata lookup collected from a `PlanGraph`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,7 +380,115 @@ fn find_relation_replacement(
     None
 }
 
-/// Remaps direct child `RelationId`s of `relation` using `mapped` without modifying expressions.
+struct RemapViewSubqueryExprRewriter {
+    mapped_rels: Vec<Option<RelationId>>,
+}
+
+impl ExpressionRewriter for RemapViewSubqueryExprRewriter {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        _id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        match expression.kind {
+            ExpressionKind::ScalarSubquery { subquery } => {
+                let remapped = remap_view_rel_id(self.mapped_rels.as_slice(), subquery);
+                graph.add_expression(Expression::new(
+                    ExpressionKind::ScalarSubquery { subquery: remapped },
+                    origin,
+                ))
+            }
+            ExpressionKind::Exists { subquery, negated } => {
+                let remapped = remap_view_rel_id(self.mapped_rels.as_slice(), subquery);
+                graph.add_expression(Expression::new(
+                    ExpressionKind::Exists {
+                        subquery: remapped,
+                        negated,
+                    },
+                    origin,
+                ))
+            }
+            ExpressionKind::InSubquery {
+                expression,
+                subquery,
+                negated,
+            } => {
+                let new_expr = require_mapped_expression(mapped, expression, origin)?;
+                let remapped = remap_view_rel_id(self.mapped_rels.as_slice(), subquery);
+                graph.add_expression(Expression::new(
+                    ExpressionKind::InSubquery {
+                        expression: new_expr,
+                        subquery: remapped,
+                        negated,
+                    },
+                    origin,
+                ))
+            }
+            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        }
+    }
+}
+
+fn remap_view_rel_id(mapped: &[Option<RelationId>], id: RelationId) -> RelationId {
+    match mapped.get(id.0 as usize) {
+        Some(Some(remapped)) => *remapped,
+        _ => id,
+    }
+}
+
+fn remap_view_subquery_expr(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    mapped: &[Option<RelationId>],
+) -> PlanResult<ExpressionId> {
+    let mut rewriter = RemapViewSubqueryExprRewriter {
+        mapped_rels: mapped.to_vec(),
+    };
+    rewrite_expression(graph, expr_id, true, &mut rewriter)
+}
+
+fn remap_view_subquery_expr_list(
+    graph: &mut PlanGraph,
+    exprs: &[ExpressionId],
+    mapped: &[Option<RelationId>],
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut out = Vec::with_capacity(exprs.len());
+    for &e in exprs {
+        out.push(remap_view_subquery_expr(graph, e, mapped)?);
+    }
+    Ok(out)
+}
+
+fn remap_view_subquery_select_items(
+    graph: &mut PlanGraph,
+    items: Vec<SelectItem>,
+    mapped: &[Option<RelationId>],
+) -> PlanResult<Vec<SelectItem>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            SelectItem::Expression {
+                expression,
+                alias,
+                metadata,
+            } => {
+                let new_expr = remap_view_subquery_expr(graph, expression, mapped)?;
+                out.push(SelectItem::Expression {
+                    expression: new_expr,
+                    alias,
+                    metadata,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+/// Remaps direct child `RelationId`s and subquery `RelationId`s inside expressions using `mapped`.
 pub(crate) fn remap_relation_inputs_only(
     graph: &mut PlanGraph,
     id: RelationId,
@@ -393,19 +506,39 @@ pub(crate) fn remap_relation_inputs_only(
         | RelationKind::FragmentInput(_) => return Ok(id),
         RelationKind::Project(mut node) => {
             node.input = require_mapped_relation(mapped, node.input, origin)?;
+            node.items = remap_view_subquery_select_items(graph, node.items, mapped)?;
             RelationKind::Project(node)
         }
         RelationKind::Filter(mut node) => {
             node.input = require_mapped_relation(mapped, node.input, origin)?;
+            node.predicate = remap_view_subquery_expr(graph, node.predicate, mapped)?;
             RelationKind::Filter(node)
         }
         RelationKind::Join(mut node) => {
             node.left = require_mapped_relation(mapped, node.left, origin)?;
             node.right = require_mapped_relation(mapped, node.right, origin)?;
+            node.condition = match node.condition {
+                Deferred::Pending(JoinCriteriaSyntax::On(expr)) => Deferred::Pending(
+                    JoinCriteriaSyntax::On(remap_view_subquery_expr(graph, expr, mapped)?),
+                ),
+                Deferred::Ready(mut cond) => {
+                    if let Some(f) = cond.filter {
+                        cond.filter = Some(remap_view_subquery_expr(graph, f, mapped)?);
+                    }
+                    Deferred::Ready(cond)
+                }
+                other => other,
+            };
             RelationKind::Join(node)
         }
         RelationKind::Aggregate(mut node) => {
             node.input = require_mapped_relation(mapped, node.input, origin)?;
+            node.grouping = remap_view_subquery_expr_list(graph, node.grouping.as_slice(), mapped)?;
+            node.aggregates =
+                remap_view_subquery_expr_list(graph, node.aggregates.as_slice(), mapped)?;
+            if let Some(h) = node.having {
+                node.having = Some(remap_view_subquery_expr(graph, h, mapped)?);
+            }
             RelationKind::Aggregate(node)
         }
         RelationKind::Window(mut node) => {

@@ -16,6 +16,7 @@ use sail_execution::error::ExecutionError;
 use sail_plan::error::PlanError;
 use sail_python_udf::error::PyErrExtractor;
 use sail_session::error::SessionError;
+use sail_session::unified_planner::{CatalogError, PlanBackendError, PlanServiceError};
 use sail_sql_analyzer::error::SqlError;
 use thiserror::Error;
 use tokio::sync::mpsc::error::SendError;
@@ -112,6 +113,37 @@ impl From<SqlError> for SparkError {
             SqlError::SqlParserError(e) => SparkError::InvalidArgument(e.to_string()),
             SqlError::NotImplemented(message) => SparkError::NotImplemented(message),
             SqlError::AnalysisError(message) => SparkError::AnalysisError(message),
+        }
+    }
+}
+
+impl From<PlanServiceError> for SparkError {
+    fn from(error: PlanServiceError) -> Self {
+        match error {
+            PlanServiceError::DataFusion(e) => SparkError::DataFusionError(e),
+            PlanServiceError::Common(e) => SparkError::from(e),
+            PlanServiceError::Unsupported(message) => SparkError::NotSupported(message),
+            PlanServiceError::InvalidInput(message) => SparkError::InvalidArgument(message),
+            PlanServiceError::Planning { message, .. } => SparkError::AnalysisError(message),
+            PlanServiceError::Catalog(e) => match e {
+                CatalogError::DataFusionError(df) => SparkError::DataFusionError(df),
+                CatalogError::InvalidArgument(m) | CatalogError::InvalidNamespace(m) => {
+                    SparkError::InvalidArgument(m)
+                }
+                CatalogError::NotFound(_, _)
+                | CatalogError::AlreadyExists(_, _)
+                | CatalogError::Conflict(_) => SparkError::AnalysisError(e.to_string()),
+                CatalogError::NotSupported(m) | CatalogError::UnsupportedCapability(m) => {
+                    SparkError::NotSupported(m)
+                }
+                other => SparkError::DataFusionError(DataFusionError::External(Box::new(other))),
+            },
+            PlanServiceError::Backend(e) => match e {
+                PlanBackendError::DataFusion(df) => SparkError::DataFusionError(df),
+                PlanBackendError::Arrow(a) => SparkError::ArrowError(a),
+                PlanBackendError::Unsupported(m) => SparkError::NotSupported(m),
+                other => SparkError::AnalysisError(other.to_string()),
+            },
         }
     }
 }

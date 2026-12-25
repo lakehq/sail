@@ -13,18 +13,20 @@ use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, Table
 use datafusion::physical_expr::{LexRequirement, Partitioning};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{Result, Statistics, not_impl_err, plan_err};
+use datafusion_common::{DFSchema, Result, Statistics, not_impl_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
+use datafusion_expr::Expr;
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
-    CatalogFileCommit, DataSource, OptionLayer, RegisteredPartition, SinkInfo, SinkMode,
-    SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
+    CatalogFileCommit, DataSource, OptionLayer, PhysicalSinkInfo, RegisteredPartition, SinkInfo,
+    SinkMode, SourceInfo, find_path_in_options, get_partition_columns_and_file_schema,
 };
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
@@ -728,6 +730,190 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                 },
             )),
         }))
+    }
+
+    async fn create_physical_scan(
+        &self,
+        ctx: &dyn Session,
+        source: Arc<dyn TableSource>,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        crate::listing::planner::plan_listing_table_scan(
+            ctx, &source, projection, filters, limit, None,
+        )
+        .await?
+        .ok_or_else(|| {
+            datafusion_common::plan_datafusion_err!(
+                "expected ListingTableSource for {}",
+                self.name()
+            )
+        })
+    }
+
+    async fn create_physical_writer(
+        &self,
+        ctx: &dyn Session,
+        info: PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(path) = find_path_in_options(&info.options) else {
+            return plan_err!("missing path in listing table options");
+        };
+        let PhysicalSinkInfo {
+            input,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            cluster_by: _,
+            options,
+            lakehouse_table,
+            sql_insert: _,
+            metadata_only: _,
+            identity_columns_to_track: _,
+            delta_append_predicate: _,
+            snapshot_pins: _,
+            overwrite_static_partition,
+            catalog_commit,
+        } = info;
+        let catalog_managed = lakehouse_table.is_some();
+        if bucket_by.is_some() {
+            return not_impl_err!("bucketing for writing listing data source");
+        }
+        if partition_by.iter().any(|field| field.transform.is_some()) {
+            return not_impl_err!("partition transforms for writing listing data source");
+        }
+        let url = if catalog_managed || catalog_commit.is_some() {
+            resolve_catalog_writer_url(path.clone())?
+        } else {
+            resolve_listing_writer_url(path.clone())?
+        };
+        match mode {
+            SinkMode::ErrorIfExists => {
+                if (!catalog_managed && listing_target_exists(ctx, &url).await?)
+                    || (catalog_managed && listing_target_nonempty(ctx, &url).await?)
+                {
+                    return plan_err!("listing table path already exists: {path}");
+                }
+            }
+            SinkMode::IgnoreIfExists => {
+                if listing_target_exists(ctx, &url).await? {
+                    return Ok(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))));
+                }
+            }
+            SinkMode::Append
+            | SinkMode::Overwrite
+            | SinkMode::OverwritePartitions
+            | SinkMode::ReplaceTableDefinition(_) => {}
+            mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
+        }
+        let catalog_table_layers = catalog_commit.as_ref().map(|commit| {
+            if commit.is_existing_table {
+                options
+                    .iter()
+                    .filter(|layer| matches!(layer, OptionLayer::TablePropertyList { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                options.clone()
+            }
+        });
+        let proposed_table_layers =
+            (catalog_commit.is_none() && catalog_managed).then(|| options.clone());
+        let partition_time_zone = read_option(&options, "timeZone").map(str::to_owned);
+        if !partition_by.is_empty()
+            && let Some(zone) = &partition_time_zone
+        {
+            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
+        }
+        let write_format = T::write(ctx, options)?;
+        let overwrite = match mode {
+            SinkMode::ErrorIfExists | SinkMode::IgnoreIfExists | SinkMode::Append => {
+                FileWriteOverwriteMode::None
+            }
+            SinkMode::Overwrite => {
+                if overwrite_static_partition.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    let prefix = overwrite_static_partition.into_iter().try_fold(
+                        object_store::path::Path::default(),
+                        |acc, (col, val)| {
+                            let escaped = escape_path_name(&val);
+                            append_partition_directory(acc, &col, &escaped)
+                        },
+                    )?;
+                    FileWriteOverwriteMode::Static { prefix }
+                }
+            }
+            SinkMode::OverwritePartitions => {
+                if partition_by.is_empty() {
+                    FileWriteOverwriteMode::Full
+                } else {
+                    FileWriteOverwriteMode::Dynamic
+                }
+            }
+            SinkMode::ReplaceTableDefinition(_) => FileWriteOverwriteMode::Full,
+            mode => return not_impl_err!("unsupported sink mode for listing table: {mode:?}"),
+        };
+        let mut catalog_commit = catalog_commit;
+        let write_options = write_format.catalog_write_options();
+        if let Some(commit) = catalog_commit.as_mut() {
+            if let Some(table_layers) = catalog_table_layers {
+                commit.path_glob_filter = extract_table_path_glob_filter(&table_layers);
+                if !write_options.is_empty() {
+                    let has_explicit_compression = table_layers.iter().any(|layer| match layer {
+                        OptionLayer::TablePropertyList { items } => items.iter().any(|(k, _)| {
+                            k.eq_ignore_ascii_case("option.compression")
+                                || k.eq_ignore_ascii_case("option.codec")
+                        }),
+                        OptionLayer::OptionList { items } if !commit.is_existing_table => {
+                            items.iter().any(|(k, _)| {
+                                k.eq_ignore_ascii_case("compression")
+                                    || k.eq_ignore_ascii_case("codec")
+                            })
+                        }
+                        _ => false,
+                    });
+                    let mut table_options = T::catalog_table_options(ctx, table_layers)?;
+                    if !has_explicit_compression {
+                        table_options.retain(|(k, _)| !k.eq_ignore_ascii_case("compression"));
+                    }
+                    if !commit.is_existing_table {
+                        validate_format_partition_options(
+                            T::name(),
+                            &[],
+                            &table_options,
+                            &write_options,
+                        )?;
+                    }
+                    commit.table_options = table_options;
+                }
+            }
+            commit.write_options = write_options;
+        } else if let Some(proposed_layers) = proposed_table_layers
+            && !write_options.is_empty()
+        {
+            let table_options = T::catalog_table_options(ctx, proposed_layers)?;
+            validate_format_partition_options(T::name(), &[], &table_options, &write_options)?;
+        }
+        let file_write_options = FileWriteOptions {
+            format: Arc::new(write_format),
+            partition_time_zone,
+            url,
+            overwrite,
+            catalog_commit,
+            partition_by,
+            sort_by: sort_order,
+        };
+        let input_df_schema = DFSchema::try_from(input.schema())?;
+        crate::listing::planner::plan_file_write_options(
+            ctx,
+            &input_df_schema,
+            input,
+            &file_write_options,
+        )
+        .await
     }
 }
 

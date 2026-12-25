@@ -118,6 +118,31 @@ pub fn get_physical_optimizers(
     rules
 }
 
+/// Returns only the physical optimizer rules required for execution correctness
+/// (distribution, sorting, writer input resolution, explicit repartition elimination,
+/// input file metadata propagation, and barrier/collect-left invariants).
+///
+/// Performance-only rules such as join reordering, filter/projection pushdown, and
+/// partial/final aggregate combining are intentionally excluded.
+pub fn get_required_physical_optimizers() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
+    vec![
+        Arc::new(OutputRequirements::new_add_mode()),
+        Arc::new(WrapInputFileMetadataSource::new()),
+        Arc::new(PushDownInputFileMetadata::new()),
+        Arc::new(ResolveWriterInputs),
+        Arc::new(OffsetSafeRequirements),
+        Arc::new(OutputRequirements::new_remove_mode()),
+        Arc::new(EnsureCooperative::new()),
+        Arc::new(PushDownStreamedJoinInputFileMetadata),
+        Arc::new(RewriteInputFileMetadataFallback::new()),
+        Arc::new(KeepPartitionSensitiveInputs),
+        Arc::new(RemoveSatisfiedKeyDistribution),
+        Arc::new(RewriteExplicitRepartition::new()),
+        Arc::new(RewriteCollectLeftHashJoin::new()),
+        Arc::new(EnforceBarrierPartitioning::new()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion_expr::ScalarUDF;
+use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::is_variant_null::IsVariantNullUdf;
 use sail_function::scalar::variant::parse_json::ParseJson;
 use sail_function::scalar::variant::schema_of_variant::SchemaOfVariantUdf;
@@ -9,11 +10,15 @@ use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_function::scalar::variant::variant_to_json::VariantToJsonUdf;
 
 use crate::catalog::common::ScalarFunction;
+use crate::expr::call_udf;
 
 fn variant_get(safe: bool) -> ScalarFunction {
     crate::catalog::common::ScalarFunctionBuilder::custom(move |input| {
         let timezone = input.function_context.plan_config.session_timezone.clone();
-        Ok(ScalarUDF::from(VariantGet::new(safe, timezone)).call(input.arguments))
+        Ok(call_udf(
+            ScalarUDF::from(VariantGet::new(safe, timezone)),
+            input.arguments,
+        ))
     })
 }
 
@@ -25,7 +30,7 @@ pub(super) fn list_built_in_variant_functions() -> Vec<(&'static str, ScalarFunc
         ("is_variant_null", F::udf(IsVariantNullUdf::new())),
         ("parse_json", F::udf(ParseJson::new(false))),
         ("schema_of_variant", F::udf(SchemaOfVariantUdf::new())),
-        // schema_of_variant_agg is registered as an aggregate function
+        ("spark_cast_to_variant", F::udf(CastToVariant::new())),
         ("to_variant_object", F::udf(ToVariantObjectUdf::new())),
         ("try_parse_json", F::udf(ParseJson::new(true))),
         (
@@ -44,10 +49,12 @@ pub(super) fn list_built_in_variant_functions() -> Vec<(&'static str, ScalarFunc
         (
             "variant_to_json",
             F::custom(|input| {
-                Ok(ScalarUDF::from(VariantToJsonUdf::new(
-                    input.function_context.plan_config.session_timezone.clone(),
+                Ok(call_udf(
+                    ScalarUDF::from(VariantToJsonUdf::new(
+                        input.function_context.plan_config.session_timezone.clone(),
+                    )),
+                    input.arguments,
                 ))
-                .call(input.arguments))
             }),
         ),
     ]

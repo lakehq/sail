@@ -57,18 +57,18 @@ structure logical.push_down_filter.PushDownFilterExpressionRewriter where
     sail_plan_core.graph.id.AttributeId)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 30:0-30:29
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 31:0-31:29
     Visibility: public -/
 @[reducible]
 def logical.rewrite_subqueries.RewriteSubqueries := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1173:0-1173:32 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1659:0-1659:32 -/
 @[reducible]
 def logical.rewrite_subqueries.OuterRefToColumnRewriter := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterFilterWrapper]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 776:0-779:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 881:0-890:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.OuterFilterWrapper where
 | Project :
@@ -81,9 +81,47 @@ inductive logical.rewrite_subqueries.OuterFilterWrapper where
   sail_plan_core.graph.data_type.RelationSchema →
   sail_plan_core.graph.origin.Origin →
   logical.rewrite_subqueries.OuterFilterWrapper
+| SubqueryAlias :
+  sail_plan_core.graph.relation.SubqueryAlias →
+  sail_plan_core.graph.data_type.RelationSchema →
+  sail_plan_core.graph.origin.Origin →
+  logical.rewrite_subqueries.OuterFilterWrapper
+| Distinct :
+  sail_plan_core.graph.relation.aggregate.Distinct →
+  sail_plan_core.graph.data_type.RelationSchema →
+  sail_plan_core.graph.origin.Origin →
+  logical.rewrite_subqueries.OuterFilterWrapper
+| NonCorrFilter :
+  sail_plan_core.graph.relation.filter.Filter →
+  sail_plan_core.graph.data_type.RelationSchema →
+  sail_plan_core.graph.origin.Origin →
+  logical.rewrite_subqueries.OuterFilterWrapper
+| JoinLeft :
+  sail_plan_core.graph.relation.join.Join →
+  sail_plan_core.graph.data_type.RelationSchema →
+  sail_plan_core.graph.origin.Origin →
+  logical.rewrite_subqueries.OuterFilterWrapper
+| JoinRight :
+  sail_plan_core.graph.relation.join.Join →
+  sail_plan_core.graph.data_type.RelationSchema →
+  sail_plan_core.graph.origin.Origin →
+  logical.rewrite_subqueries.OuterFilterWrapper
+| Window :
+  sail_plan_core.graph.relation.window.WindowRelation →
+  sail_plan_core.graph.data_type.RelationSchema →
+  sail_plan_core.graph.origin.Origin →
+  logical.rewrite_subqueries.OuterFilterWrapper
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::JoinUnwrapDir]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 924:0-928:1 -/
+@[discriminant isize]
+inductive logical.rewrite_subqueries.JoinUnwrapDir where
+| Left : logical.rewrite_subqueries.JoinUnwrapDir
+| Right : logical.rewrite_subqueries.JoinUnwrapDir
+| None : logical.rewrite_subqueries.JoinUnwrapDir
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 453:0-458:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 456:0-461:1 -/
 structure logical.rewrite_subqueries.ScalarSubqueryExtractor where
   current : sail_plan_core.graph.id.RelationId
   mapped_rels : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
@@ -91,7 +129,7 @@ structure logical.rewrite_subqueries.ScalarSubqueryExtractor where
   and_name : sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 80:0-83:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 81:0-84:1 -/
 structure logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   and_name : sail_plan_core.graph.id.SymbolId

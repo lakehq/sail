@@ -7,11 +7,11 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CaseExpr, CastExpr, Column, IsNotNullExpr, IsNullExpr, LikeExpr, Literal,
-    NegativeExpr, NotExpr, TryCastExpr, in_list,
+    BinaryExpr, CaseExpr, CastExpr, Column, IsNotNullExpr, IsNullExpr, LambdaVariable, LikeExpr,
+    Literal, NegativeExpr, NotExpr, TryCastExpr, in_list,
 };
 use sail_plan_core::graph::{
-    BinaryOperator, ColumnReference, Deferred, ExpressionId, ExpressionKind, PlanGraph,
+    BinaryOperator, ColumnReference, Deferred, ExpressionId, ExpressionKind, LambdaId, PlanGraph,
     RelationSchema, UnaryOperator,
 };
 
@@ -42,6 +42,17 @@ pub fn build_physical_expression_with_map(
     id: ExpressionId,
     input_schema: &Arc<arrow_schema::Schema>,
     multi_input: Option<&MultiInputColumnMap<'_>>,
+    kernels: &dyn FunctionKernels,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    build_physical_expression_inner(graph, id, input_schema, multi_input, &[], kernels)
+}
+
+fn build_physical_expression_inner(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    input_schema: &Arc<arrow_schema::Schema>,
+    multi_input: Option<&MultiInputColumnMap<'_>>,
+    lambda_vars: &[(LambdaId, usize, Arc<arrow_schema::Field>)],
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
     let expression = graph
@@ -94,11 +105,12 @@ pub fn build_physical_expression_with_map(
             operator,
             expression: child,
         } => {
-            let child = build_physical_expression_with_map(
+            let child = build_physical_expression_inner(
                 graph,
                 *child,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             match operator {
@@ -153,18 +165,20 @@ pub fn build_physical_expression_with_map(
             left,
             right,
         } => {
-            let left = build_physical_expression_with_map(
+            let left = build_physical_expression_inner(
                 graph,
                 *left,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
-            let right = build_physical_expression_with_map(
+            let right = build_physical_expression_inner(
                 graph,
                 *right,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
@@ -236,6 +250,40 @@ pub fn build_physical_expression_with_map(
                     _ => {}
                 }
             }
+            let is_cmp = matches!(
+                operator,
+                BinaryOperator::Equal
+                    | BinaryOperator::NotEqual
+                    | BinaryOperator::LessThan
+                    | BinaryOperator::LessThanOrEqual
+                    | BinaryOperator::GreaterThan
+                    | BinaryOperator::GreaterThanOrEqual
+                    | BinaryOperator::IsDistinctFrom
+                    | BinaryOperator::IsNotDistinctFrom
+            );
+            if is_cmp
+                && let (Ok(left_dt), Ok(right_dt)) = (
+                    left.data_type(schema.as_ref()),
+                    right.data_type(schema.as_ref()),
+                )
+                && let (
+                    arrow_schema::DataType::Struct(left_fields),
+                    arrow_schema::DataType::Struct(right_fields),
+                ) = (&left_dt, &right_dt)
+                && left_fields.len() == right_fields.len()
+            {
+                let renamed = build_positional_struct_rename_type(&right_dt, &left_dt);
+                let right = if renamed != right_dt {
+                    wrap_struct_rename(right, renamed, schema.as_ref())?
+                } else {
+                    right
+                };
+                return Ok(Arc::new(BinaryExpr::new(
+                    left,
+                    to_datafusion_operator(*operator),
+                    right,
+                )));
+            }
             Ok(Arc::new(BinaryExpr::new(
                 left,
                 to_datafusion_operator(*operator),
@@ -243,34 +291,41 @@ pub fn build_physical_expression_with_map(
             )))
         }
         ExpressionKind::Cast(cast) => {
-            let child = build_physical_expression_with_map(
+            let child = build_physical_expression_inner(
                 graph,
                 cast.expression,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
+            let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
             let target_type =
                 data_type_to_arrow(graph.symbols(), graph.data_types(), cast.target_type)?;
-            if cast.is_try {
-                Ok(Arc::new(TryCastExpr::new(child, target_type)))
-            } else {
-                let options = CastOptions {
-                    safe: !graph.context().semantic.ansi_mode,
-                    ..CastOptions::default()
-                };
-                Ok(Arc::new(CastExpr::new(child, target_type, Some(options))))
-            }
+            let target_name = child
+                .return_field(schema.as_ref())
+                .map(|f| f.name().clone())
+                .unwrap_or_else(|_| "cast".to_string());
+            let target_field = arrow_schema::Field::new(target_name, target_type, true);
+            build_physical_cast(
+                child,
+                &target_field,
+                cast.is_try,
+                graph.context().semantic.ansi_mode,
+                &graph.context().semantic.session_timezone,
+                schema.as_ref(),
+            )
         }
         ExpressionKind::Case(case) => {
             let operand = case
                 .operand
                 .map(|op| {
-                    build_physical_expression_with_map(
+                    build_physical_expression_inner(
                         graph,
                         op,
                         input_schema,
                         multi_input,
+                        lambda_vars,
                         kernels,
                     )
                 })
@@ -279,18 +334,20 @@ pub fn build_physical_expression_with_map(
                 .when_then
                 .iter()
                 .map(|&(w, t)| {
-                    let w = build_physical_expression_with_map(
+                    let w = build_physical_expression_inner(
                         graph,
                         w,
                         input_schema,
                         multi_input,
+                        lambda_vars,
                         kernels,
                     )?;
-                    let t = build_physical_expression_with_map(
+                    let t = build_physical_expression_inner(
                         graph,
                         t,
                         input_schema,
                         multi_input,
+                        lambda_vars,
                         kernels,
                     )?;
                     Ok((w, t))
@@ -299,28 +356,37 @@ pub fn build_physical_expression_with_map(
             let else_expr = case
                 .else_expr
                 .map(|e| {
-                    build_physical_expression_with_map(graph, e, input_schema, multi_input, kernels)
+                    build_physical_expression_inner(
+                        graph,
+                        e,
+                        input_schema,
+                        multi_input,
+                        lambda_vars,
+                        kernels,
+                    )
                 })
                 .transpose()?;
             Ok(Arc::new(CaseExpr::try_new(operand, when_then, else_expr)?))
         }
         ExpressionKind::InList(in_list_expr) => {
-            let expr = build_physical_expression_with_map(
+            let expr = build_physical_expression_inner(
                 graph,
                 in_list_expr.expression,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             let list = in_list_expr
                 .list
                 .iter()
                 .map(|&item| {
-                    build_physical_expression_with_map(
+                    build_physical_expression_inner(
                         graph,
                         item,
                         input_schema,
                         multi_input,
+                        lambda_vars,
                         kernels,
                     )
                 })
@@ -329,18 +395,20 @@ pub fn build_physical_expression_with_map(
             Ok(in_list(expr, list, &in_list_expr.negated, schema.as_ref())?)
         }
         ExpressionKind::Like(like) => {
-            let expr = build_physical_expression_with_map(
+            let expr = build_physical_expression_inner(
                 graph,
                 like.expression,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
-            let pattern = build_physical_expression_with_map(
+            let pattern = build_physical_expression_inner(
                 graph,
                 like.pattern,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             Ok(Arc::new(LikeExpr::new(
@@ -351,11 +419,12 @@ pub fn build_physical_expression_with_map(
             )))
         }
         ExpressionKind::GetStructField(get) => {
-            let child = build_physical_expression_with_map(
+            let child = build_physical_expression_inner(
                 graph,
                 get.expression,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             let field_name = require_symbol(graph.symbols(), get.field_name)?;
@@ -395,18 +464,20 @@ pub fn build_physical_expression_with_map(
             })
         }
         ExpressionKind::ExtractValue { child, extraction } => {
-            let child_phys = build_physical_expression_with_map(
+            let child_phys = build_physical_expression_inner(
                 graph,
                 *child,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
-            let ext_phys = build_physical_expression_with_map(
+            let ext_phys = build_physical_expression_inner(
                 graph,
                 *extraction,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             let Deferred::Ready(return_field) = &expression.field else {
@@ -470,11 +541,12 @@ pub fn build_physical_expression_with_map(
             }
         }
         ExpressionKind::UpdateFields(update) => {
-            let struct_phys = build_physical_expression_with_map(
+            let struct_phys = build_physical_expression_inner(
                 graph,
                 update.struct_expr,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             let Deferred::Ready(return_field) = &expression.field else {
@@ -497,11 +569,12 @@ pub fn build_physical_expression_with_map(
                     "UpdateFields drop_field physical execution is not yet supported".to_string(),
                 ));
             };
-            let value_phys = build_physical_expression_with_map(
+            let value_phys = build_physical_expression_inner(
                 graph,
                 value_expr,
                 input_schema,
                 multi_input,
+                lambda_vars,
                 kernels,
             )?;
             let udf = Arc::new(datafusion_expr::ScalarUDF::from(
@@ -541,11 +614,12 @@ pub fn build_physical_expression_with_map(
                 .arguments
                 .iter()
                 .map(|argument| {
-                    build_physical_expression_with_map(
+                    build_physical_expression_inner(
                         graph,
                         argument.expression,
                         input_schema,
                         multi_input,
+                        lambda_vars,
                         kernels,
                     )
                 })
@@ -554,7 +628,8 @@ pub fn build_physical_expression_with_map(
             let mut argument_constants = Vec::with_capacity(call.arguments.len());
             let mut argument_names = Vec::with_capacity(call.arguments.len());
             let mut argument_aliases = Vec::with_capacity(call.arguments.len());
-            for argument in &call.arguments {
+            let mut argument_lambdas = Vec::with_capacity(call.arguments.len());
+            for (arg_idx, argument) in call.arguments.iter().enumerate() {
                 let argument_node = graph.expression(argument.expression).ok_or_else(|| {
                     PlanBackendError::Admission(format!(
                         "invalid argument expression id {}",
@@ -575,8 +650,28 @@ pub fn build_physical_expression_with_map(
                 argument_names.push(alias.clone().unwrap_or_else(|| arrow_field.name().clone()));
                 argument_aliases.push(alias);
                 argument_fields.push(Arc::new(arrow_field));
+                let lambda_params = match &argument_node.kind {
+                    ExpressionKind::Lambda(lambda) => Some(
+                        lambda
+                            .parameters
+                            .iter()
+                            .map(|p| {
+                                p.name
+                                    .last()
+                                    .map(|sym| require_symbol(graph.symbols(), *sym))
+                                    .transpose()
+                                    .map(|opt| opt.unwrap_or_else(|| "_".to_string()))
+                            })
+                            .collect::<PlanBackendResult<Vec<_>>>()?,
+                    ),
+                    _ => None,
+                };
+                argument_lambdas.push(lambda_params);
                 let constant = match &argument_node.kind {
                     ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
+                    _ if matches!(argument_node.properties, Deferred::Ready(p) if p.constant) => {
+                        eval_constant_physical_expr(&argument_expressions[arg_idx])
+                    }
                     _ => None,
                 };
                 argument_constants.push(constant);
@@ -590,6 +685,7 @@ pub fn build_physical_expression_with_map(
                 argument_constants,
                 argument_names,
                 argument_aliases,
+                argument_lambdas,
                 return_field,
                 ansi_mode: graph.context().semantic.ansi_mode,
                 session_timezone,
@@ -601,6 +697,69 @@ pub fn build_physical_expression_with_map(
                 &context,
             )?;
             Ok(kernel.expression)
+        }
+        ExpressionKind::Lambda(lambda) => {
+            let base_schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let base_len = base_schema.fields().len();
+            let mut extended_fields: Vec<Arc<arrow_schema::Field>> =
+                base_schema.fields().iter().cloned().collect();
+            let mut next_lambda_vars = lambda_vars.to_vec();
+            for (idx, param) in lambda.parameters.iter().enumerate() {
+                let param_field = match &param.field {
+                    Deferred::Ready(f) => {
+                        Arc::new(field_to_arrow(graph.symbols(), graph.data_types(), f)?)
+                    }
+                    Deferred::Pending(_) => {
+                        let name = param
+                            .name
+                            .last()
+                            .and_then(|s| require_symbol(graph.symbols(), *s).ok())
+                            .unwrap_or_else(|| format!("_p{idx}"));
+                        Arc::new(arrow_schema::Field::new(
+                            name,
+                            arrow_schema::DataType::Null,
+                            true,
+                        ))
+                    }
+                };
+                let slot_idx = base_len + idx;
+                extended_fields.push(Arc::clone(&param_field));
+                next_lambda_vars.push((param.id, slot_idx, param_field));
+            }
+            let extended_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+                extended_fields,
+                base_schema.metadata().clone(),
+            ));
+            let next_multi = multi_input.map(|m| MultiInputColumnMap {
+                schema: &extended_schema,
+                left_count: m.left_count,
+            });
+            build_physical_expression_inner(
+                graph,
+                lambda.body,
+                &extended_schema,
+                next_multi.as_ref(),
+                &next_lambda_vars,
+                kernels,
+            )
+        }
+        ExpressionKind::LambdaVariable { id, .. } => {
+            let Some(lid) = id else {
+                return Err(PlanBackendError::Admission(
+                    "unbound lambda variable in physical expression".to_string(),
+                ));
+            };
+            let (_, slot_idx, field) = lambda_vars
+                .iter()
+                .rev()
+                .find(|(param_id, _, _)| param_id == lid)
+                .ok_or_else(|| {
+                    PlanBackendError::Admission(format!(
+                        "lambda variable id {} not found in scope",
+                        lid.0
+                    ))
+                })?;
+            Ok(Arc::new(LambdaVariable::new(*slot_idx, Arc::clone(field))))
         }
         other => Err(PlanBackendError::Admission(format!(
             "expression kind {other:?} cannot be evaluated as a scalar physical expression"
@@ -755,8 +914,228 @@ pub fn build_datafusion_filter_expression(
                 datafusion_expr::expr::InList::new(Box::new(expr), list, in_list_expr.negated),
             )))
         }
+        ExpressionKind::Case(case) => {
+            let operand = match case.operand {
+                Some(op) => {
+                    let Some(built) = build_datafusion_filter_expression(
+                        graph,
+                        op,
+                        source_schema,
+                        source_relation_schema,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(Box::new(built))
+                }
+                None => None,
+            };
+            let mut when_then = Vec::with_capacity(case.when_then.len());
+            for &(w, t) in &case.when_then {
+                let Some(w_expr) = build_datafusion_filter_expression(
+                    graph,
+                    w,
+                    source_schema,
+                    source_relation_schema,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(t_expr) = build_datafusion_filter_expression(
+                    graph,
+                    t,
+                    source_schema,
+                    source_relation_schema,
+                )?
+                else {
+                    return Ok(None);
+                };
+                when_then.push((Box::new(w_expr), Box::new(t_expr)));
+            }
+            let else_expr = match case.else_expr {
+                Some(e) => {
+                    let Some(built) = build_datafusion_filter_expression(
+                        graph,
+                        e,
+                        source_schema,
+                        source_relation_schema,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(Box::new(built))
+                }
+                None => None,
+            };
+            Ok(Some(datafusion_expr::Expr::Case(
+                datafusion_expr::Case::new(operand, when_then, else_expr),
+            )))
+        }
+        ExpressionKind::Like(like) => {
+            let Some(expr) = build_datafusion_filter_expression(
+                graph,
+                like.expression,
+                source_schema,
+                source_relation_schema,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(pattern) = build_datafusion_filter_expression(
+                graph,
+                like.pattern,
+                source_schema,
+                source_relation_schema,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(datafusion_expr::Expr::Like(
+                datafusion_expr::Like::new(
+                    like.negated,
+                    Box::new(expr),
+                    Box::new(pattern),
+                    None,
+                    like.case_insensitive,
+                ),
+            )))
+        }
+        ExpressionKind::GetStructField(get) => {
+            let Some(child) = build_datafusion_filter_expression(
+                graph,
+                get.expression,
+                source_schema,
+                source_relation_schema,
+            )?
+            else {
+                return Ok(None);
+            };
+            let field_name = require_symbol(graph.symbols(), get.field_name)?;
+            Ok(Some(
+                datafusion::functions::core::get_field()
+                    .call(vec![child, datafusion_expr::lit(field_name)]),
+            ))
+        }
         _ => Ok(None),
     }
+}
+
+/// Lowers any bound `PlanGraph` expression (including scalar functions, casts, and struct ops)
+/// to a `datafusion_expr::Expr` by first building its `PhysicalExpr` via `FunctionKernels` and
+/// translating the resulting expression tree.
+pub fn build_datafusion_expression(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    input_schema: &Arc<arrow_schema::Schema>,
+    kernels: &dyn FunctionKernels,
+) -> PlanBackendResult<Option<datafusion_expr::Expr>> {
+    let physical = build_physical_expression(graph, id, input_schema, kernels)?;
+    Ok(physical_expr_to_datafusion_expr(&physical))
+}
+
+fn physical_expr_to_datafusion_expr(expr: &Arc<dyn PhysicalExpr>) -> Option<datafusion_expr::Expr> {
+    if let Some(lit) = expr.downcast_ref::<Literal>() {
+        return Some(datafusion_expr::Expr::Literal(lit.value().clone(), None));
+    }
+    if let Some(col) = expr.downcast_ref::<Column>() {
+        return Some(datafusion_expr::Expr::Column(
+            datafusion_common::Column::new_unqualified(col.name()),
+        ));
+    }
+    if let Some(sf) = expr.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>() {
+        let args = sf
+            .args()
+            .iter()
+            .map(physical_expr_to_datafusion_expr)
+            .collect::<Option<Vec<_>>>()?;
+        return Some(datafusion_expr::Expr::ScalarFunction(
+            datafusion_expr::expr::ScalarFunction::new_udf(Arc::new(sf.fun().clone()), args),
+        ));
+    }
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>() {
+        let left = physical_expr_to_datafusion_expr(bin.left())?;
+        let right = physical_expr_to_datafusion_expr(bin.right())?;
+        return Some(datafusion_expr::Expr::BinaryExpr(
+            datafusion_expr::BinaryExpr::new(Box::new(left), *bin.op(), Box::new(right)),
+        ));
+    }
+    if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        let inner = physical_expr_to_datafusion_expr(cast.expr())?;
+        return Some(datafusion_expr::Expr::Cast(datafusion_expr::Cast::new(
+            Box::new(inner),
+            cast.cast_type().clone(),
+        )));
+    }
+    if let Some(cast) = expr.downcast_ref::<TryCastExpr>() {
+        let inner = physical_expr_to_datafusion_expr(cast.expr())?;
+        return Some(datafusion_expr::Expr::TryCast(
+            datafusion_expr::TryCast::new(Box::new(inner), cast.cast_type().clone()),
+        ));
+    }
+    if let Some(not) = expr.downcast_ref::<NotExpr>() {
+        let inner = physical_expr_to_datafusion_expr(not.arg())?;
+        return Some(datafusion_expr::Expr::Not(Box::new(inner)));
+    }
+    if let Some(neg) = expr.downcast_ref::<NegativeExpr>() {
+        let inner = physical_expr_to_datafusion_expr(neg.arg())?;
+        return Some(datafusion_expr::Expr::Negative(Box::new(inner)));
+    }
+    if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
+        let inner = physical_expr_to_datafusion_expr(is_null.arg())?;
+        return Some(datafusion_expr::Expr::IsNull(Box::new(inner)));
+    }
+    if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
+        let inner = physical_expr_to_datafusion_expr(is_not_null.arg())?;
+        return Some(datafusion_expr::Expr::IsNotNull(Box::new(inner)));
+    }
+    if let Some(case) = expr.downcast_ref::<CaseExpr>() {
+        let operand = match case.expr() {
+            Some(op) => Some(Box::new(physical_expr_to_datafusion_expr(op)?)),
+            None => None,
+        };
+        let when_then = case
+            .when_then_expr()
+            .iter()
+            .map(|(w, t)| {
+                Some((
+                    Box::new(physical_expr_to_datafusion_expr(w)?),
+                    Box::new(physical_expr_to_datafusion_expr(t)?),
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let else_expr = match case.else_expr() {
+            Some(e) => Some(Box::new(physical_expr_to_datafusion_expr(e)?)),
+            None => None,
+        };
+        return Some(datafusion_expr::Expr::Case(datafusion_expr::Case::new(
+            operand, when_then, else_expr,
+        )));
+    }
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        let inner = physical_expr_to_datafusion_expr(like.expr())?;
+        let pattern = physical_expr_to_datafusion_expr(like.pattern())?;
+        return Some(datafusion_expr::Expr::Like(datafusion_expr::Like::new(
+            like.negated(),
+            Box::new(inner),
+            Box::new(pattern),
+            None,
+            like.case_insensitive(),
+        )));
+    }
+    if let Some(in_list_expr) =
+        expr.downcast_ref::<datafusion_physical_expr::expressions::InListExpr>()
+    {
+        let inner = physical_expr_to_datafusion_expr(in_list_expr.expr())?;
+        let list = in_list_expr
+            .list()
+            .iter()
+            .map(physical_expr_to_datafusion_expr)
+            .collect::<Option<Vec<_>>>()?;
+        return Some(datafusion_expr::Expr::InList(
+            datafusion_expr::expr::InList::new(Box::new(inner), list, in_list_expr.negated()),
+        ));
+    }
+    None
 }
 
 pub(crate) fn to_datafusion_operator(operator: BinaryOperator) -> Operator {
@@ -784,5 +1163,586 @@ pub(crate) fn to_datafusion_operator(operator: BinaryOperator) -> Operator {
         BinaryOperator::IsNotDistinctFrom => Operator::IsNotDistinctFrom,
         BinaryOperator::RegexMatch => Operator::RegexMatch,
         BinaryOperator::RegexNotMatch => Operator::RegexNotMatch,
+    }
+}
+
+fn build_positional_struct_rename_type(
+    from: &arrow_schema::DataType,
+    to: &arrow_schema::DataType,
+) -> arrow_schema::DataType {
+    match (from, to) {
+        (
+            arrow_schema::DataType::Struct(src_fields),
+            arrow_schema::DataType::Struct(tgt_fields),
+        ) if src_fields.len() == tgt_fields.len() => {
+            let fields: arrow_schema::Fields = src_fields
+                .iter()
+                .zip(tgt_fields.iter())
+                .map(|(src, tgt)| {
+                    Arc::new(
+                        arrow_schema::Field::new(
+                            tgt.name(),
+                            build_positional_struct_rename_type(src.data_type(), tgt.data_type()),
+                            src.is_nullable(),
+                        )
+                        .with_metadata(src.metadata().clone()),
+                    )
+                })
+                .collect();
+            arrow_schema::DataType::Struct(fields)
+        }
+        (arrow_schema::DataType::List(src), arrow_schema::DataType::List(tgt)) => {
+            arrow_schema::DataType::List(Arc::new(
+                arrow_schema::Field::new(
+                    tgt.name(),
+                    build_positional_struct_rename_type(src.data_type(), tgt.data_type()),
+                    src.is_nullable(),
+                )
+                .with_metadata(src.metadata().clone()),
+            ))
+        }
+        (arrow_schema::DataType::LargeList(src), arrow_schema::DataType::LargeList(tgt)) => {
+            arrow_schema::DataType::LargeList(Arc::new(
+                arrow_schema::Field::new(
+                    tgt.name(),
+                    build_positional_struct_rename_type(src.data_type(), tgt.data_type()),
+                    src.is_nullable(),
+                )
+                .with_metadata(src.metadata().clone()),
+            ))
+        }
+        (
+            arrow_schema::DataType::FixedSizeList(src, sa),
+            arrow_schema::DataType::FixedSizeList(tgt, _),
+        ) => arrow_schema::DataType::FixedSizeList(
+            Arc::new(
+                arrow_schema::Field::new(
+                    tgt.name(),
+                    build_positional_struct_rename_type(src.data_type(), tgt.data_type()),
+                    src.is_nullable(),
+                )
+                .with_metadata(src.metadata().clone()),
+            ),
+            *sa,
+        ),
+        (arrow_schema::DataType::Map(src, sorted), arrow_schema::DataType::Map(tgt, _)) => {
+            arrow_schema::DataType::Map(
+                Arc::new(
+                    arrow_schema::Field::new(
+                        tgt.name(),
+                        build_positional_struct_rename_type(src.data_type(), tgt.data_type()),
+                        src.is_nullable(),
+                    )
+                    .with_metadata(src.metadata().clone()),
+                ),
+                *sorted,
+            )
+        }
+        _ => from.clone(),
+    }
+}
+
+fn wrap_scalar_udf_call(
+    udf: datafusion_expr::ScalarUDF,
+    args: Vec<Arc<dyn PhysicalExpr>>,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let arg_fields: Vec<Arc<arrow_schema::Field>> = args
+        .iter()
+        .map(|arg| arg.return_field(schema))
+        .collect::<datafusion_common::Result<Vec<_>>>()?;
+    let scalar_args: Vec<Option<ScalarValue>> = args
+        .iter()
+        .map(|arg| arg.downcast_ref::<Literal>().map(|lit| lit.value().clone()))
+        .collect();
+    let scalar_refs: Vec<Option<&ScalarValue>> = scalar_args.iter().map(|s| s.as_ref()).collect();
+    let return_field = udf.return_field_from_args(datafusion_expr::ReturnFieldArgs {
+        arg_fields: &arg_fields,
+        scalar_arguments: &scalar_refs,
+    })?;
+    let name = udf.name().to_string();
+    Ok(Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
+        &name,
+        Arc::new(udf),
+        args,
+        return_field,
+        Arc::new(datafusion_common::config::ConfigOptions::default()),
+    )))
+}
+
+fn eval_constant_physical_expr(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
+    let empty_schema = Arc::new(arrow_schema::Schema::empty());
+    let batch = arrow::record_batch::RecordBatch::try_new_with_options(
+        empty_schema,
+        Vec::new(),
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .ok()?;
+    match expr.evaluate(&batch).ok()? {
+        datafusion_expr::ColumnarValue::Scalar(s) => Some(s),
+        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+            ScalarValue::try_from_array(&arr, 0).ok()
+        }
+        _ => None,
+    }
+}
+
+fn is_scalar_pandas_iter_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    if let Some(sf) = expr.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+        && let Some(py) = sf
+            .fun()
+            .inner()
+            .downcast_ref::<sail_python_udf::udf::pyspark_udf::PySparkUDF>()
+    {
+        return py.kind() == sail_python_udf::udf::pyspark_udf::PySparkUdfKind::ScalarPandasIter;
+    }
+    false
+}
+
+fn contains_scalar_pandas_iter_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if is_scalar_pandas_iter_udf(node) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+fn contains_async_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if let Some(sf) = node.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+            && sf.fun().as_async().is_some()
+        {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+pub(crate) type ExtractedAsyncExprs = (
+    Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    Vec<Arc<dyn PhysicalExpr>>,
+);
+
+struct PendingScalarIterUdf {
+    udf_name: String,
+    payload: Vec<u8>,
+    output_type: arrow_schema::DataType,
+    udf_cfg: Arc<sail_python_udf::config::PySparkUdfConfig>,
+    args: Vec<Arc<dyn PhysicalExpr>>,
+    col_name: String,
+}
+
+/// Extracts scalar iterator Python UDFs (`MapPartitionsExec`) and async scalar UDF calls
+/// (`AsyncFuncExec`) into stages below the current operator, rewriting references in `exprs`
+/// to the appended columns.
+pub(crate) fn extract_async_exprs(
+    mut input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    mut exprs: Vec<Arc<dyn PhysicalExpr>>,
+) -> PlanBackendResult<ExtractedAsyncExprs> {
+    use datafusion::physical_plan::async_func::AsyncFuncExec;
+    use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_physical_expr::async_scalar_function::AsyncFuncExpr;
+
+    // 1. Extract ScalarPandasIter UDFs into MapPartitionsExec(PySparkScalarPandasIterUDF).
+    if exprs.iter().any(contains_scalar_pandas_iter_udf) {
+        for round in 0..8 {
+            let mut extracted = false;
+            for expr in &mut exprs {
+                let mut pending: Option<PendingScalarIterUdf> = None;
+                let current_schema = input.schema();
+                let base_len = current_schema.fields().len();
+                let transformed = Arc::clone(expr).transform_up(|node| {
+                    if pending.is_none()
+                        && let Some(sf) =
+                            node.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+                        && let Some(py) =
+                            sf.fun()
+                                .inner()
+                                .downcast_ref::<sail_python_udf::udf::pyspark_udf::PySparkUDF>()
+                        && py.kind()
+                            == sail_python_udf::udf::pyspark_udf::PySparkUdfKind::ScalarPandasIter
+                        && !sf.args().iter().any(contains_scalar_pandas_iter_udf)
+                    {
+                        let col_idx = base_len;
+                        let col_name = format!("__sail_iter_{round}_{col_idx}");
+                        pending = Some(PendingScalarIterUdf {
+                            udf_name: sf.fun().name().to_string(),
+                            payload: py.payload().to_vec(),
+                            output_type: py.output_type().clone(),
+                            udf_cfg: Arc::clone(py.config()),
+                            args: sf.args().to_vec(),
+                            col_name: col_name.clone(),
+                        });
+                        return Ok(Transformed::yes(
+                            Arc::new(Column::new(&col_name, col_idx)) as Arc<dyn PhysicalExpr>
+                        ));
+                    }
+                    Ok(Transformed::no(node))
+                })?;
+                if let Some(PendingScalarIterUdf {
+                    udf_name,
+                    payload,
+                    output_type,
+                    udf_cfg,
+                    args,
+                    col_name,
+                }) = pending
+                {
+                    *expr = transformed.data;
+                    let mut proj_exprs: Vec<ProjectionExpr> = current_schema
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            ProjectionExpr::new(
+                                Arc::new(Column::new(f.name(), i)),
+                                f.name().clone(),
+                            )
+                        })
+                        .collect();
+                    for (arg_i, arg_expr) in args.into_iter().enumerate() {
+                        proj_exprs.push(ProjectionExpr::new(
+                            arg_expr,
+                            format!("__sail_iter_arg_{round}_{arg_i}"),
+                        ));
+                    }
+                    let projected: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+                        Arc::new(ProjectionExec::try_new(proj_exprs, Arc::clone(&input))?);
+                    let mut out_fields: Vec<Arc<arrow_schema::Field>> =
+                        current_schema.fields().iter().cloned().collect();
+                    out_fields.push(Arc::new(arrow_schema::Field::new(
+                        col_name,
+                        output_type,
+                        true,
+                    )));
+                    let out_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+                        out_fields,
+                        current_schema.metadata().clone(),
+                    ));
+                    let stream_udf =
+                        sail_python_udf::udf::pyspark_scalar_iter_udf::PySparkScalarPandasIterUDF::try_new(
+                            udf_name,
+                            payload,
+                            Arc::clone(&out_schema),
+                            udf_cfg,
+                        )?;
+                    input = Arc::new(sail_physical_plan::map_partitions::MapPartitionsExec::new(
+                        projected,
+                        Arc::new(stream_udf),
+                        out_schema,
+                    ));
+                    extracted = true;
+                }
+            }
+            if !extracted {
+                break;
+            }
+        }
+    }
+
+    if !exprs.iter().any(contains_async_udf) {
+        return Ok((input, exprs));
+    }
+    for round in 0..8 {
+        let current_schema = input.schema();
+        let base_len = current_schema.fields().len();
+        let mut async_exprs: Vec<Arc<AsyncFuncExpr>> = Vec::new();
+        for expr in &mut exprs {
+            let transformed = Arc::clone(expr).transform_up(|node| {
+                if let Some(sf) =
+                    node.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+                    && sf.fun().as_async().is_some()
+                    && !sf.args().iter().any(contains_async_udf)
+                {
+                    let col_idx = base_len + async_exprs.len();
+                    let col_name = format!("__sail_async_{round}_{}", async_exprs.len());
+                    let async_expr =
+                        AsyncFuncExpr::try_new(col_name.clone(), node, current_schema.as_ref())?;
+                    async_exprs.push(Arc::new(async_expr));
+                    return Ok(Transformed::yes(
+                        Arc::new(Column::new(&col_name, col_idx)) as Arc<dyn PhysicalExpr>
+                    ));
+                }
+                Ok(Transformed::no(node))
+            })?;
+            *expr = transformed.data;
+        }
+        if async_exprs.is_empty() {
+            break;
+        }
+        input = Arc::new(AsyncFuncExec::try_new(async_exprs, input)?);
+    }
+    Ok((input, exprs))
+}
+
+/// Builds a Spark-compatible physical cast, handling Variant extraction, UUID conversions,
+/// and positional struct field renaming (including duplicate field names).
+pub fn build_physical_cast(
+    child: Arc<dyn PhysicalExpr>,
+    target_field: &arrow_schema::Field,
+    is_try: bool,
+    ansi_mode: bool,
+    session_timezone: &str,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let target_type = target_field.data_type().clone();
+    if let Ok(source_field) = child.return_field(schema) {
+        if sail_common_datafusion::variant::is_variant_storage_field(source_field.as_ref()) {
+            let tz: Arc<str> = Arc::from(session_timezone);
+            return wrap_variant_cast(child, &target_type, is_try, tz, schema);
+        }
+        let target_ref = Arc::new(target_field.clone());
+        if sail_common_datafusion::uuid::contains_uuid(source_field.as_ref())
+            || sail_common_datafusion::uuid::contains_uuid(target_ref.as_ref())
+        {
+            let source_type = source_field.data_type().clone();
+            let unique_target = unique_struct_field_names(&target_type);
+            let renamed_type = build_positional_struct_rename_type(&source_type, &unique_target);
+            let prepare_for_cast = unique_target != target_type && renamed_type != unique_target;
+            let mut expr = if renamed_type != source_type || prepare_for_cast {
+                wrap_struct_rename_with_prepare(child, renamed_type, prepare_for_cast, schema)?
+            } else {
+                child
+            };
+            let unique_target_field =
+                Arc::new(target_field.clone().with_data_type(unique_target.clone()));
+            let uuid_safe = is_try || !ansi_mode;
+            expr = wrap_uuid_cast(expr, Arc::clone(&unique_target_field), uuid_safe, schema)?;
+            if expr.data_type(schema).ok().as_ref() != Some(&unique_target) {
+                expr = cast_struct_positionally_physical(
+                    expr,
+                    &unique_target,
+                    is_try,
+                    ansi_mode,
+                    schema,
+                )?;
+                expr = wrap_uuid_cast(expr, unique_target_field, uuid_safe, schema)?;
+            }
+            if unique_target != target_type {
+                expr = wrap_struct_rename(expr, target_type, schema)?;
+                expr = wrap_uuid_cast(expr, target_ref, uuid_safe, schema)?;
+            }
+            return Ok(expr);
+        }
+        return cast_struct_positionally_physical(child, &target_type, is_try, ansi_mode, schema);
+    }
+    if is_try {
+        Ok(Arc::new(TryCastExpr::new(child, target_type)))
+    } else {
+        let options = CastOptions {
+            safe: !ansi_mode,
+            ..CastOptions::default()
+        };
+        Ok(Arc::new(CastExpr::new(child, target_type, Some(options))))
+    }
+}
+
+fn cast_struct_positionally_physical(
+    child: Arc<dyn PhysicalExpr>,
+    to: &arrow_schema::DataType,
+    is_try: bool,
+    ansi_mode: bool,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let from = child.data_type(schema)?;
+    let target = unique_struct_field_names(to);
+    let renamed_type = build_positional_struct_rename_type(&from, &target);
+    let prepare_for_cast = &target != to && renamed_type != target;
+    let renamed = if renamed_type != from || prepare_for_cast {
+        wrap_struct_rename_with_prepare(child, renamed_type.clone(), prepare_for_cast, schema)?
+    } else {
+        child
+    };
+    let converted: Arc<dyn PhysicalExpr> = if renamed_type == target {
+        renamed
+    } else if is_try {
+        Arc::new(TryCastExpr::new(renamed, target.clone()))
+    } else {
+        let options = CastOptions {
+            safe: !ansi_mode,
+            ..CastOptions::default()
+        };
+        Arc::new(CastExpr::new(renamed, target.clone(), Some(options)))
+    };
+    if &target != to {
+        wrap_struct_rename(converted, to.clone(), schema)
+    } else {
+        Ok(converted)
+    }
+}
+
+fn unique_struct_field_names(data_type: &arrow_schema::DataType) -> arrow_schema::DataType {
+    let nested = |field: &Arc<arrow_schema::Field>| {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(unique_struct_field_names(field.data_type())),
+        )
+    };
+    match data_type {
+        arrow_schema::DataType::Struct(fields) => {
+            let mut names = std::collections::HashSet::new();
+            let duplicate = fields.iter().any(|field| !names.insert(field.name()));
+            arrow_schema::DataType::Struct(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, field)| {
+                        let field = nested(field);
+                        if duplicate {
+                            Arc::new(
+                                field
+                                    .as_ref()
+                                    .clone()
+                                    .with_name(format!("__sail_cast_{index}")),
+                            )
+                        } else {
+                            field
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        arrow_schema::DataType::List(field) => arrow_schema::DataType::List(nested(field)),
+        arrow_schema::DataType::LargeList(field) => {
+            arrow_schema::DataType::LargeList(nested(field))
+        }
+        arrow_schema::DataType::FixedSizeList(field, size) => {
+            arrow_schema::DataType::FixedSizeList(nested(field), *size)
+        }
+        arrow_schema::DataType::Map(field, sorted) => {
+            arrow_schema::DataType::Map(nested(field), *sorted)
+        }
+        _ => data_type.clone(),
+    }
+}
+
+fn wrap_struct_rename_with_prepare(
+    child: Arc<dyn PhysicalExpr>,
+    target_type: arrow_schema::DataType,
+    prepare_for_cast: bool,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let udf = datafusion_expr::ScalarUDF::from(
+        sail_function::scalar::r#struct::struct_rename::StructRename::new(target_type),
+    );
+    let args = if prepare_for_cast {
+        vec![
+            child,
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ]
+    } else {
+        vec![child]
+    };
+    wrap_scalar_udf_call(udf, args, schema)
+}
+
+fn wrap_struct_rename(
+    child: Arc<dyn PhysicalExpr>,
+    target_type: arrow_schema::DataType,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    wrap_struct_rename_with_prepare(child, target_type, false, schema)
+}
+
+fn wrap_uuid_cast(
+    child: Arc<dyn PhysicalExpr>,
+    target: Arc<arrow_schema::Field>,
+    safe: bool,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let udf =
+        datafusion_expr::ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(target, safe));
+    wrap_scalar_udf_call(udf, vec![child], schema)
+}
+
+fn wrap_variant_cast(
+    child: Arc<dyn PhysicalExpr>,
+    target_type: &arrow_schema::DataType,
+    safe: bool,
+    timezone: Arc<str>,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let target_str = arrow_type_to_spark_simple_string(target_type);
+    let udf = datafusion_expr::ScalarUDF::from(
+        sail_function::scalar::variant::variant_get::VariantGet::new(safe, timezone),
+    );
+    let path_lit: Arc<dyn PhysicalExpr> =
+        Arc::new(Literal::new(ScalarValue::Utf8(Some("$".to_string()))));
+    let type_lit: Arc<dyn PhysicalExpr> =
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(target_str))));
+    wrap_scalar_udf_call(udf, vec![child, path_lit, type_lit], schema)
+}
+
+fn arrow_type_to_spark_simple_string(dt: &arrow_schema::DataType) -> String {
+    match dt {
+        arrow_schema::DataType::Null => "void".to_string(),
+        arrow_schema::DataType::Boolean => "boolean".to_string(),
+        arrow_schema::DataType::Int8 => "tinyint".to_string(),
+        arrow_schema::DataType::Int16 => "smallint".to_string(),
+        arrow_schema::DataType::Int32 => "int".to_string(),
+        arrow_schema::DataType::Int64 => "bigint".to_string(),
+        arrow_schema::DataType::Float16 | arrow_schema::DataType::Float32 => "float".to_string(),
+        arrow_schema::DataType::Float64 => "double".to_string(),
+        arrow_schema::DataType::Decimal128(p, s) | arrow_schema::DataType::Decimal256(p, s) => {
+            format!("decimal({p},{s})")
+        }
+        arrow_schema::DataType::Utf8
+        | arrow_schema::DataType::LargeUtf8
+        | arrow_schema::DataType::Utf8View => "string".to_string(),
+        arrow_schema::DataType::Binary
+        | arrow_schema::DataType::LargeBinary
+        | arrow_schema::DataType::BinaryView
+        | arrow_schema::DataType::FixedSizeBinary(_) => "binary".to_string(),
+        arrow_schema::DataType::Date32 | arrow_schema::DataType::Date64 => "date".to_string(),
+        arrow_schema::DataType::Timestamp(_, Some(_)) => "timestamp".to_string(),
+        arrow_schema::DataType::Timestamp(_, None) => "timestamp_ntz".to_string(),
+        arrow_schema::DataType::Time32(_) | arrow_schema::DataType::Time64(_) => "time".to_string(),
+        arrow_schema::DataType::List(f)
+        | arrow_schema::DataType::LargeList(f)
+        | arrow_schema::DataType::FixedSizeList(f, _) => {
+            format!(
+                "array<{}>",
+                arrow_type_to_spark_simple_string(f.data_type())
+            )
+        }
+        arrow_schema::DataType::Struct(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}:{}",
+                        f.name(),
+                        arrow_type_to_spark_simple_string(f.data_type())
+                    )
+                })
+                .collect();
+            format!("struct<{}>", parts.join(","))
+        }
+        arrow_schema::DataType::Map(entries, _) => {
+            if let arrow_schema::DataType::Struct(kv) = entries.data_type()
+                && kv.len() == 2
+            {
+                format!(
+                    "map<{},{}>",
+                    arrow_type_to_spark_simple_string(kv[0].data_type()),
+                    arrow_type_to_spark_simple_string(kv[1].data_type())
+                )
+            } else {
+                "map<string,string>".to_string()
+            }
+        }
+        _ => "string".to_string(),
     }
 }

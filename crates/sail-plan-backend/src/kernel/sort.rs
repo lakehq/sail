@@ -12,7 +12,7 @@ use sail_physical_plan::tail::TailExec;
 use sail_plan_core::graph::{Limit, PlanGraph, Sort, SortOrderExpr, Tail};
 
 use crate::error::PlanBackendResult;
-use crate::kernel::expression::build_physical_expression;
+use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::registry::FunctionKernels;
 
 pub fn build_physical_sort_exprs(
@@ -44,8 +44,21 @@ pub fn build_sort_execution_plan(
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
+    let orig_len = input_schema.fields().len();
     let exprs = build_physical_sort_exprs(graph, &sort.order, &input_schema, kernels)?;
-    let Some(lex) = LexOrdering::new(exprs) else {
+    if exprs.is_empty() {
+        return Ok(input);
+    }
+    let raw_exprs: Vec<_> = exprs.iter().map(|e| Arc::clone(&e.expr)).collect();
+    let options: Vec<_> = exprs.iter().map(|e| e.options).collect();
+    let (input, rewritten) = extract_async_exprs(input, raw_exprs)?;
+    let needs_trim = input.schema().fields().len() > orig_len;
+    let sort_exprs: Vec<PhysicalSortExpr> = rewritten
+        .into_iter()
+        .zip(options)
+        .map(|(expr, options)| PhysicalSortExpr { expr, options })
+        .collect();
+    let Some(lex) = LexOrdering::new(sort_exprs) else {
         return Ok(input);
     };
     let input = if sort.is_global {
@@ -53,10 +66,26 @@ pub fn build_sort_execution_plan(
     } else {
         input
     };
-    let exec = SortExec::new(lex, input)
-        .with_preserve_partitioning(!sort.is_global)
-        .with_fetch(sort.fetch.map(|n| n as usize));
-    Ok(Arc::new(exec))
+    let mut exec: Arc<dyn ExecutionPlan> = Arc::new(
+        SortExec::new(lex, input)
+            .with_preserve_partitioning(!sort.is_global)
+            .with_fetch(sort.fetch.map(|n| n as usize)),
+    );
+    if needs_trim {
+        let proj_exprs: Vec<_> = (0..orig_len)
+            .map(|i| {
+                let name = input_schema.field(i).name().clone();
+                datafusion::physical_plan::projection::ProjectionExpr::new(
+                    Arc::new(datafusion_physical_expr::expressions::Column::new(&name, i)),
+                    name,
+                )
+            })
+            .collect();
+        exec = Arc::new(
+            datafusion::physical_plan::projection::ProjectionExec::try_new(proj_exprs, exec)?,
+        );
+    }
+    Ok(exec)
 }
 
 /// Builds a `GlobalLimitExec`.

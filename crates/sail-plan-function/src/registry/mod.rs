@@ -3,21 +3,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{Field, FieldRef, Schema as ArrowSchema};
+use datafusion::config::ConfigOptions;
 use datafusion::execution::FunctionRegistry;
-use datafusion::execution::context::ExecutionProps;
-use datafusion::logical_expr::simplify::SimplifyContextBuilder;
-use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::window::WindowExpr;
-use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion::physical_plan::windows::create_window_expr;
-use datafusion::prelude::SessionContext;
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column as DfColumn, DFSchema, ScalarValue};
-use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{Expr, ExprSchemable, ScalarUDF, WindowFrame};
+use datafusion_common::ScalarValue;
+use datafusion_expr::{AggregateUDF, Operator, ScalarUDF, WindowFunctionDefinition};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{
     AggregateFunctionKernel, AggregateFunctionKernelContext, FunctionBindInput, FunctionBindOutput,
@@ -39,6 +34,10 @@ use crate::catalog::{
     BUILT_IN_GENERATOR_FUNCTIONS, BUILT_IN_SCALAR_FUNCTIONS, get_built_in_aggregate_function,
     get_built_in_window_function, is_built_in_generator_function,
 };
+use crate::expr::{
+    FunctionExpr, PhysicalEvalContext, TypeEvalContext, call_udf, cast_physical_if_needed,
+    coerce_aggregate_udf_fields, coerce_window_udf_fields,
+};
 use crate::scalar::register_builtin_scalars;
 
 const SPARK_SCALAR_PREFIX: &str = "spark.scalar.";
@@ -47,6 +46,7 @@ const SPARK_AGG_PREFIX: &str = "spark.agg.";
 const SPARK_WIN_PREFIX: &str = "spark.win.";
 const SPARK_GEN_PREFIX: &str = "spark.gen.";
 const SPARK_UDF_PREFIX: &str = "spark.udf.";
+const SPARK_UDAF_PREFIX: &str = "spark.udaf.";
 
 /// Planning contract and execution kernel factory for one versioned scalar function primitive.
 pub trait ScalarFunctionPrimitive: Send + Sync {
@@ -69,6 +69,7 @@ pub trait ScalarFunctionPrimitive: Send + Sync {
 pub struct FunctionPrimitiveRegistry {
     scalars: HashMap<(String, u32), Arc<dyn ScalarFunctionPrimitive>>,
     udfs: RwLock<HashMap<String, Arc<ScalarUDF>>>,
+    udafs: RwLock<HashMap<String, Arc<AggregateUDF>>>,
 }
 
 impl FunctionPrimitiveRegistry {
@@ -76,6 +77,7 @@ impl FunctionPrimitiveRegistry {
         Self {
             scalars: HashMap::new(),
             udfs: RwLock::new(HashMap::new()),
+            udafs: RwLock::new(HashMap::new()),
         }
     }
 
@@ -116,6 +118,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             || name.starts_with(SPARK_WIN_PREFIX)
             || name.starts_with(SPARK_GEN_PREFIX)
             || name.starts_with(SPARK_UDF_PREFIX)
+            || name.starts_with(SPARK_UDAF_PREFIX)
     }
 
     fn bind_function(
@@ -127,44 +130,100 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             .last()
             .ok_or_else(|| PlanBackendError::Unsupported("empty function name".to_string()))?;
         let canonical = raw_name.to_ascii_lowercase();
-        let (df_schema, arg_exprs) = build_arg_schema_and_exprs(
-            &input.argument_fields,
-            &input.argument_constants,
-            &input.argument_aliases,
-        )?;
         let plan_config = Arc::new(build_plan_config(input.ansi_mode, &input.session_timezone));
+
+        let mut all_fields = input.argument_fields.clone();
+        let mut all_constants = input.argument_constants.clone();
+        let mut all_aliases = input.argument_aliases.clone();
+        let arg_exprs: Vec<FunctionExpr> = (0..input.argument_fields.len())
+            .map(
+                |i| match input.argument_lambdas.get(i).and_then(|l| l.as_ref()) {
+                    Some(params) => FunctionExpr::Lambda {
+                        params: params.clone(),
+                        body: Box::new(FunctionExpr::Arg(i)),
+                    },
+                    None => FunctionExpr::Arg(i),
+                },
+            )
+            .collect();
+        let order_by_start = all_fields.len();
+        for f in &input.order_by_fields {
+            all_fields.push(Arc::clone(f));
+            all_constants.push(None);
+            all_aliases.push(None);
+        }
+        let order_by_args: Vec<FunctionExpr> = (order_by_start..all_fields.len())
+            .map(FunctionExpr::Arg)
+            .collect();
+
+        let type_ctx = TypeEvalContext::new(
+            &all_fields,
+            &all_constants,
+            &all_aliases,
+            &plan_config.session_timezone,
+        );
         let func_ctx = FunctionContextInput {
             argument_display_names: &input.argument_names,
             plan_config: &plan_config,
-            session_context: input.session,
-            schema: &df_schema,
+            type_ctx: &type_ctx,
+            session_context: Some(input.session),
         };
 
         // 1. Window function binding.
         if input.is_window {
-            let win_fn = get_built_in_window_function(&canonical)?;
-            let expr = win_fn(WinFunctionInput {
-                arguments: arg_exprs,
-                partition_by: Vec::new(),
-                order_by: Vec::new(),
-                window_frame: WindowFrame::new(None),
-                ignore_nulls: input.ignore_nulls,
-                distinct: input.is_distinct,
-                function_context: func_ctx,
-            })?;
-            let expr = apply_type_coercion(expr, &df_schema)?;
-            let (_, field) = expr.to_field(&df_schema)?;
-            return Ok(FunctionBindOutput {
-                key_name: canonical.clone(),
-                key_version: BUILTIN_PRIMITIVE_VERSION,
-                primitive_name: format!("{SPARK_WIN_PREFIX}{canonical}"),
-                primitive_version: BUILTIN_PRIMITIVE_VERSION,
-                kind: FunctionKind::Window,
-                options: FunctionOptions::pure_total(),
-                coercions: vec![None; input.argument_fields.len()],
-                return_field: field.as_ref().clone(),
-                properties: ExpressionProperties::pure_total(),
-            });
+            if let Ok(win_fn) = get_built_in_window_function(&canonical) {
+                let expr = win_fn(WinFunctionInput {
+                    arguments: arg_exprs,
+                    ignore_nulls: input.ignore_nulls,
+                    distinct: input.is_distinct,
+                    function_context: func_ctx,
+                })?;
+                let field = expr.infer_field(&type_ctx)?;
+                return Ok(FunctionBindOutput {
+                    key_name: canonical.clone(),
+                    key_version: BUILTIN_PRIMITIVE_VERSION,
+                    primitive_name: format!("{SPARK_WIN_PREFIX}{canonical}"),
+                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                    kind: FunctionKind::Window,
+                    options: FunctionOptions::pure_total(),
+                    coercions: vec![None; input.argument_fields.len()],
+                    return_field: field.as_ref().clone(),
+                    properties: ExpressionProperties::pure_total(),
+                });
+            }
+            if let Ok(udaf) = input
+                .session
+                .udaf(raw_name)
+                .or_else(|_| input.session.udaf(&canonical))
+            {
+                if let Ok(mut guard) = self.udafs.write() {
+                    guard.insert(raw_name.clone(), Arc::clone(&udaf));
+                }
+                let field_args: Vec<FieldRef> = if input.argument_fields.is_empty() {
+                    vec![Arc::new(Field::new(
+                        "arg0",
+                        arrow_schema::DataType::Int64,
+                        false,
+                    ))]
+                } else {
+                    input.argument_fields.clone()
+                };
+                let field = udaf.return_field(&field_args)?;
+                return Ok(FunctionBindOutput {
+                    key_name: raw_name.clone(),
+                    key_version: BUILTIN_PRIMITIVE_VERSION,
+                    primitive_name: format!("{SPARK_UDAF_PREFIX}{raw_name}"),
+                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                    kind: FunctionKind::Window,
+                    options: FunctionOptions::pure_total(),
+                    coercions: vec![None; input.argument_fields.len()],
+                    return_field: field.as_ref().clone(),
+                    properties: ExpressionProperties::pure_total(),
+                });
+            }
+            return Err(PlanBackendError::Unsupported(format!(
+                "unknown window function: {raw_name}"
+            )));
         }
 
         // 2. Generator function binding.
@@ -178,8 +237,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 arguments: arg_exprs,
                 function_context: func_ctx,
             })?;
-            let expr = apply_type_coercion(expr, &df_schema)?;
-            let (_, field) = expr.to_field(&df_schema)?;
+            let field = expr.infer_field(&type_ctx)?;
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: BUILTIN_PRIMITIVE_VERSION,
@@ -193,8 +251,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             });
         }
 
-        // 3. Aggregate function binding (when name is an aggregate and not shadowed by scalar, or
-        //    when aggregate-only clauses like DISTINCT/FILTER/ORDER BY/IGNORE NULLS are present).
+        // 3. Aggregate function binding.
         let prefer_aggregate = input.is_distinct
             || input.has_filter
             || input.has_order_by
@@ -205,13 +262,11 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 arguments: arg_exprs,
                 distinct: input.is_distinct,
                 ignore_nulls: input.ignore_nulls,
-                filter: None,
-                order_by: Vec::new(),
-                preserve_count_argument_columns: false,
+                has_filter: input.has_filter,
+                order_by_args,
                 function_context: func_ctx,
             })?;
-            let expr = apply_type_coercion(expr, &df_schema)?;
-            let (_, field) = expr.to_field(&df_schema)?;
+            let field = expr.infer_field(&type_ctx)?;
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: BUILTIN_PRIMITIVE_VERSION,
@@ -231,9 +286,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 arguments: arg_exprs,
                 function_context: func_ctx,
             })?;
-            let expr = apply_type_coercion(expr, &df_schema)?;
-            let expr = simplify_coalesce_expr(expr, &df_schema);
-            let (_, field) = expr.to_field(&df_schema)?;
+            let field = expr.infer_field(&type_ctx)?;
             let deterministic = !is_volatile_spark_function(&canonical);
             let options = FunctionOptions {
                 deterministic,
@@ -246,7 +299,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 constant: deterministic && input.argument_constants.iter().all(Option::is_some),
             };
             let primitive_name = if input.argument_fields.is_empty()
-                && let Expr::Literal(ScalarValue::Utf8(Some(val)), _) = &expr
+                && let FunctionExpr::Literal(ScalarValue::Utf8(Some(val))) = &expr
                 && matches!(
                     canonical.as_str(),
                     "current_database"
@@ -272,7 +325,45 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             });
         }
 
-        // 5. Registered session UDF / UDAF / UDWF lookup (including Python UDFs).
+        // 5. Registered session UDF / UDAF lookup (including Python UDFs and UDAFs).
+        if let Ok(udaf) = input
+            .session
+            .udaf(raw_name)
+            .or_else(|_| input.session.udaf(&canonical))
+        {
+            if let Ok(mut guard) = self.udafs.write() {
+                guard.insert(raw_name.clone(), Arc::clone(&udaf));
+            }
+            let field_args: Vec<FieldRef> = if input.argument_fields.is_empty() {
+                vec![Arc::new(Field::new(
+                    "arg0",
+                    arrow_schema::DataType::Int64,
+                    false,
+                ))]
+            } else {
+                input.argument_fields.clone()
+            };
+            let field = udaf.return_field(&field_args)?;
+            return Ok(FunctionBindOutput {
+                key_name: raw_name.clone(),
+                key_version: BUILTIN_PRIMITIVE_VERSION,
+                primitive_name: format!("{SPARK_UDAF_PREFIX}{raw_name}"),
+                primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                kind: FunctionKind::Aggregate,
+                options: FunctionOptions {
+                    deterministic: true,
+                    strict: false,
+                    fallible: true,
+                },
+                coercions: vec![None; input.argument_fields.len()],
+                return_field: field.as_ref().clone(),
+                properties: ExpressionProperties {
+                    volatile: false,
+                    fallible: true,
+                    constant: false,
+                },
+            });
+        }
         if let Ok(udf) = input
             .session
             .udf(raw_name)
@@ -281,8 +372,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             if let Ok(mut guard) = self.udfs.write() {
                 guard.insert(raw_name.clone(), Arc::clone(&udf));
             }
-            let expr = apply_type_coercion(udf.call(arg_exprs), &df_schema)?;
-            let (_, field) = expr.to_field(&df_schema)?;
+            let expr = call_udf(udf, arg_exprs);
+            let field = expr.infer_field(&type_ctx)?;
             return Ok(FunctionBindOutput {
                 key_name: raw_name.clone(),
                 key_version: BUILTIN_PRIMITIVE_VERSION,
@@ -320,80 +411,91 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             return primitive.build(definition, context);
         }
 
-        let (df_schema, arg_exprs) = build_arg_schema_and_exprs(
-            &context.argument_fields,
-            &context.argument_constants,
-            &context.argument_aliases,
-        )?;
+        if let Some(const_val) = primitive_name.strip_prefix(SPARK_CONST_UTF8_PREFIX) {
+            let expression: Arc<dyn PhysicalExpr> =
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(const_val.to_string()))));
+            return Ok(ScalarFunctionKernel { expression });
+        }
+
         let plan_config = Arc::new(build_plan_config(
             context.ansi_mode,
             &context.session_timezone,
         ));
-        let dummy_session = SessionContext::new();
+        let arg_exprs: Vec<FunctionExpr> = (0..context.argument_fields.len())
+            .map(
+                |i| match context.argument_lambdas.get(i).and_then(|l| l.as_ref()) {
+                    Some(params) => FunctionExpr::Lambda {
+                        params: params.clone(),
+                        body: Box::new(FunctionExpr::Arg(i)),
+                    },
+                    None => FunctionExpr::Arg(i),
+                },
+            )
+            .collect();
+        let type_ctx = TypeEvalContext::new(
+            &context.argument_fields,
+            &context.argument_constants,
+            &context.argument_aliases,
+            &plan_config.session_timezone,
+        );
         let func_ctx = FunctionContextInput {
             argument_display_names: &context.argument_names,
             plan_config: &plan_config,
-            session_context: &dummy_session,
-            schema: &df_schema,
+            type_ctx: &type_ctx,
+            session_context: None,
         };
 
-        if let Some(const_val) = primitive_name.strip_prefix(SPARK_CONST_UTF8_PREFIX) {
-            let expression: Arc<dyn PhysicalExpr> =
-                Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                    ScalarValue::Utf8(Some(const_val.to_string())),
-                ));
-            return Ok(ScalarFunctionKernel { expression });
-        }
-        let logical_expr =
-            if let Some(spark_name) = primitive_name.strip_prefix(SPARK_SCALAR_PREFIX) {
-                let scalar_fn = BUILT_IN_SCALAR_FUNCTIONS.get(spark_name).ok_or_else(|| {
-                    PlanBackendError::MissingKernel {
-                        name: primitive_name.to_string(),
-                        version: primitive_version,
-                    }
-                })?;
-                scalar_fn(ScalarFunctionInput {
-                    arguments: arg_exprs,
-                    function_context: func_ctx,
-                })?
-            } else if let Some(gen_name) = primitive_name.strip_prefix(SPARK_GEN_PREFIX) {
-                let gen_fn = BUILT_IN_GENERATOR_FUNCTIONS.get(gen_name).ok_or_else(|| {
-                    PlanBackendError::MissingKernel {
-                        name: primitive_name.to_string(),
-                        version: primitive_version,
-                    }
-                })?;
-                gen_fn(ScalarFunctionInput {
-                    arguments: arg_exprs,
-                    function_context: func_ctx,
-                })?
-            } else if let Some(udf_name) = primitive_name.strip_prefix(SPARK_UDF_PREFIX) {
-                let udf = self
-                    .udfs
-                    .read()
-                    .ok()
-                    .and_then(|guard| guard.get(udf_name).cloned())
-                    .ok_or_else(|| PlanBackendError::MissingKernel {
-                        name: primitive_name.to_string(),
-                        version: primitive_version,
-                    })?;
-                udf.call(arg_exprs)
-            } else {
-                return Err(PlanBackendError::MissingKernel {
+        let recipe = if let Some(spark_name) = primitive_name.strip_prefix(SPARK_SCALAR_PREFIX) {
+            let scalar_fn = BUILT_IN_SCALAR_FUNCTIONS.get(spark_name).ok_or_else(|| {
+                PlanBackendError::MissingKernel {
                     name: primitive_name.to_string(),
                     version: primitive_version,
-                });
-            };
+                }
+            })?;
+            scalar_fn(ScalarFunctionInput {
+                arguments: arg_exprs,
+                function_context: func_ctx,
+            })?
+        } else if let Some(gen_name) = primitive_name.strip_prefix(SPARK_GEN_PREFIX) {
+            let gen_fn = BUILT_IN_GENERATOR_FUNCTIONS.get(gen_name).ok_or_else(|| {
+                PlanBackendError::MissingKernel {
+                    name: primitive_name.to_string(),
+                    version: primitive_version,
+                }
+            })?;
+            gen_fn(ScalarFunctionInput {
+                arguments: arg_exprs,
+                function_context: func_ctx,
+            })?
+        } else if let Some(udf_name) = primitive_name.strip_prefix(SPARK_UDF_PREFIX) {
+            let udf = self
+                .udfs
+                .read()
+                .ok()
+                .and_then(|guard| guard.get(udf_name).cloned())
+                .ok_or_else(|| PlanBackendError::MissingKernel {
+                    name: primitive_name.to_string(),
+                    version: primitive_version,
+                })?;
+            call_udf(udf, arg_exprs)
+        } else {
+            return Err(PlanBackendError::MissingKernel {
+                name: primitive_name.to_string(),
+                version: primitive_version,
+            });
+        };
 
-        let logical_expr = apply_type_coercion(logical_expr, &df_schema)?;
-        let logical_expr = simplify_coalesce_expr(logical_expr, &df_schema);
-        let props = ExecutionProps::new();
-        let planning_ctx = PhysicalPlanningContext::default();
-        let physical = create_physical_expr(&logical_expr, &df_schema, &props, &planning_ctx)?;
-        let substituted = substitute_arg_columns(physical, &context.argument_expressions)?;
-        Ok(ScalarFunctionKernel {
-            expression: substituted,
-        })
+        let phys_ctx = PhysicalEvalContext::new(
+            &context.argument_expressions,
+            &context.argument_fields,
+            &context.argument_constants,
+            &context.argument_aliases,
+            context.input_schema.as_ref(),
+            &plan_config.session_timezone,
+            Arc::new(ConfigOptions::default()),
+        );
+        let expression = recipe.to_physical_expr(&phys_ctx)?;
+        Ok(ScalarFunctionKernel { expression })
     }
 
     fn build_aggregate_kernel(
@@ -403,6 +505,38 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &AggregateFunctionKernelContext,
     ) -> PlanBackendResult<AggregateFunctionKernel> {
+        if let Some(udaf_name) = primitive_name.strip_prefix(SPARK_UDAF_PREFIX) {
+            let udaf = self
+                .udafs
+                .read()
+                .ok()
+                .and_then(|guard| guard.get(udaf_name).cloned())
+                .ok_or_else(|| PlanBackendError::MissingKernel {
+                    name: primitive_name.to_string(),
+                    version: primitive_version,
+                })?;
+            let physical_args: Vec<Arc<dyn PhysicalExpr>> =
+                if context.argument_expressions.is_empty() {
+                    vec![Arc::new(Literal::new(ScalarValue::Int64(Some(0))))]
+                } else {
+                    context.argument_expressions.clone()
+                };
+            let mut builder = AggregateExprBuilder::new(udaf, physical_args)
+                .schema(Arc::clone(&context.input_schema))
+                .alias(context.return_field.name())
+                .order_by(context.order_by.clone());
+            if context.is_distinct {
+                builder = builder.distinct();
+            }
+            if context.ignore_nulls.unwrap_or(false) {
+                builder = builder.ignore_nulls();
+            }
+            return Ok(AggregateFunctionKernel {
+                aggregate: Some(Arc::new(builder.build()?)),
+                filter: context.filter.clone(),
+                post_expr: None,
+            });
+        }
         let Some(agg_name) = primitive_name.strip_prefix(SPARK_AGG_PREFIX) else {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
@@ -410,61 +544,141 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             });
         };
         let agg_fn = get_built_in_aggregate_function(agg_name)?;
-        let (df_schema, arg_exprs) =
-            build_arg_schema_and_exprs(&context.argument_fields, &context.argument_constants, &[])?;
         let plan_config = Arc::new(build_plan_config(
             context.ansi_mode,
             &context.session_timezone,
         ));
-        let dummy_session = SessionContext::new();
+
+        let mut all_exprs = context.argument_expressions.clone();
+        let mut all_fields = context.argument_fields.clone();
+        let mut all_constants = context.argument_constants.clone();
+        let mut all_aliases: Vec<Option<String>> = vec![None; context.argument_fields.len()];
+        let arg_exprs: Vec<FunctionExpr> = (0..context.argument_fields.len())
+            .map(FunctionExpr::Arg)
+            .collect();
+        let order_by_start = all_fields.len();
+        for sort_expr in &context.order_by {
+            let field = sort_expr.expr.return_field(context.input_schema.as_ref())?;
+            all_exprs.push(Arc::clone(&sort_expr.expr));
+            all_fields.push(field);
+            all_constants.push(None);
+            all_aliases.push(None);
+        }
+        let order_by_args: Vec<FunctionExpr> = (order_by_start..all_fields.len())
+            .map(FunctionExpr::Arg)
+            .collect();
+
+        let type_ctx = TypeEvalContext::new(
+            &all_fields,
+            &all_constants,
+            &all_aliases,
+            &plan_config.session_timezone,
+        );
         let func_ctx = FunctionContextInput {
             argument_display_names: &context.argument_names,
             plan_config: &plan_config,
-            session_context: &dummy_session,
-            schema: &df_schema,
+            type_ctx: &type_ctx,
+            session_context: None,
         };
 
-        let logical_expr = agg_fn(AggFunctionInput {
+        let recipe = agg_fn(AggFunctionInput {
             arguments: arg_exprs,
             distinct: context.is_distinct,
             ignore_nulls: context.ignore_nulls,
-            filter: None,
-            order_by: Vec::new(),
-            preserve_count_argument_columns: false,
+            has_filter: context.filter.is_some(),
+            order_by_args,
             function_context: func_ctx,
         })?;
-        let logical_expr = apply_type_coercion(logical_expr, &df_schema)?;
 
-        let (agg_func, coalesce_empty_list) =
-            unwrap_aggregate_expr(logical_expr, &context.return_field)?;
-        let props = ExecutionProps::new();
-        let planning_ctx = PhysicalPlanningContext::default();
-        let physical_args: Vec<Arc<dyn PhysicalExpr>> = agg_func
-            .params
-            .args
-            .iter()
-            .map(|e| {
-                let phys = create_physical_expr(e, &df_schema, &props, &planning_ctx)?;
-                substitute_arg_columns(phys, &context.argument_expressions)
-            })
-            .collect::<PlanBackendResult<Vec<_>>>()?;
+        let phys_ctx = PhysicalEvalContext::new(
+            &all_exprs,
+            &all_fields,
+            &all_constants,
+            &all_aliases,
+            context.input_schema.as_ref(),
+            &plan_config.session_timezone,
+            Arc::new(ConfigOptions::default()),
+        );
 
-        let mut builder = AggregateExprBuilder::new(agg_func.func, physical_args)
+        let mut extracted_agg: Option<ExtractedAggregate> = None;
+        let post_recipe = extract_aggregate_node(recipe, &mut extracted_agg, all_fields.len())?;
+        let Some(agg) = extracted_agg else {
+            let const_expr = post_recipe.to_physical_expr(&phys_ctx)?;
+            return Ok(AggregateFunctionKernel {
+                aggregate: None,
+                filter: None,
+                post_expr: Some(const_expr),
+            });
+        };
+
+        let raw_arg_fields: Vec<FieldRef> =
+            agg.args
+                .iter()
+                .map(|a| a.infer_field(&type_ctx))
+                .collect::<crate::catalog::error::PlanResult<Vec<_>>>()?;
+        let coerced_arg_fields = coerce_aggregate_udf_fields(&agg.udf, &raw_arg_fields)?;
+        let mut physical_args = Vec::with_capacity(agg.args.len());
+        for (idx, a) in agg.args.iter().enumerate() {
+            let phys = a.to_physical_expr(&phys_ctx)?;
+            physical_args.push(cast_physical_if_needed(
+                phys,
+                raw_arg_fields[idx].data_type(),
+                coerced_arg_fields[idx].data_type(),
+            ));
+        }
+
+        let mut filter = context.filter.clone();
+        if let Some(extra) = agg.extra_filter {
+            let extra_phys = extra.to_physical_expr(&phys_ctx)?;
+            filter = Some(match filter {
+                Some(existing) => Arc::new(BinaryExpr::new(existing, Operator::And, extra_phys)),
+                None => extra_phys,
+            });
+        }
+
+        let agg_return_field = agg.udf.return_field(&coerced_arg_fields)?;
+        let mut builder = AggregateExprBuilder::new(agg.udf, physical_args)
             .schema(Arc::clone(&context.input_schema))
             .alias(context.return_field.name())
             .order_by(context.order_by.clone());
-        if agg_func.params.distinct {
+        if agg.distinct {
             builder = builder.distinct();
         }
-        if agg_func.params.null_treatment == Some(datafusion_expr::expr::NullTreatment::IgnoreNulls)
-        {
+        if agg.ignore_nulls {
             builder = builder.ignore_nulls();
         }
         let aggregate = Arc::new(builder.build()?);
+
+        let post_expr = if matches!(post_recipe, FunctionExpr::Arg(idx) if idx == all_fields.len())
+        {
+            None
+        } else {
+            let agg_slot_idx = all_fields.len();
+            let agg_col_field =
+                Arc::new(agg_return_field.as_ref().clone().with_name("__agg_result"));
+            let agg_col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new("__agg_result", 0));
+            let post_schema = ArrowSchema::new(vec![Arc::clone(&agg_col_field)]);
+            all_exprs.push(agg_col_expr);
+            all_fields.push(agg_col_field);
+            all_constants.push(None);
+            all_aliases.push(None);
+            debug_assert_eq!(agg_slot_idx + 1, all_fields.len());
+            let post_ctx = PhysicalEvalContext::new(
+                &all_exprs,
+                &all_fields,
+                &all_constants,
+                &all_aliases,
+                &post_schema,
+                &plan_config.session_timezone,
+                Arc::new(ConfigOptions::default()),
+            );
+            Some(post_recipe.to_physical_expr(&post_ctx)?)
+        };
+
         Ok(AggregateFunctionKernel {
-            aggregate,
-            filter: context.filter.clone(),
-            coalesce_empty_list,
+            aggregate: Some(aggregate),
+            filter,
+            post_expr,
         })
     }
 
@@ -475,6 +689,39 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &WindowFunctionKernelContext,
     ) -> PlanBackendResult<WindowFunctionKernel> {
+        if let Some(udaf_name) = primitive_name.strip_prefix(SPARK_UDAF_PREFIX) {
+            let udaf = self
+                .udafs
+                .read()
+                .ok()
+                .and_then(|guard| guard.get(udaf_name).cloned())
+                .ok_or_else(|| PlanBackendError::MissingKernel {
+                    name: primitive_name.to_string(),
+                    version: primitive_version,
+                })?;
+            let physical_args: Vec<Arc<dyn PhysicalExpr>> =
+                if context.argument_expressions.is_empty() {
+                    vec![Arc::new(Literal::new(ScalarValue::Int64(Some(0))))]
+                } else {
+                    context.argument_expressions.clone()
+                };
+            let window_expr: Arc<dyn WindowExpr> = create_window_expr(
+                &WindowFunctionDefinition::AggregateUDF(udaf),
+                context.output_name.clone(),
+                &physical_args,
+                &context.partition_by,
+                &context.order_by,
+                Arc::new(context.window_frame.clone()),
+                Arc::clone(&context.input_schema),
+                context.ignore_nulls.unwrap_or(false),
+                context.is_distinct,
+                None,
+            )?;
+            return Ok(WindowFunctionKernel {
+                window_expr: Some(window_expr),
+                post_expr: None,
+            });
+        }
         let Some(win_name) = primitive_name.strip_prefix(SPARK_WIN_PREFIX) else {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
@@ -482,72 +729,328 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             });
         };
         let win_fn = get_built_in_window_function(win_name)?;
-        let (df_schema, arg_exprs) =
-            build_arg_schema_and_exprs(&context.argument_fields, &context.argument_constants, &[])?;
         let plan_config = Arc::new(build_plan_config(
             context.ansi_mode,
             &context.session_timezone,
         ));
-        let dummy_session = SessionContext::new();
+
+        let mut all_exprs = context.argument_expressions.clone();
+        let mut all_fields = context.argument_fields.clone();
+        let mut all_constants = context.argument_constants.clone();
+        let mut all_aliases: Vec<Option<String>> = vec![None; context.argument_fields.len()];
+        let arg_exprs: Vec<FunctionExpr> = (0..context.argument_fields.len())
+            .map(FunctionExpr::Arg)
+            .collect();
+
+        let type_ctx = TypeEvalContext::new(
+            &all_fields,
+            &all_constants,
+            &all_aliases,
+            &plan_config.session_timezone,
+        );
         let func_ctx = FunctionContextInput {
             argument_display_names: &context.argument_names,
             plan_config: &plan_config,
-            session_context: &dummy_session,
-            schema: &df_schema,
+            type_ctx: &type_ctx,
+            session_context: None,
         };
 
-        let logical_expr = win_fn(WinFunctionInput {
+        let recipe = win_fn(WinFunctionInput {
             arguments: arg_exprs,
-            partition_by: Vec::new(),
-            order_by: Vec::new(),
-            window_frame: WindowFrame::new(None),
             ignore_nulls: context.ignore_nulls,
             distinct: context.is_distinct,
             function_context: func_ctx,
         })?;
-        let logical_expr = apply_type_coercion(logical_expr, &df_schema)?;
 
-        let win_func = unwrap_window_expr(logical_expr)?;
-        let props = ExecutionProps::new();
-        let planning_ctx = PhysicalPlanningContext::default();
-        let physical_args: Vec<Arc<dyn PhysicalExpr>> = win_func
-            .params
-            .args
-            .iter()
-            .map(|e| {
-                let phys = create_physical_expr(e, &df_schema, &props, &planning_ctx)?;
-                substitute_arg_columns(phys, &context.argument_expressions)
-            })
-            .collect::<PlanBackendResult<Vec<_>>>()?;
+        let phys_ctx = PhysicalEvalContext::new(
+            &all_exprs,
+            &all_fields,
+            &all_constants,
+            &all_aliases,
+            context.input_schema.as_ref(),
+            &plan_config.session_timezone,
+            Arc::new(ConfigOptions::default()),
+        );
 
-        let ignore_nulls = win_func.params.null_treatment
-            == Some(datafusion_expr::expr::NullTreatment::IgnoreNulls);
+        let mut extracted_win: Option<ExtractedWindow> = None;
+        let post_recipe = extract_window_node(recipe, &mut extracted_win, all_fields.len())?;
+        let Some(win) = extracted_win else {
+            let const_expr = post_recipe.to_physical_expr(&phys_ctx)?;
+            return Ok(WindowFunctionKernel {
+                window_expr: None,
+                post_expr: Some(const_expr),
+            });
+        };
+
+        let raw_arg_fields: Vec<FieldRef> =
+            win.args
+                .iter()
+                .map(|a| a.infer_field(&type_ctx))
+                .collect::<crate::catalog::error::PlanResult<Vec<_>>>()?;
+        let (coerced_arg_fields, win_return_field) = match &win.fun {
+            WindowFunctionDefinition::WindowUDF(udwf) => {
+                let coerced = coerce_window_udf_fields(udwf, &raw_arg_fields)?;
+                let ret = udwf.field(datafusion_expr::function::WindowUDFFieldArgs::new(
+                    &coerced,
+                    udwf.name(),
+                ))?;
+                (coerced, ret)
+            }
+            WindowFunctionDefinition::AggregateUDF(udaf) => {
+                let coerced = coerce_aggregate_udf_fields(udaf, &raw_arg_fields)?;
+                let ret = udaf.return_field(&coerced)?;
+                (coerced, ret)
+            }
+        };
+
+        let mut physical_args = Vec::with_capacity(win.args.len());
+        for (idx, a) in win.args.iter().enumerate() {
+            let phys = a.to_physical_expr(&phys_ctx)?;
+            physical_args.push(cast_physical_if_needed(
+                phys,
+                raw_arg_fields[idx].data_type(),
+                coerced_arg_fields[idx].data_type(),
+            ));
+        }
+
         let window_expr: Arc<dyn WindowExpr> = create_window_expr(
-            &win_func.fun,
+            &win.fun,
             context.output_name.clone(),
             &physical_args,
             &context.partition_by,
             &context.order_by,
             Arc::new(context.window_frame.clone()),
             Arc::clone(&context.input_schema),
-            ignore_nulls,
-            win_func.params.distinct,
+            win.ignore_nulls,
+            win.distinct,
             None,
         )?;
-        Ok(WindowFunctionKernel { window_expr })
-    }
 
-    fn resolve_table_function(
-        &self,
-        name: &str,
-    ) -> Option<Arc<datafusion::catalog::TableFunction>> {
-        crate::catalog::get_built_in_table_function(&name.to_ascii_lowercase()).ok()
+        let post_expr = if matches!(post_recipe, FunctionExpr::Arg(idx) if idx == all_fields.len())
+        {
+            None
+        } else {
+            let win_col_field = Arc::new(
+                Field::new(
+                    "__win_result",
+                    win_return_field.data_type().clone(),
+                    win_return_field.is_nullable(),
+                )
+                .with_metadata(win_return_field.metadata().clone()),
+            );
+            let win_col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new("__win_result", 0));
+            let post_schema = ArrowSchema::new(vec![Arc::clone(&win_col_field)]);
+            all_exprs.push(win_col_expr);
+            all_fields.push(win_col_field);
+            all_constants.push(None);
+            all_aliases.push(None);
+            let post_ctx = PhysicalEvalContext::new(
+                &all_exprs,
+                &all_fields,
+                &all_constants,
+                &all_aliases,
+                &post_schema,
+                &plan_config.session_timezone,
+                Arc::new(ConfigOptions::default()),
+            );
+            Some(post_recipe.to_physical_expr(&post_ctx)?)
+        };
+
+        Ok(WindowFunctionKernel {
+            window_expr: Some(window_expr),
+            post_expr,
+        })
     }
 
     fn list_built_in_function_statuses(
         &self,
     ) -> Vec<sail_common_datafusion::catalog::FunctionStatus> {
         crate::catalog::list_built_in_function_statuses()
+    }
+}
+
+struct ExtractedAggregate {
+    udf: Arc<AggregateUDF>,
+    args: Vec<FunctionExpr>,
+    distinct: bool,
+    ignore_nulls: bool,
+    extra_filter: Option<FunctionExpr>,
+}
+
+struct ExtractedWindow {
+    fun: WindowFunctionDefinition,
+    args: Vec<FunctionExpr>,
+    distinct: bool,
+    ignore_nulls: bool,
+}
+
+fn extract_aggregate_node(
+    expr: FunctionExpr,
+    out: &mut Option<ExtractedAggregate>,
+    slot_idx: usize,
+) -> PlanBackendResult<FunctionExpr> {
+    match expr {
+        FunctionExpr::AggregateUdf {
+            udf,
+            args,
+            distinct,
+            ignore_nulls,
+            extra_filter,
+        } => {
+            if out.is_none() {
+                *out = Some(ExtractedAggregate {
+                    udf,
+                    args,
+                    distinct,
+                    ignore_nulls,
+                    extra_filter: extra_filter.map(|f| *f),
+                });
+            }
+            Ok(FunctionExpr::Arg(slot_idx))
+        }
+        FunctionExpr::Alias { expr, name } => Ok(FunctionExpr::Alias {
+            expr: Box::new(extract_aggregate_node(*expr, out, slot_idx)?),
+            name,
+        }),
+        FunctionExpr::Cast {
+            expr,
+            data_type,
+            safe,
+        } => Ok(FunctionExpr::Cast {
+            expr: Box::new(extract_aggregate_node(*expr, out, slot_idx)?),
+            data_type,
+            safe,
+        }),
+        FunctionExpr::Binary { left, op, right } => Ok(FunctionExpr::Binary {
+            left: Box::new(extract_aggregate_node(*left, out, slot_idx)?),
+            op,
+            right: Box::new(extract_aggregate_node(*right, out, slot_idx)?),
+        }),
+        FunctionExpr::Negative(e) => Ok(FunctionExpr::Negative(Box::new(extract_aggregate_node(
+            *e, out, slot_idx,
+        )?))),
+        FunctionExpr::Not(e) => Ok(FunctionExpr::Not(Box::new(extract_aggregate_node(
+            *e, out, slot_idx,
+        )?))),
+        FunctionExpr::IsNull(e) => Ok(FunctionExpr::IsNull(Box::new(extract_aggregate_node(
+            *e, out, slot_idx,
+        )?))),
+        FunctionExpr::IsNotNull(e) => Ok(FunctionExpr::IsNotNull(Box::new(
+            extract_aggregate_node(*e, out, slot_idx)?,
+        ))),
+        FunctionExpr::Case {
+            expr,
+            when_then,
+            else_expr,
+        } => Ok(FunctionExpr::Case {
+            expr: expr
+                .map(|e| extract_aggregate_node(*e, out, slot_idx).map(Box::new))
+                .transpose()?,
+            when_then: when_then
+                .into_iter()
+                .map(|(w, t)| {
+                    Ok((
+                        extract_aggregate_node(w, out, slot_idx)?,
+                        extract_aggregate_node(t, out, slot_idx)?,
+                    ))
+                })
+                .collect::<PlanBackendResult<Vec<_>>>()?,
+            else_expr: else_expr
+                .map(|e| extract_aggregate_node(*e, out, slot_idx).map(Box::new))
+                .transpose()?,
+        }),
+        FunctionExpr::ScalarUdf { udf, args } => Ok(FunctionExpr::ScalarUdf {
+            udf,
+            args: args
+                .into_iter()
+                .map(|a| extract_aggregate_node(a, out, slot_idx))
+                .collect::<PlanBackendResult<Vec<_>>>()?,
+        }),
+        other => Ok(other),
+    }
+}
+
+fn extract_window_node(
+    expr: FunctionExpr,
+    out: &mut Option<ExtractedWindow>,
+    slot_idx: usize,
+) -> PlanBackendResult<FunctionExpr> {
+    match expr {
+        FunctionExpr::WindowUdf {
+            fun,
+            args,
+            distinct,
+            ignore_nulls,
+        } => {
+            if out.is_none() {
+                *out = Some(ExtractedWindow {
+                    fun,
+                    args,
+                    distinct,
+                    ignore_nulls,
+                });
+            }
+            Ok(FunctionExpr::Arg(slot_idx))
+        }
+        FunctionExpr::Alias { expr, name } => Ok(FunctionExpr::Alias {
+            expr: Box::new(extract_window_node(*expr, out, slot_idx)?),
+            name,
+        }),
+        FunctionExpr::Cast {
+            expr,
+            data_type,
+            safe,
+        } => Ok(FunctionExpr::Cast {
+            expr: Box::new(extract_window_node(*expr, out, slot_idx)?),
+            data_type,
+            safe,
+        }),
+        FunctionExpr::Binary { left, op, right } => Ok(FunctionExpr::Binary {
+            left: Box::new(extract_window_node(*left, out, slot_idx)?),
+            op,
+            right: Box::new(extract_window_node(*right, out, slot_idx)?),
+        }),
+        FunctionExpr::Negative(e) => Ok(FunctionExpr::Negative(Box::new(extract_window_node(
+            *e, out, slot_idx,
+        )?))),
+        FunctionExpr::Not(e) => Ok(FunctionExpr::Not(Box::new(extract_window_node(
+            *e, out, slot_idx,
+        )?))),
+        FunctionExpr::IsNull(e) => Ok(FunctionExpr::IsNull(Box::new(extract_window_node(
+            *e, out, slot_idx,
+        )?))),
+        FunctionExpr::IsNotNull(e) => Ok(FunctionExpr::IsNotNull(Box::new(extract_window_node(
+            *e, out, slot_idx,
+        )?))),
+        FunctionExpr::Case {
+            expr,
+            when_then,
+            else_expr,
+        } => Ok(FunctionExpr::Case {
+            expr: expr
+                .map(|e| extract_window_node(*e, out, slot_idx).map(Box::new))
+                .transpose()?,
+            when_then: when_then
+                .into_iter()
+                .map(|(w, t)| {
+                    Ok((
+                        extract_window_node(w, out, slot_idx)?,
+                        extract_window_node(t, out, slot_idx)?,
+                    ))
+                })
+                .collect::<PlanBackendResult<Vec<_>>>()?,
+            else_expr: else_expr
+                .map(|e| extract_window_node(*e, out, slot_idx).map(Box::new))
+                .transpose()?,
+        }),
+        FunctionExpr::ScalarUdf { udf, args } => Ok(FunctionExpr::ScalarUdf {
+            udf,
+            args: args
+                .into_iter()
+                .map(|a| extract_window_node(a, out, slot_idx))
+                .collect::<PlanBackendResult<Vec<_>>>()?,
+        }),
+        other => Ok(other),
     }
 }
 
@@ -560,116 +1063,6 @@ fn build_plan_config(ansi_mode: bool, session_timezone: &str) -> PlanConfig {
         cfg = cfg.with_session_timezone(session_timezone);
     }
     cfg
-}
-
-fn simplify_coalesce_expr(expr: Expr, df_schema: &Arc<DFSchema>) -> Expr {
-    match expr {
-        Expr::ScalarFunction(func) if func.func.name() == "coalesce" => {
-            let simplify_ctx = SimplifyContextBuilder::default()
-                .with_schema(Arc::clone(df_schema))
-                .build();
-            let args = func.args.clone();
-            match func.func.simplify(args, &simplify_ctx) {
-                Ok(datafusion_expr::simplify::ExprSimplifyResult::Simplified(simplified)) => {
-                    simplified
-                }
-                _ => Expr::ScalarFunction(func),
-            }
-        }
-        other => other,
-    }
-}
-
-fn apply_type_coercion(expr: Expr, df_schema: &DFSchema) -> PlanBackendResult<Expr> {
-    let mut rewriter = TypeCoercionRewriter::new(df_schema);
-    let coerced = expr.rewrite(&mut rewriter)?;
-    Ok(coerced.data)
-}
-
-fn build_arg_schema_and_exprs(
-    argument_fields: &[Arc<arrow_schema::Field>],
-    argument_constants: &[Option<ScalarValue>],
-    argument_aliases: &[Option<String>],
-) -> PlanBackendResult<(Arc<DFSchema>, Vec<Expr>)> {
-    let mut schema_fields = Vec::with_capacity(argument_fields.len());
-    let mut exprs = Vec::with_capacity(argument_fields.len());
-    for (i, field) in argument_fields.iter().enumerate() {
-        let col_name = format!("__arg_{i}");
-        schema_fields.push(Arc::new(
-            arrow_schema::Field::new(&col_name, field.data_type().clone(), field.is_nullable())
-                .with_metadata(field.metadata().clone()),
-        ));
-        let mut expr = if let Some(Some(scalar)) = argument_constants.get(i) {
-            Expr::Literal(scalar.clone(), None)
-        } else {
-            Expr::Column(DfColumn::new_unqualified(col_name))
-        };
-        if let Some(Some(alias)) = argument_aliases.get(i) {
-            expr = expr.alias(alias.as_str());
-        }
-        exprs.push(expr);
-    }
-    let arrow_schema = Arc::new(ArrowSchema::new(schema_fields));
-    let df_schema = Arc::new(DFSchema::try_from(arrow_schema)?);
-    Ok((df_schema, exprs))
-}
-
-fn substitute_arg_columns(
-    expr: Arc<dyn PhysicalExpr>,
-    arg_exprs: &[Arc<dyn PhysicalExpr>],
-) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
-    let transformed = expr.transform_up(|node| {
-        if let Some(col) = node.downcast_ref::<Column>()
-            && let Some(idx_str) = col.name().strip_prefix("__arg_")
-            && let Ok(idx) = idx_str.parse::<usize>()
-            && let Some(arg_expr) = arg_exprs.get(idx)
-        {
-            return Ok(Transformed::yes(Arc::clone(arg_expr)));
-        }
-        Ok(Transformed::no(node))
-    })?;
-    Ok(transformed.data)
-}
-
-fn unwrap_aggregate_expr(
-    expr: Expr,
-    return_field: &arrow_schema::Field,
-) -> PlanBackendResult<(
-    datafusion_expr::expr::AggregateFunction,
-    Option<Arc<arrow_schema::Field>>,
-)> {
-    match expr {
-        Expr::AggregateFunction(agg) => Ok((agg, None)),
-        Expr::Cast(cast) => unwrap_aggregate_expr(*cast.expr, return_field),
-        Expr::TryCast(cast) => unwrap_aggregate_expr(*cast.expr, return_field),
-        Expr::Alias(alias) => unwrap_aggregate_expr(*alias.expr, return_field),
-        Expr::ScalarFunction(func) if func.args.len() == 2 => {
-            if let Expr::AggregateFunction(agg) = &func.args[0] {
-                let elem = match return_field.data_type() {
-                    arrow_schema::DataType::List(item) => Some(Arc::clone(item)),
-                    _ => None,
-                };
-                return Ok((agg.clone(), elem));
-            }
-            Err(PlanBackendError::Unsupported(format!(
-                "unsupported composite aggregate expression: {func:?}"
-            )))
-        }
-        other => Err(PlanBackendError::Unsupported(format!(
-            "expected aggregate function expression, got {other:?}"
-        ))),
-    }
-}
-
-fn unwrap_window_expr(expr: Expr) -> PlanBackendResult<datafusion_expr::expr::WindowFunction> {
-    match expr {
-        Expr::WindowFunction(win) => Ok(*win),
-        Expr::Cast(cast) => unwrap_window_expr(*cast.expr),
-        Expr::Alias(alias) => unwrap_window_expr(*alias.expr),
-        other => Err(PlanBackendError::Unsupported(format!(
-            "expected window function expression, got {other:?}"
-        ))),
-    }
 }
 
 fn is_volatile_spark_function(name: &str) -> bool {

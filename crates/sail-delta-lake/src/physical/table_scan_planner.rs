@@ -82,9 +82,14 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
                     "DeltaWriteNode requires exactly one physical input"
                 );
             };
-            return plan_delta_write(session, logical_input, physical_input.clone(), node)
-                .await
-                .map(Some);
+            return plan_delta_write(
+                session,
+                logical_input.schema(),
+                physical_input.clone(),
+                node.options(),
+            )
+            .await
+            .map(Some);
         }
 
         if let Some(node) = node.as_any().downcast_ref::<RowLevelWriteNode>() {
@@ -121,62 +126,77 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if let Some(source) = scan
-            .source
-            .downcast_ref::<crate::change_data_feed::ChangeDataFeedSource>()
-        {
-            return source
-                .scan(session, scan.projection.as_deref())
-                .await
-                .map(Some);
-        }
-        if let Some(source) = scan.source.downcast_ref::<DeltaMetadataAggregateSource>() {
-            return plan_delta_metadata_aggregate(session, source)
-                .await
-                .map(Some);
-        }
-        let Some(source) = scan.source.downcast_ref::<DeltaTableSource>() else {
-            return Ok(None);
-        };
-
-        let snapshot = source.snapshot();
-        let filters = unnormalize_cols(scan.filters.clone());
-        let projection = scan.projection.clone();
-        let file_source = match (
-            snapshot.load_config().require_files,
-            source.file_selection(),
-        ) {
-            (true, DeltaFileSelection::Snapshot) => DeltaFileSource::Eager(snapshot.shared_adds()),
-            (true, DeltaFileSelection::Selected(indices)) => {
-                let files = indices
-                    .iter()
-                    .map(|&index| {
-                        snapshot.adds().get(index).cloned().ok_or_else(|| {
-                            datafusion_common::DataFusionError::Internal(format!(
-                                "Delta file selection index {index} is out of range"
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                DeltaFileSource::Eager(Arc::new(files))
-            }
-            (false, DeltaFileSelection::Snapshot) => DeltaFileSource::Replay,
-            (false, DeltaFileSelection::Selected(_)) => {
-                return datafusion_common::internal_err!(
-                    "Delta file selection cannot be planned from a metadata-only snapshot"
-                );
-            }
-        };
-        let plan = plan_delta_scan(
+        plan_delta_table_scan(
             session,
-            source,
-            file_source,
-            projection.as_ref(),
-            &filters,
+            &scan.source,
+            scan.projection.as_deref(),
+            &scan.filters,
             scan.fetch,
         )
-        .await?;
-
-        Ok(Some(plan))
+        .await
     }
+}
+
+/// Plans a physical scan for a Delta [`TableSource`] directly, without requiring a DataFusion
+/// `TableScan` logical node.
+pub(crate) async fn plan_delta_table_scan(
+    session: &dyn Session,
+    table_source: &Arc<dyn datafusion::logical_expr::TableSource>,
+    projection: Option<&[usize]>,
+    filters: &[datafusion_expr::Expr],
+    limit: Option<usize>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(source) =
+        table_source.downcast_ref::<crate::change_data_feed::ChangeDataFeedSource>()
+    {
+        return source.scan(session, projection).await.map(Some);
+    }
+    if let Some(source) = table_source.downcast_ref::<DeltaMetadataAggregateSource>() {
+        return plan_delta_metadata_aggregate(session, source)
+            .await
+            .map(Some);
+    }
+    let Some(source) = table_source.downcast_ref::<DeltaTableSource>() else {
+        return Ok(None);
+    };
+
+    let snapshot = source.snapshot();
+    let filters = unnormalize_cols(filters.to_vec());
+    let projection = projection.map(<[usize]>::to_vec);
+    let file_source = match (
+        snapshot.load_config().require_files,
+        source.file_selection(),
+    ) {
+        (true, DeltaFileSelection::Snapshot) => DeltaFileSource::Eager(snapshot.shared_adds()),
+        (true, DeltaFileSelection::Selected(indices)) => {
+            let files = indices
+                .iter()
+                .map(|&index| {
+                    snapshot.adds().get(index).cloned().ok_or_else(|| {
+                        datafusion_common::DataFusionError::Internal(format!(
+                            "Delta file selection index {index} is out of range"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            DeltaFileSource::Eager(Arc::new(files))
+        }
+        (false, DeltaFileSelection::Snapshot) => DeltaFileSource::Replay,
+        (false, DeltaFileSelection::Selected(_)) => {
+            return datafusion_common::internal_err!(
+                "Delta file selection cannot be planned from a metadata-only snapshot"
+            );
+        }
+    };
+    let plan = plan_delta_scan(
+        session,
+        source,
+        file_source,
+        projection.as_ref(),
+        &filters,
+        limit,
+    )
+    .await?;
+
+    Ok(Some(plan))
 }

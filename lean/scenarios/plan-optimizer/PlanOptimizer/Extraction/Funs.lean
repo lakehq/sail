@@ -7140,7 +7140,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::preserves]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.preserves
@@ -7151,7 +7151,7 @@ def
   ok true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::ensures]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.ensures
@@ -7184,7 +7184,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::requires]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.requires
@@ -7211,7 +7211,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7245,7 +7245,7 @@ def logical.rewrite_subqueries.build_join_schema_loop0.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7258,7 +7258,7 @@ def logical.rewrite_subqueries.build_join_schema_loop0
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7292,7 +7292,7 @@ def logical.rewrite_subqueries.build_join_schema_loop1.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7305,7 +7305,7 @@ def logical.rewrite_subqueries.build_join_schema_loop1
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop2.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7339,7 +7339,7 @@ def logical.rewrite_subqueries.build_join_schema_loop2.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop2
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7352,7 +7352,7 @@ def logical.rewrite_subqueries.build_join_schema_loop2
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop3.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7386,7 +7386,7 @@ def logical.rewrite_subqueries.build_join_schema_loop3.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop3
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7399,7 +7399,7 @@ def logical.rewrite_subqueries.build_join_schema_loop3
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop4.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7433,7 +7433,7 @@ def logical.rewrite_subqueries.build_join_schema_loop4.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop4
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7446,7 +7446,7 @@ def logical.rewrite_subqueries.build_join_schema_loop4
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop5.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7480,7 +7480,7 @@ def logical.rewrite_subqueries.build_join_schema_loop5.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop5
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7493,7 +7493,7 @@ def logical.rewrite_subqueries.build_join_schema_loop5
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop6.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7527,7 +7527,7 @@ def logical.rewrite_subqueries.build_join_schema_loop6.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop6
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7540,7 +7540,7 @@ def logical.rewrite_subqueries.build_join_schema_loop6
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop7.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7574,7 +7574,7 @@ def logical.rewrite_subqueries.build_join_schema_loop7.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop7
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7587,7 +7587,7 @@ def logical.rewrite_subqueries.build_join_schema_loop7
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop8.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7621,7 +7621,7 @@ def logical.rewrite_subqueries.build_join_schema_loop8.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop8
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7634,7 +7634,7 @@ def logical.rewrite_subqueries.build_join_schema_loop8
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop9.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7668,7 +7668,7 @@ def logical.rewrite_subqueries.build_join_schema_loop9.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop9
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7681,7 +7681,7 @@ def logical.rewrite_subqueries.build_join_schema_loop9
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop10.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7715,7 +7715,7 @@ def logical.rewrite_subqueries.build_join_schema_loop10.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop10
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7728,7 +7728,7 @@ def logical.rewrite_subqueries.build_join_schema_loop10
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop11.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7762,7 +7762,7 @@ def logical.rewrite_subqueries.build_join_schema_loop11.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop11
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7775,7 +7775,7 @@ def logical.rewrite_subqueries.build_join_schema_loop11
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop12.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7809,7 +7809,7 @@ def logical.rewrite_subqueries.build_join_schema_loop12.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1235:12-1245:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1721:12-1731:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop12
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7822,7 +7822,7 @@ def logical.rewrite_subqueries.build_join_schema_loop12
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop13.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7856,7 +7856,7 @@ def logical.rewrite_subqueries.build_join_schema_loop13.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1246:12-1256:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1732:12-1742:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop13
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -7869,7 +7869,7 @@ def logical.rewrite_subqueries.build_join_schema_loop13
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1223:0-1260:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1709:0-1746:1 -/
 def logical.rewrite_subqueries.build_join_schema
   (kind : sail_plan_core.graph.relation.join.JoinKind)
   (left : sail_plan_core.graph.data_type.RelationSchema)
@@ -8010,7 +8010,7 @@ def logical.rewrite_subqueries.build_join_schema
     sail_plan_core.graph.data_type.RelationSchema.new attrs2
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::combine_optional_filters]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1196:0-1221:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1682:0-1707:1 -/
 def logical.rewrite_subqueries.combine_optional_filters
   (graph : sail_plan_core.graph.PlanGraph)
   (a : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -8060,7 +8060,7 @@ def logical.rewrite_subqueries.combine_optional_filters
         ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1130:4-1142:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1616:4-1628:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expr_uses_only_schema_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8230,7 +8230,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema_loop.body
         ok (cont (stack2, saw_col))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1130:4-1142:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1616:4-1628:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expr_uses_only_schema_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -8245,7 +8245,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema_loop
     (stack, saw_col)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1127:0-1142:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1613:0-1628:1 -/
 def logical.rewrite_subqueries.expr_uses_only_schema
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -8259,7 +8259,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema
   logical.rewrite_subqueries.expr_uses_only_schema_loop ret graph schema false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_extract_equi_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1086:0-1125:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1572:0-1611:1 -/
 def logical.rewrite_subqueries.try_extract_equi_pair
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -8465,7 +8465,7 @@ def logical.rewrite_subqueries.try_extract_equi_pair
       sail_plan_core.graph.relation.join.JoinKeyPair residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1074:4-1080:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1560:4-1566:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.split_join_equi_keys_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8498,7 +8498,7 @@ def logical.rewrite_subqueries.split_join_equi_keys_loop.body
       ok (cont (iter1, equi_keys1, residuals))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1074:4-1080:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1560:4-1566:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_join_equi_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -8517,7 +8517,7 @@ def logical.rewrite_subqueries.split_join_equi_keys_loop
     (iter, equi_keys, residuals)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1059:0-1084:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1545:0-1570:1 -/
 def logical.rewrite_subqueries.split_join_equi_keys
   (graph : sail_plan_core.graph.PlanGraph)
   (filter : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -8573,7 +8573,7 @@ def logical.rewrite_subqueries.split_join_equi_keys
       ok (r1, graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1176:4-1193:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1662:4-1679:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.OuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -8727,7 +8727,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1175:0-1194:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1661:0-1680:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.OuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -8738,7 +8738,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1168:0-1171:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1654:0-1657:1 -/
 def logical.rewrite_subqueries.convert_outer_refs
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -8752,7 +8752,7 @@ def logical.rewrite_subqueries.convert_outer_refs
   ok (r, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1162:4-1166:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1648:4-1652:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.convert_outer_refs_list_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -8783,7 +8783,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1162:4-1166:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1648:4-1652:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.convert_outer_refs_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -8800,7 +8800,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1157:0-1166:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1643:0-1652:1 -/
 def logical.rewrite_subqueries.convert_outer_refs_list
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -8817,7 +8817,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list
   logical.rewrite_subqueries.convert_outer_refs_list_loop iter graph out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1146:4-1155:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1632:4-1641:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expression_has_outer_ref_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8910,7 +8910,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref_loop.body
         ok (cont stack2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1146:4-1155:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1632:4-1641:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expression_has_outer_ref_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -8924,7 +8924,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref_loop
     stack
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1144:0-1155:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1630:0-1641:1 -/
 def logical.rewrite_subqueries.expression_has_outer_ref
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -8937,7 +8937,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref
   logical.rewrite_subqueries.expression_has_outer_ref_loop ret graph
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1035:4-1039:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1521:4-1525:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.contains_attr_id_loop.body
   (target : sail_plan_core.graph.id.AttributeId)
@@ -8959,7 +8959,7 @@ def logical.rewrite_subqueries.contains_attr_id_loop.body
     else ok (cont (iter1, seen))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1035:4-1039:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1521:4-1525:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.contains_attr_id_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -8972,7 +8972,7 @@ def logical.rewrite_subqueries.contains_attr_id_loop
     (iter, seen)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1033:0-1041:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1519:0-1527:1 -/
 def logical.rewrite_subqueries.contains_attr_id
   (list : Slice sail_plan_core.graph.id.AttributeId)
   (target : sail_plan_core.graph.id.AttributeId) :
@@ -8984,7 +8984,7 @@ def logical.rewrite_subqueries.contains_attr_id
   logical.rewrite_subqueries.contains_attr_id_loop iter target false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1046:4-1055:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1532:4-1541:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9092,7 +9092,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_loop.body
       ok (cont (stack3, out1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1046:4-1055:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1532:4-1541:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -9107,7 +9107,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_loop
     (stack, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1043:0-1057:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1529:0-1543:1 -/
 def logical.rewrite_subqueries.collect_resolved_column_attrs
   (graph : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -9119,8 +9119,494 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs
       sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone roots
   logical.rewrite_subqueries.collect_resolved_column_attrs_loop stack graph out
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1341:4-1343:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.prepend_window_partitions_loop0.body
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
+  (new_part : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId)) (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done new_part)
+  | core.option.Option.Some e =>
+    let new_part1 ← alloc.vec.Vec.push new_part e
+    ok (cont (iter1, new_part1))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1341:4-1343:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.prepend_window_partitions_loop0
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
+  (new_part : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  := do
+  loop
+    (fun (iter1, new_part1) =>
+      logical.rewrite_subqueries.prepend_window_partitions_loop0.body iter1
+      new_part1)
+    (iter, new_part)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1344:4-1346:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.prepend_window_partitions_loop1.body
+  (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
+  (new_part : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
+  RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
+    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId)) (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId))
+  := do
+  let (o, iter1) ←
+    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
+  match o with
+  | core.option.Option.None => ok (done new_part)
+  | core.option.Option.Some e =>
+    let new_part1 ← alloc.vec.Vec.push new_part e
+    ok (cont (iter1, new_part1))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1344:4-1346:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.prepend_window_partitions_loop1
+  (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
+  (new_part : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  := do
+  loop
+    (fun (iter1, new_part1) =>
+      logical.rewrite_subqueries.prepend_window_partitions_loop1.body iter1
+      new_part1)
+    (iter, new_part)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1317:0-1361:1 -/
+def logical.rewrite_subqueries.prepend_window_partitions
+  (graph : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId)
+  (extra : Slice sail_plan_core.graph.id.ExpressionId) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let b ← core.slice.Slice.is_empty extra
+  if b
+  then ok (core.result.Result.Ok expr_id, graph)
+  else
+    let o ← sail_plan_core.graph.access.PlanGraph.expression graph expr_id
+    let o1 ←
+      core.option.OptionShared0T.cloned
+        sail_plan_core.graph.expression.Expression.Insts.CoreCloneClone o
+    match o1 with
+    | core.option.Option.None => ok (core.result.Result.Ok expr_id, graph)
+    | core.option.Option.Some expr =>
+      match expr.kind with
+      | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Window win =>
+        match win.spec with
+        | sail_plan_core.graph.expression.WindowSpec.Named _ =>
+          ok (core.result.Result.Ok expr_id, graph)
+        | sail_plan_core.graph.expression.WindowSpec.Inline cluster_by
+          partition_by order_by frame =>
+          let i ← core.slice.Slice.len extra
+          let i1 ← alloc.vec.Vec.len partition_by
+          let i2 ← i + i1
+          let new_part ←
+            alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i2
+          let iter ←
+            core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+              extra
+          let new_part1 ←
+            logical.rewrite_subqueries.prepend_window_partitions_loop0 iter
+              new_part
+          let iter1 ←
+            alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
+              partition_by
+          let new_part2 ←
+            logical.rewrite_subqueries.prepend_window_partitions_loop1 iter1
+              new_part1
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph
+            {
+              expr
+                with
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Window
+                    {
+                      win
+                        with
+                        spec :=
+                          (sail_plan_core.graph.expression.WindowSpec.Inline
+                            cluster_by
+                            new_part2
+                            order_by
+                            frame)
+                    })
+            }
+      | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
+        =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1271:4-1279:1 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop.body
+  (extra_partition_exprs : Slice sail_plan_core.graph.id.ExpressionId)
+  (iter : alloc.vec.into_iter.IntoIter
+  sail_plan_core.graph.relation.window.WindowItem)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (new_items : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem) :
+  RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
+    sail_plan_core.graph.relation.window.WindowItem) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.relation.window.WindowItem)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
+  match o with
+  | core.option.Option.None =>
+    ok (done (core.result.Result.Ok new_items, graph))
+  | core.option.Option.Some item =>
+    let (r, graph1) ←
+      logical.rewrite_subqueries.prepend_window_partitions graph
+        item.expression extra_partition_exprs
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let new_items1 ←
+        alloc.vec.Vec.push new_items { item with expression := val }
+      ok (cont (iter1, graph1, new_items1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1271:4-1279:1 -/
+@[rust_loop]
+def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop
+  (iter : alloc.vec.into_iter.IntoIter
+  sail_plan_core.graph.relation.window.WindowItem)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (extra_partition_exprs : Slice sail_plan_core.graph.id.ExpressionId)
+  (new_items : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.window.WindowItem)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, new_items1) =>
+      logical.rewrite_subqueries.rewrite_window_items_with_corr_loop.body
+      extra_partition_exprs iter1 graph1 new_items1)
+    (iter, graph, new_items)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1265:0-1279:1 -/
+def logical.rewrite_subqueries.rewrite_window_items_with_corr
+  (graph : sail_plan_core.graph.PlanGraph)
+  (items : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
+  (extra_partition_exprs : Slice sail_plan_core.graph.id.ExpressionId) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.relation.window.WindowItem)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← alloc.vec.Vec.len items
+  let new_items ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.relation.window.WindowItem
+      i
+  let iter ←
+    alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
+      items
+  logical.rewrite_subqueries.rewrite_window_items_with_corr_loop iter graph
+    extra_partition_exprs new_items
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1251:4-1263:1 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.collect_window_corr_exprs_loop.body
+  (current_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (w_origin : sail_plan_core.graph.origin.Origin)
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (extra_partition_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.id.AttributeId) × sail_plan_core.graph.PlanGraph ×
+    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)) ((core.result.Result
+    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None =>
+    ok (done (core.result.Result.Ok extra_partition_exprs, graph))
+  | core.option.Option.Some attr_id =>
+    let o1 ←
+      sail_plan_core.graph.data_type.RelationSchema.find_attribute
+        current_schema attr_id
+    let o2 ←
+      core.option.OptionShared0T.cloned
+        sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone o1
+    match o2 with
+    | core.option.Option.None =>
+      ok (cont (iter1, graph, extra_partition_exprs))
+    | core.option.Option.Some src_attr =>
+      let ep ←
+        sail_plan_core.graph.expression.ExpressionProperties.pure_total
+      let (r, graph1) ←
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph
+          {
+            kind :=
+              (sail_plan_core.graph.expression.ExpressionKind.Column
+                (sail_plan_core.graph.expression.ColumnReference.Resolved
+                src_attr.id)),
+            field :=
+              (sail_plan_core.graph.deferred.Deferred.Ready src_attr.field),
+            properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+            origin := w_origin
+          }
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let extra_partition_exprs1 ←
+          alloc.vec.Vec.push extra_partition_exprs val
+        ok (cont (iter1, graph1, extra_partition_exprs1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph1))
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1251:4-1263:1 -/
+@[rust_loop]
+def logical.rewrite_subqueries.collect_window_corr_exprs_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (current_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (w_origin : sail_plan_core.graph.origin.Origin)
+  (extra_partition_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (iter1, graph1, extra_partition_exprs1) =>
+      logical.rewrite_subqueries.collect_window_corr_exprs_loop.body
+      current_schema w_origin iter1 graph1 extra_partition_exprs1)
+    (iter, graph, extra_partition_exprs)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1244:0-1263:1 -/
+def logical.rewrite_subqueries.collect_window_corr_exprs
+  (graph : sail_plan_core.graph.PlanGraph)
+  (current_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (inner_corr_attrs : Slice sail_plan_core.graph.id.AttributeId)
+  (w_origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let extra_partition_exprs ←
+    alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      inner_corr_attrs
+  logical.rewrite_subqueries.collect_window_corr_exprs_loop iter graph
+    current_schema w_origin extra_partition_exprs
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1304:4-1307:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop.body
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (old_total : Std.Usize)
+  (next_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+    × Std.Usize) (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute))
+  := do
+  if i < old_total
+  then
+    let a ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        sail_plan_core.graph.data_type.Attribute) v i
+    let a1 ←
+      sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone.clone a
+    let next_attrs1 ← alloc.vec.Vec.push next_attrs a1
+    let i1 ← i + 1#usize
+    ok (cont (next_attrs1, i1))
+  else ok (done next_attrs)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1304:4-1307:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop
+  (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (old_total : Std.Usize)
+  (next_attrs : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
+  := do
+  loop
+    (fun (next_attrs1, i1) =>
+      logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop.body v
+      old_total next_attrs1 i1)
+    (next_attrs, i)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1281:0-1315:1 -/
+def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr
+  (graph : sail_plan_core.graph.PlanGraph)
+  (win : sail_plan_core.graph.relation.window.WindowRelation)
+  (win_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (rebuilt : sail_plan_core.graph.id.RelationId)
+  (current_schema : sail_plan_core.graph.data_type.RelationSchema)
+  (inner_corr_attrs : Slice sail_plan_core.graph.id.AttributeId)
+  (w_origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.data_type.RelationSchema)
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let (r, graph1) ←
+    logical.rewrite_subqueries.collect_window_corr_exprs graph current_schema
+      inner_corr_attrs w_origin
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref val
+    let (r1, graph2) ←
+      logical.rewrite_subqueries.rewrite_window_items_with_corr graph1
+        win.items s
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let win_item_count ← alloc.vec.Vec.len val1
+      let old_total ← alloc.vec.Vec.len win_schema.attributes
+      let tail_start ←
+        if old_total >= win_item_count
+        then old_total - win_item_count
+        else ok 0#usize
+      let next_attrs ←
+        alloc.vec.Vec.Insts.CoreCloneClone.clone
+          sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone
+          current_schema.attributes
+      let next_attrs1 ←
+        logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop
+          win_schema.attributes old_total next_attrs tail_start
+      let next_schema ←
+        sail_plan_core.graph.data_type.RelationSchema.new next_attrs1
+      let rs ←
+        sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+          next_schema
+      let (r2, graph3) ←
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph2
+          {
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.Window
+                { input := rebuilt, items := val1 }),
+            schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+            origin := w_origin
+          }
+      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        ok (core.result.Result.Ok (val2, next_schema), graph3)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r3 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (sail_plan_core.graph.id.RelationId ×
+            sail_plan_core.graph.data_type.RelationSchema)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r3, graph3)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r2 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (sail_plan_core.graph.id.RelationId ×
+          sail_plan_core.graph.data_type.RelationSchema)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r2, graph2)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (sail_plan_core.graph.id.RelationId ×
+        sail_plan_core.graph.data_type.RelationSchema)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, graph1)
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 916:4-935:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1223:4-1242:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop.body
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9194,7 +9680,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop.body
     else ok (cont (iter1, graph, proj, proj_schema))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 916:4-935:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1223:4-1242:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -9215,7 +9701,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop
     (iter, graph, proj, proj_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 908:0-935:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1215:0-1242:1 -/
 def logical.rewrite_subqueries.add_corr_attrs_to_proj
   (graph : sail_plan_core.graph.PlanGraph)
   (proj : sail_plan_core.graph.relation.project.Project)
@@ -9235,7 +9721,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj
     proj_schema current_schema w_origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_proj_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 882:0-906:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1189:0-1213:1 -/
 def logical.rewrite_subqueries.rebuild_proj_wrapper_with_corr
   (graph : sail_plan_core.graph.PlanGraph)
   (proj : sail_plan_core.graph.relation.project.Project)
@@ -9285,7 +9771,7 @@ def logical.rewrite_subqueries.rebuild_proj_wrapper_with_corr
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_agg]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 859:4-880:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1166:4-1187:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.add_corr_attrs_to_agg_loop.body
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9366,7 +9852,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_agg_loop.body
     else ok (cont (iter1, graph, agg, agg_schema))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_agg]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 859:4-880:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1166:4-1187:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.add_corr_attrs_to_agg_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -9387,7 +9873,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_agg_loop
     (iter, graph, agg, agg_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 851:0-880:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1158:0-1187:1 -/
 def logical.rewrite_subqueries.add_corr_attrs_to_agg
   (graph : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -9407,7 +9893,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_agg
     agg_schema current_schema w_origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_agg_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 825:0-849:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1132:0-1156:1 -/
 def logical.rewrite_subqueries.rebuild_agg_wrapper_with_corr
   (graph : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -9457,7 +9943,7 @@ def logical.rewrite_subqueries.rebuild_agg_wrapper_with_corr
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 944:4-973:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1370:4-1459:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop.body
   (inner_corr_attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -9509,9 +9995,180 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop.body
             sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
             sail_plan_core.error.PlanError) residual
         ok (done (r1, graph1))
+    | logical.rewrite_subqueries.OuterFilterWrapper.SubqueryAlias «alias» _
+      w_origin =>
+      let rs ←
+        sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+          current_schema
+      let (r, graph1) ←
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+          {
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.SubqueryAlias
+                { «alias» with input := rebuilt }),
+            schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+            origin := w_origin
+          }
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (cont (wrappers1, graph1, val, current_schema))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph1))
+    | logical.rewrite_subqueries.OuterFilterWrapper.Distinct distinct _
+      w_origin =>
+      let rs ←
+        sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+          current_schema
+      let (r, graph1) ←
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+          {
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.Distinct
+                { distinct with input := rebuilt }),
+            schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+            origin := w_origin
+          }
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (cont (wrappers1, graph1, val, current_schema))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph1))
+    | logical.rewrite_subqueries.OuterFilterWrapper.NonCorrFilter filter _
+      w_origin =>
+      let rs ←
+        sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+          current_schema
+      let (r, graph1) ←
+        sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+          {
+            kind :=
+              (sail_plan_core.graph.relation.RelationKind.Filter
+                { filter with input := rebuilt }),
+            schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+            origin := w_origin
+          }
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (cont (wrappers1, graph1, val, current_schema))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph1))
+    | logical.rewrite_subqueries.OuterFilterWrapper.JoinLeft join _ w_origin =>
+      let r ←
+        sail_plan_core.graph.access.PlanGraph.require_relation_schema graph
+          join.right w_origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let right_schema ←
+          sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+            val
+        let next_schema ←
+          logical.rewrite_subqueries.build_join_schema join.kind current_schema
+            right_schema
+        let rs ←
+          sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+            next_schema
+        let (r1, graph1) ←
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+            {
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Join
+                  { join with left := rebuilt }),
+              schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+              origin := w_origin
+            }
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (cont (wrappers1, graph1, val1, next_schema))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (done (r2, graph1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph))
+    | logical.rewrite_subqueries.OuterFilterWrapper.JoinRight join _ w_origin
+      =>
+      let r ←
+        sail_plan_core.graph.access.PlanGraph.require_relation_schema graph
+          join.left w_origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let left_schema ←
+          sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+            val
+        let next_schema ←
+          logical.rewrite_subqueries.build_join_schema join.kind left_schema
+            current_schema
+        let rs ←
+          sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+            next_schema
+        let (r1, graph1) ←
+          sail_plan_core.graph.builder.PlanGraph.add_relation_detached graph
+            {
+              kind :=
+                (sail_plan_core.graph.relation.RelationKind.Join
+                  { join with right := rebuilt }),
+              schema := (sail_plan_core.graph.deferred.Deferred.Ready rs),
+              origin := w_origin
+            }
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (cont (wrappers1, graph1, val1, next_schema))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (done (r2, graph1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph))
+    | logical.rewrite_subqueries.OuterFilterWrapper.Window win win_schema
+      w_origin =>
+      let (r, graph1) ←
+        logical.rewrite_subqueries.rebuild_window_wrapper_with_corr graph win
+          win_schema rebuilt current_schema inner_corr_attrs w_origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (next_rel, next_schema) := val
+        ok (cont (wrappers1, graph1, next_rel, next_schema))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done (r1, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 944:4-973:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1370:4-1459:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -9529,7 +10186,7 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop
     (wrappers, graph, rebuilt, current_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 937:0-973:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1363:0-1459:1 -/
 @[reducible]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9543,8 +10200,368 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers
   logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop wrappers graph
     rebuilt current_schema inner_corr_attrs
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_contains_outer_ref]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 902:4-920:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.relation_contains_outer_ref_loop.body
+  (graph : sail_plan_core.graph.PlanGraph) (max_visits : Std.Usize)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (visits : Std.Usize) (found : Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
+    Std.Usize × Bool) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    if visits < max_visits
+    then
+      let visits1 ← visits + 1#usize
+      let (o, stack1) ← alloc.vec.Vec.pop stack
+      match o with
+      | core.option.Option.None => ok (cont (stack1, max_visits, found))
+      | core.option.Option.Some rel_id =>
+        let o1 ← sail_plan_core.graph.access.PlanGraph.relation graph rel_id
+        match o1 with
+        | core.option.Option.None => ok (cont (stack1, visits1, found))
+        | core.option.Option.Some rel =>
+          match rel.kind with
+          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Project _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Filter filter =>
+            let b ←
+              logical.rewrite_subqueries.expression_has_outer_ref graph
+                filter.predicate
+            if b
+            then ok (cont (stack1, visits1, true))
+            else
+              let stack2 ←
+                sail_plan_core.graph.relation.RelationKind.push_inputs 
+                  rel.kind stack1
+              ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Join _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Window _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Values _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Range _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+            let stack2 ←
+              sail_plan_core.graph.relation.RelationKind.push_inputs 
+                rel.kind stack1
+            ok (cont (stack2, visits1, found))
+    else ok (done found)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_contains_outer_ref]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 902:4-920:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.relation_contains_outer_ref_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (max_visits : Std.Usize) (visits : Std.Usize) (found : Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (stack1, visits1, found1) =>
+      logical.rewrite_subqueries.relation_contains_outer_ref_loop.body graph
+      max_visits stack1 visits1 found1)
+    (stack, visits, found)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_contains_outer_ref]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 897:0-922:1 -/
+def logical.rewrite_subqueries.relation_contains_outer_ref
+  (graph : sail_plan_core.graph.PlanGraph)
+  (root : sail_plan_core.graph.id.RelationId) :
+  RustM Bool
+  := do
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
+      sail_plan_core.graph.id.RelationId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph
+  let i ← core.slice.Slice.len s
+  let max_visits ← i + 1#usize
+  logical.rewrite_subqueries.relation_contains_outer_ref_loop graph ret
+    max_visits 0#usize false
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_join_for_unwrap]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 930:0-956:1 -/
+def logical.rewrite_subqueries.classify_join_for_unwrap
+  (graph : sail_plan_core.graph.PlanGraph)
+  (join : sail_plan_core.graph.relation.join.Join) :
+  RustM logical.rewrite_subqueries.JoinUnwrapDir
+  := do
+  let left_corr ←
+    logical.rewrite_subqueries.relation_contains_outer_ref graph join.left
+  let right_corr ←
+    logical.rewrite_subqueries.relation_contains_outer_ref graph join.right
+  if left_corr
+  then
+    if right_corr
+    then
+      if right_corr
+      then
+        if left_corr
+        then ok logical.rewrite_subqueries.JoinUnwrapDir.None
+        else
+          let b ←
+            match join.kind with
+            | sail_plan_core.graph.relation.join.JoinKind.Inner => ok true
+            | sail_plan_core.graph.relation.join.JoinKind.LeftOuter => ok false
+            | sail_plan_core.graph.relation.join.JoinKind.RightOuter => ok true
+            | sail_plan_core.graph.relation.join.JoinKind.FullOuter => ok false
+            | sail_plan_core.graph.relation.join.JoinKind.LeftSemi => ok false
+            | sail_plan_core.graph.relation.join.JoinKind.RightSemi => ok false
+            | sail_plan_core.graph.relation.join.JoinKind.LeftAnti => ok false
+            | sail_plan_core.graph.relation.join.JoinKind.RightAnti => ok false
+            | sail_plan_core.graph.relation.join.JoinKind.Cross => ok true
+            | sail_plan_core.graph.relation.join.JoinKind.LeftMark => ok false
+            | sail_plan_core.graph.relation.join.JoinKind.RightMark => ok false
+          if b
+          then ok logical.rewrite_subqueries.JoinUnwrapDir.Right
+          else ok logical.rewrite_subqueries.JoinUnwrapDir.None
+      else ok logical.rewrite_subqueries.JoinUnwrapDir.None
+    else
+      let (jk, b) ←
+        match join.kind with
+        | sail_plan_core.graph.relation.join.JoinKind.Inner =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.Inner, true)
+        | sail_plan_core.graph.relation.join.JoinKind.LeftOuter =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.LeftOuter, true)
+        | sail_plan_core.graph.relation.join.JoinKind.RightOuter =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.RightOuter, false)
+        | sail_plan_core.graph.relation.join.JoinKind.FullOuter =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.FullOuter, false)
+        | sail_plan_core.graph.relation.join.JoinKind.LeftSemi =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.LeftSemi, true)
+        | sail_plan_core.graph.relation.join.JoinKind.RightSemi =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.RightSemi, false)
+        | sail_plan_core.graph.relation.join.JoinKind.LeftAnti =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.LeftAnti, true)
+        | sail_plan_core.graph.relation.join.JoinKind.RightAnti =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.RightAnti, false)
+        | sail_plan_core.graph.relation.join.JoinKind.Cross =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.Cross, true)
+        | sail_plan_core.graph.relation.join.JoinKind.LeftMark =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.LeftMark, false)
+        | sail_plan_core.graph.relation.join.JoinKind.RightMark =>
+          ok (sail_plan_core.graph.relation.join.JoinKind.RightMark, false)
+      if b
+      then ok logical.rewrite_subqueries.JoinUnwrapDir.Left
+      else
+        if right_corr
+        then
+          if left_corr
+          then ok logical.rewrite_subqueries.JoinUnwrapDir.None
+          else
+            let b1 ←
+              match jk with
+              | sail_plan_core.graph.relation.join.JoinKind.Inner => ok true
+              | sail_plan_core.graph.relation.join.JoinKind.LeftOuter =>
+                ok false
+              | sail_plan_core.graph.relation.join.JoinKind.RightOuter =>
+                ok true
+              | sail_plan_core.graph.relation.join.JoinKind.FullOuter =>
+                ok false
+              | sail_plan_core.graph.relation.join.JoinKind.LeftSemi =>
+                ok false
+              | sail_plan_core.graph.relation.join.JoinKind.RightSemi =>
+                ok false
+              | sail_plan_core.graph.relation.join.JoinKind.LeftAnti =>
+                ok false
+              | sail_plan_core.graph.relation.join.JoinKind.RightAnti =>
+                ok false
+              | sail_plan_core.graph.relation.join.JoinKind.Cross => ok true
+              | sail_plan_core.graph.relation.join.JoinKind.LeftMark =>
+                ok false
+              | sail_plan_core.graph.relation.join.JoinKind.RightMark =>
+                ok false
+            if b1
+            then ok logical.rewrite_subqueries.JoinUnwrapDir.Right
+            else ok logical.rewrite_subqueries.JoinUnwrapDir.None
+        else ok logical.rewrite_subqueries.JoinUnwrapDir.None
+  else
+    if right_corr
+    then
+      if left_corr
+      then ok logical.rewrite_subqueries.JoinUnwrapDir.None
+      else
+        let b ←
+          match join.kind with
+          | sail_plan_core.graph.relation.join.JoinKind.Inner => ok true
+          | sail_plan_core.graph.relation.join.JoinKind.LeftOuter => ok false
+          | sail_plan_core.graph.relation.join.JoinKind.RightOuter => ok true
+          | sail_plan_core.graph.relation.join.JoinKind.FullOuter => ok false
+          | sail_plan_core.graph.relation.join.JoinKind.LeftSemi => ok false
+          | sail_plan_core.graph.relation.join.JoinKind.RightSemi => ok false
+          | sail_plan_core.graph.relation.join.JoinKind.LeftAnti => ok false
+          | sail_plan_core.graph.relation.join.JoinKind.RightAnti => ok false
+          | sail_plan_core.graph.relation.join.JoinKind.Cross => ok true
+          | sail_plan_core.graph.relation.join.JoinKind.LeftMark => ok false
+          | sail_plan_core.graph.relation.join.JoinKind.RightMark => ok false
+        if b
+        then ok logical.rewrite_subqueries.JoinUnwrapDir.Right
+        else ok logical.rewrite_subqueries.JoinUnwrapDir.None
+    else ok logical.rewrite_subqueries.JoinUnwrapDir.None
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 796:4-823:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 968:4-1031:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9566,7 +10583,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
     sail_plan_core.graph.data_type.RelationSchema ×
     sail_plan_core.graph.origin.Origin))) sail_plan_core.error.PlanError))
   := do
-  if depth < 8#usize
+  if depth < 16#usize
   then
     if keep_going
     then
@@ -9593,24 +10610,63 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
                 rel_schema rel.origin)
             ok (cont (wrappers1, proj.input, depth1, found_filter, keep_going))
           | sail_plan_core.graph.relation.RelationKind.Filter filter =>
-            ok (cont (wrappers, current, depth1, core.option.Option.Some
-              (filter, rel_schema, rel.origin), false))
-          | sail_plan_core.graph.relation.RelationKind.Join _ =>
-            ok (cont (wrappers, current, depth1, found_filter, false))
+            let b ←
+              logical.rewrite_subqueries.expression_has_outer_ref graph
+                filter.predicate
+            if b
+            then
+              ok (cont (wrappers, current, depth1, core.option.Option.Some
+                (filter, rel_schema, rel.origin), false))
+            else
+              let wrappers1 ←
+                alloc.vec.Vec.push wrappers
+                  (logical.rewrite_subqueries.OuterFilterWrapper.NonCorrFilter
+                  filter rel_schema rel.origin)
+              ok (cont (wrappers1, filter.input, depth1, found_filter,
+                keep_going))
+          | sail_plan_core.graph.relation.RelationKind.Join join =>
+            let jud ←
+              logical.rewrite_subqueries.classify_join_for_unwrap graph join
+            match jud with
+            | logical.rewrite_subqueries.JoinUnwrapDir.Left =>
+              let wrappers1 ←
+                alloc.vec.Vec.push wrappers
+                  (logical.rewrite_subqueries.OuterFilterWrapper.JoinLeft join
+                  rel_schema rel.origin)
+              ok (cont (wrappers1, join.left, depth1, found_filter,
+                keep_going))
+            | logical.rewrite_subqueries.JoinUnwrapDir.Right =>
+              let wrappers1 ←
+                alloc.vec.Vec.push wrappers
+                  (logical.rewrite_subqueries.OuterFilterWrapper.JoinRight join
+                  rel_schema rel.origin)
+              ok (cont (wrappers1, join.right, depth1, found_filter,
+                keep_going))
+            | logical.rewrite_subqueries.JoinUnwrapDir.None =>
+              ok (cont (wrappers, current, depth1, found_filter, false))
           | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
             let wrappers1 ←
               alloc.vec.Vec.push wrappers
                 (logical.rewrite_subqueries.OuterFilterWrapper.Aggregate agg
                 rel_schema rel.origin)
             ok (cont (wrappers1, agg.input, depth1, found_filter, keep_going))
-          | sail_plan_core.graph.relation.RelationKind.Window _ =>
-            ok (cont (wrappers, current, depth1, found_filter, false))
+          | sail_plan_core.graph.relation.RelationKind.Window win =>
+            let wrappers1 ←
+              alloc.vec.Vec.push wrappers
+                (logical.rewrite_subqueries.OuterFilterWrapper.Window win
+                rel_schema rel.origin)
+            ok (cont (wrappers1, win.input, depth1, found_filter, keep_going))
           | sail_plan_core.graph.relation.RelationKind.Sort _ =>
             ok (cont (wrappers, current, depth1, found_filter, false))
           | sail_plan_core.graph.relation.RelationKind.Limit _ =>
             ok (cont (wrappers, current, depth1, found_filter, false))
-          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
-            ok (cont (wrappers, current, depth1, found_filter, false))
+          | sail_plan_core.graph.relation.RelationKind.Distinct distinct =>
+            let wrappers1 ←
+              alloc.vec.Vec.push wrappers
+                (logical.rewrite_subqueries.OuterFilterWrapper.Distinct
+                distinct rel_schema rel.origin)
+            ok (cont (wrappers1, distinct.input, depth1, found_filter,
+              keep_going))
           | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
             ok (cont (wrappers, current, depth1, found_filter, false))
           | sail_plan_core.graph.relation.RelationKind.Values _ =>
@@ -9647,8 +10703,14 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
             ok (cont (wrappers, current, depth1, found_filter, false))
           | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
             ok (cont (wrappers, current, depth1, found_filter, false))
-          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
-            ok (cont (wrappers, current, depth1, found_filter, false))
+          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias»
+            =>
+            let wrappers1 ←
+              alloc.vec.Vec.push wrappers
+                (logical.rewrite_subqueries.OuterFilterWrapper.SubqueryAlias
+                «alias» rel_schema rel.origin)
+            ok (cont (wrappers1, «alias».input, depth1, found_filter,
+              keep_going))
           | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
             ok (cont (wrappers, current, depth1, found_filter, false))
           | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
@@ -9676,7 +10738,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
   else ok (done (core.result.Result.Ok (wrappers, found_filter)))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 796:4-823:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 968:4-1031:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9700,7 +10762,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop
     (wrappers, current, depth, found_filter, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 786:0-823:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 958:0-1031:1 -/
 def logical.rewrite_subqueries.unwrap_subquery_to_filter
   (graph : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -9717,7 +10779,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter
     wrappers subquery 0#usize core.option.Option.None true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 992:4-998:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1478:4-1484:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_outer_filter_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9746,7 +10808,7 @@ def logical.rewrite_subqueries.strip_outer_filter_loop.body
       ok (cont (iter1, inner1, outer))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 992:4-998:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1478:4-1484:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_outer_filter_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -9763,7 +10825,7 @@ def logical.rewrite_subqueries.strip_outer_filter_loop
     (iter, inner, outer)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 978:0-1031:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1464:0-1517:1 -/
 def logical.rewrite_subqueries.strip_outer_filter
   (graph : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -9930,8 +10992,2920 @@ def logical.rewrite_subqueries.strip_outer_filter
         sail_plan_core.error.PlanError) residual
     ok (r1, graph)
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_type]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1099:0-1130:1 -/
+def logical.rewrite_subqueries.common_in_subquery_type
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) :
+  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
+  := do
+  match right with
+  | sail_plan_core.graph.data_type.DataType.Null =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int8 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int16)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int32)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int64)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int16 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int16)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int16)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int32)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int64)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int32 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int32)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int32)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int32)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int64)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int64 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int64)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int64)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int64)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Int64)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt8 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Float64)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.option.Option.Some sail_plan_core.graph.data_type.DataType.Utf8)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.option.Option.Some sail_plan_core.graph.data_type.DataType.Utf8)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.option.Option.Some sail_plan_core.graph.data_type.DataType.Utf8)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.option.Option.Some sail_plan_core.graph.data_type.DataType.Utf8)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.option.Option.Some sail_plan_core.graph.data_type.DataType.Utf8)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.List _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Struct _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    match left with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_key_cast]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1079:0-1097:1 -/
+def logical.rewrite_subqueries.wrap_key_cast
+  (graph : sail_plan_core.graph.PlanGraph)
+  (expr : sail_plan_core.graph.id.ExpressionId)
+  (target_type : sail_plan_core.graph.id.DataTypeId)
+  («name» : sail_plan_core.graph.id.SymbolId)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let f ← sail_plan_core.graph.data_type.Field.new «name» target_type true
+  let ep ← sail_plan_core.graph.expression.ExpressionProperties.pure_total
+  sail_plan_core.graph.builder.PlanGraph.add_expression graph
+    {
+      kind :=
+        (sail_plan_core.graph.expression.ExpressionKind.Cast
+          {
+            expression := expr,
+            target_type,
+            naming := sail_plan_core.graph.expression.CastNaming.Cast,
+            is_try := false
+          }),
+      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+      properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+      origin
+    }
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::coerce_in_subquery_key_pair]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1033:0-1077:1 -/
+def logical.rewrite_subqueries.coerce_in_subquery_key_pair
+  (graph : sail_plan_core.graph.PlanGraph)
+  (lhs : sail_plan_core.graph.id.ExpressionId)
+  (rhs : sail_plan_core.graph.id.ExpressionId)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (sail_plan_core.graph.id.ExpressionId ×
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression_field graph lhs
+  let o1 ←
+    core.option.OptionShared0T.cloned
+      sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone o
+  match o1 with
+  | core.option.Option.None => ok (core.result.Result.Ok (lhs, rhs), graph)
+  | core.option.Option.Some lhs_field =>
+    let o2 ← sail_plan_core.graph.access.PlanGraph.expression_field graph rhs
+    let o3 ←
+      core.option.OptionShared0T.cloned
+        sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone o2
+    match o3 with
+    | core.option.Option.None => ok (core.result.Result.Ok (lhs, rhs), graph)
+    | core.option.Option.Some rhs_field =>
+      let o4 ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph
+          lhs_field.data_type
+      let o5 ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o4
+      match o5 with
+      | core.option.Option.None => ok (core.result.Result.Ok (lhs, rhs), graph)
+      | core.option.Option.Some lhs_dt =>
+        let o6 ←
+          sail_plan_core.graph.access.PlanGraph.data_type graph
+            rhs_field.data_type
+        let o7 ←
+          core.option.OptionShared0T.cloned
+            sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o6
+        match o7 with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok (lhs, rhs), graph)
+        | core.option.Option.Some rhs_dt =>
+          let b ←
+            sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+              lhs_dt rhs_dt
+          if b
+          then ok (core.result.Result.Ok (lhs, rhs), graph)
+          else
+            let b1 ←
+              sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+                lhs_dt sail_plan_core.graph.data_type.DataType.Null
+            if b1
+            then
+              let (r, graph1) ←
+                logical.rewrite_subqueries.wrap_key_cast graph lhs
+                  rhs_field.data_type lhs_field.name origin
+              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                ok (core.result.Result.Ok (val, rhs), graph1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r1 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (sail_plan_core.graph.id.ExpressionId ×
+                    sail_plan_core.graph.id.ExpressionId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r1, graph1)
+            else
+              let b2 ←
+                sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+                  rhs_dt sail_plan_core.graph.data_type.DataType.Null
+              if b2
+              then
+                let (r, graph1) ←
+                  logical.rewrite_subqueries.wrap_key_cast graph rhs
+                    lhs_field.data_type rhs_field.name origin
+                let cf ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  ok (core.result.Result.Ok (lhs, val), graph1)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r1 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      (sail_plan_core.graph.id.ExpressionId ×
+                      sail_plan_core.graph.id.ExpressionId)
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r1, graph1)
+              else
+                let o8 ←
+                  logical.rewrite_subqueries.common_in_subquery_type lhs_dt
+                    rhs_dt
+                match o8 with
+                | core.option.Option.None =>
+                  ok (core.result.Result.Err
+                    (sail_plan_core.error.PlanError.TypeMismatch origin),
+                    graph)
+                | core.option.Option.Some common_dt =>
+                  let (r, graph1) ←
+                    sail_plan_core.graph.builder.PlanGraph.add_data_type graph
+                      common_dt
+                  let cf ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                  match cf with
+                  | core.ops.control_flow.ControlFlow.Continue val =>
+                    let b3 ←
+                      sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+                        lhs_field.data_type val
+                    if b3
+                    then
+                      let b4 ←
+                        sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+                          rhs_field.data_type val
+                      if b4
+                      then ok (core.result.Result.Ok (lhs, rhs), graph1)
+                      else
+                        let (r1, graph2) ←
+                          logical.rewrite_subqueries.wrap_key_cast graph1 rhs
+                            val rhs_field.name origin
+                        let cf1 ←
+                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                            r1
+                        match cf1 with
+                        | core.ops.control_flow.ControlFlow.Continue val1 =>
+                          ok (core.result.Result.Ok (lhs, val1), graph2)
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          let r2 ←
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                              (sail_plan_core.graph.id.ExpressionId ×
+                              sail_plan_core.graph.id.ExpressionId)
+                              (core.convert.From.Blanket
+                              sail_plan_core.error.PlanError) residual
+                          ok (r2, graph2)
+                    else
+                      let (r1, graph2) ←
+                        logical.rewrite_subqueries.wrap_key_cast graph1 lhs val
+                          lhs_field.name origin
+                      let cf1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                      match cf1 with
+                      | core.ops.control_flow.ControlFlow.Continue val1 =>
+                        let b4 ←
+                          sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+                            rhs_field.data_type val
+                        if b4
+                        then ok (core.result.Result.Ok (val1, rhs), graph2)
+                        else
+                          let (r2, graph3) ←
+                            logical.rewrite_subqueries.wrap_key_cast graph2 rhs
+                              val rhs_field.name origin
+                          let cf2 ←
+                            core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                              r2
+                          match cf2 with
+                          | core.ops.control_flow.ControlFlow.Continue val2 =>
+                            ok (core.result.Result.Ok (val1, val2), graph3)
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            let r3 ←
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                                (sail_plan_core.graph.id.ExpressionId ×
+                                sail_plan_core.graph.id.ExpressionId)
+                                (core.convert.From.Blanket
+                                sail_plan_core.error.PlanError) residual
+                            ok (r3, graph3)
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r2 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            (sail_plan_core.graph.id.ExpressionId ×
+                            sail_plan_core.graph.id.ExpressionId)
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r2, graph2)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r1 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        (sail_plan_core.graph.id.ExpressionId ×
+                        sail_plan_core.graph.id.ExpressionId)
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r1, graph1)
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_marker_check_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 744:0-774:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 849:0-879:1 -/
 def logical.rewrite_subqueries.build_marker_check_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (mark_attr : sail_plan_core.graph.data_type.Attribute) (negated : Bool)
@@ -9990,7 +13964,7 @@ def logical.rewrite_subqueries.build_marker_check_expr
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_passthrough_select_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 727:4-742:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 832:4-847:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_passthrough_select_items_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -10046,7 +14020,7 @@ def logical.rewrite_subqueries.append_passthrough_select_items_loop.body
       ok (done (r1, graph1, items, attrs))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_passthrough_select_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 727:4-742:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 832:4-847:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_passthrough_select_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -10066,7 +14040,7 @@ def logical.rewrite_subqueries.append_passthrough_select_items_loop
     (iter, graph, items, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_passthrough_select_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 720:0-742:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 825:0-847:1 -/
 def logical.rewrite_subqueries.append_passthrough_select_items
   (graph : sail_plan_core.graph.PlanGraph)
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -10085,7 +14059,7 @@ def logical.rewrite_subqueries.append_passthrough_select_items
     origin items attrs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_exists_marker_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 663:0-718:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 768:0-823:1 -/
 def logical.rewrite_subqueries.build_exists_marker_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (sub : sail_plan_core.graph.id.RelationId)
@@ -10246,7 +14220,7 @@ def logical.rewrite_subqueries.build_exists_marker_relation
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::lower_value_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 603:4-660:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 706:4-765:5 -/
 def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery
   (self : logical.rewrite_subqueries.ScalarSubqueryExtractor)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10341,51 +14315,69 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
                 match cf6 with
                 | core.ops.control_flow.ControlFlow.Continue val6 =>
-                  let equi_keys1 ←
-                    alloc.vec.Vec.push equi_keys
-                      ({ left := lhs, right := val6, null_safe := false } :
-                      sail_plan_core.graph.relation.join.JoinKeyPair)
-                  let out_schema ←
-                    logical.rewrite_subqueries.build_join_schema
-                      sail_plan_core.graph.relation.join.JoinKind.LeftOuter
-                      left_schema marked_schema
-                  let d ←
-                    sail_plan_core.graph.deferred.DeferredTTuple.pending
-                      sail_plan_core.graph.relation.join.JoinStrategy
                   let (r7, graph5) ←
-                    sail_plan_core.graph.builder.PlanGraph.add_relation_detached
-                      graph4
-                      {
-                        kind :=
-                          (sail_plan_core.graph.relation.RelationKind.Join
-                            {
-                              left := self.current,
-                              right := marked_sub,
-                              kind :=
-                                sail_plan_core.graph.relation.join.JoinKind.LeftOuter,
-                              condition :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    equi_keys := equi_keys1,
-                                    filter := residual_filter,
-                                    null_aware := negated
-                                  }),
-                              join_data_type := core.option.Option.None,
-                              strategy := d
-                            }),
-                        schema :=
-                          (sail_plan_core.graph.deferred.Deferred.Ready
-                            out_schema),
-                        origin
-                      }
+                    logical.rewrite_subqueries.coerce_in_subquery_key_pair
+                      graph4 lhs val6 origin
                   let cf7 ←
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
                   match cf7 with
                   | core.ops.control_flow.ControlFlow.Continue val7 =>
+                    let (coerced_lhs, coerced_rhs) := val7
+                    let equi_keys1 ←
+                      alloc.vec.Vec.push equi_keys
+                        ({
+                           left := coerced_lhs,
+                           right := coerced_rhs,
+                           null_safe := false
+                         } : sail_plan_core.graph.relation.join.JoinKeyPair)
+                    let out_schema ←
+                      logical.rewrite_subqueries.build_join_schema
+                        sail_plan_core.graph.relation.join.JoinKind.LeftOuter
+                        left_schema marked_schema
+                    let d ←
+                      sail_plan_core.graph.deferred.DeferredTTuple.pending
+                        sail_plan_core.graph.relation.join.JoinStrategy
                     let (r8, graph6) ←
-                      logical.rewrite_subqueries.build_marker_check_expr graph5
-                        mark_attr negated self.boolean_type origin
-                    ok (r8, { self with current := val7 }, graph6)
+                      sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                        graph5
+                        {
+                          kind :=
+                            (sail_plan_core.graph.relation.RelationKind.Join
+                              {
+                                left := self.current,
+                                right := marked_sub,
+                                kind :=
+                                  sail_plan_core.graph.relation.join.JoinKind.LeftOuter,
+                                condition :=
+                                  (sail_plan_core.graph.deferred.Deferred.Ready
+                                    {
+                                      equi_keys := equi_keys1,
+                                      filter := residual_filter,
+                                      null_aware := negated
+                                    }),
+                                join_data_type := core.option.Option.None,
+                                strategy := d
+                              }),
+                          schema :=
+                            (sail_plan_core.graph.deferred.Deferred.Ready
+                              out_schema),
+                          origin
+                        }
+                    let cf8 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r8
+                    match cf8 with
+                    | core.ops.control_flow.ControlFlow.Continue val8 =>
+                      let (r9, graph7) ←
+                        logical.rewrite_subqueries.build_marker_check_expr
+                          graph6 mark_attr negated self.boolean_type origin
+                      ok (r9, { self with current := val8 }, graph7)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r9 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          sail_plan_core.graph.id.ExpressionId
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r9, self, graph6)
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     let r8 ←
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -10440,7 +14432,7 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery
     ok (r1, self, graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::lower_value_exists]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 559:4-601:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 662:4-704:5 -/
 def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_exists
   (self : logical.rewrite_subqueries.ScalarSubqueryExtractor)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10586,7 +14578,7 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_exists
     ok (r1, self, graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::remap_subquery_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 551:0-556:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 654:0-659:1 -/
 def logical.rewrite_subqueries.remap_subquery_relation
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (id : sail_plan_core.graph.id.RelationId) :
@@ -10603,8 +14595,381 @@ def logical.rewrite_subqueries.remap_subquery_relation
     | core.option.Option.None => ok id
     | core.option.Option.Some remapped => ok remapped
 
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_zero_on_null_i64]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 612:0-652:1 -/
+def logical.rewrite_subqueries.wrap_zero_on_null_i64
+  (graph : sail_plan_core.graph.PlanGraph)
+  (col_expr : sail_plan_core.graph.id.ExpressionId)
+  («name» : sail_plan_core.graph.id.SymbolId)
+  (int64_type : sail_plan_core.graph.id.DataTypeId)
+  (boolean_type : sail_plan_core.graph.id.DataTypeId)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.data_type graph int64_type
+  match o with
+  | core.option.Option.None => ok (core.result.Result.Ok col_expr, graph)
+  | core.option.Option.Some dt =>
+    match dt with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      let f ←
+        sail_plan_core.graph.data_type.Field.new «name» boolean_type false
+      let ep ←
+        sail_plan_core.graph.expression.ExpressionProperties.pure_total
+      let (r, graph1) ←
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph
+          {
+            kind :=
+              (sail_plan_core.graph.expression.ExpressionKind.Unary
+                sail_plan_core.graph.expression.UnaryOperator.IsNull
+                col_expr),
+            field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+            properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+            origin
+          }
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (r1, graph2) ←
+          sail_plan_core.graph.builder.PlanGraph.add_value graph1
+            (sail_plan_core.graph.value.Value.Int64 0#i64)
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let f1 ←
+            sail_plan_core.graph.data_type.Field.new «name» int64_type false
+          let (r2, graph3) ←
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph2
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Literal
+                    {
+                      data_type := int64_type,
+                      value := (core.option.Option.Some val1)
+                    }),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f1),
+                properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+                origin
+              }
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let y ←
+              lift (Std.Array.to_slice (Array.make 1#usize [ (val, val2) ] :
+                Array (sail_plan_core.graph.id.ExpressionId ×
+                sail_plan_core.graph.id.ExpressionId) 1#usize))
+            let ret ← alloc.slice.Slice.into_vec y
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph3
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Case
+                    {
+                      operand := core.option.Option.None,
+                      when_then := ret,
+                      else_expr := (core.option.Option.Some col_expr)
+                    }),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f1),
+                properties := (sail_plan_core.graph.deferred.Deferred.Ready ep),
+                origin
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, graph3)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok col_expr, graph)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::is_count_aggregate_expr]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 598:0-610:1 -/
+def logical.rewrite_subqueries.is_count_aggregate_expr
+  (graph : sail_plan_core.graph.PlanGraph)
+  (expr_id : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph expr_id
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some expr =>
+    match expr.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+      match call.function with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ => ok false
+      | sail_plan_core.graph.deferred.Deferred.Ready fn_id =>
+        let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
+        let o1 ←
+          sail_plan_core.graph.resources.PlanResources.function pr fn_id
+        match o1 with
+        | core.option.Option.None => ok false
+        | core.option.Option.Some «def» =>
+          let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+          let o2 ←
+            sail_plan_core.graph.symbol.SymbolTable.get st «def».key.name
+          match o2 with
+          | core.option.Option.None => ok false
+          | core.option.Option.Some «name» =>
+            let b ←
+              core.str.Str.eq_ignore_ascii_case «name» (toStr "count")
+            if b
+            then ok true
+            else core.str.Str.eq_ignore_ascii_case «name» (toStr "count_if")
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::is_zero_on_empty_count_subquery]: loop body 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 571:4-594:5 -/
+@[rust_loop_body]
+def logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (cur : sail_plan_core.graph.id.RelationId) (depth : Std.Usize) (done1 : Bool)
+  (is_count : Bool) :
+  RustM (ControlFlow (sail_plan_core.graph.id.RelationId × Std.Usize × Bool
+    × Bool) Bool)
+  := do
+  if depth < 4#usize
+  then
+    if done1
+    then ok (done is_count)
+    else
+      let depth1 ← depth + 1#usize
+      let o ← sail_plan_core.graph.access.PlanGraph.relation graph cur
+      match o with
+      | core.option.Option.None => ok (cont (cur, depth1, true, is_count))
+      | core.option.Option.Some rel =>
+        match rel.kind with
+        | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Project proj =>
+          ok (cont (proj.input, depth1, done1, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Join _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Aggregate agg =>
+          let i ← alloc.vec.Vec.len agg.aggregates
+          if i = 1#usize
+          then
+            let ei ←
+              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                sail_plan_core.graph.id.ExpressionId) agg.aggregates 0#usize
+            let is_count1 ←
+              logical.rewrite_subqueries.is_count_aggregate_expr graph ei
+            ok (cont (cur, depth1, true, is_count1))
+          else ok (cont (cur, depth1, true, false))
+        | sail_plan_core.graph.relation.RelationKind.Window _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Values _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Range _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias» =>
+          ok (cont («alias».input, depth1, done1, is_count))
+        | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+          ok (cont (cur, depth1, true, is_count))
+        | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+          ok (cont (cur, depth1, true, is_count))
+  else ok (done is_count)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::is_zero_on_empty_count_subquery]: loop 0:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 571:4-594:5 -/
+@[rust_loop]
+def logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (cur : sail_plan_core.graph.id.RelationId) (depth : Std.Usize) (done1 : Bool)
+  (is_count : Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (cur1, depth1, done2, is_count1) =>
+      logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop.body
+      graph cur1 depth1 done2 is_count1)
+    (cur, depth, done1, is_count)
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::is_zero_on_empty_count_subquery]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 566:0-596:1 -/
+@[reducible]
+def logical.rewrite_subqueries.is_zero_on_empty_count_subquery
+  (graph : sail_plan_core.graph.PlanGraph)
+  (rel_id : sail_plan_core.graph.id.RelationId) :
+  RustM Bool
+  := do
+  logical.rewrite_subqueries.is_zero_on_empty_count_subquery_loop graph rel_id
+    0#usize false false
+
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 461:4-548:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 464:4-563:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.ScalarSubqueryExtractor.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -10815,6 +15180,9 @@ def
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
                     match cf6 with
                     | core.ops.control_flow.ControlFlow.Continue val6 =>
+                      let col_field ←
+                        sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
+                          first_attr.field
                       let ep ←
                         sail_plan_core.graph.expression.ExpressionProperties.pure_total
                       let (r7, graph5) ←
@@ -10829,12 +15197,41 @@ def
                                   first_attr.id)),
                               field :=
                                 (sail_plan_core.graph.deferred.Deferred.Ready
-                                  { first_attr.field with nullable := true }),
+                                  { col_field with nullable := true }),
                               properties :=
                                 (sail_plan_core.graph.deferred.Deferred.Ready
                                   ep)
                           }
-                      ok (r7, { self with current := val6 }, graph5)
+                      let cf7 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
+                      match cf7 with
+                      | core.ops.control_flow.ControlFlow.Continue val7 =>
+                        if is_uncorrelated
+                        then
+                          ok (core.result.Result.Ok val7,
+                            { self with current := val6 }, graph5)
+                        else
+                          let b1 ←
+                            logical.rewrite_subqueries.is_zero_on_empty_count_subquery
+                              graph5 clean_sub
+                          if b1
+                          then
+                            let (r8, graph6) ←
+                              logical.rewrite_subqueries.wrap_zero_on_null_i64
+                                graph5 val7 first_attr.field.name
+                                first_attr.field.data_type self.boolean_type
+                                expression.origin
+                            ok (r8, { self with current := val6 }, graph6)
+                          else
+                            ok (core.result.Result.Ok val7,
+                              { self with current := val6 }, graph5)
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r8 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            sail_plan_core.graph.id.ExpressionId
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r8, { self with current := val6 }, graph5)
                     | core.ops.control_flow.ControlFlow.Break residual =>
                       let r7 ←
                         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -10887,6 +15284,9 @@ def
                     core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
                   match cf5 with
                   | core.ops.control_flow.ControlFlow.Continue val5 =>
+                    let col_field ←
+                      sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone
+                        first_attr.field
                     let ep ←
                       sail_plan_core.graph.expression.ExpressionProperties.pure_total
                     let (r6, graph4) ←
@@ -10901,11 +15301,40 @@ def
                                 first_attr.id)),
                             field :=
                               (sail_plan_core.graph.deferred.Deferred.Ready
-                                { first_attr.field with nullable := true }),
+                                { col_field with nullable := true }),
                             properties :=
                               (sail_plan_core.graph.deferred.Deferred.Ready ep)
                         }
-                    ok (r6, { self with current := val5 }, graph4)
+                    let cf6 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                    match cf6 with
+                    | core.ops.control_flow.ControlFlow.Continue val6 =>
+                      if is_uncorrelated
+                      then
+                        ok (core.result.Result.Ok val6,
+                          { self with current := val5 }, graph4)
+                      else
+                        let b1 ←
+                          logical.rewrite_subqueries.is_zero_on_empty_count_subquery
+                            graph4 clean_sub
+                        if b1
+                        then
+                          let (r7, graph5) ←
+                            logical.rewrite_subqueries.wrap_zero_on_null_i64
+                              graph4 val6 first_attr.field.name
+                              first_attr.field.data_type self.boolean_type
+                              expression.origin
+                          ok (r7, { self with current := val5 }, graph5)
+                        else
+                          ok (core.result.Result.Ok val6,
+                            { self with current := val5 }, graph4)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r7 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          sail_plan_core.graph.id.ExpressionId
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r7, { self with current := val5 }, graph4)
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     let r6 ←
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -11020,7 +15449,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 460:0-549:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 463:0-564:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.ScalarSubqueryExtractor.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -11031,7 +15460,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 67:4-78:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 68:4-79:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expressions_contain_subquery_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -11172,7 +15601,7 @@ def logical.rewrite_subqueries.expressions_contain_subquery_loop.body
         ok (cont stack2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 67:4-78:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 68:4-79:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expressions_contain_subquery_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -11186,7 +15615,7 @@ def logical.rewrite_subqueries.expressions_contain_subquery_loop
     stack
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 65:0-78:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 66:0-79:1 -/
 def logical.rewrite_subqueries.expressions_contain_subquery
   (graph : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -11198,7 +15627,7 @@ def logical.rewrite_subqueries.expressions_contain_subquery
   logical.rewrite_subqueries.expressions_contain_subquery_loop stack graph
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_scalar_subqueries_in_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 431:4-450:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 434:4-453:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_scalar_subqueries_in_expr
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -11239,7 +15668,7 @@ def
   else ok (core.result.Result.Ok (current, root), graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_item_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 402:4-429:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 405:4-432:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_item_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -11278,7 +15707,7 @@ def
     ok (core.result.Result.Ok (current, item), graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_scalar_subqueries]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 393:8-400:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 396:8-403:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries_loop.body
@@ -11322,7 +15751,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_scalar_subqueries]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 393:8-400:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 396:8-403:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries_loop
@@ -11345,7 +15774,7 @@ def
     (iter, graph, current, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_project_scalar_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 384:4-400:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 387:4-403:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_project_scalar_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -11368,7 +15797,7 @@ def
     iter self graph current mapped origin out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 325:4-382:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 326:4-385:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_in_subquery
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -11443,40 +15872,59 @@ def
             match cf4 with
             | core.ops.control_flow.ControlFlow.Continue val4 =>
               let (equi_keys, residual_filter) := val4
-              let equi_keys1 ←
-                alloc.vec.Vec.push equi_keys
-                  ({ left := lhs_expr, right := val3, null_safe := false } :
-                  sail_plan_core.graph.relation.join.JoinKeyPair)
-              let kind ←
-                if negated
-                then ok sail_plan_core.graph.relation.join.JoinKind.LeftAnti
-                else ok sail_plan_core.graph.relation.join.JoinKind.LeftSemi
-              let d ←
-                sail_plan_core.graph.deferred.DeferredTTuple.pending
-                  sail_plan_core.graph.relation.join.JoinStrategy
-              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
-                graph3
-                {
-                  kind :=
-                    (sail_plan_core.graph.relation.RelationKind.Join
-                      {
-                        left,
-                        right := clean_sub,
-                        kind,
-                        condition :=
-                          (sail_plan_core.graph.deferred.Deferred.Ready
-                            {
-                              equi_keys := equi_keys1,
-                              filter := residual_filter,
-                              null_aware := negated
-                            }),
-                        join_data_type := core.option.Option.None,
-                        strategy := d
-                      }),
-                  schema :=
-                    (sail_plan_core.graph.deferred.Deferred.Ready left_schema),
-                  origin
-                }
+              let (r5, graph4) ←
+                logical.rewrite_subqueries.coerce_in_subquery_key_pair graph3
+                  lhs_expr val3 origin
+              let cf5 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+              match cf5 with
+              | core.ops.control_flow.ControlFlow.Continue val5 =>
+                let (coerced_lhs, coerced_rhs) := val5
+                let equi_keys1 ←
+                  alloc.vec.Vec.push equi_keys
+                    ({
+                       left := coerced_lhs,
+                       right := coerced_rhs,
+                       null_safe := false
+                     } : sail_plan_core.graph.relation.join.JoinKeyPair)
+                let kind ←
+                  if negated
+                  then ok sail_plan_core.graph.relation.join.JoinKind.LeftAnti
+                  else ok sail_plan_core.graph.relation.join.JoinKind.LeftSemi
+                let d ←
+                  sail_plan_core.graph.deferred.DeferredTTuple.pending
+                    sail_plan_core.graph.relation.join.JoinStrategy
+                sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                  graph4
+                  {
+                    kind :=
+                      (sail_plan_core.graph.relation.RelationKind.Join
+                        {
+                          left,
+                          right := clean_sub,
+                          kind,
+                          condition :=
+                            (sail_plan_core.graph.deferred.Deferred.Ready
+                              {
+                                equi_keys := equi_keys1,
+                                filter := residual_filter,
+                                null_aware := negated
+                              }),
+                          join_data_type := core.option.Option.None,
+                          strategy := d
+                        }),
+                    schema :=
+                      (sail_plan_core.graph.deferred.Deferred.Ready
+                        left_schema),
+                    origin
+                  }
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r6 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.RelationId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r6, graph4)
             | core.ops.control_flow.ControlFlow.Break residual =>
               let r5 ←
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -11509,7 +15957,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_exists_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 281:4-323:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 282:4-324:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_exists_subquery
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -11607,7 +16055,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_single_filter_conjunct]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 220:4-279:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 221:4-280:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_single_filter_conjunct
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -12800,7 +17248,7 @@ def
     ok (r1, graph, residuals)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_filter_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 212:8-218:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 213:8-219:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_filter_conjuncts_loop.body
@@ -12840,7 +17288,7 @@ def
       ok (done (r1, graph1, residuals1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_filter_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 212:8-218:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 213:8-219:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_filter_conjuncts_loop
@@ -12862,7 +17310,7 @@ def
     (iter, graph, current, residuals)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_filter_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 203:4-218:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 204:4-219:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_filter_conjuncts
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -12883,7 +17331,7 @@ def
     iter self graph current mapped residuals origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 86:4-199:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 87:4-200:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -13300,7 +17748,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 85:0-200:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 86:0-201:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -13311,7 +17759,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::has_any_subquery_or_lateral]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 50:4-63:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 51:4-64:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
@@ -13425,7 +17873,7 @@ def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::has_any_subquery_or_lateral]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 50:4-63:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 51:4-64:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -13440,7 +17888,7 @@ def logical.rewrite_subqueries.has_any_subquery_or_lateral_loop
     iter
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::has_any_subquery_or_lateral]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 48:0-63:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 49:0-64:1 -/
 def logical.rewrite_subqueries.has_any_subquery_or_lateral
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable ←
@@ -13455,7 +17903,7 @@ def logical.rewrite_subqueries.has_any_subquery_or_lateral
     reachable
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::run]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 33:4-45:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 34:4-46:5 -/
 def logical.rewrite_subqueries.RewriteSubqueries.run
   (self : logical.rewrite_subqueries.RewriteSubqueries)
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -13500,7 +17948,7 @@ def logical.rewrite_subqueries.RewriteSubqueries.run
   else sail_plan_core.graph.compact.PlanGraph.compact graph
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}::apply]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2
     Visibility: public -/
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule.apply
@@ -13512,7 +17960,7 @@ def
   logical.rewrite_subqueries.RewriteSubqueries.run self graph
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2 -/
 @[reducible]
 def logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule logical.rewrite_subqueries.RewriteSubqueries := {
@@ -13527,7 +17975,7 @@ def logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Applicable<M> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleApplicable
@@ -13547,7 +17995,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -13561,7 +18009,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -13575,7 +18023,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -13589,7 +18037,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -13603,7 +18051,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 25:0-30:2 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RewriteSubqueries.Insts.Sail_plan_coreRuleProvidesMDecorrelated

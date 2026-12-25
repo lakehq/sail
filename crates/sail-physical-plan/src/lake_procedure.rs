@@ -117,6 +117,17 @@ impl ExecutionPlan for LakeProcedureExec {
         vec![&self.input]
     }
 
+    fn required_input_distribution(&self) -> Vec<datafusion::physical_expr::Distribution> {
+        match self.root_placement {
+            LakeProcedureRootPlacement::Coordinator => {
+                vec![datafusion::physical_expr::Distribution::SinglePartition]
+            }
+            LakeProcedureRootPlacement::Distributed => {
+                vec![datafusion::physical_expr::Distribution::UnspecifiedDistribution]
+            }
+        }
+    }
+
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         // The provider implementation owns the procedure's distribution shape.
         vec![false]

@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::config::ConfigOptions;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
+use sail_physical_optimizer::get_required_physical_optimizers;
 use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_to_arrow};
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::error::PlanBackendError;
@@ -103,7 +105,26 @@ pub async fn build_physical_plan(
     let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
     let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
+    let execution_plan =
+        if execution_plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
+            execution_plan
+        } else {
+            optimize_required_physical_plan(execution_plan, state.config_options().as_ref())?
+        };
     Ok(execution_plan)
+}
+
+/// Applies only the physical optimizer passes required for execution correctness
+/// (distribution, sorting, writer input resolution, explicit repartition elimination,
+/// and input file metadata propagation).
+pub(crate) fn optimize_required_physical_plan(
+    mut plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    for rule in get_required_physical_optimizers() {
+        plan = rule.optimize(plan, config)?;
+    }
+    Ok(plan)
 }
 
 /// Compiles and executes `plan`, dispatching through `JobService` when installed on the session

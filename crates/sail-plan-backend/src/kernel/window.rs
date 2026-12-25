@@ -4,11 +4,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::compute::SortOptions;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
-use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion_physical_expr::expressions::{Column, Literal};
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use sail_plan_core::graph::{
     Deferred, ExpressionKind, PlanGraph, WindowFrameBoundary, WindowFrameKind, WindowRelation,
     WindowSpec,
@@ -149,11 +152,58 @@ pub fn build_window_execution_plan(
             definition,
             &ctx,
         )?;
-        current = Arc::new(WindowAggExec::try_new(
-            vec![kernel.window_expr],
-            current,
-            has_order_by,
-        )?);
+        let output_name_copy = ctx.output_name.clone();
+        match kernel.window_expr {
+            Some(window_expr) => {
+                let prev_cols = current.schema().fields().len();
+                current = Arc::new(WindowAggExec::try_new(
+                    vec![window_expr],
+                    current,
+                    has_order_by,
+                )?);
+                if let Some(post_expr) = kernel.post_expr {
+                    let win_schema = current.schema();
+                    let win_col: Arc<dyn PhysicalExpr> =
+                        Arc::new(Column::new(win_schema.field(prev_cols).name(), prev_cols));
+                    let rewritten = post_expr
+                        .transform_up(|node| {
+                            if let Some(col) = node.downcast_ref::<Column>()
+                                && col.index() == 0
+                                && col.name() == "__win_result"
+                            {
+                                return Ok(Transformed::yes(Arc::clone(&win_col)));
+                            }
+                            Ok(Transformed::no(node))
+                        })?
+                        .data;
+                    let mut proj_exprs = Vec::with_capacity(prev_cols + 1);
+                    for i in 0..prev_cols {
+                        let f = win_schema.field(i);
+                        proj_exprs.push(ProjectionExpr::new(
+                            Arc::new(Column::new(f.name(), i)),
+                            f.name().clone(),
+                        ));
+                    }
+                    proj_exprs.push(ProjectionExpr::new(rewritten, output_name_copy));
+                    current = Arc::new(ProjectionExec::try_new(proj_exprs, current)?);
+                }
+            }
+            None => {
+                let cur_schema = current.schema();
+                let mut proj_exprs = Vec::with_capacity(cur_schema.fields().len() + 1);
+                for (i, f) in cur_schema.fields().iter().enumerate() {
+                    proj_exprs.push(ProjectionExpr::new(
+                        Arc::new(Column::new(f.name(), i)),
+                        f.name().clone(),
+                    ));
+                }
+                let const_expr = kernel
+                    .post_expr
+                    .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Null)));
+                proj_exprs.push(ProjectionExpr::new(const_expr, output_name_copy));
+                current = Arc::new(ProjectionExec::try_new(proj_exprs, current)?);
+            }
+        }
     }
 
     Ok(current)

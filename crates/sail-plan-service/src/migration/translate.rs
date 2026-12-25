@@ -38,6 +38,7 @@ pub struct TranslationAttachments {
     pub commands: HashMap<u32, spec::CommandNode>,
     pub extensions: HashMap<u32, spec::QueryNode>,
     pub inline_udfs: HashMap<String, spec::CommonInlineUserDefinedFunction>,
+    pub table_functions: HashMap<u32, spec::ReadUdtf>,
 }
 
 /// Translates a standalone `spec::DataType` into an Arrow `DataType` using the unified IR type
@@ -51,6 +52,7 @@ pub(crate) fn spec_data_type_to_arrow(
         attachments: TranslationAttachments::default(),
         next_local_id: 0,
         next_udf_id: 0,
+        next_lambda_id: 0,
     };
     let dt_id = translator.translate_data_type(data_type)?;
     Ok(sail_plan_backend::arrow::data_type_to_arrow(
@@ -81,6 +83,7 @@ pub fn translate_plan_with_attachments(
         attachments: TranslationAttachments::default(),
         next_local_id: 0,
         next_udf_id: 0,
+        next_lambda_id: 0,
     };
     match plan {
         spec::Plan::Query(query) => {
@@ -111,6 +114,7 @@ struct SpecTranslator {
     attachments: TranslationAttachments,
     next_local_id: u64,
     next_udf_id: u64,
+    next_lambda_id: u32,
 }
 
 impl SpecTranslator {
@@ -407,6 +411,11 @@ impl SpecTranslator {
                     }
                 };
                 let site = self.alloc_site()?;
+                if let spec::ReadType::Udtf(udtf) = read_type {
+                    self.attachments
+                        .table_functions
+                        .insert(site.0, udtf.as_ref().clone());
+                }
                 let mut rel = self.add_relation(Relation::new(
                     RelationKind::Scan(Scan {
                         site,
@@ -593,7 +602,8 @@ impl SpecTranslator {
                 let origin = self.origins.record("LocalRelation", plan_id);
                 let id_num = self.next_local_id;
                 self.next_local_id += 1;
-                let binding_key = format!("local_relation_{id_num}");
+                let op_id = self.graph.context().operation_id;
+                let binding_key = format!("local_relation_{op_id}_{id_num}");
                 self.attachments.local_relations.insert(
                     binding_key.clone(),
                     LocalRelationPayload {
@@ -1606,6 +1616,68 @@ impl SpecTranslator {
                 naming,
                 is_try,
             } => {
+                if matches!(cast_to_type, spec::DataType::Variant) {
+                    let origin = self.origins.record("CastToVariant", plan_id);
+                    let inner_id = self.translate_expression(inner, plan_id)?;
+                    let fn_name = self.intern("spark_cast_to_variant")?;
+                    let site = self.alloc_site()?;
+                    return self.add_expression(Expression::new(
+                        ExpressionKind::FunctionCall(FunctionCall {
+                            site,
+                            function: Deferred::Pending(FunctionSyntax {
+                                name: vec![fn_name],
+                                is_distinct: false,
+                                is_user_defined: false,
+                                is_internal: Some(true),
+                                ignore_nulls: None,
+                                filter: None,
+                                order_by: Vec::new(),
+                            }),
+                            arguments: vec![CallArgument {
+                                name: None,
+                                expression: inner_id,
+                            }],
+                            is_distinct: false,
+                            ignore_nulls: None,
+                            filter: None,
+                            order_by: Vec::new(),
+                        }),
+                        origin,
+                    ));
+                }
+                if matches!(cast_to_type, spec::DataType::Uuid) {
+                    let origin = self.origins.record("CastToUuid", plan_id);
+                    let inner_id = self.translate_expression(inner, plan_id)?;
+                    let fn_name = self.intern(if *is_try {
+                        "spark_try_cast_to_uuid"
+                    } else {
+                        "spark_cast_to_uuid"
+                    })?;
+                    let site = self.alloc_site()?;
+                    return self.add_expression(Expression::new(
+                        ExpressionKind::FunctionCall(FunctionCall {
+                            site,
+                            function: Deferred::Pending(FunctionSyntax {
+                                name: vec![fn_name],
+                                is_distinct: false,
+                                is_user_defined: false,
+                                is_internal: Some(true),
+                                ignore_nulls: None,
+                                filter: None,
+                                order_by: Vec::new(),
+                            }),
+                            arguments: vec![CallArgument {
+                                name: None,
+                                expression: inner_id,
+                            }],
+                            is_distinct: false,
+                            ignore_nulls: None,
+                            filter: None,
+                            order_by: Vec::new(),
+                        }),
+                        origin,
+                    ));
+                }
                 let origin = self.origins.record("Cast", plan_id);
                 let inner_id = self.translate_expression(inner, plan_id)?;
                 let target_type = self.translate_data_type(cast_to_type)?;
@@ -1653,18 +1725,17 @@ impl SpecTranslator {
                 arguments,
             } => {
                 let origin = self.origins.record("Lambda", plan_id);
-                let parameters = arguments
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, arg)| {
-                        let name = arg.name.parts().last().map(AsRef::as_ref).unwrap_or("_");
-                        Ok(LambdaParam {
-                            name: vec![self.intern(name)?],
-                            id: LambdaId(idx as u32),
-                            field: Deferred::pending(),
-                        })
-                    })
-                    .collect::<PlanServiceResult<Vec<_>>>()?;
+                let mut parameters = Vec::with_capacity(arguments.len());
+                for arg in arguments {
+                    let name = arg.name.parts().last().map(AsRef::as_ref).unwrap_or("_");
+                    let lambda_id = LambdaId(self.next_lambda_id);
+                    self.next_lambda_id += 1;
+                    parameters.push(LambdaParam {
+                        name: vec![self.intern(name)?],
+                        id: lambda_id,
+                        field: Deferred::pending(),
+                    });
+                }
                 let body = self.translate_expression(function, plan_id)?;
                 self.add_expression(Expression::new(
                     ExpressionKind::Lambda(LambdaExpression { parameters, body }),
@@ -1736,23 +1807,40 @@ impl SpecTranslator {
                 );
                 let udf_id = self.next_udf_id;
                 self.next_udf_id += 1;
-                let synthetic_name = format!(
-                    "__sail_inline_udf_{}_{}",
-                    udf.function_name.as_ref(),
-                    udf_id
+                let is_udaf = matches!(
+                    &udf.function,
+                    spec::FunctionDefinition::PythonUdf {
+                        eval_type: spec::PySparkUdfType::GroupedAggPandas
+                            | spec::PySparkUdfType::GroupedAggPandasIter
+                            | spec::PySparkUdfType::GroupedAggArrow
+                            | spec::PySparkUdfType::GroupedAggArrowIter,
+                        ..
+                    }
                 );
+                let prefix = if is_udaf {
+                    "__sail_inline_udaf"
+                } else {
+                    "__sail_inline_udf"
+                };
+                let synthetic_name = format!("{prefix}_{}_{}", udf.function_name.as_ref(), udf_id);
                 self.attachments
                     .inline_udfs
                     .insert(synthetic_name.clone(), udf.clone());
+                let display_sym = self.intern(udf.function_name.as_ref())?;
                 let name_sym = self.intern(&synthetic_name)?;
+                let name_parts = vec![display_sym, name_sym];
                 let arguments = udf
                     .arguments
                     .iter()
-                    .map(|arg| {
-                        Ok(CallArgument {
+                    .map(|arg| match arg {
+                        spec::Expr::NamedArgument { key, value } => Ok(CallArgument {
+                            name: Some(self.intern(key)?),
+                            expression: self.translate_expression(value, plan_id)?,
+                        }),
+                        other => Ok(CallArgument {
                             name: None,
-                            expression: self.translate_expression(arg, plan_id)?,
-                        })
+                            expression: self.translate_expression(other, plan_id)?,
+                        }),
                     })
                     .collect::<PlanServiceResult<Vec<_>>>()?;
                 let site = self.alloc_site()?;
@@ -1760,7 +1848,7 @@ impl SpecTranslator {
                     ExpressionKind::FunctionCall(FunctionCall {
                         site,
                         function: Deferred::Pending(FunctionSyntax {
-                            name: vec![name_sym],
+                            name: name_parts,
                             is_distinct: udf.is_distinct,
                             is_user_defined: true,
                             is_internal: None,
@@ -2474,10 +2562,37 @@ impl SpecTranslator {
             .origins
             .record(format!("Function({function_label})"), plan_id);
         let name = self.intern_object_name(&function.function_name)?;
+        let is_date_part_fn = function.arguments.len() >= 3
+            && function.function_name.parts().len() == 1
+            && matches!(
+                function.function_name.parts()[0]
+                    .as_ref()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "date_add"
+                    | "dateadd"
+                    | "datediff"
+                    | "date_diff"
+                    | "timestampadd"
+                    | "timestamp_add"
+                    | "timestampdiff"
+                    | "timestamp_diff"
+            );
         let mut arguments =
             Vec::with_capacity(function.arguments.len() + function.named_arguments.len());
-        for argument in &function.arguments {
-            let expression = self.translate_expression(argument, plan_id)?;
+        for (idx, argument) in function.arguments.iter().enumerate() {
+            let expression = if idx == 0
+                && is_date_part_fn
+                && let spec::Expr::UnresolvedAttribute { name, .. } = argument
+                && name.parts().len() == 1
+            {
+                let unit = name.parts()[0].as_ref().to_string();
+                let lit_expr = spec::Expr::Literal(spec::Literal::Utf8 { value: Some(unit) });
+                self.translate_expression(&lit_expr, plan_id)?
+            } else {
+                self.translate_expression(argument, plan_id)?
+            };
             arguments.push(CallArgument {
                 name: None,
                 expression,
@@ -2771,129 +2886,136 @@ impl SpecTranslator {
         })
     }
 
+    fn data_type_resolver(&self) -> sail_common_datafusion::data_type::DataTypeResolver {
+        let semantic = &self.graph.context().semantic;
+        sail_common_datafusion::data_type::DataTypeResolver {
+            session_timezone: std::sync::Arc::from(semantic.session_timezone.as_str()),
+            default_timestamp_ltz: !semantic.default_timestamp_type_ntz,
+            use_large_var_types: false,
+        }
+    }
+
     fn translate_field(&mut self, field: &spec::Field) -> PlanServiceResult<Field> {
-        let name = self.intern(&field.name)?;
-        let data_type = self.translate_data_type(&field.data_type)?;
-        let metadata = self.translate_metadata_pairs(&field.metadata)?;
-        Ok(Field::new(name, data_type, field.nullable).with_metadata(metadata))
+        let arrow_field = self.data_type_resolver().resolve_field(field)?;
+        self.translate_arrow_field(&arrow_field)
+    }
+
+    fn translate_arrow_field(&mut self, field: &arrow_schema::Field) -> PlanServiceResult<Field> {
+        let name = self.intern(field.name())?;
+        let data_type = self.translate_arrow_data_type(field.data_type())?;
+        let pairs: Vec<(String, String)> = field
+            .metadata()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let metadata = self.translate_metadata_pairs(&pairs)?;
+        Ok(Field::new(name, data_type, field.is_nullable()).with_metadata(metadata))
     }
 
     fn translate_data_type(&mut self, data_type: &spec::DataType) -> PlanServiceResult<DataTypeId> {
+        let arrow_dt = self.data_type_resolver().resolve_data_type(data_type)?;
+        self.translate_arrow_data_type(&arrow_dt)
+    }
+
+    fn translate_arrow_data_type(
+        &mut self,
+        data_type: &arrow_schema::DataType,
+    ) -> PlanServiceResult<DataTypeId> {
         let data_type = match data_type {
-            spec::DataType::Null => DataType::Null,
-            spec::DataType::Boolean => DataType::Boolean,
-            spec::DataType::Int8 => DataType::Int8,
-            spec::DataType::Int16 => DataType::Int16,
-            spec::DataType::Int32 => DataType::Int32,
-            spec::DataType::Int64 => DataType::Int64,
-            spec::DataType::UInt8 => DataType::UInt8,
-            spec::DataType::UInt16 => DataType::UInt16,
-            spec::DataType::UInt32 => DataType::UInt32,
-            spec::DataType::UInt64 => DataType::UInt64,
-            spec::DataType::Float16 => DataType::Float16,
-            spec::DataType::Float32 => DataType::Float32,
-            spec::DataType::Float64 => DataType::Float64,
-            spec::DataType::Decimal128 { precision, scale } => DataType::Decimal128 {
+            arrow_schema::DataType::Null => DataType::Null,
+            arrow_schema::DataType::Boolean => DataType::Boolean,
+            arrow_schema::DataType::Int8 => DataType::Int8,
+            arrow_schema::DataType::Int16 => DataType::Int16,
+            arrow_schema::DataType::Int32 => DataType::Int32,
+            arrow_schema::DataType::Int64 => DataType::Int64,
+            arrow_schema::DataType::UInt8 => DataType::UInt8,
+            arrow_schema::DataType::UInt16 => DataType::UInt16,
+            arrow_schema::DataType::UInt32 => DataType::UInt32,
+            arrow_schema::DataType::UInt64 => DataType::UInt64,
+            arrow_schema::DataType::Float16 => DataType::Float16,
+            arrow_schema::DataType::Float32 => DataType::Float32,
+            arrow_schema::DataType::Float64 => DataType::Float64,
+            arrow_schema::DataType::Decimal128(precision, scale) => DataType::Decimal128 {
                 precision: *precision,
                 scale: *scale,
             },
-            spec::DataType::Decimal256 { precision, scale } => DataType::Decimal256 {
+            arrow_schema::DataType::Decimal256(precision, scale) => DataType::Decimal256 {
                 precision: *precision,
                 scale: *scale,
             },
-            spec::DataType::Utf8 | spec::DataType::ConfiguredUtf8 { .. } => DataType::Utf8,
-            spec::DataType::LargeUtf8 => DataType::LargeUtf8,
-            spec::DataType::Utf8View => DataType::Utf8View,
-            spec::DataType::Binary | spec::DataType::ConfiguredBinary => DataType::Binary,
-            spec::DataType::LargeBinary => DataType::LargeBinary,
-            spec::DataType::BinaryView => DataType::BinaryView,
-            spec::DataType::FixedSizeBinary { size } => DataType::FixedSizeBinary { size: *size },
-            spec::DataType::Date32 => DataType::Date32,
-            spec::DataType::Date64 => DataType::Date64,
-            spec::DataType::Time32 { time_unit } => DataType::Time32 {
-                unit: time_unit_from_spec(*time_unit),
+            arrow_schema::DataType::Utf8 => DataType::Utf8,
+            arrow_schema::DataType::LargeUtf8 => DataType::LargeUtf8,
+            arrow_schema::DataType::Utf8View => DataType::Utf8View,
+            arrow_schema::DataType::Binary => DataType::Binary,
+            arrow_schema::DataType::LargeBinary => DataType::LargeBinary,
+            arrow_schema::DataType::BinaryView => DataType::BinaryView,
+            arrow_schema::DataType::FixedSizeBinary(size) => {
+                DataType::FixedSizeBinary { size: *size }
+            }
+            arrow_schema::DataType::Date32 => DataType::Date32,
+            arrow_schema::DataType::Date64 => DataType::Date64,
+            arrow_schema::DataType::Time32(unit) => DataType::Time32 {
+                unit: arrow_time_unit_to_core(*unit),
             },
-            spec::DataType::Time64 { time_unit } => DataType::Time64 {
-                unit: time_unit_from_spec(*time_unit),
+            arrow_schema::DataType::Time64(unit) => DataType::Time64 {
+                unit: arrow_time_unit_to_core(*unit),
             },
-            spec::DataType::Timestamp {
-                time_unit,
-                timestamp_type,
-            } => DataType::Timestamp {
-                unit: time_unit_from_spec(*time_unit),
-                zone: timestamp_zone_from_spec(timestamp_type),
-            },
-            spec::DataType::Duration { time_unit } => DataType::Duration {
-                unit: time_unit_from_spec(*time_unit),
-            },
-            spec::DataType::Interval { interval_unit, .. } => DataType::Interval {
-                unit: match interval_unit {
-                    spec::IntervalUnit::YearMonth => IntervalUnit::YearMonth,
-                    spec::IntervalUnit::DayTime => IntervalUnit::DayTime,
-                    spec::IntervalUnit::MonthDayNano => IntervalUnit::MonthDayNanosecond,
+            arrow_schema::DataType::Timestamp(unit, tz) => DataType::Timestamp {
+                unit: arrow_time_unit_to_core(*unit),
+                zone: match tz {
+                    Some(z) => TimestampZone::Named(self.intern(z)?),
+                    None => TimestampZone::None,
                 },
             },
-            spec::DataType::List {
-                data_type,
-                nullable,
-            } => {
-                let item_name = self.intern(spec::SAIL_LIST_FIELD_NAME)?;
-                let item_type = self.translate_data_type(data_type)?;
-                DataType::List {
-                    item: Field::new(item_name, item_type, *nullable),
-                }
-            }
-            spec::DataType::LargeList {
-                data_type,
-                nullable,
-            } => {
-                let item_name = self.intern(spec::SAIL_LIST_FIELD_NAME)?;
-                let item_type = self.translate_data_type(data_type)?;
-                DataType::LargeList {
-                    item: Field::new(item_name, item_type, *nullable),
-                }
-            }
-            spec::DataType::FixedSizeList {
-                data_type,
-                nullable,
-                length,
-            } => {
-                let item_name = self.intern(spec::SAIL_LIST_FIELD_NAME)?;
-                let item_type = self.translate_data_type(data_type)?;
-                DataType::FixedSizeList {
-                    item: Field::new(item_name, item_type, *nullable),
-                    length: *length,
-                }
-            }
-            spec::DataType::Struct { fields } => {
+            arrow_schema::DataType::Duration(unit) => DataType::Duration {
+                unit: arrow_time_unit_to_core(*unit),
+            },
+            arrow_schema::DataType::Interval(unit) => DataType::Interval {
+                unit: match unit {
+                    arrow_schema::IntervalUnit::YearMonth => IntervalUnit::YearMonth,
+                    arrow_schema::IntervalUnit::DayTime => IntervalUnit::DayTime,
+                    arrow_schema::IntervalUnit::MonthDayNano => IntervalUnit::MonthDayNanosecond,
+                },
+            },
+            arrow_schema::DataType::List(item) => DataType::List {
+                item: self.translate_arrow_field(item)?,
+            },
+            arrow_schema::DataType::LargeList(item) => DataType::LargeList {
+                item: self.translate_arrow_field(item)?,
+            },
+            arrow_schema::DataType::FixedSizeList(item, length) => DataType::FixedSizeList {
+                item: self.translate_arrow_field(item)?,
+                length: *length,
+            },
+            arrow_schema::DataType::Struct(fields) => {
                 let converted_fields = fields
                     .iter()
-                    .map(|field| self.translate_field(field))
+                    .map(|field| self.translate_arrow_field(field))
                     .collect::<PlanServiceResult<Vec<_>>>()?;
                 DataType::Struct {
                     fields: converted_fields,
                 }
             }
-            spec::DataType::Map {
-                key_type,
-                value_type,
-                value_type_nullable,
-                keys_sorted,
-            } => {
-                let entry_name = self.intern(spec::SAIL_MAP_FIELD_NAME)?;
-                let key_name = self.intern(spec::SAIL_MAP_KEY_FIELD_NAME)?;
-                let value_name = self.intern(spec::SAIL_MAP_VALUE_FIELD_NAME)?;
-                let key_dt = self.translate_data_type(key_type)?;
-                let value_dt = self.translate_data_type(value_type)?;
+            arrow_schema::DataType::Map(entries, keys_sorted) => {
+                let entry_name = self.intern(entries.name())?;
+                let arrow_schema::DataType::Struct(kv_fields) = entries.data_type() else {
+                    return Err(PlanServiceError::InvalidInput(
+                        "invalid Arrow Map entries field".to_string(),
+                    ));
+                };
+                if kv_fields.len() != 2 {
+                    return Err(PlanServiceError::InvalidInput(
+                        "invalid Arrow Map key/value field count".to_string(),
+                    ));
+                }
+                let key = self.translate_arrow_field(&kv_fields[0])?;
+                let value = self.translate_arrow_field(&kv_fields[1])?;
                 DataType::Map {
                     entry_name,
-                    key: Field::new(key_name, key_dt, false),
-                    value: Field::new(value_name, value_dt, *value_type_nullable),
+                    key,
+                    value,
                     keys_sorted: *keys_sorted,
                 }
-            }
-            spec::DataType::UserDefined { sql_type, .. } => {
-                return self.translate_data_type(sql_type);
             }
             other => {
                 return Err(PlanServiceError::Unsupported(format!(
@@ -2943,6 +3065,15 @@ impl SpecTranslator {
     }
 }
 
+fn arrow_time_unit_to_core(unit: arrow_schema::TimeUnit) -> TimeUnit {
+    match unit {
+        arrow_schema::TimeUnit::Second => TimeUnit::Second,
+        arrow_schema::TimeUnit::Millisecond => TimeUnit::Millisecond,
+        arrow_schema::TimeUnit::Microsecond => TimeUnit::Microsecond,
+        arrow_schema::TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+    }
+}
+
 fn translate_join_type(join_type: &spec::JoinType) -> JoinKind {
     match join_type {
         spec::JoinType::Inner => JoinKind::Inner,
@@ -2954,15 +3085,6 @@ fn translate_join_type(join_type: &spec::JoinType) -> JoinKind {
         spec::JoinType::LeftAnti => JoinKind::LeftAnti,
         spec::JoinType::RightAnti => JoinKind::RightAnti,
         spec::JoinType::Cross => JoinKind::Cross,
-    }
-}
-
-fn time_unit_from_spec(unit: spec::TimeUnit) -> TimeUnit {
-    match unit {
-        spec::TimeUnit::Second => TimeUnit::Second,
-        spec::TimeUnit::Millisecond => TimeUnit::Millisecond,
-        spec::TimeUnit::Microsecond => TimeUnit::Microsecond,
-        spec::TimeUnit::Nanosecond => TimeUnit::Nanosecond,
     }
 }
 
@@ -3101,6 +3223,10 @@ fn command_input_queries(node: &spec::CommandNode) -> Vec<&spec::QueryPlan> {
         spec::CommandNode::InsertInto { input, .. } => vec![input.as_ref()],
         spec::CommandNode::InsertOverwriteDirectory { input, .. } => vec![input.as_ref()],
         spec::CommandNode::RemoteCheckpoint { input, .. } => vec![input.as_ref()],
+        spec::CommandNode::MergeInto(merge) => match &merge.source {
+            spec::MergeSource::Query { input, .. } => vec![input.as_ref()],
+            spec::MergeSource::Table { .. } => Vec::new(),
+        },
         spec::CommandNode::DescribeQuery { query } => vec![query.as_ref()],
         spec::CommandNode::CacheTable { query: Some(q), .. } => vec![q.as_ref()],
         _ => Vec::new(),

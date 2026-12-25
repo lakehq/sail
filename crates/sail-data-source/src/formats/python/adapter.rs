@@ -267,6 +267,61 @@ impl DataSource for PythonDataSourceAdapter {
             )),
         }))
     }
+
+    async fn create_physical_writer(
+        &self,
+        _ctx: &dyn Session,
+        info: sail_common_datafusion::datasource::PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !info.partition_by.is_empty() {
+            log::warn!(
+                "partitionBy is not supported for Python datasource '{}' and will be ignored. \
+                 Handle partitioning in your DataSourceWriter.write() method.",
+                self.name
+            );
+        }
+        let overwrite = matches!(
+            info.mode,
+            SinkMode::Overwrite
+                | SinkMode::OverwriteIf { .. }
+                | SinkMode::OverwritePartitions
+                | SinkMode::ReplaceTableDefinition(_)
+        );
+        let opaque_options: Vec<HashMap<String, String>> = info
+            .options
+            .into_iter()
+            .map(|l| l.into_opaque_options())
+            .collect();
+        let adapter = PythonDataSourceAdapter {
+            name: self.name.clone(),
+            pickled_class: self.pickled_class.clone(),
+        };
+        let datasource =
+            SpawnedTask::spawn_blocking(move || adapter.create_datasource(&opaque_options, &[]))
+                .await
+                .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
+        let executor: Arc<dyn super::executor::PythonExecutor> =
+            Arc::new(InProcessExecutor::from_app_config());
+        let schema = info.input.schema();
+        let expected_partitions = info.input.properties().partitioning.partition_count();
+        let writer_plan = executor
+            .get_writer(datasource.command(), &schema, overwrite)
+            .await?;
+        let pickled_writer = writer_plan.pickled_writer;
+        let write_exec: Arc<dyn ExecutionPlan> =
+            Arc::new(super::write_exec::PythonDataSourceWriteExec::new(
+                info.input,
+                pickled_writer.clone(),
+                writer_plan.is_arrow,
+            ));
+        Ok(Arc::new(
+            super::commit_exec::PythonDataSourceWriteCommitExec::new(
+                write_exec,
+                pickled_writer,
+                expected_partitions,
+            ),
+        ))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]

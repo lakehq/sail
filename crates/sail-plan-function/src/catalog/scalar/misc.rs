@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use arrow::datatypes::DataType;
-use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
-use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit, when};
-use datafusion_spark::function::bitmap::expr_fn as bitmap_fn;
+use datafusion_expr::{Operator, ScalarUDF};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -29,14 +25,24 @@ use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::catalog::common::{ScalarFunction, ScalarFunctionInput};
 use crate::catalog::error::{PlanError, PlanResult};
+use crate::expr::{FunctionExpr, call_udf, cast, lit, not, udf_fn, when};
 
-fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let ScalarFunctionInput { arguments, .. } = input;
+fn assert_true(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
     let (err_msg, col) = if arguments.len() == 1 {
         let col = arguments.one()?;
+        let col_name = function_context
+            .argument_display_names
+            .first()
+            .cloned()
+            .unwrap_or_default();
         (
-            // Need to do this order to avoid the "value used after being moved" error.
-            lit(ScalarValue::Utf8(Some(format!("'{}' is not true!", col)))),
+            lit(ScalarValue::Utf8(Some(format!(
+                "'{col_name}' is not true!"
+            )))),
             col,
         )
     } else if arguments.len() == 2 {
@@ -49,42 +55,34 @@ fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         )));
     };
 
-    // TODO: Add PySpark tests once we have the pytest setup for the library.
-    //  Ref link: https://github.com/lakehq/sail/pull/122#discussion_r1716235731
-    Ok(expr::Expr::Case(expr::Case {
-        expr: None,
-        when_then_expr: vec![(
-            Box::new(expr::Expr::Not(Box::new(col.clone()))),
-            Box::new(expr::Expr::ScalarFunction(expr::ScalarFunction {
-                func: Arc::new(ScalarUDF::from(RaiseError::new())),
-                args: vec![err_msg],
-            })),
-        )],
-        else_expr: Some(Box::new(lit(ScalarValue::Null))),
-    }))
+    when(
+        not(col),
+        call_udf(ScalarUDF::from(RaiseError::new()), vec![err_msg]),
+    )
+    .otherwise(lit(ScalarValue::Null))
 }
 
-fn current_catalog(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn current_catalog(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     input.arguments.zero()?;
-    let catalog_manager = input
-        .function_context
-        .session_context
-        .extension::<CatalogManager>()?;
+    let Some(session) = input.function_context.session_context else {
+        return Ok(lit("sail"));
+    };
+    let catalog_manager = session.extension::<CatalogManager>()?;
     Ok(lit(catalog_manager.default_catalog()?.to_string()))
 }
 
-fn current_database(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn current_database(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     input.arguments.zero()?;
-    let catalog_manager = input
-        .function_context
-        .session_context
-        .extension::<CatalogManager>()?;
+    let Some(session) = input.function_context.session_context else {
+        return Ok(lit("default"));
+    };
+    let catalog_manager = session.extension::<CatalogManager>()?;
     Ok(lit(quote_namespace_if_needed(
         &catalog_manager.default_database()?,
     )))
 }
 
-fn current_user(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn current_user(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     input.arguments.zero()?;
     Ok(lit(input
         .function_context
@@ -93,62 +91,111 @@ fn current_user(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .clone()))
 }
 
-fn input_file_name() -> expr::Expr {
-    // COALESCE gives the expression Spark's non-nullable string schema; it does not catch errors.
-    // RewriteInputFileMetadataFallback replaces the UDF with an empty string outside file scans
-    // before execution, since DataFusion's UDF cannot be evaluated directly.
-    ScalarUDF::from(CoalesceFunc::new()).call(vec![expr_fn::input_file_name(), lit("")])
+fn input_file_name() -> FunctionExpr {
+    call_udf(
+        ScalarUDF::from(CoalesceFunc::new()),
+        vec![
+            call_udf(datafusion::functions::core::input_file_name(), vec![]),
+            lit(""),
+        ],
+    )
 }
 
-fn input_file_block_start() -> expr::Expr {
-    ScalarUDF::from(InputFileBlockStartFunc::new()).call(vec![])
+fn input_file_block_start() -> FunctionExpr {
+    call_udf(ScalarUDF::from(InputFileBlockStartFunc::new()), vec![])
 }
 
-fn input_file_block_length() -> expr::Expr {
-    ScalarUDF::from(InputFileBlockLengthFunc::new()).call(vec![])
+fn input_file_block_length() -> FunctionExpr {
+    call_udf(ScalarUDF::from(InputFileBlockLengthFunc::new()), vec![])
 }
 
-fn type_of(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn type_of(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
     } = input;
     let expr = arguments.one()?;
-    let data_type = expr.get_type(function_context.schema)?;
-    let service = function_context
-        .session_context
-        .extension::<PlanService>()?;
-    let type_of = service
-        .plan_formatter()
-        .data_type_to_simple_string(&data_type)?;
-    Ok(lit(type_of))
+    let data_type = expr.data_type(function_context.type_ctx)?;
+    if let Some(session) = function_context.session_context
+        && let Ok(service) = session.extension::<PlanService>()
+    {
+        let formatted = service
+            .plan_formatter()
+            .data_type_to_simple_string(&data_type)?;
+        return Ok(lit(formatted));
+    }
+    Ok(lit(format_arrow_type_simple(&data_type)))
 }
 
-fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let ScalarFunctionInput { arguments, .. } = input;
-    let value = arguments.one()?;
+fn format_arrow_type_simple(dt: &DataType) -> String {
+    match dt {
+        DataType::Null => "void".to_string(),
+        DataType::Boolean => "boolean".to_string(),
+        DataType::Int8 => "tinyint".to_string(),
+        DataType::Int16 => "smallint".to_string(),
+        DataType::Int32 => "int".to_string(),
+        DataType::Int64 => "bigint".to_string(),
+        DataType::Float16 | DataType::Float32 => "float".to_string(),
+        DataType::Float64 => "double".to_string(),
+        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => format!("decimal({p},{s})"),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string".to_string(),
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => "binary".to_string(),
+        DataType::Date32 | DataType::Date64 => "date".to_string(),
+        DataType::Timestamp(_, Some(_)) => "timestamp".to_string(),
+        DataType::Timestamp(_, None) => "timestamp_ntz".to_string(),
+        DataType::Time32(_) | DataType::Time64(_) => "time".to_string(),
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
+            format!("array<{}>", format_arrow_type_simple(f.data_type()))
+        }
+        DataType::Struct(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}:{}", f.name(), format_arrow_type_simple(f.data_type())))
+                .collect();
+            format!("struct<{}>", parts.join(","))
+        }
+        DataType::Map(entry, _) => {
+            if let DataType::Struct(fields) = entry.data_type()
+                && fields.len() == 2
+            {
+                return format!(
+                    "map<{},{}>",
+                    format_arrow_type_simple(fields[0].data_type()),
+                    format_arrow_type_simple(fields[1].data_type())
+                );
+            }
+            "map<string,string>".to_string()
+        }
+        other => format!("{other:?}").to_ascii_lowercase(),
+    }
+}
+
+fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    let value = input.arguments.one()?;
     let num_bits = 8 * 4 * 1024;
-    Ok(when(
+    when(
         value.clone().gt(lit(0)),
         (value.clone() - lit(1)) % lit(num_bits),
     )
     .when(lit(true), (-value) % lit(num_bits))
-    .end()?)
+    .end()
 }
 
-fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let ScalarFunctionInput { arguments, .. } = input;
-    let value = arguments.one()?;
+fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    let value = input.arguments.one()?;
     let num_bits = 8 * 4 * 1024;
-    Ok(when(
+    when(
         value.clone().gt(lit(0)),
         lit(1) + (value.clone() - lit(1)) / lit(num_bits),
     )
     .when(lit(true), value / lit(num_bits))
-    .end()?)
+    .end()
 }
 
-fn theta_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn theta_union(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arguments = match arguments.len() {
         2 => {
@@ -165,10 +212,10 @@ fn theta_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             )));
         }
     };
-    Ok(ScalarUDF::from(ThetaUnion::new()).call(arguments))
+    Ok(call_udf(ScalarUDF::from(ThetaUnion::new()), arguments))
 }
 
-fn hll_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn hll_union(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arguments = match arguments.len() {
         2 => {
@@ -189,7 +236,25 @@ fn hll_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             )));
         }
     };
-    Ok(ScalarUDF::from(HllUnion::new()).call(arguments))
+    Ok(call_udf(ScalarUDF::from(HllUnion::new()), arguments))
+}
+
+fn spark_cast_to_uuid(safe: bool) -> ScalarFunction {
+    crate::catalog::common::ScalarFunctionBuilder::custom(move |input| {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            sail_common_datafusion::uuid::UUID_METADATA_KEY.to_string(),
+            sail_common_datafusion::uuid::UUID_EXTENSION_NAME.to_string(),
+        );
+        let target = std::sync::Arc::new(
+            arrow_schema::Field::new("uuid", arrow_schema::DataType::FixedSizeBinary(16), true)
+                .with_metadata(metadata),
+        );
+        Ok(call_udf(
+            ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(target, safe)),
+            input.arguments,
+        ))
+    })
 }
 
 pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunction)> {
@@ -201,7 +266,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("assert_true", F::custom(assert_true)),
         ("bitmap_bit_position", F::custom(bitmap_bit_position)),
         ("bitmap_bucket_number", F::custom(bitmap_bucket_number)),
-        ("bitmap_count", F::unary(bitmap_fn::bitmap_count)),
+        ("bitmap_count", F::unary(udf_fn::spark_bitmap_count)),
         ("current_catalog", F::custom(current_catalog)),
         ("current_database", F::custom(current_database)),
         ("current_path", F::unknown("current_path")),
@@ -211,6 +276,8 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("from_protobuf", F::unknown("from_protobuf")),
         ("equal_null", F::binary_op(Operator::IsNotDistinctFrom)),
         ("hmac", F::udf(Hmac::new())),
+        ("spark_cast_to_uuid", spark_cast_to_uuid(false)),
+        ("spark_try_cast_to_uuid", spark_cast_to_uuid(true)),
         ("approx_top_k_estimate", F::unknown("approx_top_k_estimate")),
         (
             "kll_sketch_get_n_bigint",

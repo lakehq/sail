@@ -186,8 +186,7 @@ async fn handle_execute_plan(
                         let service_config = spark.service_plan_config(ctx)?;
                         unified
                             .build_physical_plan_with_config(ctx, &service_config, &plan)
-                            .await
-                            .map_err(|e| SparkError::AnalysisError(e.to_string()))?
+                            .await?
                     }
                 }
             };

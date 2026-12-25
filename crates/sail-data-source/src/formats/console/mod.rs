@@ -72,6 +72,27 @@ impl DataSource for ConsoleDataSource {
             node: Arc::new(ConsoleWriteNode::new(Arc::new(input))),
         }))
     }
+
+    async fn create_physical_writer(
+        &self,
+        ctx: &dyn Session,
+        info: sail_common_datafusion::datasource::PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !matches!(info.mode, SinkMode::Append) {
+            return not_impl_err!("the console data source only supports append mode");
+        }
+        if !info.partition_by.is_empty() {
+            return not_impl_err!("the console data source does not support partitioning");
+        }
+        if info.bucket_by.is_some() || !info.sort_order.is_empty() {
+            return not_impl_err!("the console data source does not support bucketing");
+        }
+        let ConsoleWriteOptions {} = ConsoleWriteOptions::resolve(ctx, info.options)?;
+        if !is_flow_event_schema(info.input.schema().as_ref()) {
+            return plan_err!("the console data source only supports streaming data");
+        }
+        Ok(Arc::new(ConsoleSinkExec::new(info.input)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]

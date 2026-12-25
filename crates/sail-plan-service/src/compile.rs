@@ -33,13 +33,13 @@ pub async fn analyze_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
     let plan_context = config.next_plan_context();
-    let (graph, origins, attachments) = translate_plan_with_attachments(plan, plan_context)?;
+    let (graph, origins, mut attachments) = translate_plan_with_attachments(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
         config,
-        kernels.as_ref(),
-        &attachments,
+        Arc::clone(&kernels),
+        &mut attachments,
         &mut registry,
         &origins,
         PlanningOperation::Analyze,
@@ -65,13 +65,13 @@ pub async fn compile_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
     let plan_context = config.next_plan_context();
-    let (graph, origins, attachments) = translate_plan_with_attachments(plan, plan_context)?;
+    let (graph, origins, mut attachments) = translate_plan_with_attachments(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
         config,
-        kernels.as_ref(),
-        &attachments,
+        Arc::clone(&kernels),
+        &mut attachments,
         &mut registry,
         &origins,
         PlanningOperation::Compile,
@@ -95,8 +95,8 @@ pub async fn compile_spec(
 async fn drive_schedule(
     context: &SessionContext,
     config: &ServicePlanConfig,
-    kernels: &dyn FunctionKernels,
-    attachments: &TranslationAttachments,
+    kernels: Arc<dyn FunctionKernels>,
+    attachments: &mut TranslationAttachments,
     registry: &mut ResourceRegistry,
     origins: &OriginMap,
     operation: PlanningOperation,
@@ -113,9 +113,15 @@ async fn drive_schedule(
                 for scope in retired_scopes {
                     registry.retire_scope(scope.0);
                 }
-                let responses =
-                    fulfill_requests(context, config, kernels, attachments, registry, requests)
-                        .await?;
+                let responses = fulfill_requests(
+                    context,
+                    config,
+                    Arc::clone(&kernels),
+                    attachments,
+                    registry,
+                    requests,
+                )
+                .await?;
                 step = resume(continuation, responses);
             }
             PlanningStep::Complete(output) => return Ok(output),
@@ -129,8 +135,8 @@ async fn drive_schedule(
 async fn fulfill_requests(
     context: &SessionContext,
     config: &ServicePlanConfig,
-    kernels: &dyn FunctionKernels,
-    attachments: &TranslationAttachments,
+    kernels: Arc<dyn FunctionKernels>,
+    attachments: &mut TranslationAttachments,
     registry: &mut ResourceRegistry,
     requests: Vec<Request>,
 ) -> PlanServiceResult<Vec<Response>> {
@@ -141,7 +147,7 @@ async fn fulfill_requests(
                 let resolved = resolve_source_request(
                     context,
                     config,
-                    kernels,
+                    Arc::clone(&kernels),
                     attachments,
                     registry,
                     request.scope.0,
@@ -151,8 +157,13 @@ async fn fulfill_requests(
                 ResponsePayload::SourceResolved(resolved)
             }
             RequestPayload::BindFunction(function_request) => {
-                let bound =
-                    bind_function_request(context, config, kernels, attachments, function_request)?;
+                let bound = bind_function_request(
+                    context,
+                    config,
+                    kernels.as_ref(),
+                    attachments,
+                    function_request,
+                )?;
                 ResponsePayload::FunctionBound(bound)
             }
             RequestPayload::PlanScanRead(read_request) => {

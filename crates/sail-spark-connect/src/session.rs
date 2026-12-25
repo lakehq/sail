@@ -146,6 +146,9 @@ impl SparkSession {
             sail_plan::config::DefaultTimestampType::TimestampNtz
         );
         service_config.default_table_file_format = plan_config.default_table_file_format.clone();
+        service_config.default_warehouse_directory =
+            plan_config.default_warehouse_directory.clone();
+        service_config.session_user_id = plan_config.session_user_id.clone();
         Ok(service_config)
     }
 

@@ -1,0 +1,1248 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use arrow_schema::DataType;
+use async_trait::async_trait;
+use datafusion::execution::SessionState;
+use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::prelude::SessionContext;
+use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
+use sail_catalog::manager::CatalogManager;
+use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
+use sail_common::spec;
+use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
+use sail_common_datafusion::command::CommandOutput;
+use sail_common_datafusion::datasource::{
+    DataSourceRegistry, MergeAssignment, MergeMatchedAction, MergeMatchedClause,
+    MergeNotMatchedBySourceAction, MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction,
+    MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment,
+};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::{
+    LakeSource, PhysicalDeleteRequest, PhysicalMergeRequest, PhysicalTruncateRequest,
+    PhysicalUpdateRequest,
+};
+use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_plan_backend::arrow::relation_schema_to_arrow;
+use sail_plan_backend::datafusion::build_execution_plan;
+use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
+use sail_plan_backend::kernel::{build_datafusion_expression, build_datafusion_filter_expression};
+use sail_plan_backend::registry::{FunctionKernels, PinnedPlanBuilder};
+use sail_plan_core::graph::{
+    CommandEffect, CommandId, Deferred, PlanGraph, PlanRoot, RelationKind, SelectItem,
+};
+
+use crate::compile::{analyze_spec, compile_spec};
+use crate::config::ServicePlanConfig;
+use crate::error::{PlanServiceError, PlanServiceResult};
+
+struct ResolvedRowLevelTarget {
+    lake_source: Arc<dyn LakeSource>,
+    source_info: SourceInfo,
+    target: RowLevelTarget,
+    schema: Arc<arrow_schema::Schema>,
+}
+
+pub(crate) async fn resolve_delete(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    table: &spec::ObjectName,
+    table_alias: Option<&spec::Identifier>,
+    condition: Option<&spec::ExprWithSource>,
+) -> PlanServiceResult<(
+    Arc<arrow_schema::Schema>,
+    CommandEffect,
+    Arc<dyn PinnedPlanBuilder>,
+)> {
+    let resolved = resolve_row_level_target(context, config, table).await?;
+    let df_condition = match condition {
+        Some(cond) => {
+            let expr = resolve_row_level_expr(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &cond.expr,
+                &resolved.schema,
+                table_alias.map(AsRef::as_ref),
+                table.parts().last().map(AsRef::as_ref),
+            )
+            .await?;
+            if expr.is_volatile() {
+                return Err(PlanServiceError::InvalidInput(
+                    "Non-deterministic expressions are not allowed in DELETE conditions"
+                        .to_string(),
+                ));
+            }
+            Some(ExprWithSource::new(expr, cond.source.clone()))
+        }
+        None => None,
+    };
+    let output_schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
+        affected_rows_schema()
+    } else {
+        Arc::new(arrow_schema::Schema::empty())
+    };
+    let request = PhysicalDeleteRequest {
+        source_info: resolved.source_info,
+        target: resolved.target,
+        table_alias: table_alias.map(|id| id.as_ref().to_string()),
+        condition: df_condition,
+        case_sensitive: config.case_sensitive,
+    };
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalDeleteBuilder {
+        lake_source: resolved.lake_source,
+        request,
+    });
+    Ok((output_schema, CommandEffect::DataPublication, builder))
+}
+
+pub(crate) async fn resolve_update(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    table: &spec::ObjectName,
+    table_alias: Option<&spec::Identifier>,
+    assignments: &[(spec::ObjectName, spec::Expr)],
+    condition: Option<&spec::ExprWithSource>,
+) -> PlanServiceResult<(
+    Arc<arrow_schema::Schema>,
+    CommandEffect,
+    Arc<dyn PinnedPlanBuilder>,
+)> {
+    let resolved = resolve_row_level_target(context, config, table).await?;
+    let alias_str = table_alias.map(AsRef::as_ref);
+    let table_leaf = table.parts().last().map(AsRef::as_ref);
+    let df_condition = match condition {
+        Some(cond) => {
+            let expr = resolve_row_level_expr(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &cond.expr,
+                &resolved.schema,
+                alias_str,
+                table_leaf,
+            )
+            .await?;
+            if expr.is_volatile() {
+                return Err(PlanServiceError::InvalidInput(
+                    "Non-deterministic expressions are not allowed in UPDATE conditions"
+                        .to_string(),
+                ));
+            }
+            Some(ExprWithSource::new(expr, cond.source.clone()))
+        }
+        None => None,
+    };
+
+    let mut resolved_assignments = Vec::with_capacity(assignments.len());
+    for (col_name, value_expr) in assignments {
+        let col_parts: Vec<&str> = col_name.parts().iter().map(AsRef::as_ref).collect();
+        let target_col = match col_parts.as_slice() {
+            [col] => *col,
+            [qual, col]
+                if alias_str.is_some_and(|a| a.eq_ignore_ascii_case(qual))
+                    || table_leaf.is_some_and(|t| t.eq_ignore_ascii_case(qual)) =>
+            {
+                *col
+            }
+            _ => {
+                return Err(PlanServiceError::Unsupported(format!(
+                    "nested struct assignment '{}' in UPDATE is not yet supported",
+                    col_parts.join(".")
+                )));
+            }
+        };
+        let target_field = resolved
+            .schema
+            .fields()
+            .iter()
+            .find(|f| {
+                if config.case_sensitive {
+                    f.name() == target_col
+                } else {
+                    f.name().eq_ignore_ascii_case(target_col)
+                }
+            })
+            .ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "UPDATE target column '{target_col}' not found"
+                ))
+            })?;
+        let val = resolve_row_level_expr(
+            context,
+            config,
+            Arc::clone(&kernels),
+            value_expr,
+            &resolved.schema,
+            alias_str,
+            table_leaf,
+        )
+        .await?;
+        resolved_assignments.push(UpdateAssignment {
+            column: target_field.name().clone(),
+            value: val,
+        });
+    }
+
+    let output_schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
+        affected_rows_schema()
+    } else {
+        Arc::new(arrow_schema::Schema::empty())
+    };
+    let request = PhysicalUpdateRequest {
+        source_info: resolved.source_info,
+        target: resolved.target,
+        table_alias: table_alias.map(|id| id.as_ref().to_string()),
+        assignments: resolved_assignments,
+        condition: df_condition,
+        case_sensitive: config.case_sensitive,
+    };
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalUpdateBuilder {
+        lake_source: resolved.lake_source,
+        request,
+    });
+    Ok((output_schema, CommandEffect::DataPublication, builder))
+}
+
+pub(crate) async fn resolve_truncate_lake_table(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    table: &spec::ObjectName,
+) -> PlanServiceResult<(
+    Arc<arrow_schema::Schema>,
+    CommandEffect,
+    Arc<dyn PinnedPlanBuilder>,
+)> {
+    let resolved = resolve_row_level_target(context, config, table).await?;
+    let request = PhysicalTruncateRequest {
+        source_info: resolved.source_info,
+        target: resolved.target,
+    };
+    let output_schema = Arc::new(arrow_schema::Schema::empty());
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalTruncateBuilder {
+        lake_source: resolved.lake_source,
+        request,
+    });
+    Ok((output_schema, CommandEffect::DataPublication, builder))
+}
+
+struct PhysicalDeleteBuilder {
+    lake_source: Arc<dyn LakeSource>,
+    request: PhysicalDeleteRequest,
+}
+
+#[async_trait]
+impl PinnedPlanBuilder for PhysicalDeleteBuilder {
+    async fn build(
+        &self,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let plan = self
+            .lake_source
+            .plan_physical_delete(state, self.request.clone())
+            .await?;
+        Ok(crate::execute::optimize_required_physical_plan(
+            plan,
+            state.config_options().as_ref(),
+        )?)
+    }
+}
+
+struct PhysicalUpdateBuilder {
+    lake_source: Arc<dyn LakeSource>,
+    request: PhysicalUpdateRequest,
+}
+
+#[async_trait]
+impl PinnedPlanBuilder for PhysicalUpdateBuilder {
+    async fn build(
+        &self,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let plan = self
+            .lake_source
+            .plan_physical_update(state, self.request.clone())
+            .await?;
+        Ok(crate::execute::optimize_required_physical_plan(
+            plan,
+            state.config_options().as_ref(),
+        )?)
+    }
+}
+
+struct PhysicalTruncateBuilder {
+    lake_source: Arc<dyn LakeSource>,
+    request: PhysicalTruncateRequest,
+}
+
+#[async_trait]
+impl PinnedPlanBuilder for PhysicalTruncateBuilder {
+    async fn build(
+        &self,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let plan = self
+            .lake_source
+            .plan_physical_truncate(state, self.request.clone())
+            .await?;
+        Ok(crate::execute::optimize_required_physical_plan(
+            plan,
+            state.config_options().as_ref(),
+        )?)
+    }
+}
+
+fn affected_rows_schema() -> Arc<arrow_schema::Schema> {
+    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "num_affected_rows",
+        DataType::Int64,
+        false,
+    )]))
+}
+
+async fn resolve_row_level_target(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    table: &spec::ObjectName,
+) -> PlanServiceResult<ResolvedRowLevelTarget> {
+    let registry = context.extension::<DataSourceRegistry>()?;
+    if let [format_part, path_part] = table.parts() {
+        let format = format_part.as_ref().to_ascii_lowercase();
+        if let Ok(lake_source) = registry.get_lake_source(&format) {
+            let location = path_part.as_ref().to_string();
+            let probe_info = SourceInfo {
+                paths: vec![location.clone()],
+                lakehouse_table: None,
+                schema: None,
+                constraints: Default::default(),
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![],
+                read_case_sensitive: config.case_sensitive,
+                snapshot_pins: None,
+            };
+            let metadata = lake_source
+                .infer_metadata(&context.state(), probe_info)
+                .await?;
+            let source_info = SourceInfo {
+                paths: vec![location.clone()],
+                lakehouse_table: None,
+                schema: Some(metadata.schema.as_ref().clone()),
+                constraints: Default::default(),
+                partition_by: metadata
+                    .partition_by
+                    .clone()
+                    .map(|fields| fields.into_iter().map(|f| f.column).collect())
+                    .unwrap_or_default(),
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![OptionLayer::TablePropertyList {
+                    items: metadata.properties.clone(),
+                }],
+                read_case_sensitive: config.case_sensitive,
+                snapshot_pins: None,
+            };
+            let target = RowLevelTarget {
+                table_name: table.clone().into(),
+                format,
+                location,
+                partition_by: source_info.partition_by.clone(),
+                options: source_info.options.clone(),
+                lakehouse_table: None,
+            };
+            return Ok(ResolvedRowLevelTarget {
+                lake_source,
+                source_info,
+                target,
+                schema: metadata.schema,
+            });
+        }
+    }
+
+    let manager = context.extension::<CatalogManager>()?;
+    let table_parts: Vec<String> = table.clone().into();
+    let fqn = manager.resolve_fully_qualified_object_name(&table_parts)?;
+    let (status, resolved) = manager
+        .get_lakehouse_table(
+            &fqn,
+            ResolveLakehouseTableRequest {
+                catalog_table: fqn.clone(),
+                operation: LakehouseOperation::Write,
+                requested_format: None,
+                options: Vec::new(),
+            },
+        )
+        .await?;
+    let TableKind::Table {
+        columns,
+        location,
+        format,
+        partition_by,
+        sort_by,
+        bucket_by,
+        properties,
+        ..
+    } = status.kind
+    else {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "Target '{}' is not a table",
+            table_parts.join(".")
+        )));
+    };
+    let format = format.to_ascii_lowercase();
+    let lake_source = registry.get_lake_source(&format)?;
+    let location = location.ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!("Table '{}' has no location", table_parts.join(".")))
+    })?;
+    let catalog_table = resolved.execution.catalog_table.clone();
+    let lakehouse_table = begin_table_access_and_install_credentials(
+        context,
+        &catalog_table,
+        None,
+        resolved.execution,
+        TableAccessPurpose::DataWrite,
+        resolved.initial_credentials,
+    )
+    .await?;
+    let schema = Arc::new(arrow_schema::Schema::new(
+        columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+    ));
+    let partition_cols: Vec<String> = partition_by.into_iter().map(|p| p.column).collect();
+    let options = vec![OptionLayer::TablePropertyList { items: properties }];
+    let source_info = SourceInfo {
+        paths: vec![location.clone()],
+        lakehouse_table: Some(lakehouse_table.clone()),
+        schema: Some(schema.as_ref().clone()),
+        constraints: Default::default(),
+        partition_by: partition_cols.clone(),
+        bucket_by: bucket_by.map(Into::into),
+        sort_order: sort_by.into_iter().map(Into::into).collect(),
+        options: options.clone(),
+        read_case_sensitive: config.case_sensitive,
+        snapshot_pins: None,
+    };
+    let target = RowLevelTarget {
+        table_name: fqn,
+        format,
+        location,
+        partition_by: partition_cols,
+        options,
+        lakehouse_table: Some(lakehouse_table),
+    };
+    Ok(ResolvedRowLevelTarget {
+        lake_source,
+        source_info,
+        target,
+        schema,
+    })
+}
+
+async fn resolve_row_level_expr(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    expr: &spec::Expr,
+    schema: &Arc<arrow_schema::Schema>,
+    table_alias: Option<&str>,
+    table_name: Option<&str>,
+) -> PlanServiceResult<datafusion_expr::Expr> {
+    let spec_fields: Vec<spec::Field> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            Ok(spec::Field {
+                name: f.name().clone(),
+                data_type: arrow_to_spec_type(f.data_type())?,
+                nullable: f.is_nullable(),
+                metadata: f
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
+        })
+        .collect::<PlanServiceResult<Vec<_>>>()?;
+    let mut input_plan = spec::QueryPlan::new(spec::QueryNode::LocalRelation {
+        data: None,
+        schema: Some(spec::Schema {
+            fields: spec_fields.into(),
+        }),
+    });
+    if let Some(alias) = table_alias.or(table_name) {
+        input_plan = spec::QueryPlan::new(spec::QueryNode::SubqueryAlias {
+            input: Box::new(input_plan),
+            alias: spec::Identifier::from(alias),
+            qualifier: Vec::new(),
+        });
+    }
+    let proj_query = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+        input: Some(Box::new(input_plan)),
+        expressions: vec![expr.clone()],
+    }));
+    let compiled = Box::pin(compile_spec(
+        context,
+        config,
+        Arc::clone(&kernels),
+        &proj_query,
+    ))
+    .await?;
+    let graph = compiled.admitted.graph();
+    let PlanRoot::Relation(root) = graph.root() else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid row-level expression".to_string(),
+        ));
+    };
+    let Some(rel) = graph.relation(root) else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid row-level expression".to_string(),
+        ));
+    };
+    let RelationKind::Project(proj) = &rel.kind else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid row-level expression".to_string(),
+        ));
+    };
+    let Some(SelectItem::Expression { expression, .. }) = proj.items.first() else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid row-level expression".to_string(),
+        ));
+    };
+    let input_rel = graph.relation(proj.input).ok_or_else(|| {
+        PlanServiceError::InvalidInput("Missing row-level expression input".to_string())
+    })?;
+    let Deferred::Ready(rel_schema) = &input_rel.schema else {
+        return Err(PlanServiceError::InvalidInput(
+            "Unresolved row-level expression schema".to_string(),
+        ));
+    };
+    if let Some(expr) = build_datafusion_expression(graph, *expression, schema, kernels.as_ref())? {
+        return Ok(expr);
+    }
+    build_datafusion_filter_expression(graph, *expression, schema.as_ref(), Some(rel_schema))?
+        .ok_or_else(|| {
+            PlanServiceError::Unsupported(
+                "row-level expression cannot be lowered to DataFusion expression".to_string(),
+            )
+        })
+}
+
+fn arrow_to_spec_type(dt: &DataType) -> PlanServiceResult<spec::DataType> {
+    match dt {
+        DataType::Null => Ok(spec::DataType::Null),
+        DataType::Boolean => Ok(spec::DataType::Boolean),
+        DataType::Int8 => Ok(spec::DataType::Int8),
+        DataType::Int16 => Ok(spec::DataType::Int16),
+        DataType::Int32 => Ok(spec::DataType::Int32),
+        DataType::Int64 => Ok(spec::DataType::Int64),
+        DataType::UInt8 => Ok(spec::DataType::UInt8),
+        DataType::UInt16 => Ok(spec::DataType::UInt16),
+        DataType::UInt32 => Ok(spec::DataType::UInt32),
+        DataType::UInt64 => Ok(spec::DataType::UInt64),
+        DataType::Float16 => Ok(spec::DataType::Float16),
+        DataType::Float32 => Ok(spec::DataType::Float32),
+        DataType::Float64 => Ok(spec::DataType::Float64),
+        DataType::Decimal128(precision, scale) => Ok(spec::DataType::Decimal128 {
+            precision: *precision,
+            scale: *scale,
+        }),
+        DataType::Decimal256(precision, scale) => Ok(spec::DataType::Decimal256 {
+            precision: *precision,
+            scale: *scale,
+        }),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(spec::DataType::Utf8),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            Ok(spec::DataType::Binary)
+        }
+        DataType::FixedSizeBinary(size) => Ok(spec::DataType::FixedSizeBinary { size: *size }),
+        DataType::Date32 => Ok(spec::DataType::Date32),
+        DataType::Date64 => Ok(spec::DataType::Date64),
+        DataType::Timestamp(unit, tz) => Ok(spec::DataType::Timestamp {
+            time_unit: match unit {
+                arrow_schema::TimeUnit::Second => spec::TimeUnit::Second,
+                arrow_schema::TimeUnit::Millisecond => spec::TimeUnit::Millisecond,
+                arrow_schema::TimeUnit::Microsecond => spec::TimeUnit::Microsecond,
+                arrow_schema::TimeUnit::Nanosecond => spec::TimeUnit::Nanosecond,
+            },
+            timestamp_type: if tz.is_some() {
+                spec::TimestampType::WithLocalTimeZone
+            } else {
+                spec::TimestampType::WithoutTimeZone
+            },
+        }),
+        DataType::List(f) | DataType::LargeList(f) => Ok(spec::DataType::List {
+            data_type: Box::new(arrow_to_spec_type(f.data_type())?),
+            nullable: f.is_nullable(),
+        }),
+        DataType::Struct(fields) => Ok(spec::DataType::Struct {
+            fields: fields
+                .iter()
+                .map(|f| {
+                    Ok(spec::Field {
+                        name: f.name().clone(),
+                        data_type: arrow_to_spec_type(f.data_type())?,
+                        nullable: f.is_nullable(),
+                        metadata: Vec::new(),
+                    })
+                })
+                .collect::<PlanServiceResult<Vec<_>>>()?
+                .into(),
+        }),
+        _ => Ok(spec::DataType::Utf8),
+    }
+}
+
+pub(crate) async fn resolve_merge(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    merge: &spec::MergeInto,
+    _graph_snapshot: &PlanGraph,
+    _command_id: CommandId,
+) -> PlanServiceResult<(
+    Arc<arrow_schema::Schema>,
+    CommandEffect,
+    Arc<dyn PinnedPlanBuilder>,
+)> {
+    let resolved = resolve_row_level_target(context, config, &merge.target).await?;
+    let target_alias = merge
+        .target_alias
+        .as_ref()
+        .map(|id| id.as_ref().to_string());
+    let target_leaf = merge.target.parts().last().map(|p| p.as_ref().to_string());
+
+    let (source_schema, source_alias, source_table_plan) = match &merge.source {
+        spec::MergeSource::Query { input, alias } => {
+            let query_plan = spec::Plan::Query((**input).clone());
+            let (analyzed, _) = Box::pin(analyze_spec(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &query_plan,
+            ))
+            .await?;
+            let g = analyzed.graph();
+            let PlanRoot::Relation(root) = g.root() else {
+                return Err(PlanServiceError::InvalidInput(
+                    "MERGE source query did not analyze to relation".to_string(),
+                ));
+            };
+            let rel = g.relation(root).ok_or_else(|| {
+                PlanServiceError::InvalidInput("MERGE source query relation missing".to_string())
+            })?;
+            let Deferred::Ready(rel_schema) = &rel.schema else {
+                return Err(PlanServiceError::InvalidInput(
+                    "MERGE source query schema not ready".to_string(),
+                ));
+            };
+            let arrow_schema = Arc::new(relation_schema_to_arrow(
+                g.symbols(),
+                g.data_types(),
+                rel_schema,
+            )?);
+            (
+                arrow_schema,
+                alias.as_ref().map(|a| a.as_ref().to_string()),
+                None,
+            )
+        }
+        spec::MergeSource::Table { name, alias } => {
+            let read_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Read {
+                read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                    name: name.clone(),
+                    temporal: None,
+                    sample: None,
+                    options: Vec::new(),
+                })),
+                is_streaming: false,
+            }));
+            let (analyzed, _) = Box::pin(analyze_spec(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &read_plan,
+            ))
+            .await?;
+            let g = analyzed.graph();
+            let PlanRoot::Relation(root) = g.root() else {
+                return Err(PlanServiceError::InvalidInput(
+                    "MERGE source table did not analyze to relation".to_string(),
+                ));
+            };
+            let rel = g.relation(root).ok_or_else(|| {
+                PlanServiceError::InvalidInput("MERGE source table relation missing".to_string())
+            })?;
+            let Deferred::Ready(rel_schema) = &rel.schema else {
+                return Err(PlanServiceError::InvalidInput(
+                    "MERGE source table schema not ready".to_string(),
+                ));
+            };
+            let arrow_schema = Arc::new(relation_schema_to_arrow(
+                g.symbols(),
+                g.data_types(),
+                rel_schema,
+            )?);
+            let src_alias = alias
+                .as_ref()
+                .map(|a| a.as_ref().to_string())
+                .or_else(|| name.parts().last().map(|p| p.as_ref().to_string()));
+            (arrow_schema, src_alias, Some(read_plan))
+        }
+    };
+
+    let source_column_aliases: Vec<(String, String)> = source_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            (
+                f.name().clone(),
+                format!("__sail_merge_src_{i}_{}", f.name()),
+            )
+        })
+        .collect();
+
+    let on_expr = resolve_merge_expr(
+        context,
+        config,
+        Arc::clone(&kernels),
+        &merge.on_condition.expr,
+        &resolved.schema,
+        &source_schema,
+        &source_column_aliases,
+        target_alias.as_deref().or(target_leaf.as_deref()),
+        source_alias.as_deref(),
+    )
+    .await?;
+
+    let target_col_names: std::collections::HashSet<String> = resolved
+        .schema
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    let source_col_names: std::collections::HashSet<String> = source_column_aliases
+        .iter()
+        .map(|(_, alias)| alias.clone())
+        .collect();
+    let (join_key_pairs, residual_predicates, target_only_predicates) =
+        split_merge_on_predicates(&on_expr, &target_col_names, &source_col_names);
+
+    let mut matched_clauses = Vec::new();
+    let mut not_matched_by_source_clauses = Vec::new();
+    let mut not_matched_by_target_clauses = Vec::new();
+
+    for clause in &merge.clauses {
+        match clause {
+            spec::MergeClause::Matched(c) => {
+                let cond = match &c.condition {
+                    Some(cond) => Some(ExprWithSource::new(
+                        resolve_merge_expr(
+                            context,
+                            config,
+                            Arc::clone(&kernels),
+                            &cond.expr,
+                            &resolved.schema,
+                            &source_schema,
+                            &source_column_aliases,
+                            target_alias.as_deref().or(target_leaf.as_deref()),
+                            source_alias.as_deref(),
+                        )
+                        .await?,
+                        cond.source.clone(),
+                    )),
+                    None => None,
+                };
+                let action = match &c.action {
+                    spec::MergeMatchedAction::Delete => MergeMatchedAction::Delete,
+                    spec::MergeMatchedAction::UpdateAll => MergeMatchedAction::UpdateAll,
+                    spec::MergeMatchedAction::UpdateSet(assignments) => {
+                        let mut resolved_asgn = Vec::with_capacity(assignments.len());
+                        for (col_name, val_expr) in assignments {
+                            let target_col = match_merge_target_column(
+                                col_name,
+                                &resolved.schema,
+                                config.case_sensitive,
+                            )?;
+                            let val = resolve_merge_expr(
+                                context,
+                                config,
+                                Arc::clone(&kernels),
+                                val_expr,
+                                &resolved.schema,
+                                &source_schema,
+                                &source_column_aliases,
+                                target_alias.as_deref().or(target_leaf.as_deref()),
+                                source_alias.as_deref(),
+                            )
+                            .await?;
+                            resolved_asgn.push(MergeAssignment {
+                                column: target_col,
+                                value: val,
+                            });
+                        }
+                        MergeMatchedAction::UpdateSet(resolved_asgn)
+                    }
+                };
+                matched_clauses.push(MergeMatchedClause {
+                    condition: cond,
+                    action,
+                });
+            }
+            spec::MergeClause::NotMatchedBySource(c) => {
+                let cond = match &c.condition {
+                    Some(cond) => Some(ExprWithSource::new(
+                        resolve_row_level_expr(
+                            context,
+                            config,
+                            Arc::clone(&kernels),
+                            &cond.expr,
+                            &resolved.schema,
+                            target_alias.as_deref(),
+                            target_leaf.as_deref(),
+                        )
+                        .await?,
+                        cond.source.clone(),
+                    )),
+                    None => None,
+                };
+                let action = match &c.action {
+                    spec::MergeNotMatchedBySourceAction::Delete => {
+                        MergeNotMatchedBySourceAction::Delete
+                    }
+                    spec::MergeNotMatchedBySourceAction::UpdateSet(assignments) => {
+                        let mut resolved_asgn = Vec::with_capacity(assignments.len());
+                        for (col_name, val_expr) in assignments {
+                            let target_col = match_merge_target_column(
+                                col_name,
+                                &resolved.schema,
+                                config.case_sensitive,
+                            )?;
+                            let val = resolve_row_level_expr(
+                                context,
+                                config,
+                                Arc::clone(&kernels),
+                                val_expr,
+                                &resolved.schema,
+                                target_alias.as_deref(),
+                                target_leaf.as_deref(),
+                            )
+                            .await?;
+                            resolved_asgn.push(MergeAssignment {
+                                column: target_col,
+                                value: val,
+                            });
+                        }
+                        MergeNotMatchedBySourceAction::UpdateSet(resolved_asgn)
+                    }
+                };
+                not_matched_by_source_clauses.push(MergeNotMatchedBySourceClause {
+                    condition: cond,
+                    action,
+                });
+            }
+            spec::MergeClause::NotMatchedByTarget(c) => {
+                let cond = match &c.condition {
+                    Some(cond) => Some(ExprWithSource::new(
+                        resolve_merge_expr(
+                            context,
+                            config,
+                            Arc::clone(&kernels),
+                            &cond.expr,
+                            &resolved.schema,
+                            &source_schema,
+                            &source_column_aliases,
+                            target_alias.as_deref().or(target_leaf.as_deref()),
+                            source_alias.as_deref(),
+                        )
+                        .await?,
+                        cond.source.clone(),
+                    )),
+                    None => None,
+                };
+                let action = match &c.action {
+                    spec::MergeNotMatchedByTargetAction::InsertAll => {
+                        MergeNotMatchedByTargetAction::InsertAll
+                    }
+                    spec::MergeNotMatchedByTargetAction::InsertColumns { columns, values } => {
+                        let mut cols = Vec::with_capacity(columns.len());
+                        for col_name in columns {
+                            cols.push(match_merge_target_column(
+                                col_name,
+                                &resolved.schema,
+                                config.case_sensitive,
+                            )?);
+                        }
+                        let mut vals = Vec::with_capacity(values.len());
+                        for v in values {
+                            vals.push(
+                                resolve_merge_expr(
+                                    context,
+                                    config,
+                                    Arc::clone(&kernels),
+                                    v,
+                                    &resolved.schema,
+                                    &source_schema,
+                                    &source_column_aliases,
+                                    target_alias.as_deref().or(target_leaf.as_deref()),
+                                    source_alias.as_deref(),
+                                )
+                                .await?,
+                            );
+                        }
+                        MergeNotMatchedByTargetAction::InsertColumns {
+                            columns: cols,
+                            values: vals,
+                        }
+                    }
+                };
+                not_matched_by_target_clauses.push(MergeNotMatchedByTargetClause {
+                    condition: cond,
+                    action,
+                });
+            }
+        }
+    }
+
+    let output_schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
+        CommandOutput::MergeRows.schema()
+    } else {
+        Arc::new(arrow_schema::Schema::empty())
+    };
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalMergeBuilder {
+        context: context.clone(),
+        config: config.clone(),
+        kernels,
+        lake_source: resolved.lake_source,
+        target_source_info: resolved.source_info,
+        target: resolved.target,
+        target_alias,
+        source_alias,
+        source_table_plan,
+        with_schema_evolution: merge.with_schema_evolution,
+        source_column_aliases,
+        on_condition: ExprWithSource::new(on_expr, merge.on_condition.source.clone()),
+        matched_clauses,
+        not_matched_by_source_clauses,
+        not_matched_by_target_clauses,
+        join_key_pairs,
+        residual_predicates,
+        target_only_predicates,
+    });
+    Ok((output_schema, CommandEffect::DataPublication, builder))
+}
+
+struct PhysicalMergeBuilder {
+    context: SessionContext,
+    config: ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    lake_source: Arc<dyn LakeSource>,
+    target_source_info: SourceInfo,
+    target: RowLevelTarget,
+    target_alias: Option<String>,
+    source_alias: Option<String>,
+    source_table_plan: Option<spec::Plan>,
+    with_schema_evolution: bool,
+    source_column_aliases: Vec<(String, String)>,
+    on_condition: ExprWithSource,
+    matched_clauses: Vec<MergeMatchedClause>,
+    not_matched_by_source_clauses: Vec<MergeNotMatchedBySourceClause>,
+    not_matched_by_target_clauses: Vec<MergeNotMatchedByTargetClause>,
+    join_key_pairs: Vec<(datafusion_expr::Expr, datafusion_expr::Expr)>,
+    residual_predicates: Vec<datafusion_expr::Expr>,
+    target_only_predicates: Vec<datafusion_expr::Expr>,
+}
+
+#[async_trait]
+impl PinnedPlanBuilder for PhysicalMergeBuilder {
+    async fn build(
+        &self,
+        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let raw_source = if let Some(input) = inputs.into_iter().next() {
+            input
+        } else if let Some(plan) = &self.source_table_plan {
+            let compiled = Box::pin(compile_spec(
+                &self.context,
+                &self.config,
+                Arc::clone(&self.kernels),
+                plan,
+            ))
+            .await
+            .map_err(|e| PlanBackendError::Unsupported(e.to_string()))?;
+            build_execution_plan(&compiled.admitted, state).await?
+        } else {
+            return Err(PlanBackendError::Admission(
+                "MERGE source plan is missing".to_string(),
+            ));
+        };
+        let src_schema = raw_source.schema();
+        let alias_exprs: Vec<ProjectionExpr> = src_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .zip(self.source_column_aliases.iter())
+            .map(|((idx, field), (_, alias))| {
+                ProjectionExpr::new(
+                    Arc::new(PhysicalColumn::new(field.name(), idx)),
+                    alias.clone(),
+                )
+            })
+            .collect();
+        let aliased_source: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(alias_exprs, raw_source)?);
+        let request = PhysicalMergeRequest {
+            target_source_info: self.target_source_info.clone(),
+            target: self.target.clone(),
+            target_alias: self.target_alias.clone(),
+            source_alias: self.source_alias.clone(),
+            source_plan: aliased_source,
+            with_schema_evolution: self.with_schema_evolution,
+            case_sensitive: self.config.case_sensitive,
+            session_timezone: Arc::from(self.config.session_timezone.as_str()),
+            source_column_aliases: self.source_column_aliases.clone(),
+            on_condition: self.on_condition.clone(),
+            matched_clauses: self.matched_clauses.clone(),
+            not_matched_by_source_clauses: self.not_matched_by_source_clauses.clone(),
+            not_matched_by_target_clauses: self.not_matched_by_target_clauses.clone(),
+            join_key_pairs: self.join_key_pairs.clone(),
+            residual_predicates: self.residual_predicates.clone(),
+            target_only_predicates: self.target_only_predicates.clone(),
+        };
+        let plan = self.lake_source.plan_physical_merge(state, request).await?;
+        Ok(crate::execute::optimize_required_physical_plan(
+            plan,
+            state.config_options().as_ref(),
+        )?)
+    }
+}
+
+fn match_merge_target_column(
+    col_name: &spec::ObjectName,
+    schema: &arrow_schema::Schema,
+    case_sensitive: bool,
+) -> PlanServiceResult<String> {
+    let leaf =
+        col_name.parts().last().map(AsRef::as_ref).ok_or_else(|| {
+            PlanServiceError::InvalidInput("empty MERGE target column".to_string())
+        })?;
+    schema
+        .fields()
+        .iter()
+        .find(|f| {
+            if case_sensitive {
+                f.name() == leaf
+            } else {
+                f.name().eq_ignore_ascii_case(leaf)
+            }
+        })
+        .map(|f| f.name().clone())
+        .ok_or_else(|| {
+            PlanServiceError::InvalidInput(format!("MERGE target column '{leaf}' not found"))
+        })
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn resolve_merge_expr(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    expr: &spec::Expr,
+    target_schema: &Arc<arrow_schema::Schema>,
+    source_schema: &Arc<arrow_schema::Schema>,
+    source_column_aliases: &[(String, String)],
+    target_alias: Option<&str>,
+    source_alias: Option<&str>,
+) -> PlanServiceResult<datafusion_expr::Expr> {
+    let to_spec_fields = |schema: &arrow_schema::Schema| -> PlanServiceResult<Vec<spec::Field>> {
+        schema
+            .fields()
+            .iter()
+            .map(|f| {
+                Ok(spec::Field {
+                    name: f.name().clone(),
+                    data_type: arrow_to_spec_type(f.data_type())?,
+                    nullable: f.is_nullable(),
+                    metadata: f
+                        .metadata()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                })
+            })
+            .collect()
+    };
+    let mut target_rel = spec::QueryPlan::new(spec::QueryNode::LocalRelation {
+        data: None,
+        schema: Some(spec::Schema {
+            fields: to_spec_fields(target_schema)?.into(),
+        }),
+    });
+    if let Some(alias) = target_alias {
+        target_rel = spec::QueryPlan::new(spec::QueryNode::SubqueryAlias {
+            input: Box::new(target_rel),
+            alias: spec::Identifier::from(alias),
+            qualifier: Vec::new(),
+        });
+    }
+    let mut source_rel = spec::QueryPlan::new(spec::QueryNode::LocalRelation {
+        data: None,
+        schema: Some(spec::Schema {
+            fields: to_spec_fields(source_schema)?.into(),
+        }),
+    });
+    if let Some(alias) = source_alias {
+        source_rel = spec::QueryPlan::new(spec::QueryNode::SubqueryAlias {
+            input: Box::new(source_rel),
+            alias: spec::Identifier::from(alias),
+            qualifier: Vec::new(),
+        });
+    }
+    let joined = spec::QueryPlan::new(spec::QueryNode::Join(spec::Join {
+        left: Box::new(target_rel),
+        right: Box::new(source_rel),
+        join_type: spec::JoinType::Cross,
+        join_criteria: None,
+        join_data_type: None,
+    }));
+    let proj_query = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+        input: Some(Box::new(joined)),
+        expressions: vec![expr.clone()],
+    }));
+    let compiled = Box::pin(compile_spec(
+        context,
+        config,
+        Arc::clone(&kernels),
+        &proj_query,
+    ))
+    .await?;
+    let graph = compiled.admitted.graph();
+    let PlanRoot::Relation(root) = graph.root() else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE expression".to_string(),
+        ));
+    };
+    let Some(rel) = graph.relation(root) else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE expression".to_string(),
+        ));
+    };
+    let RelationKind::Project(proj) = &rel.kind else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE expression".to_string(),
+        ));
+    };
+    let Some(SelectItem::Expression { expression, .. }) = proj.items.first() else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE expression".to_string(),
+        ));
+    };
+    let input_rel = graph.relation(proj.input).ok_or_else(|| {
+        PlanServiceError::InvalidInput("Missing MERGE expression input".to_string())
+    })?;
+    let Deferred::Ready(rel_schema) = &input_rel.schema else {
+        return Err(PlanServiceError::InvalidInput(
+            "Unresolved MERGE expression schema".to_string(),
+        ));
+    };
+    let mut combined_fields: Vec<Arc<arrow_schema::Field>> =
+        target_schema.fields().iter().cloned().collect();
+    for (field, (_, alias)) in source_schema
+        .fields()
+        .iter()
+        .zip(source_column_aliases.iter())
+    {
+        combined_fields.push(Arc::new(field.as_ref().clone().with_name(alias.clone())));
+    }
+    let combined_schema = Arc::new(arrow_schema::Schema::new(combined_fields));
+    if let Some(expr) =
+        build_datafusion_expression(graph, *expression, &combined_schema, kernels.as_ref())?
+    {
+        return Ok(expr);
+    }
+    build_datafusion_filter_expression(
+        graph,
+        *expression,
+        combined_schema.as_ref(),
+        Some(rel_schema),
+    )?
+    .ok_or_else(|| {
+        PlanServiceError::Unsupported(
+            "MERGE expression cannot be lowered to DataFusion expression".to_string(),
+        )
+    })
+}
+
+fn split_merge_on_predicates(
+    expr: &datafusion_expr::Expr,
+    target_cols: &std::collections::HashSet<String>,
+    source_cols: &std::collections::HashSet<String>,
+) -> (
+    Vec<(datafusion_expr::Expr, datafusion_expr::Expr)>,
+    Vec<datafusion_expr::Expr>,
+    Vec<datafusion_expr::Expr>,
+) {
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(expr, &mut conjuncts);
+    let mut join_keys = Vec::new();
+    let mut residuals = Vec::new();
+    let mut target_only = Vec::new();
+    for c in conjuncts {
+        if let datafusion_expr::Expr::BinaryExpr(bin) = &c
+            && bin.op == datafusion_expr::Operator::Eq
+        {
+            let l_cols = expr_column_names(&bin.left);
+            let r_cols = expr_column_names(&bin.right);
+            let l_target = !l_cols.is_empty() && l_cols.iter().all(|n| target_cols.contains(n));
+            let r_source = !r_cols.is_empty() && r_cols.iter().all(|n| source_cols.contains(n));
+            let l_source = !l_cols.is_empty() && l_cols.iter().all(|n| source_cols.contains(n));
+            let r_target = !r_cols.is_empty() && r_cols.iter().all(|n| target_cols.contains(n));
+            if l_target && r_source {
+                join_keys.push((*bin.left.clone(), *bin.right.clone()));
+                continue;
+            }
+            if l_source && r_target {
+                join_keys.push((*bin.right.clone(), *bin.left.clone()));
+                continue;
+            }
+        }
+        let cols = expr_column_names(&c);
+        if !cols.is_empty() && cols.iter().all(|n| target_cols.contains(n)) {
+            target_only.push(c.clone());
+        }
+        residuals.push(c);
+    }
+    (join_keys, residuals, target_only)
+}
+
+fn collect_and_conjuncts(expr: &datafusion_expr::Expr, out: &mut Vec<datafusion_expr::Expr>) {
+    if let datafusion_expr::Expr::BinaryExpr(bin) = expr
+        && bin.op == datafusion_expr::Operator::And
+    {
+        collect_and_conjuncts(&bin.left, out);
+        collect_and_conjuncts(&bin.right, out);
+    } else {
+        out.push(expr.clone());
+    }
+}
+
+fn expr_column_names(expr: &datafusion_expr::Expr) -> Vec<String> {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut names = Vec::new();
+    let _ = expr.apply(|node| {
+        if let datafusion_expr::Expr::Column(col) = node {
+            names.push(col.name.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    names
+}

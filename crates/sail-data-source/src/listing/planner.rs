@@ -17,7 +17,9 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Expr, LogicalPlan, ScalarUDF, TableScan, UserDefinedLogicalNode};
+use datafusion::logical_expr::{
+    Expr, LogicalPlan, ScalarUDF, TableScan, TableSource, UserDefinedLogicalNode,
+};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     Partitioning, PhysicalExpr, ScalarFunctionExpr, create_lex_ordering,
@@ -100,9 +102,14 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             let [physical_input] = physical_inputs else {
                 return internal_err!("FileWriteNode requires exactly one physical input");
             };
-            return plan_file_write(session, logical_input, physical_input.clone(), node)
-                .await
-                .map(Some);
+            return plan_file_write_options(
+                session,
+                logical_input.schema(),
+                physical_input.clone(),
+                node.options(),
+            )
+            .await
+            .map(Some);
         }
         Ok(None)
     }
@@ -114,144 +121,177 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> datafusion_common::Result<Option<Arc<dyn ExecutionPlan>>> {
-        let filters = unnormalize_cols(scan.filters.clone());
-        let resolved;
-        let source = if let Some(registered) = scan.source.downcast_ref::<RegisteredTableSource>() {
-            let Some(source) = registered.resolve(session, &filters).await? else {
-                return Ok(Some(Arc::new(EmptyExec::new(Arc::clone(
-                    scan.projected_schema.inner(),
-                )))));
-            };
-            resolved = source;
-            &resolved
-        } else {
-            &scan.source
-        };
-        let Some(source) = source.downcast_ref::<ListingTableSource>() else {
-            return Ok(None);
-        };
-
-        let projection = source.scan_projection(scan.projection.as_deref());
-        let limit = scan.fetch;
-
-        let (partition_filters, filters) = source.split_partition_filters(filters);
-
-        let statistic_file_limit = if filters.is_empty() { limit } else { None };
-
-        let prepared = match source.registered_read {
-            Some(options) => Some(prepare_registered_scan(source, session, options).await?),
-            None => None,
-        };
-        let (source, remaining_filters) = match &prepared {
-            Some(prepared) => (prepared, &[][..]),
-            None => (source, partition_filters.as_slice()),
-        };
-        let ListFilesResult {
-            mut file_groups,
-            statistics,
-            mut partitioning,
-        } = list_files_for_scan(source, session, remaining_filters, statistic_file_limit).await?;
-
-        let table_schema = source.config().schema.table_schema();
-        if file_groups.is_empty() {
-            let projected_schema = Arc::clone(scan.projected_schema.inner());
-            return Ok(Some(Arc::new(EmptyExec::new(projected_schema))));
-        }
-
-        let output_ordering =
-            try_create_output_ordering(source, session.execution_props(), &file_groups)?;
-
-        match session
-            .config_options()
-            .execution
-            .split_file_groups_by_statistics
-            .then(|| {
-                output_ordering.first().map(|output_ordering| {
-                    FileScanConfig::split_groups_by_statistics_with_target_partitions(
-                        table_schema,
-                        &file_groups,
-                        output_ordering,
-                        source.config().target_partitions,
-                    )
-                })
-            })
-            .flatten()
-        {
-            Some(Err(e)) => log::debug!("failed to split file groups by statistics: {e}"),
-            Some(Ok(new_groups)) => {
-                if new_groups.len() <= source.config().target_partitions {
-                    file_groups = new_groups;
-                    partitioning = None;
-                } else {
-                    log::debug!(
-                        "attempted to split file groups by statistics, but there were more file groups than target_partitions; falling back to unordered"
-                    )
-                }
-            }
-            None => {} // no ordering required
-        };
-
-        // If user specified ordering, that's already handled in `try_create_output_ordering`.
-        // When no ordering is specified and we derived ordering from files, keep it.
-        let Some(object_store_url) = source
-            .config()
-            .table_paths
-            .first()
-            .map(|(root, _)| root.url.object_store())
-        else {
-            return Ok(Some(Arc::new(EmptyExec::new(Arc::new(
-                datafusion::arrow::datatypes::Schema::empty(),
-            )))));
-        };
-
-        let config = source
-            .config()
-            .read_format
-            .scan(
-                session,
-                ListingScanInput {
-                    object_store_url,
-                    file_groups,
-                    constraints: source.config().constraints.clone(),
-                    projection,
-                    limit,
-                    preserve_order: false,
-                    output_ordering,
-                    statistics,
-                    output_partitioning: partitioning,
-                    schema: source.config().schema.clone(),
-                    compression: source.config().compression,
-                },
-            )
-            .await?;
-
-        let plan = DataSourceExec::from_data_source(config);
-        let names = scan.projected_schema.fields();
-        if prepared.is_some()
-            && !plan
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.name())
-                .eq(names.iter().map(|f| f.name()))
-        {
-            let names = names
-                .iter()
-                .map(|field| field.name().clone())
-                .collect::<Vec<_>>();
-            return Ok(Some(rename_physical_plan(plan, &names)?));
-        }
-        Ok(Some(plan))
+        plan_listing_table_scan(
+            session,
+            &scan.source,
+            scan.projection.as_deref(),
+            &scan.filters,
+            scan.fetch,
+            Some(scan.projected_schema.inner()),
+        )
+        .await
     }
 }
 
-async fn plan_file_write(
+/// Plans a physical scan for a [`ListingTableSource`] or [`RegisteredTableSource`] directly,
+/// without requiring a DataFusion `TableScan` logical node.
+pub(crate) async fn plan_listing_table_scan(
     session: &dyn Session,
-    logical_input: &LogicalPlan,
+    table_source: &Arc<dyn datafusion::logical_expr::TableSource>,
+    projection: Option<&[usize]>,
+    filters: &[Expr],
+    limit: Option<usize>,
+    projected_schema: Option<&datafusion::arrow::datatypes::SchemaRef>,
+) -> datafusion_common::Result<Option<Arc<dyn ExecutionPlan>>> {
+    let filters = unnormalize_cols(filters.to_vec());
+    let resolved;
+    let source = if let Some(registered) = table_source.downcast_ref::<RegisteredTableSource>() {
+        let Some(source) = registered.resolve(session, &filters).await? else {
+            let schema = projected_schema.cloned().unwrap_or_else(|| {
+                let full = table_source.schema();
+                match projection {
+                    Some(indices) => {
+                        Arc::new(full.project(indices).unwrap_or_else(|_| (*full).clone()))
+                    }
+                    None => full,
+                }
+            });
+            return Ok(Some(Arc::new(EmptyExec::new(schema))));
+        };
+        resolved = source;
+        &resolved
+    } else {
+        table_source
+    };
+    let Some(source) = source.downcast_ref::<ListingTableSource>() else {
+        return Ok(None);
+    };
+
+    let expected_schema = projected_schema.cloned().unwrap_or_else(|| {
+        let full = source.schema();
+        match projection {
+            Some(indices) => Arc::new(full.project(indices).unwrap_or_else(|_| (*full).clone())),
+            None => full,
+        }
+    });
+    let projection = source.scan_projection(projection);
+
+    let (partition_filters, filters) = source.split_partition_filters(filters);
+
+    let statistic_file_limit = if filters.is_empty() { limit } else { None };
+
+    let prepared = match source.registered_read {
+        Some(options) => Some(prepare_registered_scan(source, session, options).await?),
+        None => None,
+    };
+    let (source, remaining_filters) = match &prepared {
+        Some(prepared) => (prepared, &[][..]),
+        None => (source, partition_filters.as_slice()),
+    };
+    let ListFilesResult {
+        mut file_groups,
+        statistics,
+        mut partitioning,
+    } = list_files_for_scan(source, session, remaining_filters, statistic_file_limit).await?;
+
+    let table_schema = source.config().schema.table_schema();
+    if file_groups.is_empty() {
+        return Ok(Some(Arc::new(EmptyExec::new(expected_schema))));
+    }
+
+    let output_ordering =
+        try_create_output_ordering(source, session.execution_props(), &file_groups)?;
+
+    match session
+        .config_options()
+        .execution
+        .split_file_groups_by_statistics
+        .then(|| {
+            output_ordering.first().map(|output_ordering| {
+                FileScanConfig::split_groups_by_statistics_with_target_partitions(
+                    table_schema,
+                    &file_groups,
+                    output_ordering,
+                    source.config().target_partitions,
+                )
+            })
+        })
+        .flatten()
+    {
+        Some(Err(e)) => log::debug!("failed to split file groups by statistics: {e}"),
+        Some(Ok(new_groups)) => {
+            if new_groups.len() <= source.config().target_partitions {
+                file_groups = new_groups;
+                partitioning = None;
+            } else {
+                log::debug!(
+                    "attempted to split file groups by statistics, but there were more file groups than target_partitions; falling back to unordered"
+                )
+            }
+        }
+        None => {} // no ordering required
+    };
+
+    // If user specified ordering, that's already handled in `try_create_output_ordering`.
+    // When no ordering is specified and we derived ordering from files, keep it.
+    let Some(object_store_url) = source
+        .config()
+        .table_paths
+        .first()
+        .map(|(root, _)| root.url.object_store())
+    else {
+        return Ok(Some(Arc::new(EmptyExec::new(Arc::new(
+            datafusion::arrow::datatypes::Schema::empty(),
+        )))));
+    };
+
+    let config = source
+        .config()
+        .read_format
+        .scan(
+            session,
+            ListingScanInput {
+                object_store_url,
+                file_groups,
+                constraints: source.config().constraints.clone(),
+                projection,
+                limit,
+                preserve_order: false,
+                output_ordering,
+                statistics,
+                output_partitioning: partitioning,
+                schema: source.config().schema.clone(),
+                compression: source.config().compression,
+            },
+        )
+        .await?;
+
+    let plan = DataSourceExec::from_data_source(config);
+    let names = expected_schema.fields();
+    if prepared.is_some()
+        && !plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name())
+            .eq(names.iter().map(|f| f.name()))
+    {
+        let names = names
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        return Ok(Some(rename_physical_plan(plan, &names)?));
+    }
+    Ok(Some(plan))
+}
+
+pub(crate) async fn plan_file_write_options(
+    session: &dyn Session,
+    input_df_schema: &DFSchema,
     physical_input: Arc<dyn ExecutionPlan>,
-    node: &FileWriteNode,
+    options: &FileWriteOptions,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    if is_flow_event_schema(logical_input.schema().as_arrow()) {
+    if is_flow_event_schema(input_df_schema.as_arrow()) {
         return plan_err!("cannot write streaming data to listing table");
     }
     let FileWriteOptions {
@@ -262,7 +302,7 @@ async fn plan_file_write(
         partition_by,
         sort_by,
         partition_time_zone,
-    } = node.options();
+    } = options;
     let ansi = session
         .config()
         .get_extension::<sail_common_datafusion::session::config::SessionConfigService>()
@@ -377,7 +417,7 @@ async fn plan_file_write(
         file_output_mode: FileOutputMode::Automatic,
     };
     // Without a bucket sort, the DataFusion file sink keeps the order of its input in each file.
-    let sort_order = create_sort_order(session, sort_by.clone(), logical_input.schema())?
+    let sort_order = create_sort_order(session, sort_by.clone(), input_df_schema)?
         .or_else(|| input_ordering.map(Into::into));
     let plan = format
         .sink(

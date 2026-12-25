@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
 use datafusion::common::Result;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::plan_datafusion_err;
 use datafusion_expr::LogicalPlan;
 use serde::{Deserialize, Serialize};
@@ -497,6 +498,13 @@ pub enum LakeProcedureRootPlacement {
     Distributed,
 }
 
+/// Provider-owned physical implementation plan plus engine scheduling requirements.
+#[derive(Debug, Clone)]
+pub struct LakeProcedurePhysicalPlan {
+    pub implementation: Arc<dyn ExecutionPlan>,
+    pub root_placement: LakeProcedureRootPlacement,
+}
+
 /// Provider-owned implementation plan plus engine scheduling requirements for one invocation.
 #[derive(Debug, Clone)]
 pub struct LakeProcedurePlan {
@@ -576,4 +584,19 @@ pub trait LakeProcedureProvider: Send + Sync {
         target: LakeProcedurePlanningTarget,
         call: &LakeProcedureCall,
     ) -> Result<LakeProcedurePlan>;
+
+    /// Plans the physical execution plan for a fully bound procedure call.
+    async fn plan_physical_procedure(
+        &self,
+        session: &dyn Session,
+        target: LakeProcedurePlanningTarget,
+        call: &LakeProcedureCall,
+    ) -> Result<LakeProcedurePhysicalPlan> {
+        let plan = self.plan_procedure(session, target, call).await?;
+        let implementation = session.create_physical_plan(&plan.implementation).await?;
+        Ok(LakeProcedurePhysicalPlan {
+            implementation,
+            root_placement: plan.root_placement,
+        })
+    }
 }

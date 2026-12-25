@@ -5,45 +5,35 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ListArray, new_empty_array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::prelude::SessionContext;
-use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
+use datafusion_common::ScalarValue;
 use datafusion_expr::{
-    AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, WindowFrame,
-    WindowFunctionDefinition, WindowUDF, cast, expr, lit,
+    AggregateUDF, Operator, ScalarUDF, ScalarUDFImpl, WindowFunctionDefinition, WindowUDF,
 };
 use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
-use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
 
 use crate::catalog::config::PlanConfig;
 use crate::catalog::error::{IntoPlanResult, PlanError, PlanResult};
+use crate::expr::{FunctionExpr, TypeEvalContext, call_udf, cast, lit};
 
 pub struct FunctionContextInput<'a> {
-    /// The names of function arguments.
-    /// Most functions do not need this information, so it is
-    /// passed as `&[String]` rather than `Vec<String>` to avoid unnecessary clone.
-    /// These are the display names from the [`crate::resolver::expression::NamedExpr`]s,
-    /// not to be confused with named function arguments
-    /// (e.g., not like encode(charset => "utf-8", expr => "abc")).
     pub argument_display_names: &'a [String],
     pub plan_config: &'a Arc<PlanConfig>,
-    pub session_context: &'a SessionContext,
-    pub schema: &'a DFSchemaRef,
+    pub type_ctx: &'a TypeEvalContext<'a>,
+    pub session_context: Option<&'a SessionContext>,
 }
 
 pub struct ScalarFunctionInput<'a> {
-    pub arguments: Vec<expr::Expr>,
+    pub arguments: Vec<FunctionExpr>,
     pub function_context: FunctionContextInput<'a>,
 }
 
 pub(crate) type ScalarFunction =
-    Arc<dyn Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync>;
+    Arc<dyn Fn(ScalarFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync>;
 
 pub(crate) struct ScalarFunctionBuilder;
 
@@ -51,7 +41,7 @@ impl ScalarFunctionBuilder {
     pub fn nullary<F, R>(f: F) -> ScalarFunction
     where
         F: Fn() -> R + Send + Sync + 'static,
-        R: IntoPlanResult<expr::Expr>,
+        R: IntoPlanResult<FunctionExpr>,
     {
         Arc::new(
             move |ScalarFunctionInput {
@@ -66,8 +56,8 @@ impl ScalarFunctionBuilder {
 
     pub fn unary<F, R>(f: F) -> ScalarFunction
     where
-        F: Fn(expr::Expr) -> R + Send + Sync + 'static,
-        R: IntoPlanResult<expr::Expr>,
+        F: Fn(FunctionExpr) -> R + Send + Sync + 'static,
+        R: IntoPlanResult<FunctionExpr>,
     {
         Arc::new(
             move |ScalarFunctionInput {
@@ -79,8 +69,8 @@ impl ScalarFunctionBuilder {
 
     pub fn binary<F, R>(f: F) -> ScalarFunction
     where
-        F: Fn(expr::Expr, expr::Expr) -> R + Send + Sync + 'static,
-        R: IntoPlanResult<expr::Expr>,
+        F: Fn(FunctionExpr, FunctionExpr) -> R + Send + Sync + 'static,
+        R: IntoPlanResult<FunctionExpr>,
     {
         Arc::new(
             move |ScalarFunctionInput {
@@ -95,8 +85,8 @@ impl ScalarFunctionBuilder {
 
     pub fn ternary<F, R>(f: F) -> ScalarFunction
     where
-        F: Fn(expr::Expr, expr::Expr, expr::Expr) -> R + Send + Sync + 'static,
-        R: IntoPlanResult<expr::Expr>,
+        F: Fn(FunctionExpr, FunctionExpr, FunctionExpr) -> R + Send + Sync + 'static,
+        R: IntoPlanResult<FunctionExpr>,
     {
         Arc::new(
             move |ScalarFunctionInput {
@@ -111,8 +101,8 @@ impl ScalarFunctionBuilder {
 
     pub fn quaternary<F, R>(f: F) -> ScalarFunction
     where
-        F: Fn(expr::Expr, expr::Expr, expr::Expr, expr::Expr) -> R + Send + Sync + 'static,
-        R: IntoPlanResult<expr::Expr>,
+        F: Fn(FunctionExpr, FunctionExpr, FunctionExpr, FunctionExpr) -> R + Send + Sync + 'static,
+        R: IntoPlanResult<FunctionExpr>,
     {
         Arc::new(
             move |ScalarFunctionInput {
@@ -127,8 +117,8 @@ impl ScalarFunctionBuilder {
 
     pub fn var_arg<F, R>(f: F) -> ScalarFunction
     where
-        F: Fn(Vec<expr::Expr>) -> R + Send + Sync + 'static,
-        R: IntoPlanResult<expr::Expr>,
+        F: Fn(Vec<FunctionExpr>) -> R + Send + Sync + 'static,
+        R: IntoPlanResult<FunctionExpr>,
     {
         Arc::new(
             move |ScalarFunctionInput {
@@ -145,11 +135,11 @@ impl ScalarFunctionBuilder {
                       function_context: _,
                   }| {
                 let (left, right) = arguments.two()?;
-                Ok(expr::Expr::BinaryExpr(BinaryExpr {
+                Ok(FunctionExpr::Binary {
                     left: Box::new(left),
                     op,
                     right: Box::new(right),
-                }))
+                })
             },
         )
     }
@@ -167,12 +157,12 @@ impl ScalarFunctionBuilder {
     where
         F: ScalarUDFImpl + Send + Sync + 'static,
     {
-        let func = ScalarUDF::from(f);
+        let func = Arc::new(ScalarUDF::from(f));
         Arc::new(
             move |ScalarFunctionInput {
                       arguments,
                       function_context: _,
-                  }| { Ok(func.call(arguments)) },
+                  }| { Ok(call_udf(Arc::clone(&func), arguments)) },
         )
     }
 
@@ -185,13 +175,13 @@ impl ScalarFunctionBuilder {
             move |ScalarFunctionInput {
                       arguments,
                       function_context: _,
-                  }| { Ok(f().call(arguments)) },
+                  }| { Ok(call_udf(f(), arguments)) },
         )
     }
 
     pub fn custom<F>(f: F) -> ScalarFunction
     where
-        F: Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static,
+        F: Fn(ScalarFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync + 'static,
     {
         Arc::new(f)
     }
@@ -202,39 +192,21 @@ impl ScalarFunctionBuilder {
     }
 }
 
-/// Aggregate function input components, excluding the function name.
-///
-/// Populated by the resolver from `spec::UnresolvedFunction` after resolving spec expressions
-/// to DataFusion expressions. Used by aggregate function builders to produce the final
-/// DataFusion aggregate expression.
 pub struct AggFunctionInput<'a> {
-    pub arguments: Vec<expr::Expr>,
+    pub arguments: Vec<FunctionExpr>,
     pub distinct: bool,
     pub ignore_nulls: Option<bool>,
-    pub filter: Option<Box<expr::Expr>>,
-    pub order_by: Vec<expr::Sort>,
-    pub preserve_count_argument_columns: bool,
+    pub has_filter: bool,
+    pub order_by_args: Vec<FunctionExpr>,
     pub function_context: FunctionContextInput<'a>,
 }
 
-/// Builds a DataFusion aggregate expression from resolved function components.
-///
-/// Takes the resolved arguments, modifiers (DISTINCT, FILTER, ORDER BY), and context,
-/// and produces a `datafusion_expr::Expr::AggregateFunction` ready for inclusion in the logical plan.
-pub(crate) type AggFunction = Arc<dyn Fn(AggFunctionInput) -> PlanResult<expr::Expr> + Send + Sync>;
+pub(crate) type AggFunction =
+    Arc<dyn Fn(AggFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync>;
 
-/// Factory methods for creating `AggFunction`s.
-///
-/// Provides different ways to build aggregate function handlers:
-/// - `default`: Use an existing DataFusion UDAF directly
-/// - `custom`: Provide custom logic for building the expression
-/// - `unknown`: Placeholder for unimplemented functions
 pub(crate) struct AggFunctionBuilder;
 
 impl AggFunctionBuilder {
-    /// Converts a DataFusion UDAF factory into an AggFunction.
-    ///
-    /// Passes all resolved components through directly with no transformation.
     pub fn default<F>(f: F) -> AggFunction
     where
         F: Fn() -> Arc<AggregateUDF> + Send + Sync + 'static,
@@ -244,31 +216,22 @@ impl AggFunctionBuilder {
                 arguments,
                 distinct,
                 ignore_nulls,
-                filter,
-                order_by,
-                preserve_count_argument_columns: _,
-                function_context: _function_context,
+                has_filter: _,
+                order_by_args: _,
+                function_context: _,
             } = input;
-            let null_treatment = get_null_treatment(ignore_nulls);
-            Ok(expr::Expr::AggregateFunction(AggregateFunction {
-                func: f(),
-                params: AggregateFunctionParams {
-                    args: arguments,
-                    distinct,
-                    filter,
-                    order_by,
-                    null_treatment,
-                },
-            }))
+            Ok(FunctionExpr::aggregate_udf(
+                f(),
+                arguments,
+                distinct,
+                ignore_nulls.unwrap_or(false),
+            ))
         })
     }
 
-    /// Wraps a custom function that builds the aggregate expression with full control.
-    ///
-    /// Use when the function needs special argument handling that `default` cannot provide.
     pub fn custom<F>(f: F) -> AggFunction
     where
-        F: Fn(AggFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static,
+        F: Fn(AggFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync + 'static,
     {
         Arc::new(f)
     }
@@ -280,16 +243,14 @@ impl AggFunctionBuilder {
 }
 
 pub struct WinFunctionInput<'a> {
-    pub arguments: Vec<expr::Expr>,
-    pub partition_by: Vec<expr::Expr>,
-    pub order_by: Vec<expr::Sort>,
-    pub window_frame: WindowFrame,
+    pub arguments: Vec<FunctionExpr>,
     pub ignore_nulls: Option<bool>,
     pub distinct: bool,
     pub function_context: FunctionContextInput<'a>,
 }
 
-pub(crate) type WinFunction = Arc<dyn Fn(WinFunctionInput) -> PlanResult<expr::Expr> + Send + Sync>;
+pub(crate) type WinFunction =
+    Arc<dyn Fn(WinFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync>;
 
 pub(crate) struct WinFunctionBuilder;
 
@@ -301,26 +262,16 @@ impl WinFunctionBuilder {
         Arc::new(move |input| {
             let WinFunctionInput {
                 arguments,
-                partition_by,
-                order_by,
-                window_frame,
                 ignore_nulls,
                 distinct,
-                function_context: _function_context,
+                function_context: _,
             } = input;
-            let null_treatment = get_null_treatment(ignore_nulls);
-            Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(f()),
-                params: WindowFunctionParams {
-                    args: arguments,
-                    partition_by,
-                    order_by,
-                    window_frame,
-                    filter: None,
-                    null_treatment,
-                    distinct,
-                },
-            })))
+            Ok(FunctionExpr::window_udf(
+                WindowFunctionDefinition::AggregateUDF(f()),
+                arguments,
+                distinct,
+                ignore_nulls.unwrap_or(false),
+            ))
         })
     }
 
@@ -331,36 +282,26 @@ impl WinFunctionBuilder {
         Arc::new(move |input| {
             let WinFunctionInput {
                 arguments,
-                partition_by,
-                order_by,
-                window_frame,
                 ignore_nulls,
                 distinct,
                 function_context,
             } = input;
-            let null_treatment = get_null_treatment(ignore_nulls);
-            let win_func_expr = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-                fun: WindowFunctionDefinition::WindowUDF(f()),
-                params: WindowFunctionParams {
-                    args: arguments,
-                    partition_by,
-                    order_by,
-                    window_frame,
-                    filter: None,
-                    null_treatment,
-                    distinct,
-                },
-            }));
-            Ok(match win_func_expr.get_type(function_context.schema)? {
-                DataType::UInt64 => cast(win_func_expr.clone(), DataType::Int32),
-                _ => win_func_expr,
+            let win_expr = FunctionExpr::window_udf(
+                WindowFunctionDefinition::WindowUDF(f()),
+                arguments,
+                distinct,
+                ignore_nulls.unwrap_or(false),
+            );
+            Ok(match win_expr.data_type(function_context.type_ctx)? {
+                DataType::UInt64 => cast(win_expr, DataType::Int32),
+                _ => win_expr,
             })
         })
     }
 
     pub fn custom<F>(f: F) -> WinFunction
     where
-        F: Fn(WinFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static,
+        F: Fn(WinFunctionInput) -> PlanResult<FunctionExpr> + Send + Sync + 'static,
     {
         Arc::new(f)
     }
@@ -371,15 +312,10 @@ impl WinFunctionBuilder {
     }
 }
 
-/// Spark's `collect_list`/`collect_set` return an empty array for a group or window frame
-/// with no (non-NULL) values to collect, but DataFusion's `array_agg` returns NULL over zero
-/// rows. Coalesce the aggregate to a typed empty array carrying only `element_field`'s
-/// logical-type metadata so the empty case matches Spark instead of yielding NULL or dropping
-/// element logical-type metadata.
 pub(crate) fn coalesce_to_empty_array(
-    agg: expr::Expr,
+    agg: FunctionExpr,
     element_field: &Field,
-) -> PlanResult<expr::Expr> {
+) -> PlanResult<FunctionExpr> {
     let item_field = Arc::new(field_with_type_metadata(
         Field::LIST_FIELD_DEFAULT_NAME,
         element_field,
@@ -391,82 +327,53 @@ pub(crate) fn coalesce_to_empty_array(
         new_empty_array(element_field.data_type()),
         None,
     )?));
-    Ok(ScalarUDF::from(CoalesceFunc::new()).call(vec![agg, lit(empty)]))
+    Ok(call_udf(
+        ScalarUDF::from(CoalesceFunc::new()),
+        vec![agg, lit(empty)],
+    ))
 }
 
-/// Normalizes `-0.0` to `0.0` in the floating-point values of an argument that is deduplicated,
-/// as in `collect_set` and DISTINCT `collect_list`/`array_agg`, so that `-0.0` and `0.0` are one
-/// value and the result holds `0.0`. Spark normalizes the elements of `collect_set` and the
-/// arguments of DISTINCT aggregates before comparing them.
-/// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/collect.scala#L236-L255>
-/// <https://github.com/apache/spark/blob/v4.2.0/sql/core/src/main/scala/org/apache/spark/sql/execution/SparkStrategies.scala#L632-L645>
-pub(crate) fn normalize_distinct_floats(argument: expr::Expr, data_type: &DataType) -> expr::Expr {
+pub(crate) fn normalize_distinct_floats(
+    argument: FunctionExpr,
+    data_type: &DataType,
+) -> FunctionExpr {
     if NormalizeFloatKeys::has_float(data_type) {
-        ScalarUDF::from(NormalizeFloatKeys::new()).call(vec![argument])
+        call_udf(ScalarUDF::from(NormalizeFloatKeys::new()), vec![argument])
     } else {
         argument
     }
 }
 
-/// Normalizes NaN and `-0.0` in a range repartitioning key. Spark's ordering compares
-/// every NaN as equal and greater than any other value, and `-0.0` as equal to `0.0`,
-/// so all NaNs share the last partition and both zeros share a partition.
-/// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/SQLOrderingUtil.scala>
-#[expect(dead_code)]
-pub(crate) fn normalize_range_floats(argument: expr::Expr, data_type: &DataType) -> expr::Expr {
-    if NormalizeFloatKeys::has_float(data_type) {
-        ScalarUDF::from(NormalizeFloatKeys::nan_and_zero()).call(vec![argument])
-    } else {
-        argument
-    }
-}
-
-pub(crate) fn get_null_treatment(ignore_nulls: Option<bool>) -> Option<NullTreatment> {
-    match ignore_nulls {
-        Some(true) => Some(NullTreatment::IgnoreNulls),
-        Some(false) => Some(NullTreatment::RespectNulls),
-        None => None,
-    }
-}
-
-pub(crate) fn get_arguments_and_null_treatment(
-    args: Vec<expr::Expr>,
+pub(crate) fn get_arguments_and_ignore_nulls(
+    args: Vec<FunctionExpr>,
     ignore_nulls: Option<bool>,
-) -> PlanResult<(Vec<expr::Expr>, Option<NullTreatment>)> {
+    ctx: &crate::expr::TypeEvalContext<'_>,
+) -> PlanResult<(Vec<FunctionExpr>, bool)> {
     if args.len() == 1 {
         let expr = args.one()?;
-        Ok((vec![expr], get_null_treatment(ignore_nulls)))
+        Ok((vec![expr], ignore_nulls.unwrap_or(false)))
     } else if args.len() == 2 {
         if ignore_nulls.is_some() {
             return Err(PlanError::invalid(
                 "arguments conflict with IGNORE NULLS clause",
             ));
         }
-        let (expr, ignore_nulls) = args.two()?;
-        let null_treatment = match ignore_nulls {
-            expr::Expr::Literal(ScalarValue::Boolean(Some(ignore_nulls)), _metadata) => {
-                if ignore_nulls {
-                    Some(NullTreatment::IgnoreNulls)
-                } else {
-                    Some(NullTreatment::RespectNulls)
-                }
-            }
-            _ => {
-                return Err(PlanError::invalid(
-                    "requires a boolean literal as the second argument",
-                ));
-            }
-        };
-        Ok((vec![expr], null_treatment))
+        let (expr, ignore_arg) = args.two()?;
+        match ignore_arg.as_literal(ctx) {
+            Some(ScalarValue::Boolean(Some(flag))) => Ok((vec![expr], *flag)),
+            _ => Err(PlanError::invalid(
+                "requires a boolean literal as the second argument",
+            )),
+        }
     } else {
         Err(PlanError::invalid("requires 1 or 2 arguments"))
     }
 }
 
 pub(crate) fn hll_args_with_default_lg(
-    arguments: Vec<expr::Expr>,
+    arguments: Vec<FunctionExpr>,
     function_name: &str,
-) -> PlanResult<Vec<expr::Expr>> {
+) -> PlanResult<Vec<FunctionExpr>> {
     match arguments.len() {
         1 => {
             let value = arguments.one()?;
@@ -483,8 +390,8 @@ pub(crate) fn hll_args_with_default_lg(
 }
 
 pub(crate) fn hll_union_args_with_default_allow_different_lg(
-    arguments: Vec<expr::Expr>,
-) -> PlanResult<Vec<expr::Expr>> {
+    arguments: Vec<FunctionExpr>,
+) -> PlanResult<Vec<FunctionExpr>> {
     match arguments.len() {
         1 => {
             let value = arguments.one()?;
@@ -503,14 +410,10 @@ pub(crate) fn hll_union_args_with_default_allow_different_lg(
     }
 }
 
-pub(crate) fn count_min_sketch_args(arguments: Vec<expr::Expr>) -> PlanResult<Vec<expr::Expr>> {
+pub(crate) fn count_min_sketch_args(arguments: Vec<FunctionExpr>) -> PlanResult<Vec<FunctionExpr>> {
     match arguments.len() {
         4 => {
             let (value, eps, confidence, seed) = arguments.four()?;
-            // Spark requires `eps` and `confidence` to be DOUBLE literals and rejects
-            // other types (including DECIMAL/FLOAT). Pass them through unchanged so the
-            // aggregate's type validation enforces the same rule, instead of casting and
-            // silently accepting types Spark rejects.
             Ok(vec![value, eps, confidence, seed])
         }
         count => Err(PlanError::invalid(format!(
@@ -520,9 +423,9 @@ pub(crate) fn count_min_sketch_args(arguments: Vec<expr::Expr>) -> PlanResult<Ve
 }
 
 pub(crate) fn theta_args_with_default_lg(
-    arguments: Vec<expr::Expr>,
+    arguments: Vec<FunctionExpr>,
     function_name: &str,
-) -> PlanResult<Vec<expr::Expr>> {
+) -> PlanResult<Vec<FunctionExpr>> {
     match arguments.len() {
         1 => {
             let value = arguments.one()?;
@@ -536,16 +439,4 @@ pub(crate) fn theta_args_with_default_lg(
             "{function_name} requires 1 or 2 arguments, got {count}"
         ))),
     }
-}
-
-// TODO: Match Catalyst constant folding and NullPropagation before extracting opaque
-//  Python or Variant scalar calls, so a foldable NULL can eliminate them.
-pub fn expr_contains_spark_cast_to_variant(body: &expr::Expr) -> PlanResult<bool> {
-    Ok(body.exists(|expression| {
-        Ok(matches!(
-            expression,
-            expr::Expr::ScalarFunction(function)
-                if function.func.inner().is::<CastToVariant>()
-        ))
-    })?)
 }

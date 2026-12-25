@@ -24,8 +24,8 @@ use sail_common_datafusion::catalog::{
 };
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
-    BucketBy, DataSource, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options,
+    BucketBy, DataSource, OptionLayer, PhysicalSinkInfo, PhysicalSinkMode, SinkInfo, SinkMode,
+    SourceInfo, create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
@@ -198,6 +198,78 @@ impl DataSource for IcebergLakeSource {
                 },
             )?),
         }))
+    }
+
+    async fn create_physical_scan(
+        &self,
+        ctx: &dyn Session,
+        source: Arc<dyn TableSource>,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        crate::physical::table_scan_planner::plan_iceberg_table_scan(
+            ctx, &source, projection, filters, limit,
+        )
+        .await?
+        .ok_or_else(|| datafusion_common::plan_datafusion_err!("expected IcebergTableSource"))
+    }
+
+    async fn create_physical_writer(
+        &self,
+        ctx: &dyn Session,
+        info: PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        crate::options::snapshot_properties_from_options(&info.options)?;
+        let Some(path) = find_path_in_options(&info.options) else {
+            return plan_err!("missing path in Iceberg table options");
+        };
+        let PhysicalSinkInfo {
+            identity_columns_to_track: _,
+            delta_append_predicate: _,
+            input,
+            sql_insert,
+            metadata_only: _,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            cluster_by,
+            options,
+            lakehouse_table,
+            snapshot_pins: _,
+            overwrite_static_partition: _,
+            catalog_commit: _,
+        } = info;
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
+        if bucket_by.is_some() {
+            return not_impl_err!("bucketing for Iceberg format");
+        }
+        let node_options = IcebergWriteNodeOptions {
+            output: if sql_insert {
+                CommandOutput::Empty
+            } else {
+                CommandOutput::Count
+            },
+            path,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            options,
+            lakehouse_table,
+            planned_metadata_location: None,
+            defer_commit: false,
+            rewrite_spec_id: None,
+            target_file_size: None,
+            preserve_input_partitions: false,
+            rewrite_lineage: false,
+            rewrite_sort: None,
+        };
+        let input_df_schema = Arc::new(datafusion_common::DFSchema::try_from(input.schema())?);
+        plan_iceberg_write(ctx, &input_df_schema, input, &node_options).await
     }
 }
 
@@ -1094,9 +1166,9 @@ fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) 
 
 pub(crate) async fn plan_iceberg_write(
     ctx: &dyn Session,
-    logical_input: &LogicalPlan,
+    input_df_schema: &Arc<datafusion_common::DFSchema>,
     physical_input: Arc<dyn ExecutionPlan>,
-    node: &IcebergWriteNode,
+    node_options: &IcebergWriteNodeOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::empty::EmptyExec;
 
@@ -1116,7 +1188,7 @@ pub(crate) async fn plan_iceberg_write(
         preserve_input_partitions,
         rewrite_lineage,
         rewrite_sort,
-    } = node.options().clone();
+    } = node_options.clone();
 
     let replacement = match &mode {
         SinkMode::ReplaceTable { replacement, .. } => Some((**replacement).clone()),
@@ -1170,7 +1242,7 @@ pub(crate) async fn plan_iceberg_write(
         mode = PhysicalSinkMode::OverwritePartitions;
     }
 
-    let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
+    let sort_order = create_sort_order(ctx, sort_order, input_df_schema)?;
     let physical_sort = sort_order.map(|req| {
         req.into_iter()
             .map(|r| datafusion::physical_expr::PhysicalSortExpr {
@@ -1244,9 +1316,7 @@ pub(crate) async fn plan_iceberg_write(
             return plan_err!("Iceberg table already exists at path: {table_url}");
         }
         PhysicalSinkMode::IgnoreIfExists if table_exists => {
-            return Ok(Arc::new(EmptyExec::new(Arc::new(
-                node.schema().as_arrow().clone(),
-            ))));
+            return Ok(Arc::new(EmptyExec::new(output.schema())));
         }
         _ => {}
     }
@@ -1417,7 +1487,7 @@ pub(crate) async fn plan_iceberg_write(
         .transpose()?;
     let physical_input = relabel_timestamps_as_utc(physical_input, table_schema.as_ref())?;
     let physical_input = convert_uuid_write_input(physical_input, table_schema.as_ref())?;
-    let logical_input_schema = Arc::new(logical_input.schema().as_arrow().clone());
+    let logical_input_schema = Arc::new(input_df_schema.as_arrow().clone());
     let writer_input_schema =
         input_schema_with_logical_metadata(physical_input.schema(), Some(&logical_input_schema));
     let writer_input_schema = if rewrite_lineage {

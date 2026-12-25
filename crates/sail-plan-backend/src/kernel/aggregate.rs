@@ -2,16 +2,14 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ListArray, new_empty_array};
-use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_common::ScalarValue;
-use datafusion_expr::ScalarUDF;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_plan_core::graph::{Aggregate, Deferred, ExpressionKind, GroupingSetExpr, PlanGraph};
 
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
@@ -20,7 +18,15 @@ use crate::kernel::expression::build_physical_expression;
 use crate::kernel::sort::build_physical_sort_exprs;
 use crate::registry::{AggregateFunctionKernelContext, FunctionKernels};
 
-/// Builds an `AggregateExec` (with optional post-projection for naming/coalesce/grouping visibility).
+enum AggOutputSlot {
+    Aggregate {
+        agg_col_idx: usize,
+        post_expr: Option<Arc<dyn PhysicalExpr>>,
+    },
+    Constant(Arc<dyn PhysicalExpr>),
+}
+
+/// Builds an `AggregateExec` (with optional post-projection for naming/post-expr/grouping visibility).
 pub fn build_aggregate_execution_plan(
     graph: &PlanGraph,
     agg: &Aggregate,
@@ -36,7 +42,7 @@ pub fn build_aggregate_execution_plan(
 
     let mut aggr_exprs = Vec::with_capacity(agg.aggregates.len());
     let mut filter_exprs = Vec::with_capacity(agg.aggregates.len());
-    let mut coalesce_empty_lists = Vec::with_capacity(agg.aggregates.len());
+    let mut output_slots = Vec::with_capacity(agg.aggregates.len());
 
     let session_timezone = graph.context().semantic.session_timezone.clone();
 
@@ -119,9 +125,37 @@ pub fn build_aggregate_execution_plan(
             definition,
             &ctx,
         )?;
-        aggr_exprs.push(kernel.aggregate);
-        filter_exprs.push(kernel.filter);
-        coalesce_empty_lists.push(kernel.coalesce_empty_list);
+        match kernel.aggregate {
+            Some(aggregate) => {
+                let agg_col_idx = num_groups + aggr_exprs.len();
+                aggr_exprs.push(aggregate);
+                filter_exprs.push(kernel.filter);
+                output_slots.push(AggOutputSlot::Aggregate {
+                    agg_col_idx,
+                    post_expr: kernel.post_expr,
+                });
+            }
+            None => {
+                output_slots.push(AggOutputSlot::Constant(
+                    kernel
+                        .post_expr
+                        .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Null))),
+                ));
+            }
+        }
+    }
+
+    // Ensure global aggregates with only constant-folded outputs still emit one row.
+    if aggr_exprs.is_empty() && num_groups == 0 {
+        let dummy = AggregateExprBuilder::new(
+            datafusion::functions_aggregate::count::count_udaf(),
+            vec![Arc::new(Literal::new(ScalarValue::Int64(Some(1))))],
+        )
+        .schema(Arc::clone(&input_schema))
+        .alias("__dummy_count")
+        .build()?;
+        aggr_exprs.push(Arc::new(dummy));
+        filter_exprs.push(None);
     }
 
     let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
@@ -133,50 +167,57 @@ pub fn build_aggregate_execution_plan(
         input_schema,
     )?);
 
-    // Project to exact expected schema (handling `!with_grouping_expressions`, naming, and empty list coalescing).
+    // Project to exact expected schema (handling `!with_grouping_expressions`, naming, and post-expr).
     let agg_schema = agg_exec.schema();
-    let agg_offset = if agg.with_grouping_expressions {
-        0
-    } else {
-        num_groups
-    };
     let mut proj_exprs = Vec::with_capacity(expected_schema.fields().len());
-    for (out_i, expected_field) in expected_schema.fields().iter().enumerate() {
-        let src_idx = agg_offset + out_i;
-        let src_field = agg_schema.field(src_idx);
-        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), src_idx));
-        let phys = if src_idx >= num_groups {
-            let agg_idx = src_idx - num_groups;
-            if let Some(Some(elem_field)) = coalesce_empty_lists.get(agg_idx) {
-                let item_field = Arc::new(arrow_schema::Field::new(
-                    arrow_schema::Field::LIST_FIELD_DEFAULT_NAME,
-                    elem_field.data_type().clone(),
-                    true,
-                ));
-                let empty_list = ScalarValue::List(Arc::new(ListArray::try_new(
-                    item_field,
-                    OffsetBuffer::from_lengths([0]),
-                    new_empty_array(elem_field.data_type()),
-                    None,
-                )?));
-                let udf = Arc::new(ScalarUDF::from(CoalesceFunc::new()));
-                Arc::new(ScalarFunctionExpr::new(
-                    "coalesce",
-                    udf,
-                    vec![col, Arc::new(Literal::new(empty_list))],
-                    Arc::clone(expected_field),
-                    Arc::new(datafusion::config::ConfigOptions::default()),
-                ))
-            } else {
-                col
+    let mut out_i = 0usize;
+    if agg.with_grouping_expressions {
+        for g in 0..num_groups {
+            let expected_field = expected_schema.field(out_i);
+            let src_field = agg_schema.field(g);
+            let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), g));
+            proj_exprs.push(ProjectionExpr::new(col, expected_field.name().clone()));
+            out_i += 1;
+        }
+    }
+    for slot in output_slots {
+        let expected_field = expected_schema.field(out_i);
+        let phys = match slot {
+            AggOutputSlot::Aggregate {
+                agg_col_idx,
+                post_expr,
+            } => {
+                let src_field = agg_schema.field(agg_col_idx);
+                let col: Arc<dyn PhysicalExpr> =
+                    Arc::new(Column::new(src_field.name(), agg_col_idx));
+                match post_expr {
+                    Some(post) => substitute_slot_column(post, &col)?,
+                    None => col,
+                }
             }
-        } else {
-            col
+            AggOutputSlot::Constant(expr) => expr,
         };
         proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
+        out_i += 1;
     }
     let proj = ProjectionExec::try_new_with_schema_metadata(proj_exprs, agg_exec, expected_schema)?;
     Ok(Arc::new(proj))
+}
+
+fn substitute_slot_column(
+    expr: Arc<dyn PhysicalExpr>,
+    replacement: &Arc<dyn PhysicalExpr>,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let transformed = expr.transform_up(|node| {
+        if let Some(col) = node.downcast_ref::<Column>()
+            && col.index() == 0
+            && col.name() == "__agg_result"
+        {
+            return Ok(Transformed::yes(Arc::clone(replacement)));
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(transformed.data)
 }
 
 type GroupBySpecs = (Vec<(Arc<dyn PhysicalExpr>, String)>, Vec<Vec<bool>>);

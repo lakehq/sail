@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
 };
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::{JoinSide, JoinType, NullEquality};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
@@ -45,6 +46,7 @@ pub fn build_join_execution_plan(
         && condition.equi_keys.is_empty()
         && condition.filter.is_none()
     {
+        let left = ensure_single_partition(left);
         return Ok(Arc::new(CrossJoinExec::new(left, right)));
     }
 
@@ -95,6 +97,7 @@ pub fn build_join_execution_plan(
         let join_filter = filter_expr.map(|expr| {
             JoinFilter::new(expr, column_indices.clone(), Arc::clone(&combined_schema))
         });
+        let left = ensure_single_partition(left);
         let exec = HashJoinExec::try_new(
             left,
             right,
@@ -138,8 +141,17 @@ pub fn build_join_execution_plan(
     }
     let join_filter =
         filter_expr.map(|expr| JoinFilter::new(expr, column_indices, Arc::clone(&combined_schema)));
+    let left = ensure_single_partition(left);
     let exec = NestedLoopJoinExec::try_new(left, right, join_filter, &join_type, None)?;
     Ok(Arc::new(exec))
+}
+
+fn ensure_single_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.output_partitioning().partition_count() <= 1 {
+        plan
+    } else {
+        Arc::new(CoalescePartitionsExec::new(plan))
+    }
 }
 
 fn build_combined_column_indices(left_len: usize, right_len: usize) -> Vec<ColumnIndex> {
