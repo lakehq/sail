@@ -8,6 +8,7 @@
 //! (see [`create_job_context_with_storage`]).
 
 use std::collections::{BTreeMap, HashMap};
+use std::mem::DropGuard;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -253,21 +254,6 @@ struct FailedStorageRoutesFlusher {
     rpc_lock: AsyncMutex<()>,
 }
 
-struct InFlightGuard {
-    flusher: Arc<FailedStorageRoutesFlusher>,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        let mut pending = self
-            .flusher
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        pending.in_flight = pending.in_flight.saturating_sub(1);
-    }
-}
-
 fn merge_failed_routes(
     pending: &mut PendingFailedRoutes,
     token: Arc<[u8]>,
@@ -323,9 +309,13 @@ impl FailedStorageRoutesFlusher {
         let flusher = Arc::clone(self);
         self.runtime.primary().spawn_detached(async move {
             {
-                let _guard = InFlightGuard {
-                    flusher: Arc::clone(&flusher),
-                };
+                let _guard = DropGuard::new(Arc::clone(&flusher), |flusher| {
+                    let mut pending = flusher
+                        .pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    pending.in_flight = pending.in_flight.saturating_sub(1);
+                });
                 flusher.run_serialized_flush(stores).await;
             }
             let _ = tx.send(true);

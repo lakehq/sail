@@ -277,13 +277,11 @@ where
 {
     // Java floating-point parsers accept ASCII whitespace, numeric suffixes, and C99 hex floats.
     let value = value.trim_matches(|c| c <= ' ');
-    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let unsigned = value.trim_prefix(['+', '-']);
     let number = match unsigned {
         "Infinity" | "NaN" => unsigned.parse::<F>().ok()?,
         _ => {
-            let literal = unsigned
-                .strip_suffix(['d', 'D', 'f', 'F'])
-                .unwrap_or(unsigned);
+            let literal = unsigned.trim_suffix(['d', 'D', 'f', 'F']);
             if let Some(hex) = literal
                 .strip_prefix("0x")
                 .or_else(|| literal.strip_prefix("0X"))

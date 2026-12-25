@@ -3398,15 +3398,8 @@ mod tests {
         // 4. Real `LocalFileSystem` inaccessible partition directory (`chmod 0000` / `0444`).
         #[cfg(unix)]
         {
+            use std::mem::DropGuard;
             use std::os::unix::fs::PermissionsExt;
-
-            struct RestoreMode(std::path::PathBuf);
-            impl Drop for RestoreMode {
-                fn drop(&mut self) {
-                    let _ =
-                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-                }
-            }
 
             let dir = tempfile::tempdir()?;
             let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
@@ -3427,7 +3420,9 @@ mod tests {
 
             let p2_fs = dir.path().join("p=2");
             std::fs::create_dir_all(&p2_fs)?;
-            let _guard = RestoreMode(p2_fs.clone());
+            let _guard = DropGuard::new(p2_fs.clone(), |path| {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            });
             std::fs::set_permissions(&p2_fs, std::fs::Permissions::from_mode(0o000))?;
 
             let perm_enforced = std::fs::metadata(p2_fs.join("probe"))

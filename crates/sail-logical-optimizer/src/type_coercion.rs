@@ -3191,7 +3191,7 @@ mod test {
         schema: &DFSchemaRef,
     ) -> Box<Expr> {
         if &expr.get_type(schema).unwrap() != data_type {
-            Box::new(cast(*expr, data_type.clone()))
+            Box::map(expr, |expr| cast(expr, data_type.clone()))
         } else {
             expr
         }
@@ -3205,7 +3205,7 @@ mod test {
         schema: &DFSchemaRef,
     ) -> Box<Expr> {
         if data_type.is_nested() && &expr.get_type(schema).unwrap() == data_type {
-            Box::new(cast(*expr, data_type.clone()))
+            Box::map(expr, |expr| cast(expr, data_type.clone()))
         } else {
             cast_if_not_same_type(expr, data_type, schema)
         }

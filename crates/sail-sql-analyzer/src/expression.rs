@@ -551,7 +551,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
                 .collect();
             function.filter = function
                 .filter
-                .map(|expr| Box::new(expr_with_default_column_values(*expr)));
+                .map(|expr| Box::map(expr, expr_with_default_column_values));
             function.order_by = function.order_by.map(|order_by| {
                 order_by
                     .into_iter()
@@ -565,7 +565,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             name,
             metadata,
         } => spec::Expr::Alias {
-            expr: Box::new(expr_with_default_column_values(*expr)),
+            expr: Box::map(expr, expr_with_default_column_values),
             name,
             metadata,
         },
@@ -575,7 +575,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             naming,
             is_try,
         } => spec::Expr::Cast {
-            expr: Box::new(expr_with_default_column_values(*expr)),
+            expr: Box::map(expr, expr_with_default_column_values),
             cast_to_type,
             naming,
             is_try,
@@ -587,20 +587,20 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             function,
             arguments,
         } => spec::Expr::LambdaFunction {
-            function: Box::new(expr_with_default_column_values(*function)),
+            function: Box::map(function, expr_with_default_column_values),
             arguments,
         },
         spec::Expr::Window {
             window_function,
             window,
         } => spec::Expr::Window {
-            window_function: Box::new(expr_with_default_column_values(*window_function)),
+            window_function: Box::map(window_function, expr_with_default_column_values),
             window,
         },
         spec::Expr::UnresolvedExtractValue { child, extraction } => {
             spec::Expr::UnresolvedExtractValue {
-                child: Box::new(expr_with_default_column_values(*child)),
-                extraction: Box::new(expr_with_default_column_values(*extraction)),
+                child: Box::map(child, expr_with_default_column_values),
+                extraction: Box::map(extraction, expr_with_default_column_values),
             }
         }
         spec::Expr::UpdateFields {
@@ -608,10 +608,10 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             field_name,
             value_expression,
         } => spec::Expr::UpdateFields {
-            struct_expression: Box::new(expr_with_default_column_values(*struct_expression)),
+            struct_expression: Box::map(struct_expression, expr_with_default_column_values),
             field_name,
             value_expression: value_expression
-                .map(|expr| Box::new(expr_with_default_column_values(*expr))),
+                .map(|expr| Box::map(expr, expr_with_default_column_values)),
         },
         spec::Expr::CallFunction {
             function_name,
@@ -625,7 +625,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
         },
         spec::Expr::NamedArgument { key, value } => spec::Expr::NamedArgument {
             key,
-            value: Box::new(expr_with_default_column_values(*value)),
+            value: Box::map(value, expr_with_default_column_values),
         },
         spec::Expr::Rollup(exprs) => spec::Expr::Rollup(
             exprs
@@ -653,7 +653,7 @@ pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
             subquery,
             negated,
         } => spec::Expr::InSubquery {
-            expr: Box::new(expr_with_default_column_values(*expr)),
+            expr: Box::map(expr, expr_with_default_column_values),
             subquery,
             negated,
         },
@@ -668,7 +668,7 @@ fn sort_order_with_default_column_values(sort: spec::SortOrder) -> spec::SortOrd
         null_ordering,
     } = sort;
     spec::SortOrder {
-        child: Box::new(expr_with_default_column_values(*child)),
+        child: Box::map(child, expr_with_default_column_values),
         direction,
         null_ordering,
     }
