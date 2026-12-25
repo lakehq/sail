@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{DFSchema, Result, ScalarValue};
-use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator};
+use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Volatility};
 use sail_common::spec;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -56,7 +56,7 @@ fn fold_constant(expr: &Expr, schema: &DFSchema) -> Result<Option<ScalarValue>> 
             Expr::IsNotNull(_)
         )))));
     }
-    if !is_foldable(expr)? {
+    if !is_foldable(expr, Volatility::Immutable)? {
         return Ok(None);
     }
     Ok(LiteralEvaluator::new().evaluate(expr).ok())

@@ -541,14 +541,16 @@ pub(crate) fn theta_args_with_default_lg(
     }
 }
 
-/// Whether an expression is a constant that is independent of the input and session.
-pub(crate) fn is_foldable(expr: &expr::Expr) -> datafusion_common::Result<bool> {
+/// Whether an expression is a constant that is independent of the input and only calls functions
+/// up to the given volatility.
+pub(crate) fn is_foldable(
+    expr: &expr::Expr,
+    max_volatility: Volatility,
+) -> datafusion_common::Result<bool> {
     let depends_on_context = expr.exists(|node| {
         Ok(match node {
-            expr::Expr::ScalarFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            expr::Expr::HigherOrderFunction(f) => {
-                f.func.signature().volatility != Volatility::Immutable
-            }
+            expr::Expr::ScalarFunction(f) => f.func.signature().volatility > max_volatility,
+            expr::Expr::HigherOrderFunction(f) => f.func.signature().volatility > max_volatility,
             expr::Expr::Column(_)
             | expr::Expr::OuterReferenceColumn(..)
             | expr::Expr::ScalarVariable(..)
@@ -563,7 +565,9 @@ pub(crate) fn is_foldable(expr: &expr::Expr) -> datafusion_common::Result<bool> 
     Ok(!depends_on_context && !expr_contains_python_udf(expr)?)
 }
 
-/// Evaluates a function argument that Spark requires to be a constant during analysis.
+/// Evaluates a function argument that Spark requires to be a constant during analysis. Functions
+/// such as `current_date` are constants here, since their value is fixed for the query. The caller
+/// must pass the result to the function, so that the execution uses the same value.
 ///
 /// The function must be listed in [`has_constant_arguments`], so that the values of query
 /// parameters are known here.
@@ -573,17 +577,22 @@ pub(crate) fn evaluate_constant_argument(
     argument: &expr::Expr,
     argument_name: &str,
     function_name: &str,
-    schema: &DFSchemaRef,
+    function_context: &FunctionContextInput,
 ) -> PlanResult<ScalarValue> {
-    if !is_foldable(argument)? {
+    if !is_foldable(argument, Volatility::Stable)? {
         return Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] The {argument_name} of `{function_name}` must be a constant"
         )));
     }
+    let schema = function_context.schema;
+    let session = function_context.session_context.state();
     let context = SimplifyContext::builder()
         .with_schema(Arc::clone(schema))
+        .with_config_options(Arc::clone(session.config_options()))
+        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
         .build();
-    let argument = ExprSimplifier::new(context).coerce(argument.clone(), schema)?;
+    let simplifier = ExprSimplifier::new(context);
+    let argument = simplifier.simplify(simplifier.coerce(argument.clone(), schema)?)?;
     Ok(LiteralEvaluator::new().evaluate(&argument)?)
 }
 

@@ -1016,15 +1016,17 @@ pub(super) fn tuple_sketch_agg_double_args(
     }
     let mut options = arguments.split_off(2);
     let evaluate = |argument: &expr::Expr, name: &str| {
-        evaluate_constant_argument(argument, name, "tuple_sketch_agg_double", schema)
+        evaluate_constant_argument(argument, name, "tuple_sketch_agg_double", function_context)
     };
     if let Some(lg_nom_entries) = options.first_mut() {
         let value = evaluate(lg_nom_entries, "lgNomEntries")?;
         let value = parse_lg_nom_entries(&value, function_context.plan_config.ansi_mode)?;
         *lg_nom_entries = lit(i32::from(value));
     }
-    if let Some(mode) = options.get(1) {
-        parse_mode(&evaluate(mode, "mode")?)?;
+    if let Some(mode) = options.get_mut(1) {
+        let value = evaluate(mode, "mode")?;
+        parse_mode(&value)?;
+        *mode = lit(value);
     }
     let (key, summary) = arguments.two()?;
     // TODO: Cast boolean and date keys to strings here as well, instead of in the type coercion

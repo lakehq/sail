@@ -713,6 +713,45 @@ Feature: Tuple sketch functions
         | a mode that reads a column | if(false, m, 'sum')  | NON_FOLDABLE_INPUT        |
         | a mode from a subquery     | (SELECT 'sum')       | NON_FOLDABLE_INPUT        |
 
+    Scenario Outline: The sketch size and mode can depend on the query time: <condition>
+      When query
+        """
+        SELECT
+          tuple_sketch_summary_double(s, if(<condition>, 'max', 'avg')) AS max,
+          tuple_sketch_summary_double(s, if(<condition>, 'min', 'avg')) AS min
+        FROM (
+          SELECT tuple_sketch_agg_double(
+            k, v, if(<condition>, 12, 99), if(<condition>, 'sum', 'avg')
+          ) AS s
+          FROM VALUES (1, 1.0D), (1, 2.0D), (2, 5.0D) AS tab(k, v)
+        )
+        """
+      Then query result
+        | max | min |
+        | 5.0 | 3.0 |
+
+      Examples:
+        | condition                                              |
+        | current_date() > DATE'2020-01-01'                      |
+        | year(current_date()) > 2020                            |
+        | now() > TIMESTAMP'2020-01-01 00:00:00'                 |
+        | current_timestamp() > TIMESTAMP'2020-01-01 00:00:00'   |
+        | localtimestamp() > TIMESTAMP_NTZ'2020-01-01 00:00:00'  |
+        | unix_timestamp() > 0                                   |
+
+    Scenario Outline: The sketch size and mode cannot be random: <mode>
+      When query
+        """
+        SELECT tuple_sketch_agg_double(id, 1.0D, 12, <mode>) FROM range(1)
+        """
+      Then query error <error>
+
+      Examples:
+        | mode                                                | error                     |
+        | if(rand() >= 0, 'max', 'min')                       | NON_FOLDABLE_INPUT        |
+        | if(uuid() IS NULL, 'max', 'min')                    | NON_FOLDABLE_INPUT        |
+        | if(current_date() < DATE'2020-01-01', 'max', 'avg') | TUPLE_INVALID_SKETCH_MODE |
+
     Scenario: The sketch size and mode can be foldable expressions
       When query
         """
