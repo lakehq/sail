@@ -5554,3 +5554,81 @@ def test_delta_config_limited_endpoints_are_catalog_specific(
         unity_fault_proxy.reset()
         for catalog in created:
             delete_uc_catalog(unity_rest_url, catalog)
+
+
+@pytest.mark.parametrize("same_table_id", [True, False], ids=["registered", "different-id"])
+def test_delta_create_recovery_without_load_table(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    same_table_id: bool,  # noqa: FBT001
+) -> None:
+    """After a lost create response, confirm the staging ID through the table API when V1 omits load."""
+    _require_v1(unity_uses_delta_api)
+    catalog = f"recover_{uuid.uuid4().hex[:8]}"
+    table = f"{catalog}.db.events"
+    config = {
+        "protocol-version": "1.0",
+        "endpoints": [
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/staging-tables",
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables",
+        ],
+    }
+
+    def table_response(_req, status, headers, body):
+        if status == 200 and not same_table_id:
+            body = json.dumps({**json.loads(body), "table_id": str(uuid.uuid4())}).encode()
+        return status, headers, body
+
+    unity_fault_proxy.reset()
+    create_uc_catalog(unity_rest_url, catalog, unity_storage_root / catalog)
+    try:
+        create_uc_schema(unity_rest_url, catalog, "db")
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p.startswith("/delta/v1/config"),
+                "respond",
+                status=200,
+                body=json.dumps(config).encode(),
+            )
+        )
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "POST",
+                lambda p: p.startswith("/delta/v1/") and p.endswith("/tables"),
+                "forward_then_respond",
+                status=500,
+            )
+        )
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p.startswith("/tables/"),
+                "response_transform",
+                response_transform=table_response,
+                remaining=None,
+            )
+        )
+        create = f"CREATE TABLE {table} USING delta AS SELECT 81 AS id"
+        if same_table_id:
+            spark.sql(create).collect()
+        else:
+            with pytest.raises(Exception, match="Failed to create table"):
+                spark.sql(create).collect()
+        records = unity_fault_proxy.records("main")
+        assert [r.status for r in records if r.method == "POST" and r.rel_path.endswith("/tables")] == [500]
+        assert not any(r.method == "GET" and r.rel_path.startswith("/delta/v1/catalogs/") for r in records)
+        assert sum(r.method == "GET" and r.rel_path.startswith("/tables/") and r.status == 200 for r in records) == 1
+        info = _unity_table_info(unity_rest_url, table)
+        location = _location_to_path(info["storage_location"])
+        (metadata,) = _actions(_delta_commit_actions(location, 0), "metaData")
+        assert metadata["configuration"]["io.unitycatalog.tableId"] == info["table_id"]
+    finally:
+        unity_fault_proxy.reset()
+        delete_uc_catalog(unity_rest_url, catalog)

@@ -675,18 +675,10 @@ impl UnityCatalogProvider {
     /// Returns `true` when the catalog is already known to expose the Delta REST API (`v1`)
     /// and its `loadTable` endpoint is not explicitly excluded by `/delta/v1/config`.
     pub(super) fn is_delta_v1_latched(&self, catalog_name: &str) -> bool {
-        if self.use_legacy_delta_api {
-            return false;
-        }
-        matches!(
-            self.delta_commit_api_cell(catalog_name)
-                .ok()
-                .and_then(|cell| cell.get().cloned()),
-            Some(DeltaCommitApi::V1(capabilities)) if capabilities.supports_load_table()
-        )
+        self.cached_delta_capabilities(catalog_name)
+            .is_some_and(|capabilities| capabilities.supports_load_table())
     }
 
-    #[cfg(test)]
     pub(super) fn cached_delta_capabilities(
         &self,
         catalog_name: &str,
