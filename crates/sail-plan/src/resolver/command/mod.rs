@@ -26,6 +26,7 @@ mod procedure;
 mod replace_on;
 mod row_level;
 mod show;
+mod show_partitions;
 mod table_properties;
 mod truncate;
 mod update;
