@@ -340,3 +340,70 @@ def test_date_trunc_preimage_pushdown(spark, tmp_path: Path) -> None:
     finally:
         spark.sql("DROP VIEW IF EXISTS pq_dst")
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_try_add_sub_foreign_date64_overflow_and_foreign_tz_interval(spark, tmp_path: Path) -> None:
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    src = _write_ipc(
+        tmp_path / "foreign_date64_tz.arrow",
+        pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int32()),
+                "d64": pa.array([i64_max, i64_min, 19_797 * 86_400_000], type=pa.date64()),
+                "ts_z": pa.array(
+                    [1_710_500_000_000_000, 1_710_500_000_000_000, 1_710_500_000_000_000],
+                    type=pa.timestamp("us", tz="Z"),
+                ),
+                "ts_submin": pa.array(
+                    [1_710_500_000_000_000, 1_710_500_000_000_000, 1_710_500_000_000_000],
+                    type=pa.timestamp("us", tz="+05:30:45"),
+                ),
+            }
+        ),
+    )
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        df = spark.read.format("arrow").load(str(src))
+        rows = [
+            r.asDict()
+            for r in df.selectExpr(
+                "id",
+                "CAST(try_add(d64, 1) AS STRING) AS add_d64",
+                "CAST(try_add(1, d64) AS STRING) AS commuted_add_d64",
+                "CAST(try_subtract(d64, 1) AS STRING) AS sub_d64",
+                "unix_micros(ts_z + INTERVAL '1' HOUR) AS z_plus_hr",
+                "unix_micros(ts_submin + INTERVAL '1' HOUR) AS submin_plus_hr",
+            )
+            .orderBy("id")
+            .collect()
+        ]
+        assert rows == [
+            {
+                "id": 0,
+                "add_d64": None,
+                "commuted_add_d64": None,
+                "sub_d64": None,
+                "z_plus_hr": 1_710_503_600_000_000,
+                "submin_plus_hr": 1_710_503_600_000_000,
+            },
+            {
+                "id": 1,
+                "add_d64": None,
+                "commuted_add_d64": None,
+                "sub_d64": None,
+                "z_plus_hr": 1_710_503_600_000_000,
+                "submin_plus_hr": 1_710_503_600_000_000,
+            },
+            {
+                "id": 2,
+                "add_d64": "2024-03-16",
+                "commuted_add_d64": "2024-03-16",
+                "sub_d64": "2024-03-14",
+                "z_plus_hr": 1_710_503_600_000_000,
+                "submin_plus_hr": 1_710_503_600_000_000,
+            },
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

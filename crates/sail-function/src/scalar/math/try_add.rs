@@ -50,10 +50,10 @@ impl ScalarUDFImpl for TryAdd {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        try_add_sub_invoke(TryAddSubOp::Add, "spark_try_add", &args)
+        try_add_sub_invoke(TryAddSubOp::Add, self.name(), &args)
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        try_add_sub_coerce_types(TryAddSubOp::Add, "spark_try_add", types)
+        try_add_sub_coerce_types(TryAddSubOp::Add, self.name(), types)
     }
 }

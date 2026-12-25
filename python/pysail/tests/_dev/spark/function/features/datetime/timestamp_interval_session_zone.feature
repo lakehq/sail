@@ -400,3 +400,30 @@ Feature: TIMESTAMP interval arithmetic uses the session time zone
       | d          | in_first_month | in_later_range |
       | 2002-05-20 | true           | false          |
       | 2002-07-01 | false          | true           |
+
+  Scenario: wide-year UTC calendar interval addition and nanosecond TIME minus string preserve precision
+    Given config spark.sql.session.timeZone = UTC
+    When query
+      """
+      SELECT
+        unix_seconds(timestamp_seconds(8500000000000) + INTERVAL '1' MONTH) AS wide_utc_add_month,
+        TIME '10:00:00.123456789' - '10:00:00.000000999' AS ns_time_sub_str
+      """
+    Then query result
+      | wide_utc_add_month | ns_time_sub_str                            |
+      | 8500002592000      | INTERVAL '00:00:00.123455' HOUR TO SECOND  |
+
+  Scenario Outline: DATE overflow raises DATETIME_OVERFLOW regardless of ANSI mode: <case>
+    Given config spark.sql.ansi.enabled = false
+    When query
+      """
+      SELECT <expr>
+      """
+    Then query error (?i)DATETIME_OVERFLOW
+
+    Examples:
+      | case                   | expr                                                                  |
+      | datediff i32::MIN      | datediff(DATE '1970-01-01', date_from_unix_date(-2147483648))         |
+      | date_sub i32::MIN      | date_sub(date_from_unix_date(-2147483648), 1)                         |
+      | DATE minus int         | date_from_unix_date(-2147483648) - 1                                  |
+      | DATE minus DATE micros | date_from_unix_date(2147483647) - date_from_unix_date(-2147483648)    |

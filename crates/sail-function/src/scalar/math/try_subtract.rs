@@ -50,10 +50,10 @@ impl ScalarUDFImpl for TrySubtract {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        try_add_sub_invoke(TryAddSubOp::Subtract, "spark_try_subtract", &args)
+        try_add_sub_invoke(TryAddSubOp::Subtract, self.name(), &args)
     }
 
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        try_add_sub_coerce_types(TryAddSubOp::Subtract, "spark_try_subtract", types)
+        try_add_sub_coerce_types(TryAddSubOp::Subtract, self.name(), types)
     }
 }

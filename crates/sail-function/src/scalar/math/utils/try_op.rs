@@ -8,16 +8,16 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::IntervalUnit::{DayTime, MonthDayNano, YearMonth};
 use datafusion::arrow::datatypes::{
-    DataType, Date32Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
-    DurationSecondType, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalDayTime,
-    IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
-    IntervalYearMonthType, TimeUnit,
+    DataType, Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
+    DurationNanosecondType, DurationSecondType, Field, FieldRef, Float64Type, Int32Type, Int64Type,
+    IntervalDayTime, IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType,
+    IntervalUnit, IntervalYearMonthType, TimeUnit,
 };
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs};
 use datafusion_expr_common::columnar_value::ColumnarValue;
-use sail_common::datetime::calendar::{unit_rank, unit_scale_factor};
+use sail_common::datetime::calendar::{MILLIS_PER_DAY, unit_rank, unit_scale_factor};
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::array::encoding::unpack_columnar_to_array;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
@@ -165,14 +165,24 @@ pub fn try_add_sub_coerce_types(
     match (l, r) {
         (DataType::Null, DataType::Null) => Ok(vec![DataType::Float64, DataType::Float64]),
         (d, other) if is_date_type(d) && (is_small_date_offset_int(other) || other.is_null()) => {
-            Ok(vec![DataType::Date32, DataType::Int32])
+            let r_ty = if other == &DataType::Int32 {
+                right.clone()
+            } else {
+                DataType::Int32
+            };
+            Ok(vec![left.clone(), r_ty])
         }
         (other, d)
             if op == TryAddSubOp::Add
                 && is_date_type(d)
                 && (is_small_date_offset_int(other) || other.is_null()) =>
         {
-            Ok(vec![DataType::Int32, DataType::Date32])
+            let l_ty = if other == &DataType::Int32 {
+                left.clone()
+            } else {
+                DataType::Int32
+            };
+            Ok(vec![l_ty, right.clone()])
         }
         (DataType::Null, t) | (t, DataType::Null)
             if matches!(
@@ -192,7 +202,7 @@ pub fn try_add_sub_coerce_types(
         | (DataType::Interval(YearMonth), DataType::Interval(YearMonth))
         | (DataType::Interval(DayTime), DataType::Interval(DayTime))
         | (DataType::Interval(MonthDayNano), DataType::Interval(MonthDayNano)) => {
-            Ok(vec![l.clone(), r.clone()])
+            Ok(vec![left.clone(), right.clone()])
         }
         (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => {
             Ok(vec![DataType::Int64, DataType::Int64])
@@ -286,6 +296,35 @@ pub fn try_add_sub_invoke(
                 as_primitive_checked::<Date32Type>(&right_arr, fn_name)?,
                 as_primitive_checked::<Int32Type>(&left_arr, fn_name)?,
                 i32::checked_add,
+            ),
+        ),
+        (DataType::Date64, DataType::Int32) => binary_op_scalar_or_array(
+            left,
+            right,
+            try_binary_op::<Date64Type, Int32Type, Date32Type, _>(
+                as_primitive_checked::<Date64Type>(&left_arr, fn_name)?,
+                as_primitive_checked::<Int32Type>(&right_arr, fn_name)?,
+                |ms, delta| {
+                    let days = ms.div_euclid(MILLIS_PER_DAY);
+                    let shifted = match op {
+                        TryAddSubOp::Add => days.checked_add(i64::from(delta)),
+                        TryAddSubOp::Subtract => days.checked_sub(i64::from(delta)),
+                    };
+                    shifted.and_then(|d| i32::try_from(d).ok())
+                },
+            ),
+        ),
+        (DataType::Int32, DataType::Date64) if op == TryAddSubOp::Add => binary_op_scalar_or_array(
+            left,
+            right,
+            try_binary_op::<Date64Type, Int32Type, Date32Type, _>(
+                as_primitive_checked::<Date64Type>(&right_arr, fn_name)?,
+                as_primitive_checked::<Int32Type>(&left_arr, fn_name)?,
+                |ms, delta| {
+                    ms.div_euclid(MILLIS_PER_DAY)
+                        .checked_add(i64::from(delta))
+                        .and_then(|d| i32::try_from(d).ok())
+                },
             ),
         ),
         (DataType::Interval(YearMonth), DataType::Interval(YearMonth)) => {

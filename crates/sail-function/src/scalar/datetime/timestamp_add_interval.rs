@@ -7,10 +7,10 @@ use arrow::array::{
     PrimitiveArray, PrimitiveBuilder, new_empty_array, new_null_array,
 };
 use arrow::buffer::NullBuffer;
-use arrow::compute::{CastOptions, cast_with_options};
+use arrow::compute::{CastOptions, cast_with_options, try_binary};
 use arrow::datatypes::{
     DataType, Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
-    DurationNanosecondType, DurationSecondType, Field, FieldRef, Float64Type, Int64Type,
+    DurationNanosecondType, DurationSecondType, Field, FieldRef, Float64Type, Int32Type, Int64Type,
     IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, TimeUnit,
 };
 use datafusion_common::config::ConfigOptions;
@@ -50,6 +50,8 @@ enum IntervalCol<'a> {
     YearMonth(&'a PrimitiveArray<IntervalYearMonthType>),
     DayTime(&'a PrimitiveArray<IntervalDayTimeType>),
     MonthDayNano(&'a PrimitiveArray<IntervalMonthDayNanoType>),
+    DaysI32(&'a PrimitiveArray<Int32Type>),
+    DaysI64(&'a PrimitiveArray<Int64Type>),
     Null,
 }
 
@@ -86,7 +88,9 @@ impl<'a> IntervalCol<'a> {
                 .as_primitive_opt()
                 .map(Self::MonthDayNano)
                 .ok_or_else(err),
-            other => exec_err!("`{fn_name}` expects an interval, got {other}"),
+            DataType::Int32 => array.as_primitive_opt().map(Self::DaysI32).ok_or_else(err),
+            DataType::Int64 => array.as_primitive_opt().map(Self::DaysI64).ok_or_else(err),
+            other => exec_err!("`{fn_name}` expects an interval or day offset, got {other}"),
         }
     }
 
@@ -161,6 +165,18 @@ impl<'a> IntervalCol<'a> {
                     i128::from(nanos_i64 / 1_000 + (nanos_i64 % 1_000) / 500) * 1_000
                 };
                 Some(IntervalDelta::new(months, days, raw_ns))
+            }),
+            Self::DaysI32(a) => a.is_valid(idx).then(|| {
+                let d = i64::from(a.value(idx));
+                Some(IntervalDelta::new(0, if negate { -d } else { d }, 0))
+            }),
+            Self::DaysI64(a) => a.is_valid(idx).then(|| {
+                let d = if negate {
+                    a.value(idx).checked_neg()?
+                } else {
+                    a.value(idx)
+                };
+                Some(IntervalDelta::new(0, d, 0))
             }),
         }
     }
@@ -731,7 +747,7 @@ impl DateAddInterval {
             negated,
             ansi_mode,
             is_try,
-            signature: Signature::any(2, Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 
@@ -786,12 +802,18 @@ impl ScalarUDFImpl for DateAddInterval {
             }
         };
         let r = match unwrap_dictionary_and_ree(right) {
-            DataType::Interval(_) | DataType::Duration(_) => right.clone(),
+            DataType::Interval(_) | DataType::Duration(_) | DataType::Int32 | DataType::Int64 => {
+                right.clone()
+            }
+            DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16 => {
+                DataType::Int32
+            }
+            DataType::UInt32 => DataType::Int64,
             DataType::Null => DataType::Interval(IntervalUnit::MonthDayNano),
             _ => {
                 return Err(unsupported_data_types_exec_err(
                     self.name(),
-                    "(DATE, INTERVAL)",
+                    "(DATE, INTERVAL | INT)",
                     arg_types,
                 ));
             }
@@ -823,9 +845,57 @@ impl ScalarUDFImpl for DateAddInterval {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let [left, right] = take_function_args(self.name(), &args.args)?;
+        if !self.is_try
+            && let ColumnarValue::Scalar(ScalarValue::Int32(Some(delta))) = right
+        {
+            let all_scalars = matches!(left, ColumnarValue::Scalar(_));
+            if !all_scalars && args.number_rows == 0 {
+                return Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)));
+            }
+            let rows = if all_scalars { 1 } else { args.number_rows };
+            let l_arr = unpack_columnar_to_array(left, rows)?;
+            if let Some(d_arr) = l_arr.as_primitive_opt::<Date32Type>() {
+                let signed = if self.negated {
+                    -i64::from(*delta)
+                } else {
+                    i64::from(*delta)
+                };
+                let fn_name = self.name();
+                let out = d_arr.try_unary::<_, Date32Type, _>(|d| {
+                    date32_add_days(d, signed).ok_or_else(|| {
+                        arrow::error::ArrowError::ComputeError(format!(
+                            "[DATETIME_OVERFLOW] Date overflow in `{fn_name}`"
+                        ))
+                    })
+                })?;
+                return wrap_columnar_output(Arc::new(out), all_scalars);
+            }
+        }
         let (l_arr, r_arr, all_scalars) = expand_binary_arrays(left, right, args.number_rows)?;
         if l_arr.is_empty() {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Date32)));
+        }
+        if !self.is_try
+            && let (Some(d_arr), Some(i_arr)) = (
+                l_arr.as_primitive_opt::<Date32Type>(),
+                r_arr.as_primitive_opt::<Int32Type>(),
+            )
+        {
+            let neg = self.negated;
+            let fn_name = self.name();
+            let out = try_binary::<_, _, _, Date32Type>(d_arr, i_arr, |d, delta| {
+                let signed = if neg {
+                    -i64::from(delta)
+                } else {
+                    i64::from(delta)
+                };
+                date32_add_days(d, signed).ok_or_else(|| {
+                    arrow::error::ArrowError::ComputeError(format!(
+                        "[DATETIME_OVERFLOW] Date overflow in `{fn_name}`"
+                    ))
+                })
+            })?;
+            return wrap_columnar_output(Arc::new(out), all_scalars);
         }
         let date_col = DateCol::from_array(&l_arr, self.name())?;
         let step_col = IntervalCol::from_array(&r_arr, self.name())?;
@@ -1098,13 +1168,55 @@ impl TimestampDiff {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone: PinnedTimeZone::new(session_timezone),
-            signature: Signature::any(3, Volatility::Immutable),
+            signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 
     pub fn session_timezone(&self) -> &str {
         self.session_timezone.as_str()
     }
+}
+
+fn eval_datediff_2arg(
+    end_arg: &ColumnarValue,
+    start_arg: &ColumnarValue,
+    number_rows: usize,
+) -> Result<ColumnarValue> {
+    let (e_arr, s_arr, all_scalars) = expand_binary_arrays(end_arg, start_arg, number_rows)?;
+    if !all_scalars && e_arr.is_empty() {
+        return Ok(ColumnarValue::Array(new_empty_array(&DataType::Int32)));
+    }
+    if let (Some(e_d32), Some(s_d32)) = (
+        e_arr.as_primitive_opt::<Date32Type>(),
+        s_arr.as_primitive_opt::<Date32Type>(),
+    ) {
+        let out = try_binary::<_, _, _, Int32Type>(e_d32, s_d32, |e, s| {
+            e.checked_sub(s).ok_or_else(|| {
+                arrow::error::ArrowError::ComputeError(
+                    "[DATETIME_OVERFLOW] Datetime operation overflow: datediff; integer overflow."
+                        .to_string(),
+                )
+            })
+        })?;
+        return wrap_columnar_output(Arc::new(out), all_scalars);
+    }
+    let e_col = DateCol::from_array(&e_arr, "datediff")?;
+    let s_col = DateCol::from_array(&s_arr, "datediff")?;
+    let mut b = PrimitiveBuilder::<Int32Type>::with_capacity(e_arr.len());
+    for i in 0..e_arr.len() {
+        let (Some(end_days), Some(start_days)) = (e_col.days_at(i), s_col.days_at(i)) else {
+            b.append_null();
+            continue;
+        };
+        let diff = i128::from(end_days) - i128::from(start_days);
+        let d32 = i32::try_from(diff).map_err(|_| {
+            exec_datafusion_err!(
+                "[DATETIME_OVERFLOW] Datetime operation overflow: datediff; integer overflow."
+            )
+        })?;
+        b.append_value(d32);
+    }
+    wrap_columnar_output(Arc::new(b.finish()), all_scalars)
 }
 
 impl ScalarUDFImpl for TimestampDiff {
@@ -1123,26 +1235,27 @@ impl ScalarUDFImpl for TimestampDiff {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        if args.arg_fields.len() != 3 {
-            return Err(invalid_arg_count_exec_err(
-                self.name(),
-                (3, 3),
-                args.arg_fields.len(),
-            ));
-        }
+        let out_dt = match args.arg_fields.len() {
+            2 => DataType::Int32,
+            3 => DataType::Int64,
+            n => return Err(invalid_arg_count_exec_err(self.name(), (2, 3), n)),
+        };
         let nullable = args.arg_fields.iter().any(|f| {
             f.is_nullable()
                 || unwrap_dictionary_and_ree(f.data_type()).is_null()
                 || unpacked_values_nullable(f.data_type())
         });
-        Ok(Arc::new(Field::new(self.name(), DataType::Int64, nullable)))
+        Ok(Arc::new(Field::new(self.name(), out_dt, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let [end_arg, start_arg] = args.args.as_slice() {
+            return eval_datediff_2arg(end_arg, start_arg, args.number_rows);
+        }
         let [unit_arg, start_arg, end_arg] = args.args.as_slice() else {
             return Err(invalid_arg_count_exec_err(
                 self.name(),
-                (3, 3),
+                (2, 3),
                 args.args.len(),
             ));
         };
@@ -1286,6 +1399,112 @@ fn extract_boolean_arg(col: &ColumnarValue, ansi_mode: bool, rows: usize) -> Res
     }
 }
 
+fn months_between_local_info_i128(
+    tz: &SparkTimeZone,
+    is_fixed_tz: bool,
+    utc_us: i128,
+    off: i32,
+    is_ltz: bool,
+    utc_span: Option<UtcSpan>,
+    local_span: &mut Option<LocalSafeSpan>,
+) -> Option<(i64, u8, u8, bool, i128)> {
+    let day_us = i128::from(MICROS_PER_DAY);
+    let off_us = i128::from(off) * i128::from(MICROS_PER_SECOND);
+    let local_us = utc_us + off_us;
+    let local_days = local_us.div_euclid(day_us);
+    let (y, m, d) = civil_from_days_i128(local_days)?;
+    let day_start = if is_ltz {
+        let cand_start = local_days * day_us - off_us;
+        let span_covers_day = is_fixed_tz
+            || utc_span.is_some_and(|s| {
+                cand_start >= i128::from(s.start_utc_micros)
+                    && cand_start + (day_us - 1) <= i128::from(s.end_utc_micros_inclusive)
+            });
+        if span_covers_day {
+            cand_start
+        } else {
+            i32::try_from(local_days)
+                .ok()
+                .and_then(|d32| {
+                    tz.days_to_utc_ticks_with_span(d32, TimeUnit::Microsecond, local_span)
+                })
+                .map(i128::from)
+                .unwrap_or(cand_start)
+        }
+    } else {
+        local_days * day_us
+    };
+    Some((
+        y,
+        m,
+        d,
+        Some(d) == days_in_month(y, m),
+        (utc_us - day_start) / i128::from(MICROS_PER_SECOND),
+    ))
+}
+
+/// Computes `(year, month, day, is_last_day_of_month, seconds_in_day)` using an `i64` fast path
+/// (eliminating ~18 software `i128` `__divti3` libcalls per row across 100% of `TimestampMicrosecond`).
+fn months_between_local_info(
+    tz: &SparkTimeZone,
+    is_fixed_tz: bool,
+    utc_us: i128,
+    off: i32,
+    is_ltz: bool,
+    utc_span: Option<UtcSpan>,
+    local_span: &mut Option<LocalSafeSpan>,
+) -> Option<(i64, u8, u8, bool, i128)> {
+    if let Ok(u64) = i64::try_from(utc_us)
+        && let Some(off_us) = i64::from(off).checked_mul(MICROS_PER_SECOND)
+        && let Some(local_us) = u64.checked_add(off_us)
+    {
+        let local_days = local_us.div_euclid(MICROS_PER_DAY);
+        let (y, m, d) = civil_from_days(local_days);
+        let day_start_opt = if is_ltz {
+            local_days
+                .checked_mul(MICROS_PER_DAY)
+                .and_then(|ds| ds.checked_sub(off_us))
+                .map(|cand_start| {
+                    let span_covers_day = is_fixed_tz
+                        || utc_span.is_some_and(|s| {
+                            cand_start >= s.start_utc_micros
+                                && cand_start
+                                    .checked_add(MICROS_PER_DAY - 1)
+                                    .is_some_and(|end| end <= s.end_utc_micros_inclusive)
+                        });
+                    if span_covers_day {
+                        cand_start
+                    } else {
+                        i32::try_from(local_days)
+                            .ok()
+                            .and_then(|d32| {
+                                tz.days_to_utc_ticks_with_span(
+                                    d32,
+                                    TimeUnit::Microsecond,
+                                    local_span,
+                                )
+                            })
+                            .unwrap_or(cand_start)
+                    }
+                })
+        } else {
+            local_days.checked_mul(MICROS_PER_DAY)
+        };
+        if let Some(day_start) = day_start_opt
+            && let Some(diff_us) = u64.checked_sub(day_start)
+        {
+            return Some((
+                y,
+                m,
+                d,
+                Some(d) == days_in_month(y, m),
+                i128::from(diff_us / MICROS_PER_SECOND),
+            ));
+        }
+    }
+    months_between_local_info_i128(tz, is_fixed_tz, utc_us, off, is_ltz, utc_span, local_span)
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MonthsBetween {
     session_timezone: PinnedTimeZone,
@@ -1391,110 +1610,9 @@ impl ScalarUDFImpl for MonthsBetween {
             Some(col) => (None, Some(extract_boolean_arg(col, self.ansi_mode, rows)?)),
         };
 
-        let day_us = i128::from(MICROS_PER_DAY);
         let ltz1 = v1.as_ref().is_some_and(|v| v.is_ltz);
         let ltz2 = v2.as_ref().is_some_and(|v| v.is_ltz);
         let is_fixed_tz = tz.fixed_offset_secs().is_some();
-
-        let local_info_i128 = |utc_us: i128,
-                               off: i32,
-                               is_ltz: bool,
-                               utc_span: Option<UtcSpan>,
-                               local_span: &mut Option<LocalSafeSpan>|
-         -> Option<(i64, u8, u8, bool, i128)> {
-            let off_us = i128::from(off) * i128::from(MICROS_PER_SECOND);
-            let local_us = utc_us + off_us;
-            let local_days = local_us.div_euclid(day_us);
-            let (y, m, d) = civil_from_days_i128(local_days)?;
-            let day_start = if is_ltz {
-                let cand_start = local_days * day_us - off_us;
-                let span_covers_day = is_fixed_tz
-                    || utc_span.is_some_and(|s| {
-                        cand_start >= i128::from(s.start_utc_micros)
-                            && cand_start + (day_us - 1) <= i128::from(s.end_utc_micros_inclusive)
-                    });
-                if span_covers_day {
-                    cand_start
-                } else {
-                    i32::try_from(local_days)
-                        .ok()
-                        .and_then(|d32| {
-                            tz.days_to_utc_ticks_with_span(d32, TimeUnit::Microsecond, local_span)
-                        })
-                        .map(i128::from)
-                        .unwrap_or(cand_start)
-                }
-            } else {
-                local_days * day_us
-            };
-            Some((
-                y,
-                m,
-                d,
-                Some(d) == days_in_month(y, m),
-                (utc_us - day_start) / i128::from(MICROS_PER_SECOND),
-            ))
-        };
-
-        let local_info = |utc_us: i128,
-                          off: i32,
-                          is_ltz: bool,
-                          utc_span: Option<UtcSpan>,
-                          local_span: &mut Option<LocalSafeSpan>|
-         -> Option<(i64, u8, u8, bool, i128)> {
-            // Fast `i64` path covering 100% of `TimestampMicrosecond` values using `civil_from_days`
-            // (eliminates ~18 software `i128` `__divti3` libcalls per row).
-            if let Ok(u64) = i64::try_from(utc_us)
-                && let Some(off_us) = i64::from(off).checked_mul(MICROS_PER_SECOND)
-                && let Some(local_us) = u64.checked_add(off_us)
-            {
-                let local_days = local_us.div_euclid(MICROS_PER_DAY);
-                let (y, m, d) = civil_from_days(local_days);
-                let day_start_opt = if is_ltz {
-                    local_days
-                        .checked_mul(MICROS_PER_DAY)
-                        .and_then(|ds| ds.checked_sub(off_us))
-                        .map(|cand_start| {
-                            let span_covers_day = is_fixed_tz
-                                || utc_span.is_some_and(|s| {
-                                    cand_start >= s.start_utc_micros
-                                        && cand_start
-                                            .checked_add(MICROS_PER_DAY - 1)
-                                            .is_some_and(|end| end <= s.end_utc_micros_inclusive)
-                                });
-                            if span_covers_day {
-                                cand_start
-                            } else {
-                                i32::try_from(local_days)
-                                    .ok()
-                                    .and_then(|d32| {
-                                        tz.days_to_utc_ticks_with_span(
-                                            d32,
-                                            TimeUnit::Microsecond,
-                                            local_span,
-                                        )
-                                    })
-                                    .unwrap_or(cand_start)
-                            }
-                        })
-                } else {
-                    local_days.checked_mul(MICROS_PER_DAY)
-                };
-                if let Some(day_start) = day_start_opt
-                    && let Some(diff_us) = u64.checked_sub(day_start)
-                {
-                    return Some((
-                        y,
-                        m,
-                        d,
-                        Some(d) == days_in_month(y, m),
-                        i128::from(diff_us / MICROS_PER_SECOND),
-                    ));
-                }
-            }
-            local_info_i128(utc_us, off, is_ltz, utc_span, local_span)
-        };
-
         let (mut s1, mut s2) = (None, None);
         let (mut ls1, mut ls2) = (None, None);
         let mut b = PrimitiveBuilder::<Float64Type>::with_capacity(rows);
@@ -1514,9 +1632,11 @@ impl ScalarUDFImpl for MonthsBetween {
             };
             let ovf = || exec_datafusion_err!("[DATETIME_OVERFLOW] Overflow in `months_between`");
             let (y1, m1, d1, last1, sec1) =
-                local_info(u1, off1, ltz1, s1, &mut ls1).ok_or_else(ovf)?;
+                months_between_local_info(&tz, is_fixed_tz, u1, off1, ltz1, s1, &mut ls1)
+                    .ok_or_else(ovf)?;
             let (y2, m2, d2, last2, sec2) =
-                local_info(u2, off2, ltz2, s2, &mut ls2).ok_or_else(ovf)?;
+                months_between_local_info(&tz, is_fixed_tz, u2, off2, ltz2, s2, &mut ls2)
+                    .ok_or_else(ovf)?;
             let m_diff = ((i128::from(y1) * 12 + i128::from(m1))
                 - (i128::from(y2) * 12 + i128::from(m2))) as f64;
             let val = if d1 == d2 || (last1 && last2) {
