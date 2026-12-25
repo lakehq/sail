@@ -100,6 +100,7 @@ impl AggregateUDFImpl for TupleSketchAggDouble {
                 resolve_lg_nom_entries(&args)?,
                 resolve_mode(&args)?,
             )?,
+            is_stale: false,
         }))
     }
 
@@ -427,13 +428,15 @@ impl Accumulator for TupleSketchAccumulator {
     }
 }
 
-/// Rebuilds the sketch from the rows of each window frame, since rows cannot be removed from
-/// a sketch.
+/// Adds rows to the sketch while the window frame grows, and rebuilds the sketch from the rows
+/// of the frame after some rows leave it, since rows cannot be removed from a sketch.
 #[derive(Debug)]
 struct TupleSketchSlidingAccumulator {
     /// The keys and summaries of the current frame, in the order in which they leave it.
     rows: VecDeque<[ArrayRef; 2]>,
     accumulator: TupleSketchAccumulator,
+    /// Whether rows left the frame after the sketch was built.
+    is_stale: bool,
 }
 
 impl Accumulator for TupleSketchSlidingAccumulator {
@@ -441,12 +444,16 @@ impl Accumulator for TupleSketchSlidingAccumulator {
         if !values[0].is_empty() {
             self.rows
                 .push_back([Arc::clone(&values[0]), Arc::clone(&values[1])]);
+            if !self.is_stale {
+                self.accumulator.update_batch(values)?;
+            }
         }
         Ok(())
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let mut count = values[0].len();
+        self.is_stale |= count > 0;
         while count > 0 {
             let Some([keys, summaries]) = self.rows.pop_front() else {
                 return internal_err!("{NAME} cannot remove rows from an empty window frame");
@@ -467,9 +474,12 @@ impl Accumulator for TupleSketchSlidingAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        self.accumulator.sketch.reset();
-        for rows in &self.rows {
-            self.accumulator.update_batch(rows)?;
+        if self.is_stale {
+            self.accumulator.sketch.reset();
+            for rows in &self.rows {
+                self.accumulator.update_batch(rows)?;
+            }
+            self.is_stale = false;
         }
         self.accumulator.evaluate()
     }
