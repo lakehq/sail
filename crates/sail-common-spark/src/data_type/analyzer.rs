@@ -86,21 +86,17 @@ impl TryFrom<JsonDataType> for spec::DataType {
                 return Err(CommonError::unsupported("nanosecond timestamp type"));
             }
             JsonDataType::Time { precision } => match precision.unwrap_or(6) {
-                0 => Self::Time32 {
-                    time_unit: spec::TimeUnit::Second,
-                },
-                3 => Self::Time32 {
-                    time_unit: spec::TimeUnit::Millisecond,
-                },
-                6 => Self::Time64 {
+                p @ 0..=6 => Self::Time64 {
                     time_unit: spec::TimeUnit::Microsecond,
+                    precision: (p != 6).then_some(p as u8),
                 },
-                9 => Self::Time64 {
+                p @ 7..=9 => Self::Time64 {
                     time_unit: spec::TimeUnit::Nanosecond,
+                    precision: (p != 9).then_some(p as u8),
                 },
                 precision => {
                     return Err(CommonError::invalid(format!(
-                        "unsupported TIME precision: {precision}. Only 0, 3, 6, and 9 are supported"
+                        "[UNSUPPORTED_TIME_PRECISION] The seconds precision {precision} of the TIME data type is out of the supported range [0, 9]."
                     )));
                 }
             },
@@ -272,7 +268,7 @@ mod tests {
     #[test]
     fn rejects_invalid_type_parameters() -> Result<(), Box<dyn std::error::Error>> {
         for schema in [
-            r#""time(4)""#,
+            r#""time(10)""#,
             r#""decimal(300,2)""#,
             r#""decimal(10,300)""#,
             r#""geography(4326, invalid)""#,

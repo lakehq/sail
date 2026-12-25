@@ -17,6 +17,7 @@ use sail_common_datafusion::formatter::{
     TimestampMicrosecondFormatter, TimestampMillisecondFormatter, TimestampNanosecondFormatter,
     TimestampSecondFormatter,
 };
+use sail_common_datafusion::metadata::field_time_precision;
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -32,6 +33,24 @@ impl SparkPlanFormatter {
             TimeUnit::Nanosecond => "nanosecond",
         }
     }
+
+    fn time_precision_data_type_to_simple_string(
+        &self,
+        data_type: &DataType,
+        precision: u8,
+    ) -> Result<String> {
+        match data_type {
+            DataType::Dictionary(key_type, value_type) => Ok(format!(
+                "dictionary<{},{}>",
+                self.data_type_to_simple_string(key_type)?,
+                self.time_precision_data_type_to_simple_string(value_type, precision)?
+            )),
+            DataType::RunEndEncoded(_, values) => {
+                self.time_precision_data_type_to_simple_string(values.data_type(), precision)
+            }
+            _ => Ok(format!("time({precision})")),
+        }
+    }
 }
 
 impl PlanFormatter for SparkPlanFormatter {
@@ -40,6 +59,8 @@ impl PlanFormatter for SparkPlanFormatter {
             Ok("uuid".to_string())
         } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
             Ok("variant".to_string())
+        } else if let Some(p) = field_time_precision(field) {
+            self.time_precision_data_type_to_simple_string(field.data_type(), p)
         } else {
             self.data_type_to_simple_string(field.data_type())
         }

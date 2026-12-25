@@ -88,3 +88,183 @@ Feature: TIME data type support
         | second precision      | '12:34:56'        | 12:34:56        |
         | millisecond precision | '12:34:56.123'    | 12:34:56.123    |
         | microsecond precision | '12:34:56.123456' | 12:34:56.123456 |
+
+    @spark-4.1
+    Scenario: TIME literal precisions 7 to 9 and >9 rejection
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(TIME '12:34:56') AS t_def,
+          typeof(TIME '12:34:56.12') AS t_sub6,
+          typeof(TIME '12:34:56.1234567') AS t7,
+          typeof(TIME '12:34:56.12345678') AS t8,
+          typeof(TIME '12:34:56.123456789') AS t9
+        """
+      Then query result
+        | t_def   | t_sub6  | t7      | t8      | t9      |
+        | time(6) | time(6) | time(7) | time(8) | time(9) |
+      Then query schema
+        """
+        root
+         |-- t_def: string (nullable = false)
+         |-- t_sub6: string (nullable = false)
+         |-- t7: string (nullable = false)
+         |-- t8: string (nullable = false)
+         |-- t9: string (nullable = false)
+        """
+
+    @spark-4.1
+    Scenario: TIME literal with more than 9 fractional digits is rejected
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT TIME '12:34:56.1234567890'
+        """
+      Then query error INVALID_TIME_LITERAL_PRECISION
+
+  Rule: TIME(0..9) DDL and WITHOUT TIME ZONE grammar
+
+    @spark-4.1
+    Scenario: CREATE TABLE supports TIME(0..9) and WITHOUT TIME ZONE
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_all_precisions
+        """
+      Given statement
+        """
+        CREATE TABLE time_all_precisions (
+          t_def TIME,
+          t_ntz TIME WITHOUT TIME ZONE,
+          t0 TIME(0),
+          t1 TIME(1) WITHOUT TIME ZONE,
+          t2 TIME(2),
+          t3 TIME(3),
+          t4 TIME(4),
+          t5 TIME(5) WITHOUT TIME ZONE,
+          t6 TIME(6) WITHOUT TIME ZONE,
+          t7 TIME(7),
+          t8 TIME(8) WITHOUT TIME ZONE,
+          t9 TIME(9) WITHOUT TIME ZONE
+        ) USING parquet
+        """
+      When query
+        """
+        SELECT * FROM time_all_precisions
+        """
+      Then query schema
+        """
+        root
+         |-- t_def: time(6) (nullable = true)
+         |-- t_ntz: time(6) (nullable = true)
+         |-- t0: time(0) (nullable = true)
+         |-- t1: time(1) (nullable = true)
+         |-- t2: time(2) (nullable = true)
+         |-- t3: time(3) (nullable = true)
+         |-- t4: time(4) (nullable = true)
+         |-- t5: time(5) (nullable = true)
+         |-- t6: time(6) (nullable = true)
+         |-- t7: time(7) (nullable = true)
+         |-- t8: time(8) (nullable = true)
+         |-- t9: time(9) (nullable = true)
+        """
+      When query
+        """
+        DESCRIBE TABLE time_all_precisions
+        """
+      Then query result
+        | col_name | data_type | comment |
+        | t_def    | time(6)   | NULL    |
+        | t_ntz    | time(6)   | NULL    |
+        | t0       | time(0)   | NULL    |
+        | t1       | time(1)   | NULL    |
+        | t2       | time(2)   | NULL    |
+        | t3       | time(3)   | NULL    |
+        | t4       | time(4)   | NULL    |
+        | t5       | time(5)   | NULL    |
+        | t6       | time(6)   | NULL    |
+        | t7       | time(7)   | NULL    |
+        | t8       | time(8)   | NULL    |
+        | t9       | time(9)   | NULL    |
+
+    @spark-4.1
+    Scenario Outline: Invalid TIME DDL type <bad_type> is rejected
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT CAST(NULL AS <bad_type>)
+        """
+      Then query error <err>
+
+      Examples:
+        | bad_type            | err                        |
+        | TIME(10)            | UNSUPPORTED_TIME_PRECISION |
+        | TIME WITH TIME ZONE | (?i)(parse\|syntax\|WITH)  |
+
+    @spark-4.1
+    Scenario: CAST(NULL AS TIME(p)) preserves precision in typeof and schema
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(CAST(NULL AS TIME(0))) AS t0,
+          typeof(CAST(NULL AS TIME(2) WITHOUT TIME ZONE)) AS t2,
+          typeof(CAST(NULL AS TIME(6))) AS t6,
+          typeof(CAST(NULL AS TIME(7))) AS t7,
+          typeof(CAST(NULL AS TIME(8) WITHOUT TIME ZONE)) AS t8,
+          typeof(CAST(NULL AS TIME(9))) AS t9
+        """
+      Then query result
+        | t0      | t2      | t6      | t7      | t8      | t9      |
+        | time(0) | time(2) | time(6) | time(7) | time(8) | time(9) |
+      When query
+        """
+        SELECT CAST(NULL AS TIME(0)), CAST(NULL AS TIME(8))
+        """
+      Then query schema
+        """
+        root
+         |-- CAST(NULL AS TIME(0)): time(0) (nullable = true)
+         |-- CAST(NULL AS TIME(8)): time(8) (nullable = true)
+        """
+
+    @spark-4.1
+    Scenario: Multi-row VALUES and UNION ALL widen TIME(p) precision cleanly
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT typeof(c) AS t FROM VALUES (CAST(TIME '01:02:03' AS TIME(3))), (NULL) AS v(c)
+        """
+      Then query result
+        | t       |
+        | time(3) |
+        | time(3) |
+      When query
+        """
+        SELECT typeof(c) AS t FROM VALUES (CAST(TIME '01:02:03' AS TIME(3))), (TIME '01:02:03.123456') AS v(c)
+        """
+      Then query result
+        | t       |
+        | time(6) |
+        | time(6) |
+      When query
+        """
+        SELECT typeof(c) AS t FROM VALUES (CAST(TIME '01:02:03' AS TIME(3))), (TIME '01:02:03.1234567') AS v(c)
+        """
+      Then query result
+        | t       |
+        | time(7) |
+        | time(7) |
+      When query
+        """
+        SELECT typeof(c) AS t FROM (
+          SELECT CAST(TIME '01:02:03' AS TIME(3)) AS c
+          UNION ALL
+          SELECT TIME '01:02:03.123456' AS c
+        )
+        """
+      Then query result
+        | t       |
+        | time(6) |
+        | time(6) |

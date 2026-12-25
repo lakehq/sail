@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
+use arrow_schema::Metadata;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
 use datafusion_common::error::_plan_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DataFusionError, ScalarValue};
+use datafusion_expr::{Cast, Expr};
+pub use sail_common::spec::SPARK_TIME_PRECISION_METADATA_KEY;
 use sail_common::spec::{
     SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SparkIntervalMetadata,
 };
@@ -87,14 +90,185 @@ pub fn coerced_fields_metadata<'a>(
 }
 // SPDX-SnippetEnd
 
+/// Legacy inbound alias accepted when reading Arrow schemas tagged with `"sail:time_precision"`.
+const LEGACY_SAIL_TIME_PRECISION_METADATA_KEY: &str = "sail:time_precision";
+
 /// Metadata keys that identify the logical type of a field value rather than
 /// column, catalog, or storage properties.
-pub const TYPE_METADATA_KEYS: [&str; 4] = [
+pub const TYPE_METADATA_KEYS: [&str; 5] = [
     EXTENSION_TYPE_NAME_KEY,
     EXTENSION_TYPE_METADATA_KEY,
     SAIL_SPARK_UDT_METADATA_KEY,
     SAIL_SPARK_INTERVAL_METADATA_KEY,
+    SPARK_TIME_PRECISION_METADATA_KEY,
 ];
+
+fn field_encoded_metadata_raw<'a>(field: &'a Field, key: &str) -> Option<&'a str> {
+    if let Some(value) = field.metadata().get(key) {
+        return Some(value.as_str());
+    }
+    let mut dt = field.data_type();
+    loop {
+        match dt {
+            DataType::Dictionary(_, values) => dt = values.as_ref(),
+            DataType::RunEndEncoded(_, values) => {
+                if let Some(value) = values.metadata().get(key) {
+                    return Some(value.as_str());
+                }
+                dt = values.data_type();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Returns the raw time precision metadata value from `field` (`"SPARK::time::precision"`,
+/// falling back to `"sail:time_precision"` and inner `RunEndEncoded` `values` metadata).
+fn field_time_precision_metadata_raw(field: &Field) -> Option<&str> {
+    field_encoded_metadata_raw(field, SPARK_TIME_PRECISION_METADATA_KEY)
+        .or_else(|| field_encoded_metadata_raw(field, LEGACY_SAIL_TIME_PRECISION_METADATA_KEY))
+}
+
+/// Maps a Spark `TIME(p)` precision (`0..=9`) to its 2-tier physical Arrow `Time64` type
+/// (`0..=6` -> `Time64(Microsecond)`, `7..=9` -> `Time64(Nanosecond)`).
+pub fn time_data_type_for_precision(precision: u8) -> DataType {
+    match precision {
+        0..=6 => DataType::Time64(TimeUnit::Microsecond),
+        _ => DataType::Time64(TimeUnit::Nanosecond),
+    }
+}
+
+/// Returns the default Spark `TIME(p)` fractional-second precision for an Arrow `Time32`/`Time64`
+/// type (`0`, `3`, `6`, or `9`), or `None` for non-time types.
+pub fn time_precision_for_data_type(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Time32(TimeUnit::Second) => Some(0),
+        DataType::Time32(TimeUnit::Millisecond) => Some(3),
+        DataType::Time64(TimeUnit::Microsecond) => Some(6),
+        DataType::Time64(TimeUnit::Nanosecond) => Some(9),
+        _ => None,
+    }
+}
+
+/// Returns the validated Spark `TIME(p)` fractional-second precision from `field`'s
+/// [`SPARK_TIME_PRECISION_METADATA_KEY`] (or legacy `"sail:time_precision"`) metadata if present,
+/// enforcing `p <= unit_default_p` for the underlying Arrow `Time32`/`Time64` unit.
+///
+/// Returns `Ok(None)` when the field has no explicit precision metadata or is not a time type.
+pub fn field_time_precision_checked(field: &Field) -> Result<Option<u8>, DataFusionError> {
+    let Some(raw) = field_time_precision_metadata_raw(field) else {
+        return Ok(None);
+    };
+    let unwrapped = crate::data_type::unwrap_dictionary_and_ree(field.data_type());
+    let Some(default_p) = time_precision_for_data_type(unwrapped) else {
+        return Ok(None);
+    };
+    let precision: u8 = raw.parse().map_err(|_| {
+        DataFusionError::Plan(format!(
+            "invalid Spark time precision metadata '{raw}' for Arrow type {unwrapped}"
+        ))
+    })?;
+    if precision > default_p {
+        return _plan_err!(
+            "Spark time precision metadata {precision} exceeds Arrow type {unwrapped} max precision {default_p}"
+        );
+    }
+    Ok(Some(precision))
+}
+
+/// Returns the effective Spark `TIME(p)` fractional-second precision for `field`
+/// (unwrapping outer `Dictionary` and `RunEndEncoded` layers), or `None` when the
+/// underlying type is not `Time32`/`Time64`.
+pub fn field_time_precision(field: &Field) -> Option<u8> {
+    let default_p = time_precision_for_data_type(crate::data_type::unwrap_dictionary_and_ree(
+        field.data_type(),
+    ))?;
+    let p = field_time_precision_metadata_raw(field)
+        .and_then(|raw| raw.parse::<u8>().ok())
+        .filter(|&p| p <= default_p)
+        .unwrap_or(default_p);
+    Some(p)
+}
+
+fn data_type_tree_any(data_type: &DataType, pred: &impl Fn(&Field) -> bool) -> bool {
+    match data_type {
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::FixedSizeList(child, _)
+        | DataType::ListView(child)
+        | DataType::LargeListView(child)
+        | DataType::Map(child, _)
+        | DataType::RunEndEncoded(_, child) => field_tree_any(child, pred),
+        DataType::Struct(fields) => fields.iter().any(|field| field_tree_any(field, pred)),
+        DataType::Union(fields, _) => fields.iter().any(|(_, field)| field_tree_any(field, pred)),
+        DataType::Dictionary(_, value_type) => data_type_tree_any(value_type, pred),
+        _ => false,
+    }
+}
+
+fn field_tree_any(field: &Field, pred: &impl Fn(&Field) -> bool) -> bool {
+    pred(field) || data_type_tree_any(field.data_type(), pred)
+}
+
+/// Returns `true` if `field` or any nested child field carries time precision metadata.
+pub fn contains_time_precision_metadata(field: &Field) -> bool {
+    field_tree_any(field, &|f| {
+        f.metadata().contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
+            || f.metadata()
+                .contains_key(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY)
+    })
+}
+
+/// Attaches [`SPARK_TIME_PRECISION_METADATA_KEY`] to `field` when `precision` is narrower
+/// than the Arrow `Time32`/`Time64` unit's default precision (`0`, `3`, `6`, or `9`), and
+/// removes any redundant or stale time precision metadata otherwise.
+pub fn field_with_time_precision(field: Field, precision: u8) -> Field {
+    match time_precision_for_data_type(crate::data_type::unwrap_dictionary_and_ree(
+        field.data_type(),
+    )) {
+        Some(default_p) if precision < default_p => {
+            let mut metadata = field.metadata().clone();
+            metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
+            metadata.insert(
+                SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                precision.to_string(),
+            );
+            field.with_metadata(metadata)
+        }
+        _ if field
+            .metadata()
+            .contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
+            || field
+                .metadata()
+                .contains_key(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY) =>
+        {
+            let mut metadata = field.metadata().clone();
+            metadata.remove(SPARK_TIME_PRECISION_METADATA_KEY);
+            metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
+            field.with_metadata(metadata)
+        }
+        _ => field,
+    }
+}
+
+/// Returns the raw JSON value of [`SAIL_SPARK_INTERVAL_METADATA_KEY`] from `field`, falling back
+/// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
+pub fn field_spark_interval_metadata_raw(field: &Field) -> Option<&str> {
+    field_encoded_metadata_raw(field, SAIL_SPARK_INTERVAL_METADATA_KEY)
+}
+
+/// Parses [`SparkIntervalMetadata`] from `field` (checking outer `field.metadata()` with inner
+/// `RunEndEncoded` `values.metadata()` fallback).
+pub fn field_spark_interval_metadata(
+    field: &Field,
+) -> Result<Option<SparkIntervalMetadata>, DataFusionError> {
+    field_spark_interval_metadata_raw(field)
+        .map(|value| {
+            SparkIntervalMetadata::from_json(value)
+                .map_err(|error| DataFusionError::Plan(error.to_string()))
+        })
+        .transpose()
+}
 
 /// Keeps only the field metadata that describes the type of a value, such as an Arrow
 /// extension type, a Spark UDT or a Spark interval type.
@@ -133,6 +307,56 @@ pub fn field_with_type_metadata(name: impl Into<String>, source: &Field, nullabl
         field
     } else {
         field.with_metadata(filtered)
+    }
+}
+
+/// Returns `true` iff `a` and `b` have identical physical Arrow `DataType` (including nested
+/// field names, nullability, and nested metadata) and identical top-level [`TYPE_METADATA_KEYS`].
+pub fn fields_have_same_logical_type(a: &Field, b: &Field) -> bool {
+    a.data_type() == b.data_type()
+        && TYPE_METADATA_KEYS
+            .iter()
+            .all(|&key| a.metadata().get(key) == b.metadata().get(key))
+}
+
+/// Returns `true` if `field` or any nested descendant field carries any key in
+/// [`TYPE_METADATA_KEYS`].
+pub fn field_has_type_metadata(field: &Field) -> bool {
+    field_tree_any(field, &|f| {
+        TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| f.metadata().contains_key(key))
+    })
+}
+
+/// Wraps `expr` in an explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`)
+/// whose target `Field` preserves only [`TYPE_METADATA_KEYS`] from `target_field`.
+pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
+    let field = Arc::new(field_with_type_metadata(
+        "cast",
+        target_field,
+        target_field.is_nullable(),
+    ));
+    Expr::Cast(Cast::new_from_field(Box::new(expr), field))
+}
+
+/// Casts `expr` (whose current field is `src_field`) to `target_field`, emitting an
+/// explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`) carrying only
+/// [`TYPE_METADATA_KEYS`] from `target_field` whenever either side carries logical-type metadata
+/// (top-level or nested).
+pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -> Expr {
+    if fields_have_same_logical_type(src_field, target_field) {
+        return expr;
+    }
+    if field_has_type_metadata(src_field) || field_has_type_metadata(target_field) {
+        let field = Arc::new(field_with_type_metadata(
+            "cast",
+            target_field,
+            src_field.is_nullable(),
+        ));
+        Expr::Cast(Cast::new_from_field(Box::new(expr), field))
+    } else {
+        Expr::Cast(Cast::new(Box::new(expr), target_field.data_type().clone()))
     }
 }
 
@@ -216,8 +440,8 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         .clone();
     metadata.remove(SAIL_SPARK_INTERVAL_METADATA_KEY);
     if matches!(
-        target.data_type(),
-        DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
+        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
+        DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime | IntervalUnit::YearMonth)
     ) {
         // Typed intervals, including typed NULLs, contribute their declared range.
         if let Some(interval) =
@@ -226,6 +450,21 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             metadata.insert(SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(), interval);
         }
     }
+    metadata.remove(SPARK_TIME_PRECISION_METADATA_KEY);
+    metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
+    let widest_time_precision = if time_precision_for_data_type(
+        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
+    )
+    .is_some()
+    {
+        sources
+            .iter()
+            .copied()
+            .filter_map(field_time_precision)
+            .max()
+    } else {
+        None
+    };
     if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)
         && (target.data_type() != &DataType::FixedSizeBinary(16)
             || sources.is_empty()
@@ -258,14 +497,16 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         let child = |field: &Field| {
             let children = sources
                 .iter()
-                .filter_map(|source| match source.data_type() {
-                    DataType::List(child)
-                    | DataType::LargeList(child)
-                    | DataType::FixedSizeList(child, _)
-                    | DataType::ListView(child)
-                    | DataType::LargeListView(child)
-                    | DataType::Map(child, _) => Some(child.as_ref()),
-                    _ => None,
+                .filter_map(|source| {
+                    match crate::data_type::unwrap_dictionary_and_ree(source.data_type()) {
+                        DataType::List(child)
+                        | DataType::LargeList(child)
+                        | DataType::FixedSizeList(child, _)
+                        | DataType::ListView(child)
+                        | DataType::LargeListView(child)
+                        | DataType::Map(child, _) => Some(child.as_ref()),
+                        _ => None,
+                    }
                 })
                 .collect::<Vec<_>>();
             coerced_type_field(field, &children).map(Arc::new)
@@ -282,9 +523,11 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                 // name scans make metadata propagation cubic for wide structs.
                 let struct_sources = sources
                     .iter()
-                    .filter_map(|source| match source.data_type() {
-                        DataType::Struct(source_fields) => Some(source_fields),
-                        _ => None,
+                    .filter_map(|source| {
+                        match crate::data_type::unwrap_dictionary_and_ree(source.data_type()) {
+                            DataType::Struct(source_fields) => Some(source_fields),
+                            _ => None,
+                        }
                     })
                     .collect::<Vec<_>>();
                 let unique_names = if struct_sources
@@ -327,14 +570,16 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
             DataType::Union(fields, mode) => {
                 let source_unions = sources
                     .iter()
-                    .filter_map(|source| match source.data_type() {
-                        DataType::Union(source_fields, _) => Some(
-                            source_fields
-                                .iter()
-                                .map(|(id, field)| (id, field.as_ref()))
-                                .collect::<BTreeMap<_, _>>(),
-                        ),
-                        _ => None,
+                    .filter_map(|source| {
+                        match crate::data_type::unwrap_dictionary_and_ree(source.data_type()) {
+                            DataType::Union(source_fields, _) => Some(
+                                source_fields
+                                    .iter()
+                                    .map(|(id, field)| (id, field.as_ref()))
+                                    .collect::<BTreeMap<_, _>>(),
+                            ),
+                            _ => None,
+                        }
                     })
                     .collect::<Vec<_>>();
                 let coerced = fields
@@ -350,26 +595,225 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                 DataType::Union(coerced.into_iter().collect(), *mode)
             }
             DataType::RunEndEncoded(run_ends, values) => {
-                let value_sources = sources
+                let target_leaf = crate::data_type::unwrap_dictionary_and_ree(values.data_type());
+                let target_is_time = time_precision_for_data_type(target_leaf).is_some();
+                let owned_value_sources = sources
                     .iter()
+                    .copied()
                     .filter_map(|source| match source.data_type() {
-                        DataType::RunEndEncoded(_, source_values) => Some(source_values.as_ref()),
-                        _ => None,
+                        DataType::RunEndEncoded(_, source_values) => {
+                            Some(source_values.as_ref().clone())
+                        }
+                        other => {
+                            let source_leaf = crate::data_type::unwrap_dictionary_and_ree(other);
+                            (source_leaf == target_leaf
+                                || (source_leaf.is_nested() && target_leaf.is_nested()))
+                            .then(|| source.clone())
+                        }
                     })
                     .collect::<Vec<_>>();
-                DataType::RunEndEncoded(
-                    Arc::clone(run_ends),
-                    Arc::new(coerced_type_field(values, &value_sources)?),
-                )
+                let value_source_refs = owned_value_sources.iter().collect::<Vec<_>>();
+                let mut coerced_values = coerced_type_field(values, &value_source_refs)?;
+                if target_is_time {
+                    // Time precision lives on the outer `Field` (set via `widest_time_precision`
+                    // below), never on `RunEndEncoded`'s inner `values` `Field`, because Arrow's
+                    // `RunArray::try_new` resets `values` metadata to `{}`.
+                    coerced_values
+                        .metadata_mut()
+                        .remove(SPARK_TIME_PRECISION_METADATA_KEY);
+                    coerced_values
+                        .metadata_mut()
+                        .remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
+                }
+                DataType::RunEndEncoded(Arc::clone(run_ends), Arc::new(coerced_values))
+            }
+            DataType::Dictionary(key_type, value_type) => {
+                if may_contain_nested_field_metadata(value_type) {
+                    let owned_value_sources = sources
+                        .iter()
+                        .copied()
+                        .map(|source| match source.data_type() {
+                            DataType::Dictionary(_, source_value) => {
+                                source.clone().with_data_type(source_value.as_ref().clone())
+                            }
+                            DataType::RunEndEncoded(_, source_values) => {
+                                source_values.as_ref().clone()
+                            }
+                            _ => source.clone(),
+                        })
+                        .collect::<Vec<_>>();
+                    let value_source_refs = owned_value_sources.iter().collect::<Vec<_>>();
+                    let target_value = Field::new("", value_type.as_ref().clone(), true);
+                    let coerced_value = coerced_type_field(&target_value, &value_source_refs)?;
+                    DataType::Dictionary(
+                        key_type.clone(),
+                        Box::new(coerced_value.data_type().clone()),
+                    )
+                } else {
+                    DataType::Dictionary(key_type.clone(), value_type.clone())
+                }
             }
             data_type => data_type.clone(),
         }
     };
-    Ok(FieldMetadata::from(metadata).add_to_field(Field::new(
+    let field = FieldMetadata::from(metadata).add_to_field(Field::new(
         target.name(),
         data_type,
         target.is_nullable(),
-    )))
+    ));
+    Ok(match widest_time_precision {
+        Some(precision) => field_with_time_precision(field, precision),
+        None => field,
+    })
+}
+
+fn overlay_type_metadata_data_type(base_dt: &DataType, typed_dt: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(typed_dt) {
+        return typed_dt.clone();
+    }
+    match (base_dt, typed_dt) {
+        (
+            DataType::List(base_child)
+            | DataType::LargeList(base_child)
+            | DataType::FixedSizeList(base_child, _)
+            | DataType::ListView(base_child)
+            | DataType::LargeListView(base_child),
+            DataType::List(typed_child)
+            | DataType::LargeList(typed_child)
+            | DataType::FixedSizeList(typed_child, _)
+            | DataType::ListView(typed_child)
+            | DataType::LargeListView(typed_child),
+        ) => {
+            let child = Arc::new(overlay_type_metadata(base_child, typed_child));
+            match typed_dt {
+                DataType::List(_) => DataType::List(child),
+                DataType::LargeList(_) => DataType::LargeList(child),
+                DataType::FixedSizeList(_, size) => DataType::FixedSizeList(child, *size),
+                DataType::ListView(_) => DataType::ListView(child),
+                DataType::LargeListView(_) => DataType::LargeListView(child),
+                _ => typed_dt.clone(),
+            }
+        }
+        (DataType::Map(base_child, _), DataType::Map(typed_child, sorted)) => DataType::Map(
+            Arc::new(overlay_type_metadata(base_child, typed_child)),
+            *sorted,
+        ),
+        (DataType::Struct(base_fields), DataType::Struct(typed_fields)) => {
+            if base_fields.len() != typed_fields.len() {
+                return typed_dt.clone();
+            }
+            let unique_names = if has_aligned_field_names(typed_fields, base_fields) {
+                false
+            } else {
+                has_unique_field_names(typed_fields)
+            };
+            let by_name = struct_fields_by_name(typed_fields, base_fields, unique_names);
+            DataType::Struct(
+                typed_fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, typed_child)| {
+                        let base_child = by_name.as_ref().map_or_else(
+                            || base_fields.get(index),
+                            |by_name| by_name.get(typed_child.name().as_str()).copied(),
+                        );
+                        match base_child {
+                            Some(base_child) => {
+                                Arc::new(overlay_type_metadata(base_child, typed_child))
+                            }
+                            None => Arc::clone(typed_child),
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        (DataType::Union(base_fields, _), DataType::Union(typed_fields, mode)) => {
+            let base_by_id: BTreeMap<i8, &Field> = base_fields
+                .iter()
+                .map(|(id, field)| (id, field.as_ref()))
+                .collect();
+            DataType::Union(
+                typed_fields
+                    .iter()
+                    .map(|(id, typed_child)| {
+                        let overlaid = base_by_id.get(&id).copied().map_or_else(
+                            || Arc::clone(typed_child),
+                            |base_child| Arc::new(overlay_type_metadata(base_child, typed_child)),
+                        );
+                        (id, overlaid)
+                    })
+                    .collect(),
+                *mode,
+            )
+        }
+        (
+            DataType::RunEndEncoded(_, base_values),
+            DataType::RunEndEncoded(typed_run_ends, typed_values),
+        ) => DataType::RunEndEncoded(
+            Arc::clone(typed_run_ends),
+            Arc::new(overlay_type_metadata(base_values, typed_values)),
+        ),
+        (DataType::Dictionary(_, base_value), DataType::Dictionary(typed_key, typed_value)) => {
+            DataType::Dictionary(
+                typed_key.clone(),
+                Box::new(overlay_type_metadata_data_type(base_value, typed_value)),
+            )
+        }
+        (DataType::RunEndEncoded(_, base_values), _) => {
+            overlay_type_metadata_data_type(base_values.data_type(), typed_dt)
+        }
+        (DataType::Dictionary(_, base_value), _) => {
+            overlay_type_metadata_data_type(base_value, typed_dt)
+        }
+        (_, DataType::RunEndEncoded(typed_run_ends, typed_values)) => {
+            let values = if crate::schema::is_opaque_storage_field(typed_values) {
+                Arc::clone(typed_values)
+            } else {
+                Arc::new(typed_values.as_ref().clone().with_data_type(
+                    overlay_type_metadata_data_type(base_dt, typed_values.data_type()),
+                ))
+            };
+            DataType::RunEndEncoded(Arc::clone(typed_run_ends), values)
+        }
+        (_, DataType::Dictionary(typed_key, typed_value)) => DataType::Dictionary(
+            typed_key.clone(),
+            Box::new(overlay_type_metadata_data_type(base_dt, typed_value)),
+        ),
+        _ => typed_dt.clone(),
+    }
+}
+
+/// Builds a metadata map preserving all non-type metadata from `base` while
+/// synchronizing only [`TYPE_METADATA_KEYS`] from `typed`.
+pub fn sync_top_level_type_metadata(base: &Metadata, typed: &Metadata) -> Metadata {
+    let mut metadata = base.clone();
+    metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
+    for key in TYPE_METADATA_KEYS {
+        if let Some(value) = typed.get(key) {
+            metadata.insert(key, value.clone());
+        } else {
+            metadata.remove(key);
+        }
+    }
+    metadata
+}
+
+/// Builds a [`Field`] with `typed`'s name, nullability, and `DataType` structure,
+/// preserving all non-type metadata from `base` recursively while replacing only
+/// [`TYPE_METADATA_KEYS`] at every matching level from `typed`.
+pub fn overlay_type_metadata(base: &Field, typed: &Field) -> Field {
+    let metadata = sync_top_level_type_metadata(base.metadata(), typed.metadata());
+    let data_type = if crate::schema::is_opaque_storage_field(typed) {
+        typed.data_type().clone()
+    } else {
+        overlay_type_metadata_data_type(base.data_type(), typed.data_type())
+    };
+    let field = Field::new(typed.name(), data_type, typed.is_nullable());
+    if metadata.is_empty() {
+        field
+    } else {
+        field.with_metadata(metadata)
+    }
 }
 
 /// Makes nested fields of `data_type` nullable if the corresponding fields of `source` are
@@ -457,20 +901,63 @@ fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
                 .collect();
             DataType::Union(coerced, *mode)
         }
+        (DataType::Dictionary(key_type, values), DataType::Dictionary(_, source_values)) => {
+            DataType::Dictionary(
+                key_type.clone(),
+                Box::new(with_nested_nullability(
+                    values.as_ref().clone(),
+                    source_values,
+                )),
+            )
+        }
+        (DataType::Dictionary(key_type, values), other) => DataType::Dictionary(
+            key_type.clone(),
+            Box::new(with_nested_nullability(values.as_ref().clone(), other)),
+        ),
+        (_, DataType::Dictionary(_, source_values)) => {
+            with_nested_nullability(data_type, source_values)
+        }
         (DataType::RunEndEncoded(run_ends, values), DataType::RunEndEncoded(_, source_values)) => {
             DataType::RunEndEncoded(Arc::clone(run_ends), field(values, source_values))
+        }
+        (DataType::RunEndEncoded(run_ends, values), other) => {
+            let inner = if crate::schema::is_opaque_storage_field(values) {
+                values.data_type().clone()
+            } else {
+                with_nested_nullability(values.data_type().clone(), other)
+            };
+            DataType::RunEndEncoded(
+                Arc::clone(run_ends),
+                Arc::new(values.as_ref().clone().with_data_type(inner)),
+            )
+        }
+        (_, DataType::RunEndEncoded(_, source_values)) => {
+            with_nested_nullability(data_type, source_values.data_type())
         }
         _ => data_type,
     }
 }
 
+pub fn may_contain_nested_field_metadata(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value_type) => may_contain_nested_field_metadata(value_type),
+        DataType::RunEndEncoded(_, _) => true,
+        other => other.is_nested(),
+    }
+}
+
 /// Resolves nested field nullability and logical-type metadata (interval qualifiers, extension
-/// types, UUID consensus, Variant markers) for a coerced common type across `sources`.
+/// types, UUID consensus, Variant markers, time precision) for a coerced common type across
+/// `sources`.
 pub fn coerce_nested_type(
     target: DataType,
     sources: &[&DataType],
 ) -> Result<DataType, DataFusionError> {
-    if !target.is_nested() {
+    if !may_contain_nested_field_metadata(&target) {
+        return Ok(target);
+    }
+    if sources.iter().any(|s| **s == target) && sources.iter().all(|s| **s == target || s.is_null())
+    {
         return Ok(target);
     }
     let target = sources
@@ -497,11 +984,11 @@ pub fn widest_interval_metadata<'a>(
 ) -> Result<Option<String>, DataFusionError> {
     let mut widest = None::<SparkIntervalMetadata>;
     for (field, value) in fields {
-        let Some(value) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) else {
+        let Some(value) = field_spark_interval_metadata_raw(field) else {
             let is_interval = matches!(
-                field.data_type(),
-                DataType::Duration(TimeUnit::Microsecond)
-                    | DataType::Interval(IntervalUnit::YearMonth)
+                crate::data_type::unwrap_dictionary_and_ree(field.data_type()),
+                DataType::Duration(_)
+                    | DataType::Interval(IntervalUnit::DayTime | IntervalUnit::YearMonth)
             );
             if is_interval && !value.is_some_and(ScalarValue::is_null) {
                 return Ok(None);
@@ -925,6 +1412,10 @@ mod tests {
                     "interval".to_string(),
                 ),
                 (
+                    SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                    "3".to_string(),
+                ),
+                (
                     SPARK_METADATA_JSON_KEY.to_string(),
                     "{\"comment\":\"c\"}".to_string(),
                 ),
@@ -946,6 +1437,7 @@ mod tests {
                 EXTENSION_TYPE_NAME_KEY,
                 SAIL_SPARK_INTERVAL_METADATA_KEY,
                 SAIL_SPARK_UDT_METADATA_KEY,
+                SPARK_TIME_PRECISION_METADATA_KEY,
             ]
         );
     }
@@ -1121,6 +1613,10 @@ mod tests {
                 (
                     SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                     "interval".to_string(),
+                ),
+                (
+                    SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                    "3".to_string(),
                 ),
                 (
                     SPARK_METADATA_JSON_KEY.to_string(),

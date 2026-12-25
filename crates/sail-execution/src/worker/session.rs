@@ -128,7 +128,7 @@ impl JobSession {
     pub(crate) fn config_options(&self) -> Result<ConfigOptions> {
         let mut options = ConfigOptions::default();
         if let Some(time_zone) = &self.spark_time_zone {
-            insert_spark_session_time_zone(&mut options, time_zone);
+            insert_spark_session_time_zone(&mut options, time_zone)?;
         }
         for (key, value) in &self.options {
             let Some(field) = key.strip_prefix(DATAFUSION_PREFIX) else {
@@ -949,7 +949,7 @@ mod tests {
         );
 
         let mut ext_only = ConfigOptions::default();
-        insert_spark_session_time_zone(&mut ext_only, "+05:30:15");
+        insert_spark_session_time_zone(&mut ext_only, "+05:30:15")?;
         assert_eq!(ext_only.execution.time_zone, None);
         let (_, ext_only_options) = round_trip(&ext_only)?;
         assert_eq!(

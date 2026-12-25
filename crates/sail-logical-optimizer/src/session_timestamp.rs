@@ -18,9 +18,10 @@ use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, Volatility, cast, lit,
 };
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
 use sail_common_datafusion::session::time_zone::session_time_zone;
-use sail_common_datafusion::utils::datetime::{SparkZone, arrow_timezone_label};
+use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, has_timestamp_ntz};
 use sail_function::scalar::datetime::date::Date;
@@ -51,9 +52,11 @@ pub(crate) fn convert_session_timestamp_casts(
         subminute_offset: if timezone.as_ref() == "UTC"
             && !is_fixed_zero_offset_timezone(session_timezone)
         {
-            match SparkZone::parse(session_timezone)? {
-                SparkZone::Fixed(offset) => Some(offset.local_minus_utc()),
-                SparkZone::Named(_) => None,
+            match SparkTimeZone::parse(session_timezone)
+                .map_err(|e| datafusion_common::DataFusionError::Configuration(e.to_string()))?
+            {
+                SparkTimeZone::FixedOffset(secs) if secs % 60 != 0 => Some(secs),
+                _ => None,
             }
         } else {
             None

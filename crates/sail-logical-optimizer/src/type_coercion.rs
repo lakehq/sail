@@ -69,8 +69,11 @@ use datafusion_expr::{
     ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp, is_false,
     is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
-use itertools::{Itertools as _, izip};
-use sail_common_datafusion::metadata::coerce_nested_type;
+use itertools::Itertools as _;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, coerce_nested_type, coerced_type_field, fields_have_same_logical_type,
+    overlay_type_metadata, sync_top_level_type_metadata,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
     type_union_coercion,
@@ -437,7 +440,7 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// Coerce the union’s inputs to a common schema compatible with all inputs.
     /// This occurs after wildcard expansion and the coercion of the input expressions.
     pub fn coerce_union(union_plan: Union) -> Result<LogicalPlan> {
-        let union_schema = Arc::new(coerce_union_schema_with_schema(
+        let union_schema = Arc::new(coerce_union_schema_with_names(
             &union_plan.inputs,
             &union_plan.schema,
         )?);
@@ -445,7 +448,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             .inputs
             .into_iter()
             .map(|p| {
-                let plan = coerce_plan_expr_for_schema(Arc::unwrap_or_clone(p), &union_schema)?;
+                let plan = coerce_union_branch_for_schema(Arc::unwrap_or_clone(p), &union_schema)?;
                 match plan {
                     LogicalPlan::Projection(Projection { expr, input, .. }) => Ok(Arc::new(
                         project_with_column_index(expr, input, Arc::clone(&union_schema))?,
@@ -1639,53 +1642,57 @@ pub fn cast_nested_value(value: Expr, data_type: &DataType) -> Expr {
 /// - **Nullability**: Later inputs can add nullability but cannot remove it (logical OR)
 /// - **Metadata**: Later inputs take precedence for same keys (HashMap::extend semantics)
 pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
-    coerce_union_schema_with_schema(&inputs[1..], inputs[0].schema())
+    let Some(first) = inputs.first() else {
+        return plan_err!("UNION requires at least one input");
+    };
+    coerce_union_schema_with_names(inputs, first.schema())
 }
 
-fn coerce_union_schema_with_schema(
+fn coerce_union_schema_with_names(
     inputs: &[Arc<LogicalPlan>],
-    base_schema: &DFSchemaRef,
+    name_schema: &DFSchemaRef,
 ) -> Result<DFSchema> {
-    let mut union_datatypes = base_schema
-        .fields()
-        .iter()
-        .map(|f| f.data_type().clone())
-        .collect::<Vec<_>>();
-    let mut union_nullabilities = base_schema
-        .fields()
-        .iter()
-        .map(|f| f.is_nullable())
-        .collect::<Vec<_>>();
-    let mut union_field_meta = base_schema
-        .fields()
-        .iter()
-        .map(|f| f.metadata().clone())
-        .collect::<Vec<_>>();
-
-    let mut metadata = base_schema.metadata().clone();
-
+    let Some((first_plan, rest_plans)) = inputs.split_first() else {
+        return Ok(name_schema.as_ref().clone());
+    };
+    let expected_cols = name_schema.fields().len();
     for (i, plan) in inputs.iter().enumerate() {
-        let plan_schema = plan.schema();
-        metadata.extend(plan_schema.metadata().clone());
-
-        if plan_schema.fields().len() != base_schema.fields().len() {
+        let plan_cols = plan.schema().fields().len();
+        if plan_cols != expected_cols {
             return plan_err!(
                 "Union schemas have different number of fields: \
                 query 1 has {} fields whereas query {} has {} fields",
-                base_schema.fields().len(),
+                expected_cols,
                 i + 1,
-                plan_schema.fields().len()
+                plan_cols
             );
         }
+    }
 
-        // coerce data type and nullability for each field
-        for (union_datatype, union_nullable, union_field_map, plan_field) in izip!(
-            union_datatypes.iter_mut(),
-            union_nullabilities.iter_mut(),
-            union_field_meta.iter_mut(),
-            plan_schema.fields().iter()
-        ) {
-            let coerced_type = type_union_coercion(union_datatype, plan_field.data_type())
+    let mut metadata = name_schema.metadata().clone();
+    for plan in inputs {
+        metadata.extend(plan.schema().metadata().clone());
+    }
+
+    let mut union_qualified_fields = Vec::with_capacity(expected_cols);
+    for (col_idx, name_field) in name_schema.fields().iter().enumerate() {
+        let first_field = first_plan
+            .schema()
+            .fields()
+            .get(col_idx)
+            .ok_or_else(|| internal_datafusion_err!("Union input missing column {col_idx}"))?;
+        let mut union_datatype = first_field.data_type().clone();
+        let mut union_nullable = first_field.is_nullable();
+        let mut union_field_map = first_field.metadata().clone();
+        let mut branch_fields = Vec::with_capacity(inputs.len());
+        branch_fields.push(first_field.as_ref());
+
+        for plan in rest_plans {
+            let plan_field =
+                plan.schema().fields().get(col_idx).ok_or_else(|| {
+                    internal_datafusion_err!("Union input missing column {col_idx}")
+                })?;
+            let coerced_type = type_union_coercion(&union_datatype, plan_field.data_type())
                 .ok_or_else(|| {
                     plan_datafusion_err!(
                         "Incompatible inputs for Union: Previous inputs were \
@@ -1695,26 +1702,116 @@ fn coerce_union_schema_with_schema(
                         plan_field.name()
                     )
                 })?;
-
-            *union_datatype = coerced_type;
-            *union_nullable = *union_nullable || plan_field.is_nullable();
+            union_datatype = coerced_type;
+            union_nullable = union_nullable || plan_field.is_nullable();
             union_field_map.extend(plan_field.metadata().clone());
+            branch_fields.push(plan_field.as_ref());
         }
+
+        let preserved = Field::new(name_field.name(), union_datatype, union_nullable)
+            .with_metadata(union_field_map);
+        let target = Field::new(
+            name_field.name(),
+            preserved.data_type().clone(),
+            union_nullable,
+        );
+        let coerced = coerced_type_field(&target, &branch_fields)?;
+        let field = overlay_type_metadata(&preserved, &coerced);
+        union_qualified_fields.push((None, field.into()));
     }
-    let union_qualified_fields = izip!(
-        base_schema.fields(),
-        union_datatypes.into_iter(),
-        union_nullabilities,
-        union_field_meta.into_iter()
-    )
-    .map(|(field, datatype, nullable, metadata)| {
-        let mut field = Field::new(field.name().clone(), datatype, nullable);
-        field.set_metadata(metadata);
-        (None, field.into())
-    })
-    .collect::<Vec<_>>();
 
     DFSchema::new_with_metadata(union_qualified_fields, metadata)
+}
+
+fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field) -> Result<Expr> {
+    #[expect(deprecated)]
+    if matches!(expr, Expr::Wildcard { .. }) {
+        return Ok(expr);
+    }
+    let (_, src_field) = expr.to_field(src_schema)?;
+    if fields_have_same_logical_type(src_field.as_ref(), dst_field) {
+        return Ok(expr);
+    }
+    let type_meta_differs = TYPE_METADATA_KEYS
+        .iter()
+        .any(|key| src_field.metadata().get(key) != dst_field.metadata().get(key));
+    let dst_has_type_meta = TYPE_METADATA_KEYS
+        .iter()
+        .any(|key| dst_field.metadata().contains_key(key));
+    let (inner, saved_name, had_alias_metadata) = match expr {
+        Expr::Alias(Alias {
+            expr: inner,
+            relation,
+            name,
+            metadata,
+        }) => (*inner, Some((relation, name)), metadata.is_some()),
+        Expr::Column(ref column) => {
+            let name = column.name().to_owned();
+            (expr, Some((None, name)), false)
+        }
+        other => (other, None, false),
+    };
+    let casted = if !type_meta_differs && !dst_has_type_meta && !had_alias_metadata {
+        inner.cast_to(dst_field.data_type(), src_schema)?
+    } else {
+        let cast_meta = sync_top_level_type_metadata(src_field.metadata(), dst_field.metadata());
+        let cast_field = Arc::new(
+            Field::new(
+                "cast",
+                dst_field.data_type().clone(),
+                src_field.is_nullable(),
+            )
+            .with_metadata(cast_meta),
+        );
+        Expr::Cast(Cast::new_from_field(Box::new(inner), cast_field))
+    };
+    Ok(match saved_name {
+        Some((relation, name)) => casted.alias_qualified(relation, name),
+        None => casted,
+    })
+}
+
+fn coerce_union_branch_for_schema(plan: LogicalPlan, schema: &DFSchema) -> Result<LogicalPlan> {
+    match plan {
+        LogicalPlan::Projection(Projection { expr, input, .. }) => {
+            let src_schema = input.schema();
+            let new_exprs = expr
+                .into_iter()
+                .enumerate()
+                .map(|(idx, e)| {
+                    let dst_field = schema.fields().get(idx).ok_or_else(|| {
+                        internal_datafusion_err!("Union schema missing column index {idx}")
+                    })?;
+                    coerce_union_branch_expr(e, src_schema, dst_field)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(LogicalPlan::Projection(Projection::try_new(
+                new_exprs, input,
+            )?))
+        }
+        _ => {
+            let exprs: Vec<Expr> = plan.schema().iter().map(Expr::from).collect();
+            let new_exprs = exprs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, e)| {
+                    let dst_field = schema.fields().get(idx).ok_or_else(|| {
+                        internal_datafusion_err!("Union schema missing column index {idx}")
+                    })?;
+                    coerce_union_branch_expr(e, plan.schema(), dst_field)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let add_project = new_exprs.iter().any(|expr| expr.try_as_col().is_none());
+            if add_project {
+                Ok(LogicalPlan::Projection(Projection::try_new(
+                    new_exprs,
+                    Arc::new(plan),
+                )?))
+            } else {
+                Ok(plan)
+            }
+        }
+    }
 }
 
 /// See `<https://github.com/apache/datafusion/pull/2108>`

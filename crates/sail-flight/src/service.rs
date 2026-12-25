@@ -96,9 +96,12 @@ impl SailFlightSqlService {
             .time_zone
             .clone();
         let config = match time_zone {
-            Some(time_zone) => {
-                Arc::new((*config).clone().with_session_timezone(time_zone.as_str()))
-            }
+            Some(time_zone) => Arc::new(
+                (*config)
+                    .clone()
+                    .with_session_timezone(time_zone.as_str())
+                    .map_err(|e| Status::internal(format!("plan config error: {e}")))?,
+            ),
             None => config,
         };
         let plan = match Planner::from_context(&ctx).as_ref() {

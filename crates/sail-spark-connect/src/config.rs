@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use sail_common::datetime::get_system_timezone;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_plan::config::{
     DefaultTimestampType, MapKeyDedupPolicy, PlanConfig, StoreAssignmentPolicy,
 };
@@ -43,6 +45,7 @@ pub(crate) struct SparkRuntimeConfig {
     entries:
         &'static phf::Map<&'static str, &'static crate::spark::config::SparkConfigEntry<'static>>,
     config: HashMap<String, String>,
+    default_session_timezone: String,
 }
 
 impl SparkRuntimeConfig {
@@ -71,9 +74,11 @@ impl SparkRuntimeConfig {
                 &SPARK_CONFIG_V3_5
             }
         };
+        let default_session_timezone = get_system_timezone()?;
         Ok(Self {
             entries,
             config: HashMap::new(),
+            default_session_timezone,
         })
     }
 
@@ -112,6 +117,9 @@ impl SparkRuntimeConfig {
         if let Some(fallback) = entry.and_then(|x| x.fallback) {
             return self.get(fallback);
         }
+        if key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE {
+            return Ok(Some(self.default_session_timezone.as_str()));
+        }
         if let Some(entry) = entry {
             return Ok(entry.default_value);
         }
@@ -127,6 +135,9 @@ impl SparkRuntimeConfig {
         let entry = self.entries.get(key);
         if let Some(fallback) = entry.and_then(|x| x.fallback) {
             return self.get_option(fallback);
+        }
+        if key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE {
+            return Some(self.default_session_timezone.as_str());
         }
         entry.and_then(|x| x.default_value)
     }
@@ -174,13 +185,23 @@ impl SparkRuntimeConfig {
         }
         // Spark rejects a value that is not a boolean instead of storing it. The check belongs here
         // rather than at the point of use, so that a rejected value leaves both the session
-        // configuration and the mirrored DataFusion Parquet option as they were.
-        if key == SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING
+        // configuration and the mirrored DataFusion option as they were.
+        if (key == SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING
+            || key == SparkConfigKey::SPARK_SQL_ANSI_ENABLED)
             && value.trim().to_lowercase().parse::<bool>().is_err()
         {
             return Err(SparkError::invalid(format!(
                 "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"{key}\" \
                 is invalid. It should be a/an 'boolean' value. SQLSTATE: 22022"
+            )));
+        }
+        // Spark rejects an unresolvable timezone before storing it so both the session
+        // configuration and the mirrored DataFusion option stay unchanged on failure.
+        if key == SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE
+            && SparkTimeZone::parse(&value).is_err()
+        {
+            return Err(SparkError::invalid(format!(
+                "[INVALID_CONF_VALUE.TIME_ZONE] The value '{value}' in the config \"{key}\" is invalid. Cannot resolve the given timezone. SQLSTATE: 22022"
             )));
         }
         self.config.insert(key, value);
@@ -316,7 +337,7 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
             .map(|x| x.to_string())
         {
-            output = output.with_session_timezone(&value);
+            output = output.with_session_timezone(&value)?;
         }
 
         if let Some(value) = config

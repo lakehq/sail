@@ -3,6 +3,10 @@
 use datafusion::arrow::datatypes as adt;
 use sail_common::geoarrow::extension::{GeoArrowMetadata, GeoArrowWkbType};
 use sail_common::spec;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::metadata::{
+    field_spark_interval_metadata, field_time_precision_checked,
+};
 use sail_common_datafusion::variant::is_variant_storage_field;
 
 use crate::error::{SparkError, SparkResult};
@@ -113,17 +117,22 @@ impl TryFrom<adt::Field> for sdt::StructField {
                     type_variation_reference: 0,
                 })),
             }
-        } else if let Some(metadata) = field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-        {
-            let metadata = spec::SparkIntervalMetadata::from_json(metadata)?;
+        } else if let Some(metadata) = field_spark_interval_metadata(&field)? {
             spark_interval_data_type(field.data_type(), metadata)?
+        } else if let Some(precision) = field_time_precision_checked(&field)? {
+            DataType {
+                kind: Some(sdt::Kind::Time(sdt::Time {
+                    precision: Some(i32::from(precision)),
+                    type_variation_reference: 0,
+                })),
+            }
         } else {
             field.data_type().clone().try_into()?
         };
         Ok(sdt::StructField {
             name: field.name().clone(),
             data_type: Some(data_type),
-            nullable: field.is_nullable(),
+            nullable: field.is_nullable() || unpacked_values_nullable(field.data_type()),
             metadata: field.metadata().get(spec::SPARK_METADATA_JSON_KEY).cloned(),
         })
     }
@@ -133,6 +142,7 @@ fn spark_interval_data_type(
     arrow_type: &adt::DataType,
     metadata: spec::SparkIntervalMetadata,
 ) -> SparkResult<DataType> {
+    let arrow_type = unwrap_dictionary_and_ree(arrow_type);
     let interval_unit = metadata.interval_unit();
     let kind = match metadata {
         spec::SparkIntervalMetadata::YearMonth {
@@ -227,7 +237,10 @@ impl TryFrom<adt::DataType> for DataType {
                 precision: Some(6),
                 type_variation_reference: 0,
             }),
-            adt::DataType::Time64(adt::TimeUnit::Nanosecond) => return Err(error(&data_type)),
+            adt::DataType::Time64(adt::TimeUnit::Nanosecond) => Kind::Time(sdt::Time {
+                precision: Some(9),
+                type_variation_reference: 0,
+            }),
             adt::DataType::Time32(_) | adt::DataType::Time64(_) => return Err(error(&data_type)),
             adt::DataType::Interval(adt::IntervalUnit::MonthDayNano) => {
                 Kind::CalendarInterval(sdt::CalendarInterval::default())
@@ -529,6 +542,18 @@ mod tests {
                 })),
             }
         );
+
+        // Time64 Nanosecond -> TIME(9)
+        let arrow_type = adt::DataType::Time64(adt::TimeUnit::Nanosecond);
+        assert_eq!(
+            DataType::try_from(arrow_type)?,
+            DataType {
+                kind: Some(Kind::Time(Time {
+                    precision: Some(9),
+                    type_variation_reference: 0,
+                })),
+            }
+        );
         Ok(())
     }
 
@@ -546,10 +571,6 @@ mod tests {
         assert!(DataType::try_from(arrow_type).is_err());
 
         let arrow_type = adt::DataType::Time64(adt::TimeUnit::Millisecond);
-        assert!(DataType::try_from(arrow_type).is_err());
-
-        // Time64 Nanosecond - valid Arrow but rejected by Spark (only precision 0, 3, 6 supported)
-        let arrow_type = adt::DataType::Time64(adt::TimeUnit::Nanosecond);
         assert!(DataType::try_from(arrow_type).is_err());
     }
 

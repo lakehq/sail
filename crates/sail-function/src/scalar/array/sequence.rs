@@ -64,11 +64,16 @@ impl Sequence {
     }
 
     fn parse_session_timezone(&self) -> Result<Tz> {
-        let timezone = match self.session_timezone.as_ref() {
-            "Z" | "UT" => "UTC",
-            "PST" => "America/Los_Angeles",
-            timezone => timezone,
-        };
+        sail_common::datetime::timezone::SparkTimeZone::parse(&self.session_timezone).map_err(
+            |error| {
+                exec_datafusion_err!(
+                    "Spark `sequence` function: failed to parse timezone {}: {error}",
+                    self.session_timezone
+                )
+            },
+        )?;
+        let timezone =
+            sail_common_datafusion::utils::datetime::arrow_timezone_label(&self.session_timezone);
         timezone.parse().map_err(|error| {
             exec_datafusion_err!(
                 "Spark `sequence` function: failed to parse timezone {}: {error}",
@@ -1314,7 +1319,7 @@ mod tests {
             assert!(is_fixed_zero_offset_timezone(&timezone), "{timezone}");
         }
 
-        for timezone in ["Z", "UT"] {
+        for timezone in ["Z", "UT", "UTC+00:00"] {
             let sequence = Sequence::new(timezone.into(), true);
             assert!(sequence.parse_session_timezone().is_ok(), "{timezone}");
             assert!(is_fixed_zero_offset_timezone(timezone), "{timezone}");
@@ -1323,7 +1328,6 @@ mod tests {
         for timezone in [
             "Etc/Z",
             "Etc/UT",
-            "UTC+00:00",
             "+01:00",
             "Etc/GMT+1",
             "Africa/Abidjan",

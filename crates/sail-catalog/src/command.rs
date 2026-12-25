@@ -1544,7 +1544,7 @@ impl CatalogCommand {
                     rows.push(DescribeTableRow {
                         col_name: col.name.clone(),
                         data_type: formatter
-                            .data_type_to_simple_string(&col.data_type)
+                            .field_to_simple_string(&col.field())
                             .unwrap_or_else(|_| "invalid".to_string()),
                         comment: col.comment.clone(),
                     });
@@ -1567,7 +1567,7 @@ impl CatalogCommand {
                             rows.push(DescribeTableRow {
                                 col_name: col.name.clone(),
                                 data_type: formatter
-                                    .data_type_to_simple_string(&col.data_type)
+                                    .field_to_simple_string(&col.field())
                                     .unwrap_or_else(|_| "invalid".to_string()),
                                 comment: col.comment.clone(),
                             });
@@ -3021,6 +3021,8 @@ fn format_sql_field_type(field: &datafusion::arrow::datatypes::Field) -> Catalog
         Ok(format!("{kind}({srid})"))
     } else if let Some(raw) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
         format_sql_interval_type(field.data_type(), raw)
+    } else if let Some(precision) = sail_common_datafusion::metadata::field_time_precision(field) {
+        Ok(format!("TIME({precision})"))
     } else {
         format_sql_data_type(field.data_type())
     }

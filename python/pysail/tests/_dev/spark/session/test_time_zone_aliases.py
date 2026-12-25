@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import subprocess
+import sys
+
 import pytest
 from pyspark.sql import Row
 
@@ -86,7 +90,12 @@ def test_sql_reset_of_the_session_time_zone_resets_the_datafusion_time_zone(spar
 def test_conf_unset_of_the_session_time_zone_resets_the_datafusion_time_zone(spark):
     spark.conf.set(KEY, "Pacific/Kiritimati")
     spark.conf.unset(KEY)
-    assert current_time_zone(spark) != "Pacific/Kiritimati"
+    zone = current_time_zone(spark)
+    assert zone != "Pacific/Kiritimati"
+    assert spark.conf.get(KEY) == zone
+    assert spark.conf.get(KEY, "Atlantic/Reykjavik") == "Atlantic/Reykjavik"
+    if hasattr(spark.conf, "getAll"):
+        assert KEY not in spark.conf.getAll
     assert_time_zones_agree(spark)
 
 
@@ -117,3 +126,103 @@ def test_sql_reset_of_the_datafusion_time_zone_is_the_reset_of_the_session_time_
         zones.append((spark.conf.get(KEY), current_time_zone(spark)))
         assert_time_zones_agree(spark)
     assert zones[0] == zones[1]
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Tests Sail config_manager isolation and DataFusion ANSI reset mirroring")
+@pytest.mark.usefixtures("restore_time_zone")
+def test_conf_set_and_unset_succeed_with_unrelated_bogus_config_and_ansi_reset(spark):
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    bogus_key = "spark.sql.storeAssignmentPolicy"
+    old_policy = spark.conf.get(bogus_key, None)
+    try:
+        spark.conf.set(bogus_key, "BOGUS")
+        spark.conf.set(KEY, ZONE)
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        spark.conf.unset(KEY)
+    finally:
+        if old_policy is None:
+            spark.conf.unset(bogus_key)
+        else:
+            spark.conf.set(bogus_key, old_policy)
+
+    try:
+        assert current_time_zone(spark) != ZONE
+        assert_time_zones_agree(spark)
+        assert spark.sql("SELECT CAST('bad' AS INT) AS v").first().v is None
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+
+    try:
+        spark.sql("RESET spark.sql.ansi.enabled").collect()
+        default_ansi = spark.conf.get("spark.sql.ansi.enabled")
+        assert spark.conf.get("spark.sql.ansi.enabled", "SENTINEL") == "SENTINEL"
+
+        spark.sql("SET spark.sql.ansi.enabled = false").collect()
+        spark.sql("SET datafusion.execution.enable_ansi_mode = true").collect()
+        assert spark.conf.get("spark.sql.ansi.enabled") == "true"
+        spark.sql("SET datafusion.execution.enable_ansi_mode = false").collect()
+        assert spark.conf.get("spark.sql.ansi.enabled") == "false"
+        assert spark.sql("SELECT CAST('bad' AS INT) AS v").first().v is None
+
+        # Set the opposite of Spark's version default (`false` on 3.5, `true` on 4.x)
+        # so RESET visibly restores both `spark.sql.ansi.enabled` and DataFusion ANSI mode.
+        opposite = "true" if default_ansi == "false" else "false"
+        spark.sql(f"SET datafusion.execution.enable_ansi_mode = {opposite}").collect()
+        assert spark.conf.get("spark.sql.ansi.enabled") == opposite
+        spark.sql("RESET datafusion.execution.enable_ansi_mode").collect()
+        assert spark.conf.get("spark.sql.ansi.enabled") == default_ansi
+        assert spark.conf.get("spark.sql.ansi.enabled", "SENTINEL") == "SENTINEL"
+        if default_ansi == "true":
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql("SELECT CAST('bad' AS INT) AS v").collect()
+        else:
+            assert spark.sql("SELECT CAST('bad' AS INT) AS v").first().v is None
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Starts a dedicated Sail server in a subprocess to test TZ env var")
+def test_system_timezone_from_tz_env_var():
+    code = """
+import os
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+
+with spark_connect_server() as server, spark_session_factory(server.remote) as sessions:
+    spark = sessions.create()
+    os.environ.pop("TZ", None)
+    spark.sql("SET TIME ZONE LOCAL").collect()
+    baseline = spark.sql("SELECT current_timezone() AS z").first().z
+    assert baseline
+
+    for raw, expected in [
+        ("UTC", "UTC"),
+        ("Etc/UTC", "Etc/UTC"),
+        ("Z", "Z"),
+        ("America/New_York", "America/New_York"),
+        ("EST5EDT", "EST5EDT"),
+        ("+05:30", "+05:30"),
+        (":UTC", "UTC"),
+        (":Europe/Moscow", "Europe/Moscow"),
+    ]:
+        os.environ["TZ"] = raw
+        spark.sql("SET TIME ZONE LOCAL").collect()
+        got = spark.sql("SELECT current_timezone() AS z").first().z
+        assert got == expected, (raw, got, expected)
+
+    for invalid in ["", ":", "MSK-3", "Nonsense/Zone", "/usr/share/zoneinfo/UTC"]:
+        os.environ["TZ"] = invalid
+        spark.sql("SET TIME ZONE LOCAL").collect()
+        got = spark.sql("SELECT current_timezone() AS z").first().z
+        assert got == baseline, (invalid, got, baseline)
+"""
+    env = {**os.environ}
+    env.pop("SPARK_REMOTE", None)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
