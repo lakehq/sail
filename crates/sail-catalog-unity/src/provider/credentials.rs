@@ -18,13 +18,12 @@ use super::{UnityCatalogProvider, request_error};
 use crate::delta_gen;
 
 /// The keys of a storage credential for an S3-compatible storage: the endpoint of the
-/// storage, and the region that the requests are signed with. The keys are experimental
-/// and are not in the specification of the released servers. A credential with the
-/// endpoint is never used for AWS S3. The credential has the endpoint and the region only
-/// when the client is to use its own keys, and its expiration time is not the time when
-/// the keys expire unless it has a session token.
+/// storage, the region that the requests are signed with, and whether path-style addressing
+/// is used. A credential with the endpoint is never used for AWS S3. The credential has the
+/// endpoint and the region only when the client is to use its own keys, and its expiration
+/// time is not the time when the keys expire unless it has a session token.
 ///
-/// See: <https://github.com/unitycatalog/unitycatalog/blob/d5b5b0de3d84688332619d561e4daa4d031356b7/api/delta.yaml#L614-L648>
+/// See: <https://github.com/unitycatalog/unitycatalog/blob/67341d3b199aa9e7223c2c3dec53b50a10bebd90/api/delta.yaml#L614-L654>
 const S3_ENDPOINT_STORAGE_CREDENTIAL_KEY: &str = "s3.endpoint";
 const S3_REGION_STORAGE_CREDENTIAL_KEY: &str = "client.region";
 const S3_PATH_STYLE_ACCESS_STORAGE_CREDENTIAL_KEY: &str = "s3.path-style-access";
@@ -42,13 +41,16 @@ impl UnityCatalogProvider {
             .is_none()
             .then_some((schema_name.as_str(), table));
         // The legacy API does not issue credentials with the Delta REST API.
-        let ResolvedDeltaCommitApi::V1 { .. } = self
+        let ResolvedDeltaCommitApi::V1 { capabilities, .. } = self
             .resolve_delta_commit_api(&catalog_name, probe_table)
             .await?
         else {
             return Ok(None);
         };
         let (status, error_type, error_detail) = if let Some(table_id) = request.staging_table_id {
+            if !capabilities.supports_staging_credentials() {
+                return Ok(None);
+            }
             match self
                 .send_delta_with_resends(|client| {
                     let table_id = table_id.clone();
@@ -70,6 +72,9 @@ impl UnityCatalogProvider {
                 ),
             }
         } else {
+            if !capabilities.supports_table_credentials() {
+                return Ok(None);
+            }
             let operation = match request.access {
                 StorageAccess::Read => delta_gen::DeltaCredentialOperation::Read,
                 StorageAccess::ReadWrite => delta_gen::DeltaCredentialOperation::ReadWrite,

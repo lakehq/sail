@@ -287,7 +287,7 @@ _UNITY_CREATE_REQUIRED_PROPERTIES = {
 
 # Properties retained across catalog-managed REPLACE when not explicitly overridden:
 # conditional QoL configs (enableDeletionVectors, checkpointPolicy), checkpoint stats configs
-# required by Unity Catalog v0.7.0 on protocol-changing commits (writeStatsAsStruct,
+# required by Unity Catalog v0.8.0 on protocol-changing commits (writeStatsAsStruct,
 # writeStatsAsJson), and unconditional ICT retention.
 _RETAINED_REPLACE_PROPERTIES = {
     "delta.enableDeletionVectors": "true",
@@ -328,7 +328,7 @@ def test_sql_replace_keeps_the_unity_required_properties(
     assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
     assert "team" not in properties
 
-    # Protocol-changing REPLACE keeps retained QoL + ICT properties and commits cleanly to UC v0.7.0.
+    # Protocol-changing REPLACE keeps retained QoL + ICT properties and commits cleanly to UC v0.8.0.
     spark.sql(
         f"CREATE OR REPLACE TABLE {table} (id BIGINT) USING delta TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
     )
@@ -341,7 +341,7 @@ def test_sql_replace_keeps_the_unity_required_properties(
     assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
     assert properties["delta.enableChangeDataFeed"] == "true"
 
-    # Unity Catalog Delta REST API v0.7.0 enforces the 5 fixed managed Delta properties across
+    # Unity Catalog Delta REST API v0.8.0 enforces the 5 fixed managed Delta properties across
     # CREATE, REPLACE, and ALTER (`checkpointPolicy='v2'`, `enableDeletionVectors='true'` unless
     # `enableIcebergCompatV2='true'`, `enableInCommitTimestamps='true'`, `writeStatsAsStruct='true'`,
     # and `writeStatsAsJson='true'`), rejecting conflicting overrides while canonicalizing case.
@@ -538,7 +538,7 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
     assert add["baseRowId"] == high_water_mark + 4
 
     if unity_uses_delta_api:
-        # Delta REST API v0.7.0 rejects `delta.checkpointPolicy = 'classic'` on RTAS while
+        # Delta REST API v0.8.0 rejects `delta.checkpointPolicy = 'classic'` on RTAS while
         # canonicalizing uppercase `'V2'` / `'TRUE'` and retaining required properties.
         with pytest.raises(Exception, match=r"(?i)requires the table property|checkpointPolicy"):
             spark.sql(
@@ -575,7 +575,11 @@ def _column_mapping(fields: list[dict]) -> dict[str, tuple[str, int, dict]]:
     return mapping
 
 
-def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, database: str) -> None:
+def test_replace_as_select_applies_the_column_mapping_mode(
+    spark: SparkSession,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
     table = f"{database}.t"
 
     def values(start: int) -> str:
@@ -592,6 +596,15 @@ def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, 
     # with new physical names and column IDs, also when the mode stays the same.
     for start, mode in [(3, "name"), (5, "name"), (7, None)]:
         properties = f"TBLPROPERTIES ('delta.columnMapping.mode' = '{mode}')" if mode else ""
+        if mode is None and unity_uses_delta_api:
+            # UC OSS v0.8.0+ Delta REST API rejects removing column mapping metadata via `set-columns`.
+            with pytest.raises(Exception, match=r"(?i)dropped column mapping metadata"):
+                spark.sql(
+                    f"CREATE OR REPLACE TABLE {table} USING delta PARTITIONED BY (grp) {properties} AS {values(start)}"
+                )
+            rows = spark.sql(f"SELECT id, point.x, point.y, grp FROM {table} ORDER BY id").collect()
+            assert [tuple(row) for row in rows] == [(5, 50, "p", "a"), (6, 60, "q", "b")]
+            continue
         spark.sql(f"CREATE OR REPLACE TABLE {table} USING delta PARTITIONED BY (grp) {properties} AS {values(start)}")
         rows = spark.sql(f"SELECT id, point.x, point.y, grp FROM {table} ORDER BY id").collect()
         assert [tuple(row) for row in rows] == [
@@ -723,7 +736,11 @@ def test_replace_as_select_replaces_the_schema_and_the_partitioning(
     assert _rows(spark, table, "name") == [("b", 9), ("c", 8)]
 
 
-def test_replace_as_select_with_a_new_schema_assigns_new_column_mapping(spark: SparkSession, database: str) -> None:
+def test_replace_as_select_with_a_new_schema_assigns_new_column_mapping(
+    spark: SparkSession,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
     table = f"{database}.t"
     spark.sql(
         f"CREATE TABLE {table} (id INT, point STRUCT<x: INT, y: STRING>, grp STRING) USING delta "
@@ -766,7 +783,14 @@ def test_replace_as_select_with_a_new_schema_assigns_new_column_mapping(spark: S
     assert schema.names == [mapping["id"][0], mapping["val"][0], mapping["part"][0]]
     assert [field.name for field in schema.field(mapping["val"][0]).type] == [mapping["val"][2]["z"][0]]
 
-    # The statement without the property leaves the table without column mapping.
+    # The statement without the property leaves the table without column mapping on legacy UC,
+    # while UC OSS v0.8.0+ Delta REST API rejects removing column mapping via `set-columns`.
+    if unity_uses_delta_api:
+        with pytest.raises(Exception, match=r"(?i)dropped column mapping metadata"):
+            spark.sql(f"CREATE OR REPLACE TABLE {table} USING delta AS SELECT CAST(3 AS BIGINT) AS n, 'q' AS id")
+        assert [tuple(row) for row in spark.sql(f"SELECT id, val.z, part FROM {table}").collect()] == [("k", 2.5, 7)]
+        return
+
     spark.sql(f"CREATE OR REPLACE TABLE {table} USING delta AS SELECT CAST(3 AS BIGINT) AS n, 'q' AS id")
     assert _rows(spark, table, "n") == [(3, "q")]
     _, actions = _latest_commit(location)
@@ -1708,13 +1732,18 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
         "'delta.feature.allowColumnDefaults' = 'supported'"
         ")"
     )
-    spark.sql(f"REPLACE TABLE {cm_to_none} USING delta AS SELECT 3 AS id")
-    cm_to_none_loc = _location_to_path(_table_location(spark, cm_to_none))
-    _, actions = _latest_commit(cm_to_none_loc)
-    (metadata,) = _actions(actions, "metaData")
-    (id_field,) = json.loads(metadata["schemaString"])["fields"]
-    assert id_field["metadata"] == {"comment": "old id"}
-    assert _rows(spark, cm_to_none, "id") == [(3,)]
+    if unity_uses_delta_api:
+        # UC OSS v0.8.0+ Delta REST API rejects removing column mapping metadata via `set-columns`.
+        with pytest.raises(Exception, match=r"(?i)dropped column mapping metadata"):
+            spark.sql(f"REPLACE TABLE {cm_to_none} USING delta AS SELECT 3 AS id")
+    else:
+        spark.sql(f"REPLACE TABLE {cm_to_none} USING delta AS SELECT 3 AS id")
+        cm_to_none_loc = _location_to_path(_table_location(spark, cm_to_none))
+        _, actions = _latest_commit(cm_to_none_loc)
+        (metadata,) = _actions(actions, "metaData")
+        (id_field,) = json.loads(metadata["schemaString"])["fields"]
+        assert id_field["metadata"] == {"comment": "old id"}
+        assert _rows(spark, cm_to_none, "id") == [(3,)]
 
     # 2. Empty REPLACE TABLE CommitInfo.operationParameters.protocol records the merged protocol
     # rather than an unmerged fresh protocol that drops existing table features.
@@ -1724,7 +1753,9 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
         "TBLPROPERTIES ('delta.enableRowTracking' = 'true', 'delta.columnMapping.mode' = 'name')"
     )
     empty_loc = _location_to_path(_table_location(spark, empty_tbl))
-    spark.sql(f"REPLACE TABLE {empty_tbl} (id INT) USING delta")
+    # Keep column mapping enabled (required by UC OSS v0.8.0+) while omitting rowTracking so
+    # CommitInfo.operationParameters.protocol must still record the merged protocol features.
+    spark.sql(f"REPLACE TABLE {empty_tbl} (id INT) USING delta TBLPROPERTIES ('delta.columnMapping.mode' = 'name')")
     _, actions = _latest_commit(empty_loc)
     (ci,) = _actions(actions, "commitInfo")
     ci_protocol = json.loads(ci["operationParameters"]["protocol"])

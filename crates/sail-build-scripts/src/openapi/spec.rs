@@ -286,6 +286,8 @@ pub struct Schema {
     pub deprecated: Option<bool>,
     #[serde(default, rename = "readOnly")]
     pub read_only: Option<bool>,
+    #[serde(default, rename = "writeOnly")]
+    pub write_only: Option<bool>,
     #[serde(default)]
     pub minimum: Option<AnyValue>,
     #[serde(default)]

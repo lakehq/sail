@@ -12,7 +12,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::*;
 use crate::delta_gen;
 use crate::provider::delta_api::{
-    DeltaCommitApi, MAX_LOAD_TABLE_RESENDS, MAX_LOAD_TABLE_TIMEOUT_RESENDS,
+    DeltaEndpoint, DeltaStagingApi, MAX_LOAD_TABLE_RESENDS, MAX_LOAD_TABLE_TIMEOUT_RESENDS,
+    parse_delta_endpoint,
 };
 
 #[tokio::test]
@@ -148,23 +149,102 @@ async fn test_delta_maintenance_requires_explicit_grants() {
 
 #[test]
 fn test_delta_commit_api_staging_context_codec() {
-    assert_eq!(DeltaCommitApi::V1.staging_context(), "v1");
-    assert_eq!(DeltaCommitApi::Preview.staging_context(), "preview");
+    assert_eq!(DeltaStagingApi::V1.staging_context(), "v1");
+    assert_eq!(DeltaStagingApi::Preview.staging_context(), "preview");
     assert_eq!(
-        DeltaCommitApi::from_staging_context("v1").unwrap(),
-        DeltaCommitApi::V1
+        DeltaStagingApi::from_staging_context("v1").unwrap(),
+        DeltaStagingApi::V1
     );
     assert_eq!(
-        DeltaCommitApi::from_staging_context("preview").unwrap(),
-        DeltaCommitApi::Preview
+        DeltaStagingApi::from_staging_context("preview").unwrap(),
+        DeltaStagingApi::Preview
     );
     for invalid in ["", "V1", "PREVIEW", "v2", "legacy"] {
-        let error = DeltaCommitApi::from_staging_context(invalid).unwrap_err();
+        let error = DeltaStagingApi::from_staging_context(invalid).unwrap_err();
         assert!(
             matches!(&error, CatalogError::Internal(message) if message.contains("unknown Unity Catalog Delta staging context")),
             "{invalid:?}: {error:?}"
         );
     }
+}
+
+#[test]
+fn test_parse_delta_endpoint_matches_template_and_resolved_catalog_forms() {
+    assert_eq!(
+        parse_delta_endpoint(
+            "POST /v1/catalogs/sail_test_catalog/schemas/{schema}/tables/{table}/rename",
+            "sail_test_catalog"
+        ),
+        Some(DeltaEndpoint::RenameTable)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/rename",
+            "sail_test_catalog"
+        ),
+        Some(DeltaEndpoint::RenameTable)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "post   /delta/v1/catalogs/SAIL_TEST_CATALOG/schemas/{schema}/tables/{table}/rename/",
+            "sail_test_catalog"
+        ),
+        Some(DeltaEndpoint::RenameTable)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "GET /v1/catalogs/my%20cat/schemas/{schema}/tables/{table}",
+            "my cat"
+        ),
+        Some(DeltaEndpoint::LoadTable)
+    );
+    assert_eq!(
+        parse_delta_endpoint("GET /v1/staging-tables/{table_id}/credentials", "main"),
+        Some(DeltaEndpoint::GetStagingTableCredentials)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/credentials",
+            "main"
+        ),
+        Some(DeltaEndpoint::GetTableCredentials)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/staging-tables",
+            "main"
+        ),
+        Some(DeltaEndpoint::CreateStagingTable)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables",
+            "main"
+        ),
+        Some(DeltaEndpoint::CreateTable)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+            "main"
+        ),
+        Some(DeltaEndpoint::UpdateTable)
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "POST /v1/catalogs/other_catalog/schemas/{schema}/tables/{table}/rename",
+            "main"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_delta_endpoint(
+            "GET /v2/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+            "main"
+        ),
+        None
+    );
+    assert_eq!(parse_delta_endpoint("malformed", "main"), None);
 }
 
 #[tokio::test]
@@ -564,6 +644,9 @@ async fn test_rename_delta_table_rejects_cross_schema_legacy_non_delta_and_maps_
     assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
 
     for (src_name, status, body, check_kind) in [
+        // A proxy can strip a missing table's error code. Fall back for this rename
+        // without disabling V1 for the other tables in the catalog.
+        ("t_ambiguous", 404, json!({}), "not_supported"),
         (
             "t_conflict",
             409,
@@ -600,12 +683,14 @@ async fn test_rename_delta_table_rejects_cross_schema_legacy_non_delta_and_maps_
         Mock::given(method("POST"))
             .and(delta_rename_path(src_name))
             .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
             .mount(&server)
             .await;
         if check_kind == "not_supported" {
             Mock::given(method("PATCH"))
                 .and(legacy_table_path(src_name))
                 .respond_with(ResponseTemplate::new(405).set_body_string("method not allowed"))
+                .expect(1)
                 .mount(&server)
                 .await;
         }
@@ -1198,4 +1283,382 @@ async fn test_rename_delta_table_falls_back_to_patch_when_delta_v1_rename_unavai
         .await
         .unwrap_err();
     assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_delta_config_omitting_rename_skips_v1_rename_and_uses_patch_directly() {
+    use serde_json::json;
+    use wiremock::matchers::{body_json, path_regex};
+
+    let legacy_table_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/tables/main(?:\.|%2[Ee])default(?:\.|%2[Ee]){pat}$"
+        ))
+    };
+    let delta_table_json = |name: &str| {
+        json!({
+            "name": name,
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })
+    };
+
+    let server = MockServer::start().await;
+    // Advertise the 6 core Delta REST API endpoints (omitting `/rename`).
+    mount_delta_config_with_endpoints(
+        &server,
+        &[
+            "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+            "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/credentials",
+            "GET /v1/staging-tables/{table_id}/credentials",
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/staging-tables",
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables",
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+        ],
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/delta/v1/.*/rename$"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&server)
+        .await;
+    for (src, dst) in [("src_one", "dst_one"), ("src_two", "dst_two")] {
+        Mock::given(method("GET"))
+            .and(legacy_table_path(src))
+            .respond_with(ResponseTemplate::new(200).set_body_json(delta_table_json(src)))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(legacy_table_path(src))
+            .and(body_json(json!({"new_name": dst})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(delta_table_json(dst)))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let provider = mock_provider(&server, "main");
+    let ns = Namespace::try_from(vec!["default"]).unwrap();
+    provider
+        .rename_table(&ns, "src_one", &ns, "dst_one")
+        .await
+        .unwrap();
+    provider
+        .rename_table(&ns, "src_two", &ns, "dst_two")
+        .await
+        .unwrap();
+
+    let caps = provider.cached_delta_capabilities("main").unwrap();
+    assert_eq!(caps.protocol_version(), Some("1.0"));
+    assert_eq!(
+        caps.supports_endpoint(DeltaEndpoint::RenameTable),
+        Some(false)
+    );
+    assert_eq!(caps.supports_endpoint(DeltaEndpoint::LoadTable), Some(true));
+    assert!(!caps.supports_rename());
+
+    let targets = received_targets(&server).await;
+    assert_eq!(
+        targets
+            .iter()
+            .filter(|t| t.starts_with("GET /delta/v1/config"))
+            .count(),
+        1
+    );
+    assert!(!targets.iter().any(|t| t.contains("/rename")));
+}
+
+#[tokio::test]
+async fn test_rename_latches_runtime_unavailable_and_maps_uc08_owner_only_patch_to_not_supported() {
+    use serde_json::json;
+    use wiremock::matchers::{body_json, path_regex};
+
+    let legacy_table_path = |name: &str| {
+        let pat = name.replace('_', "(?:_|%5[Ff])");
+        path_regex(format!(
+            r"^/tables/main(?:\.|%2[Ee])default(?:\.|%2[Ee]){pat}$"
+        ))
+    };
+    let delta_table_json = |name: &str| {
+        json!({
+            "name": name,
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })
+    };
+
+    // 1. Minimal config omitting `endpoints`: first rename probes `/rename` once (404 ENDPOINT_NOT_FOUND),
+    //    latches unavailability, and the second rename skips `/rename` completely.
+    let server = MockServer::start().await;
+    mount_delta_config(&server, ResponseTemplate::new(200).set_body_json(json!({}))).await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/delta/v1/.*/rename$"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "ENDPOINT_NOT_FOUND",
+            "message": "Endpoint not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (src, dst) in [("first_src", "first_dst"), ("second_src", "second_dst")] {
+        Mock::given(method("GET"))
+            .and(legacy_table_path(src))
+            .respond_with(ResponseTemplate::new(200).set_body_json(delta_table_json(src)))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(legacy_table_path(src))
+            .and(body_json(json!({"new_name": dst})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(delta_table_json(dst)))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let provider = mock_provider(&server, "main");
+    let ns = Namespace::try_from(vec!["default"]).unwrap();
+    provider
+        .rename_table(&ns, "first_src", &ns, "first_dst")
+        .await
+        .unwrap();
+    provider
+        .rename_table(&ns, "second_src", &ns, "second_dst")
+        .await
+        .unwrap();
+
+    // 2. UC OSS v0.8.0 owner-only PATCH (`400 INVALID_ARGUMENT: New owner must be specified.`)
+    //    maps cleanly to `CatalogError::NotSupported`.
+    Mock::given(method("GET"))
+        .and(legacy_table_path("uc08_src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(delta_table_json("uc08_src")))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(legacy_table_path("uc08_src"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error_code": "INVALID_ARGUMENT",
+            "message": "New owner must be specified."
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = provider
+        .rename_table(&ns, "uc08_src", &ns, "uc08_dst")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_delta_config_advertised_endpoints_gate_credentials_staging_load_and_commit() {
+    use sail_catalog::lakehouse::{
+        DeltaRatifiedCommitRequest, LakehouseCreateRequest, TableStorageCredentialsRequest,
+        resolve_lakehouse_table_status,
+    };
+    use sail_catalog::provider::{CreateTableMode, CreateTableOptions};
+    use sail_common_datafusion::catalog::{
+        LakehouseFormat, LakehouseOperation, StorageAccess, TableKind, TableStatus,
+    };
+    use serde_json::json;
+    use wiremock::matchers::{path, path_regex};
+
+    // 1. Config omitting credential endpoints skips GET .../credentials and returns Ok(None).
+    let cred_server = MockServer::start().await;
+    mount_delta_config_with_endpoints(
+        &cred_server,
+        &[
+            "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+        ],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/credentials$"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&cred_server)
+        .await;
+
+    let cred_options = UnityCatalogOptions {
+        uri: cred_server.uri(),
+        vended_credentials: true,
+        ..empty_options("main")
+    };
+    let cred_provider = UnityCatalogProvider::new("test".to_string(), cred_options).unwrap();
+    let ns = Namespace::try_from(vec!["default"]).unwrap();
+    let table_cred = cred_provider
+        .get_table_storage_credentials(
+            &ns,
+            "events",
+            TableStorageCredentialsRequest {
+                format: LakehouseFormat::Delta,
+                table_id: Some(DELTA_TABLE_ID.to_string()),
+                location: DELTA_TABLE_URI.to_string(),
+                access: StorageAccess::Read,
+                staging_table_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(table_cred.is_none());
+    let staging_cred = cred_provider
+        .get_table_storage_credentials(
+            &ns,
+            "events",
+            TableStorageCredentialsRequest {
+                format: LakehouseFormat::Delta,
+                table_id: Some(DELTA_TABLE_ID.to_string()),
+                location: DELTA_TABLE_URI.to_string(),
+                access: StorageAccess::ReadWrite,
+                staging_table_id: Some(DELTA_TABLE_ID.to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(staging_cred.is_none());
+
+    // 2. Config omitting staging-tables falls back to legacy POST /staging-tables without probing /delta/v1/.../staging-tables.
+    let stage_server = MockServer::start().await;
+    mount_delta_config_with_endpoints(
+        &stage_server,
+        &["GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}"],
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/delta/v1/.*/staging-tables$"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&stage_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/staging-tables"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": DELTA_TABLE_ID,
+            "staging_location": DELTA_TABLE_URI
+        })))
+        .expect(1)
+        .mount(&stage_server)
+        .await;
+
+    let stage_provider = mock_provider(&stage_server, "main");
+    let plan = stage_provider
+        .plan_lakehouse_create(
+            &ns,
+            "events",
+            LakehouseCreateRequest {
+                catalog_table: vec![
+                    "main".to_string(),
+                    "default".to_string(),
+                    "events".to_string(),
+                ],
+                options: CreateTableOptions {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    format: "delta".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: vec![],
+                    is_external: false,
+                    is_write_precondition: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.staged
+            .as_ref()
+            .and_then(|s| s.staging_context.as_deref()),
+        Some("preview")
+    );
+
+    // 3. Config omitting UpdateTable and LoadTable fails fast with NotSupported and does not latch speculative load_table.
+    let ro_server = MockServer::start().await;
+    mount_delta_config_with_endpoints(&ro_server, &["GET /v1/temporary-path-credentials"]).await;
+    Mock::given(method("GET"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&ro_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&ro_server)
+        .await;
+
+    let ro_provider = mock_provider(&ro_server, "main");
+    let commit_err = ro_provider
+        .commit_delta_table(&ns, "events", delta_commit_request(legacy_delta_commit(1)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(commit_err, CatalogError::NotSupported(_)),
+        "{commit_err:?}"
+    );
+    assert!(!ro_provider.is_delta_v1_latched("main"));
+
+    let status = TableStatus {
+        catalog: Some("test".to_string()),
+        database: vec!["main".to_string(), "default".to_string()],
+        name: "events".to_string(),
+        kind: TableKind::Table {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some(DELTA_TABLE_URI.to_string()),
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            properties: vec![],
+            is_external: false,
+        },
+        catalog_metadata: vec![("table_id".to_string(), DELTA_TABLE_ID.to_string())],
+    };
+    let resolved = resolve_lakehouse_table_status(
+        ro_provider.get_name(),
+        vec![
+            "main".to_string(),
+            "default".to_string(),
+            "events".to_string(),
+        ],
+        &status,
+        LakehouseOperation::Read,
+        &ro_provider.lakehouse_capabilities(),
+    );
+    let commits_err = ro_provider
+        .get_delta_ratified_commits(
+            &ns,
+            "events",
+            DeltaRatifiedCommitRequest {
+                context: resolved.execution,
+                start_version: 0,
+                end_version: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(commits_err, CatalogError::NotSupported(_)),
+        "{commits_err:?}"
+    );
 }
