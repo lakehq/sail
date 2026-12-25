@@ -49,9 +49,27 @@ impl OptimizerRule for SimplifyExpressions {
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
             .transform_data(|plan| {
+                let ansi_mode = sail_common_datafusion::session::time_zone::session_ansi_mode(
+                    &config.options(),
+                );
+                crate::short_circuit::insert_short_circuit_barriers_node(plan, ansi_mode)
+            })?
+            .transform_data(|plan| {
+                let ansi_mode = sail_common_datafusion::session::time_zone::session_ansi_mode(
+                    &config.options(),
+                );
                 let orig_nested_fields = capture_projection_nested_fields(&plan);
                 self.0
                     .rewrite(plan, config)?
+                    .transform_data(|plan| {
+                        let pruned =
+                            crate::short_circuit::prune_infallible_barriers_node(plan, ansi_mode)?;
+                        if !pruned.transformed {
+                            return Ok(pruned);
+                        }
+                        let resimplified = self.0.rewrite(pruned.data, config)?;
+                        Ok(Transformed::yes(resimplified.data))
+                    })?
                     .transform_data(|plan| simplify_row_level_commit_predicates(plan, config))?
                     .transform_data(|plan| {
                         restore_projection_nested_types(plan, orig_nested_fields)

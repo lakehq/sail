@@ -2308,3 +2308,337 @@ def test_parquet_struct_field_is_read_below_filter(spark, tmp_path):
     # The filter must not keep the scan from decoding only the accessed leaf.
     assert "get_field(s@" in projection, plan
     assert not re.search(r"(^|, )s(@\d+)?( as [^,]+)?(, |$)", projection), plan
+
+
+def test_parquet_short_circuit_and_or_preserves_pruning(spark, tmp_path):
+    """Physical short-circuiting AND/OR protects filtered-out malformed rows under ANSI mode
+    while preserving Parquet DataSourceExec predicate and row-group pruning for the safe prefix."""
+    path = tmp_path / "short_circuit_pruning.parquet"
+    rg1 = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4, 5], type=pa.int64()),
+            "s": pa.array(["bad", "bad", "bad", "bad", "5"], type=pa.string()),
+            "d_str": pa.array(["not-a-date", "not-a-date", "not-a-date", "not-a-date", "2024-01-15"], type=pa.string()),
+            "y": pa.array([0, 0, 0, 0, 5], type=pa.int64()),
+        }
+    )
+    rg2 = pa.table(
+        {
+            "id": pa.array([10, 11, 12, 13, 14, 15], type=pa.int64()),
+            "s": pa.array(["bad"] * 6, type=pa.string()),
+            "d_str": pa.array(["not-a-date"] * 6, type=pa.string()),
+            "y": pa.array([0] * 6, type=pa.int64()),
+        }
+    )
+    with pq.ParquetWriter(path, rg1.schema) as writer:
+        writer.write_table(rg1)
+        writer.write_table(rg2)
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.read.parquet(str(path)).createOrReplaceTempView("pq_short_circuit_prune")
+    try:
+        for pred, expected_ids in [
+            ("id = 5 AND 100 / y > 1", [5]),
+            ("id = 5 AND CAST(s AS INT) = 5", [5]),
+            ("id = 5 AND CAST(d_str AS DATE) = DATE '2024-01-15'", [5]),
+            ("id = 5 AND CAST(d_str AS DATE) IS NULL", []),
+        ]:
+            query = f"SELECT id FROM pq_short_circuit_prune WHERE {pred} ORDER BY id"  # noqa: S608
+            assert [r.id for r in spark.sql(query).collect()] == expected_ids
+            if not is_jvm_spark():
+                plan = spark.sql(f"EXPLAIN {query}").first()[0]
+                scan = next(line for line in plan.splitlines() if "DataSourceExec" in line)
+                assert "predicate=" in scan, plan
+                assert "pruning_predicate=" in scan, plan
+                assert "required_guarantees=" in scan, plan
+
+        # OR short-circuit: non-5 rows decide true on LHS and never evaluate CAST('bad' AS INT).
+        or_ids = [
+            r.id
+            for r in spark.sql(
+                "SELECT id FROM pq_short_circuit_prune WHERE id != 5 OR CAST(s AS INT) = 5 ORDER BY id"
+            ).collect()
+        ]
+        assert or_ids == [1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.catalog.dropTempView("pq_short_circuit_prune")
+
+
+def test_parquet_short_circuit_projection_exprs(spark, tmp_path):
+    """Short-circuiting AND/OR expressions absorbed into Parquet DataSourceExec projection
+    expressions guard fallible casts and interval negation across SELECT, LAG, and CASE WHEN."""
+    path = tmp_path / "short_circuit_projections.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2, 3], type=pa.int32()),
+                "ok": pa.array([True, False, True], type=pa.bool_()),
+                "s": pa.array(["10", "bad", "0"], type=pa.string()),
+            }
+        ),
+        path,
+    )
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.read.parquet(str(path)).createOrReplaceTempView("pq_short_circuit_proj")
+    neg_expr = (
+        "-(CASE WHEN id = 1 THEN INTERVAL '-1' SECOND "
+        "WHEN id = 3 THEN INTERVAL '1' SECOND "
+        "ELSE INTERVAL '-106751991 04:00:54.775808' DAY TO SECOND END) > INTERVAL '0' SECOND"
+    )
+    try:
+        cases = [
+            (
+                f"SELECT id, ok AND CAST(s AS INT) > 0 AS r_cast, "  # noqa: S608
+                f"ok AND ({neg_expr}) AS r_neg "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, True, True), (2, False, False), (3, False, False)],
+            ),
+            (
+                "SELECT id, NOT ok OR CAST(s AS INT) > 0 AS r_or_cast FROM pq_short_circuit_proj ORDER BY id",
+                [(1, True), (2, True), (3, False)],
+            ),
+            (
+                f"SELECT id, LAG(ok AND CAST(s AS INT) > 0, 1) OVER (ORDER BY id) AS lag_cast, "  # noqa: S608
+                f"LAG(ok AND ({neg_expr}), 1) OVER (ORDER BY id) AS lag_neg "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, None, None), (2, True, True), (3, False, False)],
+            ),
+            (
+                "SELECT id, LAG(NOT ok OR CAST(s AS INT) > 0, 1) OVER (ORDER BY id) AS lag_or_cast "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, None), (2, True), (3, True)],
+            ),
+            (
+                f"SELECT id, CASE WHEN ok AND CAST(s AS INT) > 0 THEN 1 ELSE 0 END AS case_cast, "  # noqa: S608
+                f"CASE WHEN ok AND ({neg_expr}) THEN 1 ELSE 0 END AS case_neg "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, 1, 1), (2, 0, 0), (3, 0, 0)],
+            ),
+            (
+                "SELECT id, CASE WHEN NOT ok OR CAST(s AS INT) > 0 THEN 1 ELSE 0 END AS case_or_cast "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, 1), (2, 1), (3, 0)],
+            ),
+        ]
+        for query, expected in cases:
+            assert [tuple(r) for r in spark.sql(query).collect()] == expected
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.catalog.dropTempView("pq_short_circuit_proj")
+
+
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_parquet_short_circuit_case_stacked_projection_and_nlj(spark, tmp_path, ansi):
+    """Short-circuit predicates in CASE/IF, stacked subquery projections, and nested-loop
+    join filters over Parquet preserve non-nullability and guard fallible RHS expressions."""
+    pq_path = tmp_path / f"sc_cases_{ansi}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2, 3, 4], type=pa.int32()),
+                "ok": pa.array([True, False, True, False], type=pa.bool_()),
+                "s": pa.array(["10", "bad", "0", "bad"], type=pa.string()),
+                "x": pa.array([2, 0, 2, 0], type=pa.int32()),
+                "y": pa.array([10, None, 20, 30], type=pa.int32()),
+                "big_s": pa.array([100, 9223372036854775807, 200, 9223372036854775807], type=pa.int64()),
+            },
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.int32(), nullable=False),
+                    pa.field("ok", pa.bool_(), nullable=False),
+                    pa.field("s", pa.string(), nullable=False),
+                    pa.field("x", pa.int32(), nullable=False),
+                    pa.field("y", pa.int32(), nullable=True),
+                    pa.field("big_s", pa.int64(), nullable=False),
+                ]
+            ),
+        ),
+        pq_path,
+    )
+    left_path = tmp_path / f"sc_nlj_l_{ansi}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2], type=pa.int32()),
+                "all_false": pa.array([False, False], type=pa.bool_()),
+            }
+        ),
+        left_path,
+    )
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.ansi.enabled", ansi)
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    spark.read.parquet(str(pq_path)).createOrReplaceTempView("pq_sc_full")
+    spark.read.parquet(str(left_path)).createOrReplaceTempView("pq_sc_left")
+    try:
+        # CASE WHEN / IF with nullable THEN proven non-null by short-circuit WHEN + non-null ELSE.
+        case_df = spark.sql(
+            "SELECT id, "
+            "CASE WHEN ok AND CAST(s AS INT) > 0 THEN CAST(s AS INT) ELSE -1 END AS r_cast, "
+            "IF(ok AND y IS NOT NULL AND 1 / x > 0, y, -1) AS r_if "
+            "FROM pq_sc_full ORDER BY id"
+        )
+        assert [tuple(r) for r in case_df.collect()] == [
+            (1, 10, 10),
+            (2, -1, -1),
+            (3, -1, 20),
+            (4, -1, -1),
+        ]
+        if not is_jvm_spark():
+            assert case_df.schema["r_cast"].nullable is False
+            assert case_df.schema["r_if"].nullable is False
+
+        # Stacked ProjectionExec merging across a filter into DataSourceExec.
+        stacked_ts = spark.sql(
+            "SELECT id, ok AND (ts > TIMESTAMP '1970-01-01 00:00:00') AS res "
+            "FROM (SELECT id, ok, timestamp_seconds(big_s) AS ts FROM pq_sc_full) sub "
+            "WHERE id >= 1 ORDER BY id"
+        )
+        assert [tuple(r) for r in stacked_ts.collect()] == [
+            (1, True),
+            (2, False),
+            (3, True),
+            (4, False),
+        ]
+        stacked_cast = spark.sql(
+            "SELECT id, ok AND (c > 0) AS res "
+            "FROM (SELECT id, ok, CAST(s AS INT) AS c FROM pq_sc_full) sub "
+            "WHERE id >= 1 ORDER BY id"
+        )
+        assert [tuple(r) for r in stacked_cast.collect()] == [
+            (1, True),
+            (2, False),
+            (3, False),
+            (4, False),
+        ]
+
+        # NestedLoopJoinExec guarded fallible predicates must not be hoisted onto Parquet scans.
+        nlj_or = spark.sql(
+            "SELECT l.id AS lid, r.id AS rid "
+            "FROM VALUES (1), (2) AS l(id) "
+            "JOIN pq_sc_full r ON l.id = 999 OR (r.ok AND CAST(r.s AS INT) > 0) "
+            "WHERE l.id = 1 ORDER BY rid"
+        )
+        assert [(r.lid, r.rid) for r in nlj_or.collect()] == [(1, 1)]
+
+        nlj_case = spark.sql(
+            "SELECT l.id AS lid, r.id AS rid "
+            "FROM pq_sc_left l JOIN pq_sc_full r "
+            "ON CASE WHEN l.all_false THEN CAST(r.s AS INT) > 0 ELSE false END"
+        )
+        assert nlj_case.collect() == []
+
+        neg_l = (
+            "-(CASE WHEN l.id = 1 THEN INTERVAL '-1' SECOND "
+            "WHEN l.id = 3 THEN INTERVAL '1' SECOND "
+            "ELSE INTERVAL '-106751991 04:00:54.775808' DAY TO SECOND END) > INTERVAL '0' SECOND"
+        )
+        neg_r = (
+            "-(CASE WHEN r.id = 1 THEN INTERVAL '-1' SECOND "
+            "WHEN r.id = 3 THEN INTERVAL '1' SECOND "
+            "ELSE INTERVAL '-106751991 04:00:54.775808' DAY TO SECOND END) > INTERVAL '0' SECOND"
+        )
+        nlj_neg = spark.sql(
+            f"SELECT l.id AS lid, r.id AS rid FROM pq_sc_full l JOIN pq_sc_full r "  # noqa: S608
+            f"ON (l.ok AND ({neg_l})) < (r.ok AND ({neg_r})) "
+            "ORDER BY lid, rid"
+        )
+        assert [(r.lid, r.rid) for r in nlj_neg.collect()] == [(2, 1), (3, 1), (4, 1)]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+        spark.catalog.dropTempView("pq_sc_full")
+        spark.catalog.dropTempView("pq_sc_left")
+
+
+def test_delta_short_circuit_predicate_preserves_scan_pruning(spark, tmp_path):
+    """Short-circuiting AND over a fallible ANSI CAST preserves Delta DataSourceExec pruning."""
+    delta_path = tmp_path / "delta_short_circuit_prune"
+    table_name = "delta_short_circuit_prune"
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    spark.sql(f"CREATE TABLE {table_name} (id INT, ts TIMESTAMP, s STRING) USING delta LOCATION '{delta_path}'")
+    try:
+        spark.sql(
+            f"INSERT INTO {table_name} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2020-01-01 00:00:00', '10'), "
+            "(2, TIMESTAMP '2021-01-01 00:00:00', 'not-an-int')"
+        )
+        q = spark.sql(
+            f"SELECT id FROM {table_name} "  # noqa: S608
+            "WHERE ts = TIMESTAMP '2020-01-01 00:00:00' AND CAST(s AS INT) = 10"
+        )
+        assert [r.id for r in q.collect()] == [1]
+        if not is_jvm_spark():
+            plan = q._explain_string()  # noqa: SLF001
+            assert "predicate=" in plan
+            assert "pruning_predicate=" in plan
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_parquet_spark60315_nullable_guard_does_not_swallow_null_and_error(spark, tmp_path):
+    """Non-nullable guard pushes into Parquet scan pruning while SPARK-60315 3VL still raises
+    ANSI cast errors on surviving NULL-guard rows instead of short-circuiting NULL as FALSE."""
+    path = tmp_path / "spark60315_3vl_guard.parquet"
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("nn_ok", pa.bool_(), nullable=False),
+            pa.field("nl_ok", pa.bool_(), nullable=True),
+            pa.field("s_nn", pa.string(), nullable=False),
+            pa.field("s_nl", pa.string(), nullable=False),
+        ]
+    )
+    rg1 = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int32()),
+            "nn_ok": pa.array([True, False, False], type=pa.bool_()),
+            "nl_ok": pa.array([True, False, None], type=pa.bool_()),
+            "s_nn": pa.array(["10", "bad_on_false", "bad_on_false"], type=pa.string()),
+            "s_nl": pa.array(["10", "bad_on_false", "bad_on_null"], type=pa.string()),
+        },
+        schema=schema,
+    )
+    rg2 = pa.table(
+        {
+            "id": pa.array([4, 5], type=pa.int32()),
+            "nn_ok": pa.array([False, False], type=pa.bool_()),
+            "nl_ok": pa.array([False, False], type=pa.bool_()),
+            "s_nn": pa.array(["bad_rg2", "bad_rg2"], type=pa.string()),
+            "s_nl": pa.array(["bad_rg2", "bad_rg2"], type=pa.string()),
+        },
+        schema=schema,
+    )
+    with pq.ParquetWriter(path, schema) as writer:
+        writer.write_table(rg1)
+        writer.write_table(rg2)
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.read.parquet(str(path)).createOrReplaceTempView("pq_spark60315_3vl")
+    try:
+        nn_query = "SELECT id FROM pq_spark60315_3vl WHERE nn_ok AND CAST(s_nn AS INT) > 0 ORDER BY id"
+        assert [r.id for r in spark.sql(nn_query).collect()] == [1]
+        if not is_jvm_spark():
+            plan = spark.sql(f"EXPLAIN {nn_query}").first()[0]
+            scan = next(line for line in plan.splitlines() if "DataSourceExec" in line)
+            assert "predicate=" in scan, plan
+            assert "pruning_predicate=" in scan, plan
+
+        if not is_jvm_spark() or pyspark_version() >= (4, 4):
+            with pytest.raises(Exception, match=r"(?i)(CAST_INVALID_INPUT|cannot cast)"):
+                spark.sql("SELECT id FROM pq_spark60315_3vl WHERE nl_ok AND CAST(s_nl AS INT) > 0").collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.catalog.dropTempView("pq_spark60315_3vl")

@@ -86,7 +86,7 @@ impl PlanResolver<'_> {
                 is_internal: _,
                 is_distinct,
                 ignore_nulls,
-                filter: None,
+                filter,
                 // TODO: `window` and `window_function` both have an `order_by` field.
                 //  Check: Which one should we use? Are they the same? Is one of them empty?
                 order_by: None,
@@ -97,6 +97,10 @@ impl PlanResolver<'_> {
                 if !named_arguments.is_empty() {
                     return Err(PlanError::todo("named window function arguments"));
                 }
+                let filter = match filter {
+                    Some(x) => Some(Box::new(self.resolve_expression(*x, schema, state).await?)),
+                    None => None,
+                };
                 let canonical_function_name = function_name.to_ascii_lowercase();
                 // `is_user_defined_function` is always false on the wire, so a registered
                 // Python UDAF arrives here as `UnresolvedFunction`. Look it up in the
@@ -137,7 +141,7 @@ impl PlanResolver<'_> {
                             partition_by,
                             order_by: sorts,
                             window_frame,
-                            filter: None,
+                            filter,
                             null_treatment: get_null_treatment(None),
                             distinct: is_distinct,
                         },
@@ -162,8 +166,26 @@ impl PlanResolver<'_> {
                             schema,
                         },
                     };
+                    let mut resolved_window = function(input)?;
+                    if let Some(filter) = filter {
+                        match &mut resolved_window {
+                            expr::Expr::WindowFunction(wf)
+                                if matches!(
+                                    wf.fun,
+                                    expr::WindowFunctionDefinition::AggregateUDF(_)
+                                ) =>
+                            {
+                                wf.params.filter = Some(filter);
+                            }
+                            _ => {
+                                return Err(PlanError::analysis(format!(
+                                    "FILTER predicate specified, but {function_name} is not an aggregate function"
+                                )));
+                            }
+                        }
+                    }
                     (
-                        function(input)?,
+                        resolved_window,
                         function_name,
                         argument_display_names,
                         is_distinct,

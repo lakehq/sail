@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::Schema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::LambdaVariable;
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, LambdaVariable};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown;
 use datafusion::physical_plan::joins::NestedLoopJoinExec;
@@ -17,7 +19,11 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     ReplaceChildrenOptions, replace_children_if_necessary,
 };
+use sail_common_datafusion::fallibility::physical_expr_can_fail_with;
 use sail_common_datafusion::input_file::projection_references_input_file_metadata;
+use sail_common_datafusion::session::time_zone::session_ansi_mode;
+use sail_common_datafusion::udf::contains_sail_barrier_physical;
+use sail_function::scalar::fallibility::udf_can_fail_override;
 
 /// Runs projection pushdown without crossing lambda schemas or file-context boundaries.
 #[derive(Debug, Default)]
@@ -37,8 +43,9 @@ impl PhysicalOptimizerRule for ContextSafeProjectionPushdown {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let ansi_mode = session_ansi_mode(config);
         let plan = plan
-            .transform_up(install_optimizer_boundary)
+            .transform_up(|node| install_optimizer_boundary(node, ansi_mode))
             .map(|result| result.data)?;
         let plan = self.datafusion_projection_pushdown.optimize(plan, config)?;
         plan.transform_up(remove_optimizer_boundary)
@@ -56,6 +63,7 @@ impl PhysicalOptimizerRule for ContextSafeProjectionPushdown {
 
 fn install_optimizer_boundary(
     plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     // A projection can reach this sort through other projections or filters during
     // pushdown, so guard the sort itself rather than only its original parent.
@@ -67,7 +75,12 @@ fn install_optimizer_boundary(
     }
     if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>()
         && let Some(filter) = join.filter()
-        && expression_contains_lambda_variable(filter.expression())?
+        && (expression_contains_lambda_variable(filter.expression())?
+            || join_filter_has_conditional_fallible_branch(
+                filter.expression(),
+                filter.schema(),
+                ansi_mode,
+            )?)
     {
         return Ok(Transformed::yes(Arc::new(
             LambdaJoinFilterBoundaryExec::new(plan),
@@ -103,6 +116,30 @@ fn remove_optimizer_boundary(
 
 fn expression_contains_lambda_variable(expression: &Arc<dyn PhysicalExpr>) -> Result<bool> {
     expression.exists(|expression| Ok(expression.is::<LambdaVariable>()))
+}
+
+fn join_filter_has_conditional_fallible_branch(
+    expression: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+    ansi_mode: bool,
+) -> Result<bool> {
+    if contains_sail_barrier_physical(expression) {
+        return Ok(true);
+    }
+    expression.exists(|node| {
+        let is_conditional = node.is::<CaseExpr>()
+            || node
+                .downcast_ref::<BinaryExpr>()
+                .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or));
+        Ok(is_conditional
+            && physical_expr_can_fail_with(
+                node,
+                schema,
+                ansi_mode,
+                Some(udf_can_fail_override),
+                None,
+            ))
+    })
 }
 
 fn projection_contains_lambda_variable(projection: &ProjectionExec) -> Result<bool> {
