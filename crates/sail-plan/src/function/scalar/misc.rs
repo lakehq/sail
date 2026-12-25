@@ -23,12 +23,16 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::misc::theta_sketch::{
     ThetaDifference, ThetaIntersection, ThetaSketchEstimate, ThetaUnion,
 };
+use sail_function::scalar::misc::tuple_sketch::{
+    TupleDifferenceDouble, TupleSketchEstimateDouble, TupleSketchSummaryDouble,
+    TupleSketchThetaDouble,
+};
 use sail_function::scalar::misc::uuid::Uuid;
 use sail_function::scalar::misc::version::Version;
 use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, evaluate_constant_argument};
 
 fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput { arguments, .. } = input;
@@ -146,6 +150,25 @@ fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     )
     .when(lit(true), value / lit(num_bits))
     .end()?)
+}
+
+/// Like Spark, this validates the constant mode even if there are no input rows.
+fn tuple_sketch_summary_double(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        mut arguments,
+        function_context,
+    } = input;
+    if let Some(mode) = arguments.get_mut(1) {
+        let value = evaluate_constant_argument(
+            mode,
+            "mode",
+            "tuple_sketch_summary_double",
+            &function_context,
+        )?;
+        TupleSketchSummaryDouble::parse_mode(&value)?;
+        *mode = lit(value);
+    }
+    Ok(ScalarUDF::from(TupleSketchSummaryDouble::new()).call(arguments))
 }
 
 fn theta_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -280,7 +303,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("theta_union", F::custom(theta_union)),
         (
             "tuple_difference_double",
-            F::unknown("tuple_difference_double"),
+            F::udf(TupleDifferenceDouble::new()),
         ),
         (
             "tuple_difference_integer",
@@ -312,7 +335,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         (
             "tuple_sketch_estimate_double",
-            F::unknown("tuple_sketch_estimate_double"),
+            F::udf(TupleSketchEstimateDouble::new()),
         ),
         (
             "tuple_sketch_estimate_integer",
@@ -320,7 +343,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         (
             "tuple_sketch_summary_double",
-            F::unknown("tuple_sketch_summary_double"),
+            F::custom(tuple_sketch_summary_double),
         ),
         (
             "tuple_sketch_summary_integer",
@@ -328,7 +351,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         (
             "tuple_sketch_theta_double",
-            F::unknown("tuple_sketch_theta_double"),
+            F::udf(TupleSketchThetaDouble::new()),
         ),
         (
             "tuple_sketch_theta_integer",

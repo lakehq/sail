@@ -25,6 +25,7 @@ pub mod schema_of_variant_agg;
 pub mod skewness;
 pub mod theta_sketch;
 pub mod try_avg;
+pub mod tuple_sketch;
 pub mod utils;
 pub mod vector_avg;
 pub mod vector_sum;

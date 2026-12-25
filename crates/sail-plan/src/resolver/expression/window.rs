@@ -27,6 +27,7 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, WinFunctionInput, get_null_treatment};
 use crate::function::get_built_in_window_function;
+use crate::function::signature::{bind_built_in_arguments, has_constant_arguments};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -96,9 +97,6 @@ impl PlanResolver<'_> {
                 let Ok(function_name) = <Vec<String>>::from(function_name).one() else {
                     return Err(PlanError::unsupported("qualified window function name"));
                 };
-                if !named_arguments.is_empty() {
-                    return Err(PlanError::todo("named window function arguments"));
-                }
                 let canonical_function_name = function_name.to_ascii_lowercase();
                 // `is_user_defined_function` is always false on the wire, so a registered
                 // Python UDAF arrives here as `UnresolvedFunction`. Look it up in the
@@ -123,6 +121,9 @@ impl PlanResolver<'_> {
                         })
                 });
                 if let Some(udaf) = registered_udaf {
+                    if !named_arguments.is_empty() {
+                        return Err(PlanError::todo("named window function arguments"));
+                    }
                     let (udaf, arguments, argument_display_names) = self
                         .resolve_registered_pyspark_udaf(
                             udaf,
@@ -146,9 +147,28 @@ impl PlanResolver<'_> {
                     }));
                     (window, function_name, argument_display_names, is_distinct)
                 } else {
+                    let (mut arguments, mut names) = Self::extract_kwargs(arguments);
+                    for (name, argument) in named_arguments {
+                        names.push(Some(name.into()));
+                        arguments.push(argument);
+                    }
+                    let arguments = bind_built_in_arguments(
+                        &function_name,
+                        arguments,
+                        &names,
+                        self.config.case_sensitive,
+                    )?;
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
                         .await?;
+                    let arguments = if has_constant_arguments(&canonical_function_name) {
+                        arguments
+                            .into_iter()
+                            .map(|argument| state.bind_query_parameters(argument))
+                            .collect::<datafusion_common::Result<Vec<_>>>()?
+                    } else {
+                        arguments
+                    };
                     let function = get_built_in_window_function(&canonical_function_name)?;
                     let input = WinFunctionInput {
                         arguments,

@@ -513,6 +513,16 @@ impl PlanFormatter for SparkPlanFormatter {
             "hll_sketch_agg" | "theta_sketch_agg" | "theta_union_agg" => Ok(
                 format_function_with_default_argument(name, arguments, 1, "12"),
             ),
+            "tuple_sketch_agg_double" => {
+                let mut arguments = arguments.clone();
+                let defaults = ["12", "sum"];
+                arguments.extend(defaults.iter().skip(arguments.len().saturating_sub(2)));
+                let distinct = if is_distinct { "DISTINCT " } else { "" };
+                Ok(format!("{name}({distinct}{})", arguments.join(", ")))
+            }
+            "tuple_sketch_summary_double" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "sum",
+            )),
             "hll_union" => Ok(format_function_with_default_argument(
                 name, arguments, 2, "false",
             )),

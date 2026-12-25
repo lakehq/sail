@@ -4443,7 +4443,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "failure": "not implemented: function: tuple_intersection_agg_double"
       }
     },
     {
@@ -4487,7 +4487,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -4509,7 +4509,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "failure": "not implemented: function: tuple_union_agg_double"
       }
     },
     {

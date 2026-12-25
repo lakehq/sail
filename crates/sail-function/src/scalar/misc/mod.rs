@@ -8,6 +8,7 @@ pub mod partition_id;
 pub mod raise_error;
 pub mod scalar_subquery_result;
 pub mod theta_sketch;
+pub mod tuple_sketch;
 pub mod uuid;
 pub mod version;
 

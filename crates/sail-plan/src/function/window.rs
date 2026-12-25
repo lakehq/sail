@@ -41,6 +41,7 @@ use sail_function::aggregate::regr::{Regr, RegrType};
 use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_function::aggregate::tuple_sketch::TupleSketchAggDouble;
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
@@ -48,7 +49,7 @@ use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::aggregate::coerce_string_sum_arguments;
+use crate::function::aggregate::{coerce_string_arguments_to_double, tuple_sketch_agg_double_args};
 use crate::function::common::{
     WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
     get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
@@ -143,7 +144,7 @@ fn spark_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         distinct,
         function_context,
     } = input;
-    let arguments = coerce_string_sum_arguments(
+    let arguments = coerce_string_arguments_to_double(
         arguments,
         None,
         function_context.schema.as_ref(),
@@ -177,6 +178,19 @@ fn vector_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         input.window_frame,
         input.ignore_nulls,
         false,
+    ))
+}
+
+fn tuple_sketch_agg_double(input: WinFunctionInput) -> PlanResult<expr::Expr> {
+    let args = tuple_sketch_agg_double_args(input.arguments, None, &input.function_context)?;
+    Ok(aggregate_udf_window_expr(
+        Arc::new(AggregateUDF::from(TupleSketchAggDouble::new())),
+        args,
+        input.partition_by,
+        input.order_by,
+        input.window_frame,
+        input.ignore_nulls,
+        input.distinct,
     ))
 }
 
@@ -795,6 +809,10 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ),
         ("theta_sketch_agg", F::custom(theta_sketch_agg)),
         ("theta_union_agg", F::custom(theta_union_agg)),
+        (
+            "tuple_sketch_agg_double",
+            F::custom(tuple_sketch_agg_double),
+        ),
         ("kurtosis", F::custom(kurtosis)),
         ("last", F::custom(last_value)),
         ("last_value", F::custom(last_value)),
