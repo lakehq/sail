@@ -1268,7 +1268,18 @@ pub(crate) async fn plan_iceberg_write(
             context.pointer == MetadataPointerAuthority::CatalogPropertyCas
                 && context.commit == CommitAuthority::IcebergMetadataLocationCas
         });
-    let resolve_write_base = writes_current_table && !initializes_catalog_pointer;
+    // Non-staged REST creates register the table in a deferred precondition before execution,
+    // so no catalog metadata pointer or storage metadata exists during planning.
+    let initializes_rest_table = replacement.is_none()
+        && planned_metadata_location.is_none()
+        && metadata_location.is_none()
+        && lakehouse_table.as_ref().is_some_and(|context| {
+            context.operation == sail_common_datafusion::catalog::LakehouseOperation::Create
+                && context.pointer == MetadataPointerAuthority::IcebergRest
+                && context.commit == CommitAuthority::IcebergRestCommit
+        });
+    let resolve_write_base =
+        writes_current_table && !initializes_catalog_pointer && !initializes_rest_table;
     let write_metadata_location = if resolve_write_base {
         // Path writes can carry table_type or metadata.* options without a pointer.
         // Use the same storage discovery for pin lookup and for loading the write base.
@@ -1307,8 +1318,9 @@ pub(crate) async fn plan_iceberg_write(
         Some(metadata_location_to_object_path_string(
             pinned.metadata_location(),
         )?)
-    } else if captured_metadata.is_some() {
-        // REST metadata is authoritative; no path discovery or metadata-file read is needed.
+    } else if captured_metadata.is_some() || initializes_rest_table {
+        // REST metadata is authoritative (or not yet created for a deferred REST create);
+        // no path discovery or metadata-file read is needed.
         None
     } else if is_replacement_cas || initializes_catalog_pointer {
         // A replacement reads the captured catalog pointer. A new table needs an unused location.
@@ -3168,6 +3180,130 @@ mod tests {
                 Some("s3://bucket/warehouse/tbl/metadata/v1.metadata.json"),
             )?
         );
+        Ok(())
+    }
+
+    fn rest_lakehouse_context(operation: LakehouseOperation) -> LakehouseExecutionContext {
+        LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("rest".to_string()),
+            vec!["rest".to_string(), "db".to_string(), "tbl".to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some("memory:///rest_tbl/".to_string()),
+            },
+            operation,
+            LakehouseFormat::Iceberg,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::Managed,
+                pointer: MetadataPointerAuthority::IcebergRest,
+                commit: CommitAuthority::IcebergRestCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        )
+    }
+
+    fn rest_write_test_inputs(
+        operation: LakehouseOperation,
+        snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    ) -> Result<(IcebergWriteNode, Arc<dyn ExecutionPlan>, LogicalPlan)> {
+        let mut field = datafusion::arrow::datatypes::Field::new(
+            "id",
+            datafusion::arrow::datatypes::DataType::Int32,
+            false,
+        );
+        field.set_metadata(std::collections::HashMap::from([(
+            "comment".to_string(),
+            "source id".to_string(),
+        )]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let logical_input = LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(datafusion_common::DFSchema::try_from(Arc::clone(&schema))?),
+        });
+        let physical_input: Arc<dyn ExecutionPlan> =
+            Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema));
+        let node = IcebergWriteNode::new(
+            Arc::new(logical_input.clone()),
+            IcebergWriteNodeOptions {
+                output: CommandOutput::Empty,
+                path: "memory:///rest_tbl/".to_string(),
+                mode: SinkMode::Append,
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options: vec![OptionLayer::OptionList {
+                    items: vec![("path".to_string(), "memory:///rest_tbl/".to_string())],
+                }],
+                lakehouse_table: Some(rest_lakehouse_context(operation)),
+                snapshot_pins,
+                planned_metadata_location: None,
+                defer_commit: false,
+                rewrite_spec_id: None,
+                target_file_size: None,
+                preserve_input_partitions: false,
+                rewrite_lineage: false,
+                rewrite_sort: None,
+            },
+        )?;
+        Ok((node, physical_input, logical_input))
+    }
+
+    #[tokio::test]
+    async fn plan_iceberg_write_requires_metadata_location_for_existing_rest_table() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.runtime_env().register_object_store(
+            datafusion::execution::object_store::ObjectStoreUrl::parse("memory:///")?.as_ref(),
+            Arc::new(object_store::memory::InMemory::new()),
+        );
+        let (node, physical_input, logical_input) =
+            rest_write_test_inputs(LakehouseOperation::Write, None)?;
+
+        let result = plan_iceberg_write(&ctx.state(), &logical_input, physical_input, &node).await;
+        assert!(matches!(
+            &result,
+            Err(err) if format!("{err}").contains("catalog-authoritative Iceberg table has no metadata location")
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_iceberg_write_skips_pointer_lookup_for_deferred_rest_create() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        let store = Arc::new(crate::io::test_store::TestStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        store.reject_list.store(true, Ordering::SeqCst);
+        ctx.runtime_env().register_object_store(
+            datafusion::execution::object_store::ObjectStoreUrl::parse("memory:///")?.as_ref(),
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+        );
+        let (node, physical_input, logical_input) = rest_write_test_inputs(
+            LakehouseOperation::Create,
+            Some(Arc::new(LakeSnapshotPins::default())),
+        )?;
+
+        let plan = plan_iceberg_write(&ctx.state(), &logical_input, physical_input, &node).await?;
+        let mut found_writer = false;
+        plan.apply(|node| {
+            if let Some(writer) = (node.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<crate::physical_plan::IcebergWriterExec>()
+            {
+                found_writer = true;
+                let write_context = writer.write_context();
+                assert!(write_context.base_table.is_none());
+                assert!(write_context.requirements.is_empty());
+                assert_eq!(write_context.writer_schema.fields().len(), 1);
+                assert!(!write_context.writer_schema.fields()[0].required);
+                assert!(write_context.writer_schema.fields()[0].doc.is_none());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(found_writer);
+        assert!(store.gets.lock().is_ok_and(|gets| gets.is_empty()));
         Ok(())
     }
 }

@@ -1784,6 +1784,11 @@ impl PlanResolver<'_> {
                                     skip_preconditions_on_empty_exec = info.is_some()
                                         && write_format.eq_ignore_ascii_case("delta")
                                         && is_replace;
+                                    if info.is_none()
+                                        && let Some(execution) = sink_info.lakehouse_table.as_mut()
+                                    {
+                                        execution.operation = LakehouseOperation::Create;
+                                    }
                                     let command = CatalogCommand::CreateTable {
                                         table: catalog_table,
                                         options: create_options,

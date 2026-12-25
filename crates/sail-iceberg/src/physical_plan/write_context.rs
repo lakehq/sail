@@ -254,8 +254,10 @@ pub fn prepare_iceberg_write_context(
         }
 
         let commit_writer_schema = schema_outcome.changed;
-        // Only a UUID lets us trust field IDs across compatible concurrent DDL.
-        // Schema updates also depend on the pinned schema and field ID allocation.
+        // Non-schema-evolving writes on UUID-bearing tables rely on `UuidMatch` plus commit-time
+        // `validate_writer_schema_compatibility` (and REST `CurrentSchemaIdMatch`) in
+        // `IcebergCommitExec` to reject incompatible schema changes while allowing compatible
+        // concurrent DDL. Schema updates and UUID-less legacy tables also pin schema/field IDs.
         let mut requirements = Vec::new();
         if let Some(uuid) = table_metadata.table_uuid {
             requirements.push(TableRequirement::UuidMatch { uuid });
