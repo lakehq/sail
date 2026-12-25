@@ -5255,7 +5255,7 @@ mod tests {
         )?);
         // Disable case-insensitive fallback so the simulated `RenameTable IF EXISTS` NotFound
         // branch tests direct eviction without triggering a case-insensitive table listing.
-        manager.set_case_sensitive(true);
+        let manager = Arc::new(manager.with_case_sensitive(true));
         // Default Sail sessions (`file_listing_cache.type = none`) configure the list files cache
         // limit to 0 so `get_list_files_cache()` returns `None`.
         let runtime = RuntimeEnvBuilder::new()

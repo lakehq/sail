@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use datafusion_expr::{LogicalPlan, ScalarUDF};
@@ -36,11 +35,12 @@ pub(crate) struct ResolvedDatabaseWithProvider {
 
 /// A manager for all catalogs registered with the session.
 /// Each catalog has a name and a corresponding [`CatalogProvider`] instance.
+#[derive(Clone)]
 pub struct CatalogManager {
     state: Arc<Mutex<CatalogManagerState>>,
-    case_sensitive: AtomicBool,
-    pub(super) temporary_views: TemporaryViewManager,
-    pub(super) tracker: CatalogObjectTracker,
+    case_sensitive: bool,
+    pub(super) temporary_views: Arc<TemporaryViewManager>,
+    pub(super) tracker: Arc<CatalogObjectTracker>,
 }
 
 pub(super) struct CatalogManagerState {
@@ -83,18 +83,23 @@ impl CatalogManager {
         };
         Ok(CatalogManager {
             state: Arc::new(Mutex::new(state)),
-            case_sensitive: AtomicBool::new(false),
+            case_sensitive: false,
             temporary_views: Default::default(),
             tracker: Default::default(),
         })
     }
 
     pub fn case_sensitive(&self) -> bool {
-        self.case_sensitive.load(Ordering::Acquire)
+        self.case_sensitive
     }
 
-    pub fn set_case_sensitive(&self, value: bool) {
-        self.case_sensitive.store(value, Ordering::Release);
+    /// Share the session's catalogs, temporary views and tracked objects while
+    /// keeping identifier resolution local to this statement.
+    pub fn with_case_sensitive(&self, case_sensitive: bool) -> Self {
+        Self {
+            case_sensitive,
+            ..self.clone()
+        }
     }
 
     pub(super) fn state(&self) -> CatalogResult<MutexGuard<'_, CatalogManagerState>> {

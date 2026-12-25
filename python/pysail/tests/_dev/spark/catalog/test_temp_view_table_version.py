@@ -670,6 +670,37 @@ def test_statement_reads_one_definition_of_a_view_changed_while_it_is_planned(
 
 
 @pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("statement", ["query", "view"])
+def test_statement_keeps_catalog_case_sensitivity_while_planning(spark, tables, run_while_planning, statement):
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting, "false")
+    table = tables("parquet", "id INT")
+    variant = table.name.upper()
+
+    def change_case():
+        spark.conf.set(setting, "false")
+        assert rows(spark, f"SELECT * FROM {table.name}") == [(2,)]
+
+    try:
+        table.insert("(1)")
+        spark.conf.set(setting, "true")
+        spark.sql(f"CREATE TEMP VIEW {variant} AS SELECT 2 AS id")
+        table.views.append(variant)
+        if statement == "query":
+            query = f"SELECT a.id, h.h, b.id FROM {table.name} a CROSS JOIN hook h CROSS JOIN default.{variant} b"
+            assert NOT_FOUND in run_while_planning(lambda: error(spark, query), change_case)
+            assert rows(spark, query) == [(2, 1, 1)]
+        else:
+            # The CREATE runs after planning and must still allow case-distinct names.
+            run_while_planning(f"CREATE TEMP VIEW {table.name} AS SELECT h + 2 AS id FROM hook", change_case)
+            table.views.append(table.name)
+            assert rows(spark, f"SELECT * FROM {table.name}") == [(3,)]
+            assert rows(spark, f"SELECT * FROM {variant}") == [(2,)]
+    finally:
+        spark.conf.set(setting, previous)
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
 def test_statement_reads_one_table_of_a_name_when_the_database_changes_while_it_is_planned(
     spark, tmp_path, run_while_planning
 ):

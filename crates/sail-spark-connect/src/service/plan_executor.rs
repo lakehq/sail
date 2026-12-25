@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -155,12 +156,15 @@ async fn handle_execute_plan(
             return Err(SparkError::internal("operation interrupted"));
         }
         result = async {
+            let mut execution_ctx = Cow::Borrowed(ctx);
             let plan = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
                 ctx.read_batch(batch)?.create_physical_plan().await?
             } else {
                 match Planner::from_context(ctx).as_ref() {
                     Planner::Legacy => {
-                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
+                        let config = spark.plan_config()?;
+                        execution_ctx = config.statement_context(ctx);
+                        resolve_and_execute_plan(&execution_ctx, config, plan)
                             .await?
                             .0
                     }
@@ -171,7 +175,7 @@ async fn handle_execute_plan(
                 }
             };
             let span = Span::enter_with_parent("JobRunner::execute", &span);
-            let stream = service.runner().execute(ctx, plan).in_span(span).await?;
+            let stream = service.runner().execute(&execution_ctx, plan).in_span(span).await?;
             Ok::<_, SparkError>(stream)
         } => result?,
     };
@@ -339,7 +343,9 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let reattachable = metadata.reattachable;
     let query_name = start.query_name.clone();
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
-    let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
+    let config = spark.plan_config()?;
+    let ctx = &config.statement_context(ctx);
+    let (plan, info) = resolve_and_execute_plan(ctx, config, plan).await?;
     let stream = service.runner().execute(ctx, plan).await?;
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;

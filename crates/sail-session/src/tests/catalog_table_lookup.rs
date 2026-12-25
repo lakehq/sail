@@ -599,9 +599,12 @@ impl Fixture {
 
     fn set_case_sensitive(&mut self, case_sensitive: bool) -> TestResult {
         self.case_sensitive = case_sensitive;
+        let manager = self.session.extension::<CatalogManager>()?;
         self.session
-            .extension::<CatalogManager>()?
-            .set_case_sensitive(case_sensitive);
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(manager.with_case_sensitive(case_sensitive)));
         Ok(())
     }
 
@@ -1111,6 +1114,27 @@ async fn test_identifier_read_does_not_see_views() -> TestResult {
         assert_eq!(resolution.error, not_found("temp"));
         assert_eq!(resolution.requests, ["table temp"]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_resolvers_sharing_a_session_keep_their_own_catalog_case_sensitivity() -> TestResult {
+    let fixture = Fixture::try_new(&[]).await?;
+    let folded = fixture.resolver();
+    let strict = PlanResolver::new(
+        &fixture.session,
+        Arc::new(PlanConfig {
+            case_sensitive: true,
+            ..PlanConfig::default()
+        }),
+    );
+    let query = from_ast_statement(parse_one_statement("SELECT * FROM T")?)?;
+    folded.resolve_named_plan(query.clone()).await?;
+    let Err(error) = strict.resolve_named_plan(query.clone()).await else {
+        return Err("strict resolver unexpectedly matched T to t".into());
+    };
+    assert_eq!(error.to_string(), format!("{NOT_FOUND}: T"));
+    folded.resolve_named_plan(query).await?;
     Ok(())
 }
 

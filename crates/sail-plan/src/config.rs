@@ -5,6 +5,9 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
+use datafusion::prelude::SessionContext;
+use sail_catalog::manager::CatalogManager;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::utils::datetime::{arrow_timezone_label, resolve_spark_timezone};
 use sail_python_udf::config::PySparkUdfConfig;
 
@@ -102,6 +105,22 @@ impl PlanConfig {
             pyspark_udf_config: Arc::new(PySparkUdfConfig::default()),
             ..Default::default()
         })
+    }
+
+    /// Use the same catalog settings during analysis and deferred command execution.
+    /// The default mode can borrow the session without taking a new state snapshot.
+    pub fn statement_context<'a>(&self, ctx: &'a SessionContext) -> Cow<'a, SessionContext> {
+        let Ok(manager) = ctx.extension::<CatalogManager>() else {
+            return Cow::Borrowed(ctx);
+        };
+        if manager.case_sensitive() == self.case_sensitive {
+            return Cow::Borrowed(ctx);
+        }
+        let mut state = ctx.state();
+        state
+            .config_mut()
+            .set_extension(Arc::new(manager.with_case_sensitive(self.case_sensitive)));
+        Cow::Owned(SessionContext::new_with_state(state))
     }
 
     /// Sets the session time zone id and the zone it resolves to.

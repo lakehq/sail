@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
-use sail_catalog::manager::CatalogManager;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 
@@ -31,9 +30,6 @@ pub struct PlanResolver<'a> {
 
 impl<'a> PlanResolver<'a> {
     pub fn new(ctx: &'a SessionContext, config: Arc<PlanConfig>) -> Self {
-        if let Ok(manager) = ctx.extension::<CatalogManager>() {
-            manager.set_case_sensitive(config.case_sensitive);
-        }
         Self {
             ctx,
             config,
