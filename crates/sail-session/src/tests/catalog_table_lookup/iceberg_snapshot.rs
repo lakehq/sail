@@ -2,9 +2,10 @@
 
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use object_store::ObjectStoreExt;
+use futures::TryStreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 use sail_iceberg::{IcebergLakeSource, IcebergTableSource};
 
 use super::*;
@@ -372,5 +373,565 @@ async fn test_iceberg_metadata_location_pin_key_matches_store_and_object_path() 
         iceberg_columns(&fixture, missing_plan).await.is_err(),
         "non-existent relative metadata_location must not be masked by an absolute pin"
     );
+    Ok(())
+}
+
+async fn run_sql_collect(
+    session: &SessionContext,
+    sql: &str,
+) -> Result<Vec<datafusion::arrow::array::RecordBatch>, String> {
+    let ast = parse_one_statement(sql).map_err(|e| e.to_string())?;
+    let spec_plan = from_ast_statement(ast).map_err(|e| e.to_string())?;
+    let logical = Box::pin(
+        PlanResolver::new(session, Arc::new(PlanConfig::default()))
+            .with_shared_ctes()
+            .resolve_named_plan(spec_plan),
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .plan;
+    let physical = Box::pin(session.state().create_physical_plan(&logical))
+        .await
+        .map_err(|e| e.to_string())?;
+    let batches = Box::pin(collect(physical, session.state().task_ctx()))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(batches)
+}
+
+async fn try_new_sql_iceberg_table(create_sql: &str) -> TestResult<(Fixture, Arc<InMemory>)> {
+    let fixture = Fixture::try_new(&[]).await?;
+    let store = register_memory_store(&fixture, "memory:///")?;
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(IcebergLakeSource))?;
+    run_sql_collect(
+        &fixture.session,
+        "CREATE TABLE hook (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///hook/'",
+    )
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    run_sql_collect(&fixture.session, create_sql)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    Ok((fixture, store))
+}
+
+fn collect_kv_rows(
+    batches: &[datafusion::arrow::array::RecordBatch],
+) -> TestResult<Vec<(i64, i64)>> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for k")?;
+        let vs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .ok_or("expected Int64Array for v")?;
+        for i in 0..batch.num_rows() {
+            rows.push((ks.value(i), vs.value(i)));
+        }
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+async fn query_kv_rows(session: &SessionContext, sql: &str) -> TestResult<Vec<(i64, i64)>> {
+    let batches = Box::pin(run_sql_collect(session, sql))
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    collect_kv_rows(&batches)
+}
+
+async fn current_iceberg_snapshot_id(session: &SessionContext) -> TestResult<Option<i64>> {
+    let url = IcebergLakeSource::parse_table_url(vec![LOCATION.to_string()]).await?;
+    let table = sail_iceberg::table::Table::load(&session.state(), url).await?;
+    Ok(table.metadata().current_snapshot().map(|s| s.snapshot_id()))
+}
+
+fn iceberg_commit_expected_snapshot_id(
+    physical: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> TestResult<Option<Option<i64>>> {
+    let mut expected = None;
+    physical.apply(|plan| {
+        if let Some(commit) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_iceberg::physical_plan::IcebergCommitExec>()
+        {
+            expected = Some(commit.expected_snapshot_id());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(expected.flatten())
+}
+
+fn iceberg_writer_base_schema_info(
+    physical: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> TestResult<Option<(i32, i32, Option<i64>)>> {
+    let mut info = None;
+    physical.apply(|plan| {
+        if let Some(writer) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_iceberg::physical_plan::IcebergWriterExec>()
+            && let Some(base) = &writer.write_context().base_table
+        {
+            info = Some((
+                base.current_schema_id,
+                base.last_column_id,
+                base.current_snapshot_id.filter(|&id| id != -1),
+            ));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(info)
+}
+
+fn has_iceberg_commit_exec(
+    physical: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> TestResult<bool> {
+    let mut found = false;
+    physical.apply(|plan| {
+        if (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_iceberg::physical_plan::IcebergCommitExec>()
+            .is_some()
+        {
+            found = true;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(found)
+}
+
+fn require_err<T, E>(result: Result<T, E>, message: &str) -> TestResult<E> {
+    match result {
+        Ok(_) => Err(message.into()),
+        Err(err) => Ok(err),
+    }
+}
+
+fn parse_query_plan(sql: &str) -> TestResult<spec::QueryPlan> {
+    match from_ast_statement(parse_one_statement(sql)?)? {
+        spec::Plan::Query(q) => Ok(q),
+        _ => Err(format!("expected query plan for: {sql}").into()),
+    }
+}
+
+fn make_iceberg_path_write_plan(
+    input_query: spec::QueryPlan,
+    mode: spec::SaveMode,
+    options: Vec<(String, String)>,
+) -> spec::Plan {
+    spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::Write(
+        spec::Write {
+            input: Box::new(input_query),
+            source: Some("iceberg".to_string()),
+            save_type: spec::SaveType::Path(LOCATION.to_string()),
+            mode: Some(mode),
+            sort_columns: vec![],
+            partitioning_columns: vec![],
+            clustering_columns: vec![],
+            bucket_by: None,
+            options,
+        },
+    )))
+}
+
+#[tokio::test]
+async fn test_iceberg_self_reading_overwrite_empty_bases_write_on_pinned_metadata() -> TestResult {
+    let (fixture, _store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+    assert_eq!(current_iceberg_snapshot_id(&fixture.session).await?, None);
+
+    // Commit a concurrent row when `t` is touched after reading empty `i`.
+    let session = fixture.session.clone();
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    fixture.on_request("hook", async move {
+        let ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO i VALUES (9, 90)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        hook_ok_clone.store(ok, Ordering::SeqCst);
+    })?;
+
+    let sql = "INSERT OVERWRITE i SELECT k, v FROM i UNION ALL SELECT k, v FROM hook";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    assert!(
+        current_iceberg_snapshot_id(&fixture.session)
+            .await?
+            .is_some()
+    );
+
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    // The write must stay pinned to the empty snapshot that the statement read (`Some(None)`)
+    // rather than picking up the concurrent commit.
+    assert_eq!(iceberg_commit_expected_snapshot_id(&physical)?, Some(None));
+    assert_eq!(
+        iceberg_writer_base_schema_info(&physical)?,
+        Some((0, 2, None))
+    );
+    let err = require_err(
+        Box::pin(collect(physical, fixture.session.state().task_ctx())).await,
+        "self-reading overwrite must reject concurrent commit",
+    )?;
+    assert!(
+        err.to_string().contains("conflict") || err.to_string().contains("snapshot"),
+        "expected commit conflict error, got: {err}"
+    );
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(9, 90)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_self_reading_overwrite_pins_read_snapshot_and_rejects_concurrent_commit()
+-> TestResult {
+    let (fixture, _store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+    run_sql_collect(&fixture.session, "INSERT INTO i VALUES (1, 10)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let snap_1 = current_iceberg_snapshot_id(&fixture.session)
+        .await?
+        .ok_or("expected initial snapshot")?;
+
+    let session = fixture.session.clone();
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    fixture.on_request("hook", async move {
+        let ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO i VALUES (9, 90)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        hook_ok_clone.store(ok, Ordering::SeqCst);
+    })?;
+
+    let sql = "INSERT OVERWRITE i SELECT k, v FROM i UNION ALL SELECT k, v FROM hook";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let snap_2 = current_iceberg_snapshot_id(&fixture.session)
+        .await?
+        .ok_or("expected second snapshot")?;
+    assert_ne!(snap_1, snap_2);
+
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(
+        iceberg_commit_expected_snapshot_id(&physical)?,
+        Some(Some(snap_1))
+    );
+    assert!(
+        Box::pin(collect(physical, fixture.session.state().task_ctx()))
+            .await
+            .is_err(),
+        "self-reading overwrite must reject concurrent commit"
+    );
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(1, 10), (9, 90)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_self_reading_write_infer_metadata_uses_pinned_snapshot() -> TestResult {
+    let (fixture, store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+
+    // Concurrent schema evolution (`v2.metadata.json` adds `extra BIGINT`, schema_id=1, last_column_id=3)
+    // committed when `t` is touched after `i` was read at `v1`.
+    let log = Arc::clone(&store);
+    fixture.on_request("hook", async move {
+        let v2_contents = format!(
+            r#"{{"format-version":2,"table-uuid":"9c12d441-03fe-4693-9a96-a0705ddf69c1","location":"{LOCATION}","last-sequence-number":0,"last-updated-ms":1000,"last-column-id":3,"schemas":[{{"type":"struct","schema-id":0,"fields":[{{"id":1,"name":"k","required":false,"type":"long"}},{{"id":2,"name":"v","required":false,"type":"long"}}]}},{{"type":"struct","schema-id":1,"fields":[{{"id":1,"name":"k","required":false,"type":"long"}},{{"id":2,"name":"v","required":false,"type":"long"}},{{"id":3,"name":"extra","required":false,"type":"long"}}]}}],"current-schema-id":1,"partition-specs":[{{"spec-id":0,"fields":[]}}],"default-spec-id":0,"last-partition-id":999,"sort-orders":[{{"order-id":0,"fields":[]}}],"default-sort-order-id":0,"properties":{{}},"snapshots":[],"snapshot-log":[],"metadata-log":[]}}"#
+        );
+        let _ = log
+            .put(&Path::from("i/metadata/v2.metadata.json"), v2_contents.into())
+            .await;
+    })?;
+
+    let sql = "INSERT INTO i (k, v) SELECT k, v FROM i UNION ALL SELECT k, v FROM hook";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(
+        iceberg_writer_base_schema_info(&physical)?,
+        Some((0, 2, None))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_non_self_reading_writes_do_not_pin_write_target() -> TestResult {
+    let (fixture, _store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+    run_sql_collect(
+        &fixture.session,
+        "CREATE TABLE src (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///src/'",
+    )
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    run_sql_collect(&fixture.session, "INSERT INTO src VALUES (7, 70)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    // Logical planning calls `infer_metadata` on `i` while `src` is pinned in `LakeSnapshotPins`.
+    let sql = "INSERT OVERWRITE i SELECT k, v FROM src UNION ALL SELECT 2 AS k, 20 AS v";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+
+    // Concurrent commit to `i` between logical and physical planning must be picked up fresh
+    // because `i` was never read by the statement.
+    run_sql_collect(&fixture.session, "INSERT INTO i VALUES (9, 90)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let snap_after = current_iceberg_snapshot_id(&fixture.session)
+        .await?
+        .ok_or("expected concurrent snapshot")?;
+
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(
+        iceberg_commit_expected_snapshot_id(&physical)?,
+        Some(Some(snap_after))
+    );
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(2, 20), (7, 70)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_time_travel_self_overwrite_does_not_pin_write_target() -> TestResult {
+    let (fixture, _store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+    run_sql_collect(&fixture.session, "INSERT INTO i VALUES (1, 10)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let snap_1 = current_iceberg_snapshot_id(&fixture.session)
+        .await?
+        .ok_or("expected initial snapshot")?;
+
+    let sql = format!("INSERT OVERWRITE i SELECT k, v FROM i VERSION AS OF {snap_1}");
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(&sql)?)?),
+    )
+    .await?
+    .plan;
+
+    run_sql_collect(&fixture.session, "INSERT INTO i VALUES (9, 90)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let snap_2 = current_iceberg_snapshot_id(&fixture.session)
+        .await?
+        .ok_or("expected second snapshot")?;
+    assert_ne!(snap_1, snap_2);
+
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(
+        iceberg_commit_expected_snapshot_id(&physical)?,
+        Some(Some(snap_2))
+    );
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(1, 10)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_non_committing_write_modes_bypass_snapshot_pins() -> TestResult {
+    let self_read_sql =
+        "SELECT k, v FROM i UNION ALL SELECT k, v FROM hook UNION ALL SELECT 2 AS k, 20 AS v";
+
+    // Case 1: Target still exists at a newer snapshot -> IgnoreIfExists is a no-op, ErrorIfExists fails.
+    for mode in [
+        spec::SaveMode::IgnoreIfExists,
+        spec::SaveMode::ErrorIfExists,
+    ] {
+        let (fixture, _store) = try_new_sql_iceberg_table(
+            "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+        )
+        .await?;
+        let session = fixture.session.clone();
+        fixture.on_request("hook", async move {
+            let _ = tokio::spawn(async move {
+                let _ = run_sql_collect(&session, "INSERT INTO i VALUES (10, 100)").await;
+            })
+            .await;
+        })?;
+        let plan =
+            make_iceberg_path_write_plan(parse_query_plan(self_read_sql)?, mode.clone(), vec![]);
+        let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+            .await?
+            .plan;
+        let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await;
+        match mode {
+            spec::SaveMode::IgnoreIfExists => {
+                let physical = physical?;
+                assert!(!has_iceberg_commit_exec(&physical)?);
+                Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+                assert_eq!(
+                    query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+                    vec![(10, 100)]
+                );
+            }
+            spec::SaveMode::ErrorIfExists => {
+                let err = require_err(
+                    physical,
+                    "ErrorIfExists must fail on existing Iceberg table",
+                )?;
+                assert!(
+                    err.to_string().contains("Iceberg table already exists"),
+                    "expected already-exists error, got: {err}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Case 2: Target metadata was deleted after the read -> non-committing modes inspect current
+    // storage rather than trusting the stale read pin.
+    let (fixture, store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+    let log = Arc::clone(&store);
+    fixture.on_request("hook", async move {
+        if let Ok(entries) = log
+            .list(Some(&Path::from("i/metadata")))
+            .try_collect::<Vec<_>>()
+            .await
+        {
+            for entry in entries {
+                let _ = log.delete(&entry.location).await;
+            }
+        }
+    })?;
+    let plan = make_iceberg_path_write_plan(
+        parse_query_plan(self_read_sql)?,
+        spec::SaveMode::ErrorIfExists,
+        vec![],
+    );
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+        .await?
+        .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert!(has_iceberg_commit_exec(&physical)?);
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(2, 20)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_self_reading_scoped_overwrites_pin_read_snapshot() -> TestResult {
+    for options in [
+        vec![("overwrite-mode".to_string(), "dynamic".to_string())],
+        vec![("replaceWhere".to_string(), "v = 10".to_string())],
+    ] {
+        let (fixture, _store) = try_new_sql_iceberg_table(
+            "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg PARTITIONED BY (v) LOCATION 'memory:///i/'",
+        )
+        .await?;
+        run_sql_collect(&fixture.session, "INSERT INTO i VALUES (1, 10)")
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let snap_1 = current_iceberg_snapshot_id(&fixture.session)
+            .await?
+            .ok_or("expected initial snapshot")?;
+
+        let session = fixture.session.clone();
+        let hook_ok = Arc::new(AtomicBool::new(false));
+        let hook_ok_clone = Arc::clone(&hook_ok);
+        fixture.on_request("hook", async move {
+            let ok = tokio::spawn(async move {
+                run_sql_collect(&session, "INSERT INTO i VALUES (9, 10)")
+                    .await
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            hook_ok_clone.store(ok, Ordering::SeqCst);
+        })?;
+
+        let plan = make_iceberg_path_write_plan(
+            parse_query_plan(
+                "SELECT k, v FROM i UNION ALL SELECT k, v FROM hook UNION ALL SELECT 2 AS k, 10 AS v",
+            )?,
+            spec::SaveMode::Overwrite,
+            options.clone(),
+        );
+        let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+            .await?
+            .plan;
+        assert!(hook_ok.load(Ordering::SeqCst));
+        let snap_2 = current_iceberg_snapshot_id(&fixture.session)
+            .await?
+            .ok_or("expected second snapshot")?;
+        assert_ne!(snap_1, snap_2);
+
+        let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+        assert_eq!(
+            iceberg_commit_expected_snapshot_id(&physical)?,
+            Some(Some(snap_1)),
+            "options {options:?} must pin expected_snapshot_id to read snapshot {snap_1}"
+        );
+        assert!(
+            Box::pin(collect(physical, fixture.session.state().task_ctx()))
+                .await
+                .is_err(),
+            "scoped overwrite with options {options:?} must reject concurrent commit on matching partition"
+        );
+    }
     Ok(())
 }

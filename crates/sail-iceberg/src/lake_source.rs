@@ -20,12 +20,12 @@ use sail_common_datafusion::catalog::managed::{
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CommitAuthority, LakehouseExecutionContext, MetadataPointerAuthority,
-    ScanAuthority,
+    ScanAuthority, canonical_storage_key,
 };
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
-    BucketBy, DataSource, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
-    create_sort_order, find_path_in_options,
+    BucketBy, DataSource, LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode,
+    SourceInfo, create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
@@ -101,7 +101,7 @@ impl DataSource for IcebergLakeSource {
         ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<Arc<dyn TableSource>> {
-        let scan = build_iceberg_scan(ctx, info).await?;
+        let scan = build_iceberg_scan(ctx, info, IcebergPinAccess::ReadWrite).await?;
         Ok(Arc::new(IcebergTableSource::new(scan)))
     }
 
@@ -110,7 +110,8 @@ impl DataSource for IcebergLakeSource {
         ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<datafusion::arrow::datatypes::SchemaRef> {
-        Ok(self.create_source(ctx, info).await?.schema())
+        let scan = build_iceberg_scan(ctx, info, IcebergPinAccess::ReadOnly).await?;
+        Ok(IcebergTableSource::new(scan).schema())
     }
 
     fn validate_write_options(
@@ -162,7 +163,7 @@ impl DataSource for IcebergLakeSource {
             cluster_by,
             options,
             lakehouse_table,
-            snapshot_pins: _,
+            snapshot_pins,
             overwrite_static_partition: _,
             catalog_commit: _,
         } = info;
@@ -189,6 +190,7 @@ impl DataSource for IcebergLakeSource {
                     sort_order,
                     options,
                     lakehouse_table,
+                    snapshot_pins,
                     planned_metadata_location: None,
                     defer_commit: false,
                     rewrite_spec_id: None,
@@ -533,14 +535,18 @@ impl LakeSource for IcebergLakeSource {
     async fn infer_metadata(
         &self,
         ctx: &dyn Session,
-        mut info: SourceInfo,
+        info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
-        // Iceberg writes bypass read snapshot pins in `plan_iceberg_write` (using the cached
-        // catalog metadata pointer for catalog-pointer tables or the latest storage metadata for
-        // storage-discovered tables) and always write against the table's current schema
-        // regardless of session `spark.wap.branch`.
-        info.snapshot_pins = None;
-        let (table, _) = load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
+        // Reuse an existing statement read pin for self-reading writes without pinning an unread
+        // write target on a cache miss, and always expose the table's current schema regardless of
+        // session `spark.wap.branch`.
+        let (table, _) = load_iceberg_read_table_with_pin_access(
+            ctx,
+            info,
+            IcebergReadPurpose::DataScan,
+            IcebergPinAccess::ReadOnly,
+        )
+        .await?;
         let current_schema = table.metadata().current_schema().ok_or_else(|| {
             DataFusionError::Plan("No current schema found in table metadata".to_string())
         })?;
@@ -789,8 +795,8 @@ impl LakeSource for IcebergLakeSource {
     }
 }
 
-#[derive(Clone, Debug, Educe)]
-#[educe(PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Clone, Educe)]
+#[educe(Debug, PartialEq, Eq, Hash, PartialOrd)]
 pub struct IcebergWriteNodeOptions {
     pub output: CommandOutput,
     pub path: String,
@@ -800,6 +806,8 @@ pub struct IcebergWriteNodeOptions {
     pub sort_order: Vec<Sort>,
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    #[educe(Debug(ignore), PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
     /// Base metadata already used to plan an operation's input files and schema.
     pub planned_metadata_location: Option<String>,
     /// Leaves the writer action stream uncommitted for a coordinator-owned operation.
@@ -1140,6 +1148,7 @@ pub(crate) async fn plan_iceberg_write(
         sort_order,
         options,
         lakehouse_table,
+        snapshot_pins,
         planned_metadata_location,
         defer_commit,
         rewrite_spec_id,
@@ -1234,10 +1243,41 @@ pub(crate) async fn plan_iceberg_write(
     let is_replacement_cas = replacement
         .as_ref()
         .is_some_and(|replacement| replacement.authority.is_metadata_location_cas());
+    // A committing write that reads its own table writes on the snapshot that the statement read,
+    // so overwrites validate against the read snapshot and schema/partition planning matches the
+    // read. Non-committing existence-check modes (`ErrorIfExists`, `IgnoreIfExists`) never commit
+    // against an existing table, so they inspect the current target directly.
+    let commits_existing_table = matches!(
+        mode,
+        PhysicalSinkMode::Append
+            | PhysicalSinkMode::Overwrite
+            | PhysicalSinkMode::OverwriteIf { .. }
+            | PhysicalSinkMode::OverwritePartitions
+    );
+    let pinned_table = if commits_existing_table
+        && captured_metadata.is_none()
+        && !is_replacement_cas
+        && planned_metadata_location.is_none()
+        && let Some(pins) = snapshot_pins.as_deref()
+        && let Ok(pin_metadata_location) = resolve_iceberg_metadata_location(
+            lakehouse_table.as_ref(),
+            metadata_location.clone(),
+            catalog_managed_table,
+        ) {
+        let pin_key = IcebergPinKey::new(&table_url, pin_metadata_location.as_deref())?;
+        pins.get::<IcebergPinKey, Table>(&pin_key)?
+    } else {
+        None
+    };
+
     // Authorize storage access through actual reads/writes, not a missing-object HEAD:
     // S3 can return 403 without ListBucket even with valid GetObject/PutObject access.
     // Failed writer/manifest writes stop publication; REST session credentials remain unused.
-    let metadata_path = if captured_metadata.is_some() {
+    let metadata_path = if let Some(pinned) = &pinned_table {
+        Some(metadata_location_to_object_path_string(
+            pinned.metadata_location(),
+        )?)
+    } else if captured_metadata.is_some() {
         // REST metadata is authoritative; no path discovery or metadata-file read is needed.
         None
     } else if is_replacement_cas {
@@ -1282,11 +1322,13 @@ pub(crate) async fn plan_iceberg_write(
         _ => {}
     }
 
-    let table = if let Some(metadata_path) = &metadata_path {
+    let table = if let Some(pinned) = pinned_table {
+        Some(pinned)
+    } else if let Some(metadata_path) = &metadata_path {
         let catalog_table = lakehouse_table
             .as_ref()
             .map(|t| (t.catalog_provider_id.0.as_str(), t.catalog_table()));
-        Some(
+        Some(Arc::new(
             Table::load_with_session_for_table(
                 ctx,
                 table_url.clone(),
@@ -1301,7 +1343,7 @@ pub(crate) async fn plan_iceberg_write(
                 catalog_table,
             )
             .await?,
-        )
+        ))
     } else {
         None
     };
@@ -1310,7 +1352,7 @@ pub(crate) async fn plan_iceberg_write(
         .as_ref()
         .map_or(table_url, |table| table.table_url().clone());
     let existing_partition_columns = table
-        .as_ref()
+        .as_deref()
         .map(IcebergLakeSource::partition_columns_from_metadata)
         .transpose()?;
     let resolved_write_target = if let Some(staged) = replacement.as_ref()
@@ -1342,7 +1384,7 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         crate::wap::resolve_write_target(
             ctx,
-            table.as_ref().map(Table::metadata),
+            table.as_deref().map(Table::metadata),
             &table_properties,
             iceberg_options.branch.as_deref(),
         )?
@@ -1492,7 +1534,7 @@ pub(crate) async fn plan_iceberg_write(
                 metadata_path.clone(),
                 captured_metadata
                     .as_ref()
-                    .or_else(|| table.as_ref().map(Table::metadata)),
+                    .or_else(|| table.as_deref().map(Table::metadata)),
                 writer_input_schema.as_ref(),
             )
         })
@@ -1521,7 +1563,7 @@ pub(crate) async fn plan_iceberg_write(
         replacement
             .as_ref()
             .map(|replacement| &replacement.metadata)
-            .or_else(|| table.as_ref().map(Table::metadata)),
+            .or_else(|| table.as_deref().map(Table::metadata)),
         &options,
         &resolved_partition_columns,
         &mode,
@@ -1714,9 +1756,18 @@ impl IcebergLakeSource {
     // TODO: Add row-level UPDATE and configurable COW/MOR strategy selection.
 }
 
-async fn build_iceberg_scan(ctx: &dyn Session, info: SourceInfo) -> Result<Arc<IcebergScan>> {
-    let (table, mut iceberg_options) =
-        load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
+async fn build_iceberg_scan(
+    ctx: &dyn Session,
+    info: SourceInfo,
+    pin_access: IcebergPinAccess,
+) -> Result<Arc<IcebergScan>> {
+    let (table, mut iceberg_options) = load_iceberg_read_table_with_pin_access(
+        ctx,
+        info,
+        IcebergReadPurpose::DataScan,
+        pin_access,
+    )
+    .await?;
     crate::wap::apply_wap_read_branch(ctx, table.metadata(), &mut iceberg_options)?;
     // Temporary views retain versioned scans across statements. Do not freeze a
     // session-dependent primary key on a scan that will not be resolved again.
@@ -1732,6 +1783,72 @@ pub(crate) enum IcebergReadPurpose {
     MetadataRelation,
 }
 
+#[derive(Clone, Copy)]
+enum IcebergPinAccess {
+    /// Uses an existing pin for a table already read earlier in the statement,
+    /// without inserting a write target into the pin map on a cache miss.
+    ReadOnly,
+    /// Reads an existing pin or records the loaded table on a cache miss.
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum IcebergPinKey {
+    TableRoot {
+        scheme: String,
+        authority: String,
+        path: String,
+        query: Option<String>,
+        fragment: Option<String>,
+    },
+    MetadataFile {
+        table_scheme: String,
+        table_authority: String,
+        table_path: String,
+        table_query: Option<String>,
+        table_fragment: Option<String>,
+        store_scheme: String,
+        store_authority: String,
+        object_path: String,
+    },
+}
+
+impl IcebergPinKey {
+    fn new(table_url: &Url, metadata_location: Option<&str>) -> Result<Self> {
+        let (scheme, authority) = canonical_storage_key(table_url);
+        let path = match table_url.path() {
+            "/" => "/".to_string(),
+            p => p.trim_end_matches('/').to_string(),
+        };
+        let query = table_url.query().map(str::to_string);
+        let fragment = table_url.fragment().map(str::to_string);
+        match metadata_location {
+            Some(location) => {
+                let parsed_url = crate::utils::parse_absolute_url(location);
+                let store_url = parsed_url.as_ref().unwrap_or(table_url);
+                let (store_scheme, store_authority) = canonical_storage_key(store_url);
+                Ok(Self::MetadataFile {
+                    table_scheme: scheme,
+                    table_authority: authority,
+                    table_path: path,
+                    table_query: query,
+                    table_fragment: fragment,
+                    store_scheme,
+                    store_authority,
+                    object_path: metadata_location_to_object_path_string(location)?,
+                })
+            }
+            None => Ok(Self::TableRoot {
+                scheme,
+                authority,
+                path,
+                query,
+                fragment,
+            }),
+        }
+    }
+}
+
 fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
     if options.start_snapshot_id.is_some() {
         return options.end_snapshot_id.is_some();
@@ -1745,8 +1862,18 @@ fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
 
 pub(crate) async fn load_iceberg_read_table(
     ctx: &dyn Session,
+    info: SourceInfo,
+    read_purpose: IcebergReadPurpose,
+) -> Result<(Arc<Table>, IcebergReadOptions)> {
+    load_iceberg_read_table_with_pin_access(ctx, info, read_purpose, IcebergPinAccess::ReadWrite)
+        .await
+}
+
+async fn load_iceberg_read_table_with_pin_access(
+    ctx: &dyn Session,
     mut info: SourceInfo,
     read_purpose: IcebergReadPurpose,
+    pin_access: IcebergPinAccess,
 ) -> Result<(Arc<Table>, IcebergReadOptions)> {
     // Live reads (plain reads and mutable branch reads) of a table in one statement share one
     // metadata version, while explicit time-travel, tag, ref, and snapshot-id reads stay unpinned
@@ -1757,31 +1884,11 @@ pub(crate) async fn load_iceberg_read_table(
     let pins = info.snapshot_pins.take();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
     let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
-    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-    enum IcebergPinKey {
-        TableRoot(Url),
-        MetadataFile {
-            table_url: Url,
-            store_scheme: String,
-            store_authority: String,
-            object_path: String,
-        },
-    }
-
     let pin_key = match &pins {
-        Some(_) => Some(match &read.metadata_location {
-            Some(location) => {
-                let parsed_url = crate::utils::parse_absolute_url(location);
-                let store_url = parsed_url.as_ref().unwrap_or(&read.table_url);
-                IcebergPinKey::MetadataFile {
-                    table_url: read.table_url.clone(),
-                    store_scheme: store_url.scheme().to_string(),
-                    store_authority: store_url.authority().to_string(),
-                    object_path: metadata_location_to_object_path_string(location)?,
-                }
-            }
-            None => IcebergPinKey::TableRoot(read.table_url.clone()),
-        }),
+        Some(_) => Some(IcebergPinKey::new(
+            &read.table_url,
+            read.metadata_location.as_deref(),
+        )?),
         None => None,
     };
     if let (Some(pins), Some(pin_key)) = (&pins, &pin_key)
@@ -1809,7 +1916,9 @@ pub(crate) async fn load_iceberg_read_table(
         }
         result => Arc::new(result?),
     };
-    if let (Some(pins), Some(pin_key)) = (&pins, pin_key) {
+    if matches!(pin_access, IcebergPinAccess::ReadWrite)
+        && let (Some(pins), Some(pin_key)) = (&pins, pin_key)
+    {
         pins.insert(pin_key, Arc::clone(&table))?;
     }
     Ok((table, read.options))
@@ -2257,6 +2366,7 @@ mod tests {
                         sort_order: vec![],
                         options: vec![],
                         lakehouse_table: None,
+                        snapshot_pins: None,
                         planned_metadata_location: None,
                         defer_commit,
                         rewrite_spec_id: None,
@@ -2718,6 +2828,39 @@ mod tests {
             &result,
             Err(err) if format!("{err}").contains("requires server-side scan planning")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn iceberg_pin_key_canonicalizes_scheme_and_trailing_slash()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let s3_url = Url::parse("s3://bucket/warehouse/tbl/")?;
+        let s3a_url = Url::parse("s3a://bucket/warehouse/tbl")?;
+        assert_eq!(
+            IcebergPinKey::new(&s3_url, None)?,
+            IcebergPinKey::new(&s3a_url, None)?
+        );
+
+        let abfs_url = Url::parse("abfs://cont@acct.dfs.core.windows.net/tbl/")?;
+        let abfss_url = Url::parse("abfss://cont@acct.dfs.core.windows.net/tbl")?;
+        assert_eq!(
+            IcebergPinKey::new(
+                &abfs_url,
+                Some("abfs://cont@acct.dfs.core.windows.net/tbl/metadata/v1.metadata.json"),
+            )?,
+            IcebergPinKey::new(
+                &abfss_url,
+                Some("abfss://cont@acct.dfs.core.windows.net/tbl/metadata/v1.metadata.json"),
+            )?
+        );
+
+        assert_ne!(
+            IcebergPinKey::new(&s3_url, None)?,
+            IcebergPinKey::new(
+                &s3_url,
+                Some("s3://bucket/warehouse/tbl/metadata/v1.metadata.json"),
+            )?
+        );
         Ok(())
     }
 }
