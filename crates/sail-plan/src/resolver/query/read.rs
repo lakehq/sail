@@ -251,11 +251,16 @@ impl PlanResolver<'_> {
     ) -> Result<CatalogTableLookup, CatalogError> {
         if let Some(lookup) = state.get_catalog_table_lookup(None, &table)
             && (!bound
-                || table.iter().skip(1).eq(lookup
-                    .0
-                    .database
-                    .iter()
-                    .chain(std::iter::once(&lookup.0.name))))
+                || match &lookup.1 {
+                    // A provider may expand a namespace in its status. Compare the same
+                    // fully qualified identifier that a stored table reference captures.
+                    Some(resolved) => table == resolved.execution.catalog_table,
+                    None => table.iter().skip(1).eq(lookup
+                        .0
+                        .database
+                        .iter()
+                        .chain(std::iter::once(&lookup.0.name))),
+                })
         {
             return Ok(lookup);
         }
