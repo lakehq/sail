@@ -119,6 +119,8 @@ export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://cata
 
 See the [Iceberg DDL support matrix](./index.md#iceberg) for supported operations.
 
-- Registering an existing table requires access to the register-table endpoint and the metadata file for that table.
+- Registering an existing table or view (`CALL system.register_table` / `CALL system.register_view`) requires server support for the corresponding register endpoint and access to the metadata file. `CALL system.unregister_table` unbinds a table from the catalog without deleting underlying storage files when the server advertises the unregister endpoint.
+- Namespace DDL supports `ALTER DATABASE/NAMESPACE ... SET/UNSET DBPROPERTIES`, `SET LOCATION`, and `COMMENT ON DATABASE/NAMESPACE` on servers that expose the namespace property-update endpoint.
+- View DDL supports `ALTER VIEW ... RENAME TO` (same- and cross-namespace) on servers that expose the view-rename endpoint.
 - Format upgrades require server support for the target version. Column defaults require Iceberg format version 3 and typed literals.
 - `DROP TABLE ... PURGE` requests deletion of the data for the table. Support and deletion behavior depend on the catalog server.
