@@ -323,7 +323,10 @@ use sail_function::scalar::xml::schema_of_xml::SchemaOfXml;
 use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
-use sail_function::window::{FirstLastValue, FirstLastValueKind, Ntile};
+use sail_function::window::{
+    FirstLastValue, FirstLastValueKind, Ntile, RangeBoundMode, SparkTemporalRangeUdwf,
+    TemporalRangeConfig, TemporalRangeInner,
+};
 use sail_iceberg::datasource::iceberg_schema_evolution_adapter;
 use sail_iceberg::datasource::imported_source::IcebergImportedFileSource;
 use sail_iceberg::physical_plan::merge_metadata_exec::UnsupportedIcebergRowScanExec;
@@ -410,6 +413,118 @@ use crate::proto::encode::{
 use crate::proto::encode::{try_encode_physical_expr, try_encode_physical_plan};
 
 pub struct RemoteExecutionCodec;
+
+impl RemoteExecutionCodec {
+    pub fn with_task_context(task_ctx: Arc<TaskContext>) -> TaskContextExecutionCodec {
+        TaskContextExecutionCodec { task_ctx }
+    }
+
+    fn encode_range_bound_mode(mode: RangeBoundMode) -> i32 {
+        match mode {
+            RangeBoundMode::Unbounded => r#gen::RangeBoundMode::Unbounded as i32,
+            RangeBoundMode::CurrentRow => r#gen::RangeBoundMode::CurrentRow as i32,
+            RangeBoundMode::Expr => r#gen::RangeBoundMode::Expr as i32,
+        }
+    }
+
+    fn try_decode_range_bound_mode(raw: i32) -> Result<RangeBoundMode> {
+        match r#gen::RangeBoundMode::try_from(raw)
+            .map_err(|_| plan_datafusion_err!("invalid RangeBoundMode value: {raw}"))?
+        {
+            r#gen::RangeBoundMode::Unbounded => Ok(RangeBoundMode::Unbounded),
+            r#gen::RangeBoundMode::CurrentRow => Ok(RangeBoundMode::CurrentRow),
+            r#gen::RangeBoundMode::Expr => Ok(RangeBoundMode::Expr),
+        }
+    }
+}
+
+pub struct TaskContextExecutionCodec {
+    task_ctx: Arc<TaskContext>,
+}
+
+impl Debug for TaskContextExecutionCodec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TaskContextExecutionCodec")
+    }
+}
+
+impl PhysicalExtensionCodec for TaskContextExecutionCodec {
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        RemoteExecutionCodec.try_decode(buf, inputs, ctx, proto_converter)
+    }
+
+    fn try_encode(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        buf: &mut Vec<u8>,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        RemoteExecutionCodec.try_encode(node, buf, proto_converter)
+    }
+
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        if buf.is_empty()
+            && let Some(udf) = self.task_ctx.scalar_functions().get(name).cloned()
+        {
+            return Ok(udf);
+        }
+        RemoteExecutionCodec.try_decode_udf(name, buf)
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udf(node, buf)
+    }
+
+    fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
+        if buf.is_empty()
+            && let Some(udaf) = self.task_ctx.aggregate_functions().get(name).cloned()
+        {
+            return Ok(udaf);
+        }
+        RemoteExecutionCodec.try_decode_udaf(name, buf)
+    }
+
+    fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udaf(node, buf)
+    }
+
+    fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
+        if buf.is_empty()
+            && let Some(udwf) = self.task_ctx.window_functions().get(name).cloned()
+        {
+            return Ok(udwf);
+        }
+        RemoteExecutionCodec.decode_udwf_with_codec(self, name, buf)
+    }
+
+    fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udwf(node, buf)
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn PhysicalExpr>],
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        RemoteExecutionCodec.try_decode_expr(buf, inputs, ctx)
+    }
+
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        RemoteExecutionCodec.try_encode_expr(node, buf, ctx)
+    }
+}
 
 impl Debug for RemoteExecutionCodec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -6427,50 +6542,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     }
 
     fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
-        let udwf = ExtendedWindowUdf::decode(buf)
-            .map_err(|e| plan_datafusion_err!("failed to decode udwf: {e}"))?;
-        let ExtendedWindowUdf { udwf_kind } = udwf;
-        match udwf_kind {
-            Some(UdwfKind::Standard(r#gen::StandardUdwf {})) => match name {
-                "cume_dist" => Ok(cume_dist_udwf()),
-                "dense_rank" => Ok(dense_rank_udwf()),
-                "first" | "first_value" => Ok(first_value_udwf()),
-                "lag" => Ok(lag_udwf()),
-                "last" | "last_value" => Ok(last_value_udwf()),
-                "lead" => Ok(lead_udwf()),
-                "nth_value" => Ok(nth_value_udwf()),
-                "ntile" => Ok(Arc::new(WindowUDF::from(Ntile::new()))),
-                "rank" => Ok(rank_udwf()),
-                "row_number" => Ok(row_number_udwf()),
-                "percent_rank" => Ok(percent_rank_udwf()),
-                _ => plan_err!("Could not find Window Function: {name}"),
-            },
-            Some(UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
-                first,
-                ignore_nulls,
-                mode,
-            })) => {
-                let fun = match r#gen::FirstLastValueMode::try_from(mode)
-                    .unwrap_or(r#gen::FirstLastValueMode::Unspecified)
-                {
-                    r#gen::FirstLastValueMode::First => FirstLastValue::first(ignore_nulls),
-                    r#gen::FirstLastValueMode::Last => FirstLastValue::last(ignore_nulls),
-                    r#gen::FirstLastValueMode::Nth => FirstLastValue::nth(ignore_nulls),
-                    r#gen::FirstLastValueMode::NthReversed => {
-                        FirstLastValue::nth_reversed(ignore_nulls)
-                    }
-                    r#gen::FirstLastValueMode::Unspecified => {
-                        if first {
-                            FirstLastValue::first(ignore_nulls)
-                        } else {
-                            FirstLastValue::last(ignore_nulls)
-                        }
-                    }
-                };
-                Ok(Arc::new(WindowUDF::from(fun)))
-            }
-            None => plan_err!("ExtendedWindowUdf: no UDWF found for {name}"),
-        }
+        self.decode_udwf_with_codec(self, name, buf)
     }
 
     fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
@@ -6485,6 +6557,41 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 first: matches!(func.kind(), FirstLastValueKind::First),
                 ignore_nulls: func.ignore_nulls(),
                 mode,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<SparkTemporalRangeUdwf>() {
+            let cfg = func.config();
+            let (inner_is_udwf, inner_name, inner_definition, distinct) = match &cfg.inner {
+                TemporalRangeInner::Aggregate { udaf, distinct } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udaf(udaf, &mut inner_buf)?;
+                    (false, udaf.name().to_string(), inner_buf, *distinct)
+                }
+                TemporalRangeInner::WindowUdf { udwf } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udwf(udwf, &mut inner_buf)?;
+                    (true, udwf.name().to_string(), inner_buf, false)
+                }
+            };
+            let inner_arg_count = u32::try_from(cfg.inner_arg_count).map_err(|_| {
+                plan_datafusion_err!(
+                    "SparkTemporalRangeUdwf inner_arg_count {} does not fit in u32",
+                    cfg.inner_arg_count
+                )
+            })?;
+            UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound: Self::encode_range_bound_mode(cfg.start_bound),
+                end_bound: Self::encode_range_bound_mode(cfg.end_bound),
+                sort_options: Some(r#gen::SortOptions {
+                    descending: cfg.sort_options.descending,
+                    nulls_first: cfg.sort_options.nulls_first,
+                }),
+                inner_arg_count,
+                has_filter: cfg.has_filter,
+                ignore_nulls: cfg.ignore_nulls,
             })
         } else if node.inner().is::<Ntile>()
             || node.inner().is::<CumeDist>()
@@ -6742,6 +6849,121 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
 }
 
 impl RemoteExecutionCodec {
+    fn decode_udwf_with_codec(
+        &self,
+        inner_codec: &dyn PhysicalExtensionCodec,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<WindowUDF>> {
+        if buf.is_empty() {
+            static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<WindowUDF>>> =
+                LazyLock::new(|| {
+                    let mut functions = HashMap::new();
+                    for udwf in SessionStateDefaults::default_window_functions() {
+                        for name in std::iter::once(udwf.name())
+                            .chain(udwf.aliases().iter().map(String::as_str))
+                        {
+                            functions.insert(name.to_string(), Arc::clone(&udwf));
+                        }
+                    }
+                    functions
+                });
+            if let Some(udwf) = DEFAULT_FUNCTIONS.get(name) {
+                return Ok(Arc::clone(udwf));
+            }
+        }
+        let udwf = ExtendedWindowUdf::decode(buf)
+            .map_err(|e| plan_datafusion_err!("failed to decode udwf: {e}"))?;
+        let ExtendedWindowUdf { udwf_kind } = udwf;
+        match udwf_kind {
+            Some(UdwfKind::Standard(r#gen::StandardUdwf {})) => match name {
+                "cume_dist" => Ok(cume_dist_udwf()),
+                "dense_rank" => Ok(dense_rank_udwf()),
+                "first" | "first_value" => Ok(first_value_udwf()),
+                "lag" => Ok(lag_udwf()),
+                "last" | "last_value" => Ok(last_value_udwf()),
+                "lead" => Ok(lead_udwf()),
+                "nth_value" => Ok(nth_value_udwf()),
+                "ntile" => Ok(Arc::new(WindowUDF::from(Ntile::new()))),
+                "rank" => Ok(rank_udwf()),
+                "row_number" => Ok(row_number_udwf()),
+                "percent_rank" => Ok(percent_rank_udwf()),
+                _ => plan_err!("Could not find Window Function: {name}"),
+            },
+            Some(UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
+                first,
+                ignore_nulls,
+                mode,
+            })) => {
+                let fun = match r#gen::FirstLastValueMode::try_from(mode)
+                    .unwrap_or(r#gen::FirstLastValueMode::Unspecified)
+                {
+                    r#gen::FirstLastValueMode::First => FirstLastValue::first(ignore_nulls),
+                    r#gen::FirstLastValueMode::Last => FirstLastValue::last(ignore_nulls),
+                    r#gen::FirstLastValueMode::Nth => FirstLastValue::nth(ignore_nulls),
+                    r#gen::FirstLastValueMode::NthReversed => {
+                        FirstLastValue::nth_reversed(ignore_nulls)
+                    }
+                    r#gen::FirstLastValueMode::Unspecified => {
+                        if first {
+                            FirstLastValue::first(ignore_nulls)
+                        } else {
+                            FirstLastValue::last(ignore_nulls)
+                        }
+                    }
+                };
+                Ok(Arc::new(WindowUDF::from(fun)))
+            }
+            Some(UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound,
+                end_bound,
+                sort_options,
+                inner_arg_count,
+                has_filter,
+                ignore_nulls,
+            })) => {
+                let inner = if inner_is_udwf {
+                    TemporalRangeInner::WindowUdf {
+                        udwf: inner_codec.try_decode_udwf(&inner_name, &inner_definition)?,
+                    }
+                } else {
+                    TemporalRangeInner::Aggregate {
+                        udaf: inner_codec.try_decode_udaf(&inner_name, &inner_definition)?,
+                        distinct,
+                    }
+                };
+                let start_bound = Self::try_decode_range_bound_mode(start_bound)?;
+                let end_bound = Self::try_decode_range_bound_mode(end_bound)?;
+                let sort_options = sort_options.ok_or_else(|| {
+                    plan_datafusion_err!("SparkTemporalRangeUdwf missing sort_options")
+                })?;
+                let inner_arg_count = usize::try_from(inner_arg_count).map_err(|_| {
+                    plan_datafusion_err!(
+                        "SparkTemporalRangeUdwf inner_arg_count {inner_arg_count} does not fit in usize"
+                    )
+                })?;
+                let udwf = SparkTemporalRangeUdwf::new(TemporalRangeConfig {
+                    inner,
+                    start_bound,
+                    end_bound,
+                    sort_options: SortOptions {
+                        descending: sort_options.descending,
+                        nulls_first: sort_options.nulls_first,
+                    },
+                    inner_arg_count,
+                    has_filter,
+                    ignore_nulls,
+                });
+                Ok(Arc::new(WindowUDF::from(udwf)))
+            }
+            None => plan_err!("ExtendedWindowUdf: no UDWF found for {name}"),
+        }
+    }
+
     #[expect(clippy::type_complexity)]
     fn try_decode_cast_column_expr(
         &self,
