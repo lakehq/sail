@@ -228,3 +228,43 @@ Feature: TIME data type support
          |-- CAST(NULL AS TIME(0)): time(0) (nullable = true)
          |-- CAST(NULL AS TIME(8)): time(8) (nullable = true)
         """
+
+    @spark-4.1
+    Scenario: Multi-row VALUES and UNION ALL widen TIME(p) precision cleanly
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT typeof(c) AS t FROM VALUES (CAST(TIME '01:02:03' AS TIME(3))), (NULL) AS v(c)
+        """
+      Then query result
+        | t       |
+        | time(3) |
+        | time(3) |
+      When query
+        """
+        SELECT typeof(c) AS t FROM VALUES (CAST(TIME '01:02:03' AS TIME(3))), (TIME '01:02:03.123456') AS v(c)
+        """
+      Then query result
+        | t       |
+        | time(6) |
+        | time(6) |
+      When query
+        """
+        SELECT typeof(c) AS t FROM VALUES (CAST(TIME '01:02:03' AS TIME(3))), (TIME '01:02:03.1234567') AS v(c)
+        """
+      Then query result
+        | t       |
+        | time(7) |
+        | time(7) |
+      When query
+        """
+        SELECT typeof(c) AS t FROM (
+          SELECT CAST(TIME '01:02:03' AS TIME(3)) AS c
+          UNION ALL
+          SELECT TIME '01:02:03.123456' AS c
+        )
+        """
+      Then query result
+        | t       |
+        | time(6) |
+        | time(6) |

@@ -1015,7 +1015,11 @@ where
 fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
     let lhs = Field::new("", lhs.clone(), true);
     let rhs = Field::new("", rhs.clone(), true);
-    if !crate::uuid::contains_uuid(&lhs) && !crate::uuid::contains_uuid(&rhs) {
+    if !crate::uuid::contains_uuid(&lhs)
+        && !crate::uuid::contains_uuid(&rhs)
+        && !crate::metadata::contains_time_precision_metadata(&lhs)
+        && !crate::metadata::contains_time_precision_metadata(&rhs)
+    {
         return Some(target);
     }
     crate::metadata::coerced_type_field(&Field::new("", target, true), &[&lhs, &rhs])
@@ -2201,6 +2205,26 @@ fn temporal_math_coercion(
     }
 }
 
+fn time_type_for_unit(unit: TimeUnit) -> DataType {
+    match unit {
+        TimeUnit::Second | TimeUnit::Millisecond => DataType::Time32(unit),
+        TimeUnit::Microsecond | TimeUnit::Nanosecond => DataType::Time64(unit),
+    }
+}
+
+fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use arrow::datatypes::DataType::{Time32, Time64};
+
+    match (lhs_type, rhs_type) {
+        (Time32(lhs_unit) | Time64(lhs_unit), Time32(rhs_unit) | Time64(rhs_unit))
+            if is_time_with_valid_unit(lhs_type) && is_time_with_valid_unit(rhs_type) =>
+        {
+            Some(time_type_for_unit(timeunit_coercion(lhs_unit, rhs_unit)))
+        }
+        _ => None,
+    }
+}
+
 fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
     use arrow::datatypes::IntervalUnit::*;
@@ -2213,6 +2237,7 @@ fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataTyp
         (Date64, Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64)
         | (Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64, Date64) => Some(Date64),
         (Date64, Date32) | (Date32, Date64) => Some(Date64),
+        (Time32(_) | Time64(_), Time32(_) | Time64(_)) => time_coercion(lhs_type, rhs_type),
         (Date32, Time32(_)) | (Time32(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date32, Time64(_)) | (Time64(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time32(_)) | (Time32(_), Date64) => Some(Timestamp(Nanosecond, None)),
