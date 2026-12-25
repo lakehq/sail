@@ -160,7 +160,7 @@ impl AnalyzerRule for TypeCoercion {
 
         // finish
         let coerced = coerce_output(transformed_plan, config)?;
-        crate::temporal_range_window::RewriteTemporalRangeWindows::rewrite_plan(
+        crate::temporal_range_window::rewrite_temporal_range_windows(
             coerced,
             config,
             self.pin_timezone,

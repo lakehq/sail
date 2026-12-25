@@ -5,12 +5,16 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pytest
 from adbc_driver_flightsql import dbapi
 from pyarrow import ipc
+from pyspark.errors import PySparkException
+from pyspark.sql import Window
+from pyspark.sql import functions as sf
 
 from pysail.flight import FlightSqlServer
 from pysail.testing.spark.utils.common import write_arrow_file
@@ -282,6 +286,140 @@ def test_arrow_all_temporal_and_time_units_range_windows_and_bounded_plans(spark
             """
         ).collect()
         assert [tuple(r) for r in zero_d32] == [(1, 10), (2, 30), (3, 70)]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Sail multi-RecordBatch Arrow IPC streaming memoize & TIMESTAMP_NTZ/Date64 month-clamp pruning test",
+)
+def test_arrow_multibatch_empty_frame_ranges_memoize_and_month_clamp_slack(spark, tmp_path: Path) -> None:
+    """Exercises both P0-Bug-1 (empty frame_ranges batch calling memoize() after prior pruning)
+    and P0-Bug-2 (non-monotone <24h month-end clamping on TIMESTAMP_NTZ & Date64 across batch boundaries).
+    """
+
+    def us(iso: str) -> int:
+        return int(datetime.fromisoformat(iso).replace(tzinfo=timezone.utc).timestamp() * 1_000_000)
+
+    def ms(iso: str) -> int:
+        return int(datetime.fromisoformat(iso).replace(tzinfo=timezone.utc).timestamp() * 1_000)
+
+    schema = pa.schema(
+        [
+            ("id", pa.int32()),
+            ("v", pa.int64()),
+            ("ntz", pa.timestamp("us")),
+            ("d64", pa.date64()),
+        ]
+    )
+    # Batch 0 finalizes rows 1..=4 (lookahead +2 days <= 2023-03-30 23:30), pruning rows 1..=2
+    # while retaining row 3 (2023-02-28 08:00) via 24h month-clamp backward slack.
+    b0_iso = [
+        "2023-01-01T00:00:00",
+        "2023-01-15T00:00:00",
+        "2023-02-28T08:00:00",
+        "2023-03-28T23:00:00",
+        "2023-03-30T23:30:00",
+    ]
+    batch0 = pa.record_batch(
+        [
+            pa.array([1, 2, 3, 4, 5], type=pa.int32()),
+            pa.array([1000, 100, 10, 20, 40], type=pa.int64()),
+            pa.array([us(s) for s in b0_iso], type=pa.timestamp("us")),
+            pa.array([ms(s) for s in b0_iso], type=pa.date64()),
+        ],
+        schema=schema,
+    )
+    # Batch 1 cannot finalize row 5 (needs > 2023-04-01 23:30) or row 6 (needs > 2023-04-02 00:00),
+    # producing an EMPTY frame_ranges slice while DataFusion still invokes evaluator.memoize(state).
+    batch1 = pa.record_batch(
+        [
+            pa.array([6], type=pa.int32()),
+            pa.array([80], type=pa.int64()),
+            pa.array([us("2023-03-31T00:00:00")], type=pa.timestamp("us")),
+            pa.array([ms("2023-03-31T00:00:00")], type=pa.date64()),
+        ],
+        schema=schema,
+    )
+    # Batch 2 advances past 2023-04-02, finalizing row 5 and row 6 (whose 1-month start target
+    # 2023-02-28 00:00 steps 23h earlier than row 4's 2023-02-28 23:00 and must still see row 3 v=10).
+    batch2 = pa.record_batch(
+        [
+            pa.array([7], type=pa.int32()),
+            pa.array([1], type=pa.int64()),
+            pa.array([us("2023-04-10T00:00:00")], type=pa.timestamp("us")),
+            pa.array([ms("2023-04-10T00:00:00")], type=pa.date64()),
+        ],
+        schema=schema,
+    )
+
+    arrow_dir = tmp_path / "multibatch_clamp"
+    arrow_dir.mkdir(parents=True, exist_ok=True)
+    with ipc.new_file(arrow_dir / "part0.arrow", schema) as writer:
+        writer.write_batch(batch0)
+        writer.write_batch(batch1)
+        writer.write_batch(batch2)
+
+    spark.read.format("arrow").load(str(arrow_dir)).createOrReplaceTempView("v_multibatch_clamp")
+    try:
+        rows = spark.sql(
+            """
+            SELECT
+                id,
+                sum(v) OVER (
+                    ORDER BY ntz ASC
+                    RANGE BETWEEN INTERVAL 1 MONTH 0 DAYS PRECEDING AND INTERVAL 0 MONTHS 2 DAYS FOLLOWING
+                ) AS s_ntz,
+                sum(v) OVER (
+                    ORDER BY d64 ASC
+                    RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+                ) AS s_d64
+            FROM v_multibatch_clamp
+            ORDER BY id
+            """
+        ).collect()
+        assert [tuple(r) for r in rows] == [
+            (1, 1000, 1000),
+            (2, 1100, 1100),
+            (3, 10, 10),
+            (4, 20, 20),
+            (5, 140, 60),
+            (6, 150, 150),
+            (7, 141, 141),
+        ]
+    finally:
+        spark.catalog.dropTempView("v_multibatch_clamp")
+
+
+def test_dataframe_range_between_zero_bound_validation(spark) -> None:
+    """Verifies Spark Connect Boundary::Value(0) bounds validate order before collapsing to CurrentRow."""
+    from pyspark.sql.connect.column import Column
+    from pyspark.sql.connect.expressions import Expression
+
+    class RawValueRangeExpr(Expression):
+        def __init__(self, inner: Expression, lo: int, hi: int) -> None:
+            super().__init__()
+            self._inner = inner
+            self._lo = lo
+            self._hi = hi
+
+        def to_plan(self, session):
+            plan = self._inner.to_plan(session)
+            plan.window.frame_spec.lower.ClearField("current_row")
+            plan.window.frame_spec.lower.value.literal.long = self._lo
+            plan.window.frame_spec.upper.ClearField("current_row")
+            plan.window.frame_spec.upper.value.literal.long = self._hi
+            return plan
+
+    def sum_with_raw_value_bounds(lo: int, hi: int) -> Column:
+        base = sf.sum("v").over(Window.orderBy("id").rangeBetween(lo, hi))
+        return Column(RawValueRangeExpr(base._expr, lo, hi))  # noqa: SLF001
+
+    df = spark.createDataFrame([(1, 10), (2, 20)], ["id", "v"])
+    assert [tuple(r) for r in df.select("id", sum_with_raw_value_bounds(-1, 0)).collect()] == [(1, 10), (2, 30)]
+    assert [tuple(r) for r in df.select("id", sum_with_raw_value_bounds(0, 1)).collect()] == [(1, 30), (2, 20)]
+    for lo, hi in [(2, 0), (0, -2)]:
+        with pytest.raises(PySparkException, match="SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON"):
+            df.select(sum_with_raw_value_bounds(lo, hi)).collect()
 
 
 def test_flight_temporal_range_window_over_dst() -> None:

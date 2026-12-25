@@ -368,6 +368,18 @@ impl PlanResolver<'_> {
                 "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_INVALID_BOUND] Window frame bounds are invalid: UNBOUNDED FOLLOWING cannot be the lower bound and UNBOUNDED PRECEDING cannot be the upper bound.",
             ));
         }
+        let is_unbounded_frame = matches!(
+            (&lower, &upper),
+            (
+                spec::WindowFrameBoundary::UnboundedPreceding,
+                spec::WindowFrameBoundary::UnboundedFollowing
+            )
+        );
+        if units == WindowFrameUnits::Range && !is_unbounded_frame && order_by.is_empty() {
+            return Err(PlanError::invalid(
+                "[DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER] A range window frame cannot be used in an unordered window specification.",
+            ));
+        }
         let lower_is_special = matches!(
             lower,
             spec::WindowFrameBoundary::UnboundedPreceding
@@ -388,15 +400,33 @@ impl PlanResolver<'_> {
                     .await?,
             ),
             WindowFrameUnits::Range => {
-                let start = self
+                let start_res = self
                     .resolve_window_boundary_value(lower, order_by, schema, state)
                     .await?;
-                let end = self
+                let end_res = self
                     .resolve_window_boundary_value(upper, order_by, schema, state)
                     .await?;
                 if !lower_is_special && !upper_is_special {
-                    validate_range_frame_bound_order(&start, &end)?;
+                    if let (Some((raw_l, iv_l)), Some((raw_u, iv_u))) =
+                        (&start_res.raw_value_type, &end_res.raw_value_type)
+                        && (raw_l != raw_u || iv_l != iv_u)
+                    {
+                        return Err(PlanError::invalid(format!(
+                            "[DATATYPE_MISMATCH.SPECIFIED_WINDOW_FRAME_DIFF_TYPES] The lower bound ({raw_l}) and upper bound ({raw_u}) of a RANGE window frame must be of the same data type."
+                        )));
+                    }
+                    validate_range_frame_bound_order(&start_res.bound, &end_res.bound)?;
                 }
+                let start = if start_res.collapse_zero_to_current_row {
+                    WindowFrameBound::CurrentRow
+                } else {
+                    start_res.bound
+                };
+                let end = if end_res.collapse_zero_to_current_row {
+                    WindowFrameBound::CurrentRow
+                } else {
+                    end_res.bound
+                };
                 (start, end)
             }
         };
@@ -489,60 +519,99 @@ impl PlanResolver<'_> {
         order_by: &[expr::Sort],
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
-    ) -> PlanResult<WindowFrameBound> {
-        // Helper to get the data type from the order_by expression for casting
+    ) -> PlanResult<ResolvedRangeBound> {
         let get_order_by_type = || -> PlanResult<DataType> {
-            let [order_by] = order_by else {
-                return Err(PlanError::invalid(
+            match order_by {
+                [] => Err(PlanError::invalid(
+                    "[DATATYPE_MISMATCH.RANGE_FRAME_WITHOUT_ORDER] A range window frame cannot be used in an unordered window specification.",
+                )),
+                [order_by] => {
+                    let raw = order_by.expr.to_field(schema)?.1;
+                    Ok(unwrap_dictionary_and_ree(raw.data_type()).clone())
+                }
+                _ => Err(PlanError::invalid(
                     "[DATATYPE_MISMATCH.RANGE_FRAME_MULTI_ORDER] range window frame requires exactly one order by expression",
-                ));
-            };
-            let raw = order_by.expr.to_field(schema)?.1;
-            Ok(unwrap_dictionary_and_ree(raw.data_type()).clone())
+                )),
+            }
         };
 
         match value {
-            spec::WindowFrameBoundary::CurrentRow => Ok(WindowFrameBound::CurrentRow),
-            spec::WindowFrameBoundary::UnboundedPreceding => {
-                Ok(WindowFrameBound::Preceding(ScalarValue::Null))
+            spec::WindowFrameBoundary::CurrentRow => {
+                Ok(ResolvedRangeBound::special(WindowFrameBound::CurrentRow))
             }
-            spec::WindowFrameBoundary::UnboundedFollowing => {
-                Ok(WindowFrameBound::Following(ScalarValue::Null))
-            }
+            spec::WindowFrameBoundary::UnboundedPreceding => Ok(ResolvedRangeBound::special(
+                WindowFrameBound::Preceding(ScalarValue::Null),
+            )),
+            spec::WindowFrameBoundary::UnboundedFollowing => Ok(ResolvedRangeBound::special(
+                WindowFrameBound::Following(ScalarValue::Null),
+            )),
             spec::WindowFrameBoundary::Preceding(expr) => {
                 let (value, interval) = self.resolve_window_boundary(*expr, schema, state).await?;
+                let raw_dt = value.data_type();
                 let data_type = get_order_by_type()?;
                 let value = coerce_range_frame_offset(value, interval, &data_type)?;
                 if value.is_null() {
                     return Err(PlanError::invalid("window boundary value cannot be null"));
                 }
-                Ok(WindowFrameBound::Preceding(value))
+                Ok(ResolvedRangeBound {
+                    bound: WindowFrameBound::Preceding(value),
+                    raw_value_type: (!data_type.is_numeric()).then_some((raw_dt, interval)),
+                    collapse_zero_to_current_row: false,
+                })
             }
             spec::WindowFrameBoundary::Following(expr) => {
                 let (value, interval) = self.resolve_window_boundary(*expr, schema, state).await?;
+                let raw_dt = value.data_type();
                 let data_type = get_order_by_type()?;
                 let value = coerce_range_frame_offset(value, interval, &data_type)?;
                 if value.is_null() {
                     return Err(PlanError::invalid("window boundary value cannot be null"));
                 }
-                Ok(WindowFrameBound::Following(value))
+                Ok(ResolvedRangeBound {
+                    bound: WindowFrameBound::Following(value),
+                    raw_value_type: (!data_type.is_numeric()).then_some((raw_dt, interval)),
+                    collapse_zero_to_current_row: false,
+                })
             }
             spec::WindowFrameBoundary::Value(expr) => {
                 let (value, interval) = self.resolve_window_boundary(*expr, schema, state).await?;
+                let raw_dt = value.data_type();
                 let data_type = get_order_by_type()?;
                 let value = coerce_range_frame_offset(value, interval, &data_type)?;
                 if value.is_null() {
                     return Err(PlanError::invalid("window boundary value cannot be null"));
                 }
                 let zero = ScalarValue::new_zero(&value.data_type())?;
-                match value.partial_cmp(&zero) {
-                    Some(Ordering::Less) => Ok(WindowFrameBound::Preceding(
-                        negate_window_bound_scalar(value)?,
-                    )),
-                    Some(Ordering::Greater) | None => Ok(WindowFrameBound::Following(value)),
-                    Some(Ordering::Equal) => Ok(WindowFrameBound::CurrentRow),
-                }
+                let (bound, collapse_zero_to_current_row) = match value.partial_cmp(&zero) {
+                    Some(Ordering::Less) => (
+                        WindowFrameBound::Preceding(negate_window_bound_scalar(value)?),
+                        false,
+                    ),
+                    Some(Ordering::Greater) | None => (WindowFrameBound::Following(value), false),
+                    Some(Ordering::Equal) => (WindowFrameBound::Following(value), true),
+                };
+                Ok(ResolvedRangeBound {
+                    bound,
+                    raw_value_type: (!data_type.is_numeric()).then_some((raw_dt, interval)),
+                    collapse_zero_to_current_row,
+                })
             }
+        }
+    }
+}
+
+struct ResolvedRangeBound {
+    bound: WindowFrameBound,
+    raw_value_type: Option<(DataType, Option<spec::SparkIntervalMetadata>)>,
+    collapse_zero_to_current_row: bool,
+}
+
+impl ResolvedRangeBound {
+    const fn special(bound: WindowFrameBound) -> Self {
+        Self {
+            bound,
+            raw_value_type: None,
+            collapse_zero_to_current_row: false,
         }
     }
 }

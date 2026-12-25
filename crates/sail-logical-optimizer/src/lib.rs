@@ -32,7 +32,7 @@ mod scalar_subquery_domain;
 mod scalar_subquery_keys;
 mod simplify_expressions;
 mod subquery_aliases;
-pub mod temporal_range_window;
+mod temporal_range_window;
 pub mod type_coercion;
 
 pub use correlated_limit::exists_by_count;
@@ -49,7 +49,6 @@ use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
 pub use simplify_expressions::sync_explicit_cast_fields_in_expr;
-pub use temporal_range_window::RewriteTemporalRangeWindows;
 
 use crate::type_coercion::TypeCoercion;
 

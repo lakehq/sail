@@ -4,12 +4,12 @@
 //! temporal (`TIMESTAMP_LTZ`, `TIMESTAMP_NTZ`, `Date32`, `Date64`) `RANGE` window frames with
 //! finite offset bounds.
 //!
-//! Boundary expressions (`order_expr ± offset`) are pre-bound by `RewriteTemporalRangeWindows`
+//! Boundary expressions (`order_expr ± offset`) are pre-bound by `rewrite_temporal_range_windows`
 //! using Sail's own scalar temporal arithmetic expressions, keeping this UDWF completely
 //! schema-free and timezone-free. Arguments are packed in order:
 //! `[inner_args..., order_expr, start_bound_expr?, end_bound_expr?, filter_expr?]`.
 //!
-//! For finite-end frames, `RewriteTemporalRangeWindows` attaches a conservative outer `RANGE`
+//! For finite-end frames, `rewrite_temporal_range_windows` attaches a conservative outer `RANGE`
 //! lookahead frame (`UNBOUNDED PRECEDING` to `CURRENT ROW` or `offset + slack FOLLOWING`) so
 //! DataFusion runs [`SparkTemporalRangeUdwf`] inside streaming `BoundedWindowAggExec` while
 //! [`SparkTemporalRangeEvaluator::memoize`] prunes expired prefix rows in $O(W)$ bounded memory.
@@ -44,9 +44,14 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 pub const SPARK_TEMPORAL_RANGE_UDWF_NAME: &str = "spark_temporal_range";
 
 /// Maximum possible UTC-offset swing across any two instants in any Spark timezone (`[-18h, +18h]`),
-/// providing a strict mathematical bound on how far a `TIMESTAMP_LTZ` calendar `start_bound` can
-/// step backward across DST or historical timezone transitions.
+/// bounding how far a `TIMESTAMP_LTZ` calendar `start_bound` can step backward across DST or
+/// historical timezone transitions.
 const MAX_TZ_SWING_SECONDS: i64 = 36 * 3_600;
+
+/// Maximum backward shift (`< 24h`) introduced by calendar month-end clamping on sub-day types
+/// (e.g. `2023-03-31 00:00:00 - 1 MONTH = 2023-02-28 00:00:00` vs
+/// `2023-03-28 23:00:00 - 1 MONTH = 2023-02-28 23:00:00`).
+const MAX_MONTH_CLAMP_BACKWARD_SECONDS: i64 = 24 * 3_600;
 
 fn bound_has_finite_offset(bound: &WindowFrameBound) -> bool {
     match bound {
@@ -95,12 +100,21 @@ pub struct TemporalRangeConfig {
     pub ignore_nulls: bool,
 }
 
+#[inline]
+const fn tail_arg_count(
+    start_bound: RangeBoundMode,
+    end_bound: RangeBoundMode,
+    has_filter: bool,
+) -> usize {
+    1 + (matches!(start_bound, RangeBoundMode::Expr) as usize)
+        + (matches!(end_bound, RangeBoundMode::Expr) as usize)
+        + (has_filter as usize)
+}
+
 impl TemporalRangeConfig {
     #[inline]
     const fn tail_arg_count(&self) -> usize {
-        1 + (matches!(self.start_bound, RangeBoundMode::Expr) as usize)
-            + (matches!(self.end_bound, RangeBoundMode::Expr) as usize)
-            + (self.has_filter as usize)
+        tail_arg_count(self.start_bound, self.end_bound, self.has_filter)
     }
 }
 
@@ -214,11 +228,7 @@ impl WindowUDFImpl for SparkTemporalRangeUdwf {
                         .build()?,
                 );
                 let field = aggregate.field();
-                let mode = init_aggregate_eval_mode(
-                    &aggregate,
-                    self.config.start_bound,
-                    self.config.end_bound,
-                )?;
+                let mode = init_aggregate_eval_mode(&aggregate);
                 (
                     TemporalRangeEvaluatorInner::Aggregate {
                         aggregate,
@@ -251,7 +261,7 @@ impl WindowUDFImpl for SparkTemporalRangeUdwf {
             sort_options: self.config.sort_options,
             has_filter: self.config.has_filter,
             resume_state: None,
-            safe_prune_idx: 0,
+            pending_safe_prune_idx: None,
         }))
     }
 
@@ -296,26 +306,17 @@ impl WindowUDFImpl for SparkTemporalRangeUdwf {
 
 #[derive(Debug)]
 enum AggregateEvalMode {
-    Expanding(Box<dyn Accumulator>),
     Sliding(Box<dyn Accumulator>),
     Fresh,
 }
 
-fn init_aggregate_eval_mode(
-    aggregate: &AggregateFunctionExpr,
-    start_bound: RangeBoundMode,
-    end_bound: RangeBoundMode,
-) -> Result<AggregateEvalMode> {
-    if start_bound == RangeBoundMode::Unbounded && end_bound == RangeBoundMode::CurrentRow {
-        Ok(AggregateEvalMode::Expanding(
-            aggregate.create_accumulator()?,
-        ))
-    } else if let Ok(acc) = aggregate.create_sliding_accumulator()
+fn init_aggregate_eval_mode(aggregate: &AggregateFunctionExpr) -> AggregateEvalMode {
+    if let Ok(acc) = aggregate.create_sliding_accumulator()
         && acc.supports_retract_batch()
     {
-        Ok(AggregateEvalMode::Sliding(acc))
+        AggregateEvalMode::Sliding(acc)
     } else {
-        Ok(AggregateEvalMode::Fresh)
+        AggregateEvalMode::Fresh
     }
 }
 
@@ -352,17 +353,10 @@ struct SparkTemporalRangeEvaluator {
     sort_options: SortOptions,
     has_filter: bool,
     resume_state: Option<StreamResumeState>,
-    safe_prune_idx: usize,
+    pending_safe_prune_idx: Option<usize>,
 }
 
 impl SparkTemporalRangeEvaluator {
-    #[inline]
-    const fn tail_len(&self) -> usize {
-        1 + (matches!(self.start_bound, RangeBoundMode::Expr) as usize)
-            + (matches!(self.end_bound, RangeBoundMode::Expr) as usize)
-            + (self.has_filter as usize)
-    }
-
     fn evaluate_packed_values(
         &mut self,
         arg_values: &[ArrayRef],
@@ -370,7 +364,7 @@ impl SparkTemporalRangeEvaluator {
     ) -> Result<ArrayRef> {
         // Index from the tail so WindowUDFs that omit constant args from `expressions()` (e.g.
         // `NthValue`) still locate `[order_expr, start_bound?, end_bound?, filter?]` accurately.
-        let tail_len = self.tail_len();
+        let tail_len = tail_arg_count(self.start_bound, self.end_bound, self.has_filter);
         let order_idx = arg_values.len().checked_sub(tail_len).ok_or_else(|| {
             internal_datafusion_err!(
                 "spark_temporal_range received {} evaluated values, expected at least {tail_len}",
@@ -542,18 +536,9 @@ impl SparkTemporalRangeEvaluator {
             prev_eval_end: eval_end,
         });
 
-        self.safe_prune_idx = if last_key.is_none() {
+        let safe_prune_idx = if last_key.is_none() || self.start_bound == RangeBoundMode::Unbounded
+        {
             0
-        } else if self.start_bound == RangeBoundMode::Unbounded {
-            match &self.inner {
-                TemporalRangeEvaluatorInner::Aggregate { state, .. }
-                    if self.end_bound == RangeBoundMode::CurrentRow
-                        && matches!(state.mode, AggregateEvalMode::Expanding(_)) =>
-                {
-                    state.last_range.end.min(eval_end)
-                }
-                _ => 0,
-            }
         } else {
             let mut prune_idx = safe_floor.min(eval_end);
             if let TemporalRangeEvaluatorInner::Aggregate { state, .. } = &self.inner
@@ -564,6 +549,7 @@ impl SparkTemporalRangeEvaluator {
             }
             prune_idx
         };
+        self.pending_safe_prune_idx = Some(safe_prune_idx);
 
         Ok(out)
     }
@@ -571,8 +557,10 @@ impl SparkTemporalRangeEvaluator {
 
 impl PartitionEvaluator for SparkTemporalRangeEvaluator {
     fn memoize(&mut self, state: &mut WindowAggState) -> Result<()> {
-        let prune_to = self
-            .safe_prune_idx
+        let Some(safe_prune_idx) = self.pending_safe_prune_idx.take() else {
+            return Ok(());
+        };
+        let prune_to = safe_prune_idx
             .min(state.last_calculated_index)
             .min(state.window_frame_range.end);
         if prune_to > state.window_frame_range.start {
@@ -775,12 +763,18 @@ struct FrameBatchPlan {
     safe_floor: usize,
 }
 
-fn backward_tz_slack_ticks(dt: &DataType) -> i64 {
+fn backward_bound_slack_ticks(dt: &DataType) -> i64 {
+    let ltz_secs = MAX_TZ_SWING_SECONDS + MAX_MONTH_CLAMP_BACKWARD_SECONDS;
+    let ntz_secs = MAX_MONTH_CLAMP_BACKWARD_SECONDS;
     match dt {
-        DataType::Timestamp(TimeUnit::Second, Some(_)) => MAX_TZ_SWING_SECONDS,
-        DataType::Timestamp(TimeUnit::Millisecond, Some(_)) => MAX_TZ_SWING_SECONDS * 1_000,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => MAX_TZ_SWING_SECONDS * 1_000_000,
-        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => MAX_TZ_SWING_SECONDS * 1_000_000_000,
+        DataType::Timestamp(TimeUnit::Second, Some(_)) => ltz_secs,
+        DataType::Timestamp(TimeUnit::Millisecond, Some(_)) => ltz_secs * 1_000,
+        DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => ltz_secs * 1_000_000,
+        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => ltz_secs * 1_000_000_000,
+        DataType::Timestamp(TimeUnit::Second, None) => ntz_secs,
+        DataType::Timestamp(TimeUnit::Millisecond, None) | DataType::Date64 => ntz_secs * 1_000,
+        DataType::Timestamp(TimeUnit::Microsecond, None) => ntz_secs * 1_000_000,
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => ntz_secs * 1_000_000_000,
         _ => 0,
     }
 }
@@ -951,7 +945,7 @@ where
             RangeBoundMode::Expr => match last_start_target_i64 {
                 None => 0,
                 Some(target_i64) => {
-                    let slack = backward_tz_slack_ticks(order_array.data_type());
+                    let slack = backward_bound_slack_ticks(order_array.data_type());
                     if slack == 0 {
                         last_cur_start
                     } else if is_descending {
@@ -1067,10 +1061,8 @@ fn evaluate_aggregate_over_ranges(
             {
                 *acc = aggregate.create_sliding_accumulator()?;
             }
-            if !matches!(state.mode, AggregateEvalMode::Expanding(_)) {
-                state.last_range = 0..0;
-                state.last_eval = None;
-            }
+            state.last_range = 0..0;
+            state.last_eval = None;
             results.push(aggregate.default_value(aggregate.field().data_type())?);
             continue;
         }
@@ -1082,21 +1074,6 @@ fn evaluate_aggregate_over_ranges(
         }
 
         let val = match &mut state.mode {
-            AggregateEvalMode::Expanding(acc) => {
-                if cur_range.end > state.last_range.end {
-                    apply_accumulator_slice(
-                        acc.as_mut(),
-                        values,
-                        filter_mask,
-                        state.last_range.end,
-                        cur_range.end - state.last_range.end,
-                        false,
-                        &mut scratch,
-                    )?;
-                    state.last_range = 0..cur_range.end;
-                }
-                acc.evaluate()?
-            }
             AggregateEvalMode::Sliding(acc) => {
                 // Check BOTH start and end monotonicity: DST fall-back can shrink either bound,
                 // in which case we reset and rebuild in forward order (valid intentional deviation

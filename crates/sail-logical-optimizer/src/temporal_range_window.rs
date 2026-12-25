@@ -31,7 +31,6 @@ use datafusion::functions_window::ntile::Ntile as DfNtile;
 use datafusion::functions_window::rank::Rank;
 use datafusion::functions_window::row_number::RowNumber;
 use datafusion::logical_expr::function::PartitionEvaluatorArgs;
-use datafusion::optimizer::{AnalyzerRule, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::create_physical_expr;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult};
@@ -140,60 +139,11 @@ fn try_bind_sketch_window_udaf(func: &Arc<AggregateUDF>, args: &[Expr]) -> Arc<A
 /// `TIMESTAMP_LTZ` frames are always pinned into [`SparkTemporalRangeUdwf`] even if the view's
 /// creation timezone is a fixed offset (e.g. `UTC`), so querying the view later under a DST
 /// timezone still honors the view's creation timezone.
-#[derive(Debug, Default)]
-pub struct RewriteTemporalRangeWindows {
-    pin_timezone: bool,
-}
-
-impl RewriteTemporalRangeWindows {
-    pub fn new() -> Self {
-        Self {
-            pin_timezone: false,
-        }
-    }
-
-    pub fn with_pin_timezone(pin_timezone: bool) -> Self {
-        Self { pin_timezone }
-    }
-
-    pub fn rewrite_plan(
-        plan: LogicalPlan,
-        config: &ConfigOptions,
-        pin_timezone: bool,
-    ) -> Result<LogicalPlan> {
-        rewrite_window_plan(plan, config, pin_timezone).data()
-    }
-}
-
-impl AnalyzerRule for RewriteTemporalRangeWindows {
-    fn name(&self) -> &str {
-        "rewrite_temporal_range_windows"
-    }
-
-    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        rewrite_window_plan(plan, config, self.pin_timezone).data()
-    }
-}
-
-impl OptimizerRule for RewriteTemporalRangeWindows {
-    fn name(&self) -> &str {
-        "rewrite_temporal_range_windows"
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        config: &dyn OptimizerConfig,
-    ) -> Result<Transformed<LogicalPlan>> {
-        rewrite_window_plan(plan, &config.options(), self.pin_timezone)
-    }
-}
-
-fn rewrite_window_plan(
+pub(crate) fn rewrite_temporal_range_windows(
     plan: LogicalPlan,
     config: &ConfigOptions,
     pin_timezone: bool,
-) -> Result<Transformed<LogicalPlan>> {
+) -> Result<LogicalPlan> {
     let mut resolved_tz: TzPairCache = None;
     plan.transform_up_with_subqueries(|node| {
         let LogicalPlan::Window(window) = node else {
@@ -201,6 +151,7 @@ fn rewrite_window_plan(
         };
         rewrite_window_node(window, config, pin_timezone, &mut resolved_tz)
     })
+    .data()
 }
 
 enum TemporalRangeAction {
@@ -1090,7 +1041,7 @@ fn rewrite_window_node(
 
         match action {
             TemporalRangeAction::KeepNative => {
-                if wf.params.order_by.len() == 1
+                if !wf.params.order_by.is_empty()
                     && wf.params.window_frame.units == WindowFrameUnits::Range
                     && let Some((_, target_dt)) = orig_order0
                         .as_ref()

@@ -175,6 +175,54 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
         """
       Then query error (?i)(RANGE_FRAME_INVALID_TYPE|DATATYPE_MISMATCH)
 
+    Scenario: Mixed RANGE bound types on DATE and TIMESTAMP are rejected with SPECIFIED_WINDOW_FRAME_DIFF_TYPES
+      When query
+        """
+        SELECT count(*) OVER (ORDER BY d ASC RANGE BETWEEN 1 PRECEDING AND INTERVAL '1' DAY FOLLOWING)
+        FROM VALUES (DATE '2024-01-15') AS t(d)
+        """
+      Then query error SPECIFIED_WINDOW_FRAME_DIFF_TYPES
+      When query
+        """
+        SELECT count(*) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND INTERVAL '2' HOUR FOLLOWING)
+        FROM VALUES (TIMESTAMP '2024-03-10 12:00:00') AS t(ts)
+        """
+      Then query error SPECIFIED_WINDOW_FRAME_DIFF_TYPES
+      When query
+        """
+        SELECT count(*) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND INTERVAL 24 HOURS FOLLOWING)
+        FROM VALUES (TIMESTAMP '2024-03-10 12:00:00') AS t(ts)
+        """
+      Then query error SPECIFIED_WINDOW_FRAME_DIFF_TYPES
+
+    Scenario: Unordered non-unbounded RANGE frames are rejected with RANGE_FRAME_WITHOUT_ORDER
+      When query
+        """
+        SELECT count(*) OVER (RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)
+        FROM VALUES (1) AS t(v)
+        """
+      Then query error RANGE_FRAME_WITHOUT_ORDER
+      When query
+        """
+        SELECT count(*) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        FROM VALUES (1) AS t(v)
+        """
+      Then query error RANGE_FRAME_WITHOUT_ORDER
+
+    Scenario: Inverted zero-offset RANGE value bounds are rejected with SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON
+      When query
+        """
+        SELECT count(*) OVER (ORDER BY v ASC RANGE BETWEEN 2 FOLLOWING AND 0 FOLLOWING)
+        FROM VALUES (1) AS t(v)
+        """
+      Then query error SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON
+      When query
+        """
+        SELECT count(*) OVER (ORDER BY v ASC RANGE BETWEEN 0 PRECEDING AND 2 PRECEDING)
+        FROM VALUES (1) AS t(v)
+        """
+      Then query error SPECIFIED_WINDOW_FRAME_WRONG_COMPARISON
+
   Rule: Advanced RANGE frames: nth_value, conditional sum, percentile, view TZ pinning, physical 24 HOURS, flipped bounds, and projection pruning
 
     Scenario: nth_value with and without IGNORE NULLS and sliding conditional sum over DST RANGE frame
@@ -230,7 +278,7 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
         | 1  | 10 | [10.0, 10.0] | [10, 10] |
         | 2  | 40 | [15.0, 25.0] | [10, 30] |
 
-    Scenario: Calendar INTERVAL 24 HOURS, physical sub-day hours, mixed bounds, post-flip empty frames, end_bound PRECEDING, and wide DATE
+    Scenario: Calendar INTERVAL 24 HOURS, physical sub-day hours, uniform HOUR TO MINUTE bounds, post-flip empty frames, end_bound PRECEDING, and wide DATE
       Given config spark.sql.session.timeZone = America/Los_Angeles
       When query
         """
@@ -238,7 +286,7 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
           id,
           count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL 24 HOURS FOLLOWING) AS cnt_24h,
           count(*) OVER (ORDER BY ts ASC RANGE BETWEEN CURRENT ROW AND INTERVAL '23:30' HOUR TO MINUTE FOLLOWING) AS cnt_23h30m,
-          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND INTERVAL 24 HOURS FOLLOWING) AS cnt_mixed,
+          count(*) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '24:00' HOUR TO MINUTE PRECEDING AND INTERVAL '23:30' HOUR TO MINUTE FOLLOWING) AS cnt_hm,
           count(*) OVER (ORDER BY ntz ASC RANGE BETWEEN INTERVAL '1 DAY -36 HOURS' PRECEDING AND CURRENT ROW) AS cnt_flipped_empty,
           count(*) OVER (ORDER BY ntz ASC RANGE BETWEEN INTERVAL 2 DAY PRECEDING AND INTERVAL 1 DAY PRECEDING) AS cnt_end_pre,
           count(*) OVER (ORDER BY wide_d ASC RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND INTERVAL 1 DAY FOLLOWING) AS cnt_wide_d
@@ -250,10 +298,10 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
         ORDER BY id
         """
       Then query result ordered
-        | id | cnt_24h | cnt_23h30m | cnt_mixed | cnt_flipped_empty | cnt_end_pre | cnt_wide_d |
-        | 1  | 1       | 2          | 1         | 0                 | 0           | 2          |
-        | 2  | 2       | 2          | 2         | 0                 | 1           | 2          |
-        | 3  | 1       | 1          | 2         | 0                 | 2           | 1          |
+        | id | cnt_24h | cnt_23h30m | cnt_hm | cnt_flipped_empty | cnt_end_pre | cnt_wide_d |
+        | 1  | 1       | 2          | 2      | 0                 | 0           | 2          |
+        | 2  | 2       | 2          | 2      | 0                 | 1           | 2          |
+        | 3  | 1       | 1          | 2      | 0                 | 2           | 1          |
 
     Scenario: DATE constant-day RANGE frames near and beyond 6-digit proleptic year bounds remain exact
       When query
@@ -506,3 +554,38 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
         | 0    | 1       | 61        | NULL     |
         | 1620 | 1381    | 121       | 1616     |
         | 9999 | 1441    | 61        | 9995     |
+
+    Scenario: Multi-batch TIMESTAMP_NTZ 1 MONTH PRECEDING retains non-monotone month-end clamped prefix rows
+      When query
+        """
+        WITH base AS (
+          SELECT
+            id,
+            CASE
+              WHEN id = 0 THEN TIMESTAMP_NTZ '2023-02-28 08:00:00'
+              WHEN id <= 9000 THEN TIMESTAMP_NTZ '2023-03-28 23:00:00'
+              ELSE TIMESTAMP_NTZ '2023-03-31 00:00:00'
+            END AS ntz,
+            CASE
+              WHEN id = 0 THEN 100000L
+              WHEN id <= 9000 THEN 1L
+              ELSE 7L
+            END AS v
+          FROM range(0, 9002)
+        ),
+        win AS (
+          SELECT
+            id,
+            sum(v) OVER (ORDER BY ntz ASC RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW) AS s
+          FROM base
+        )
+        SELECT id, s
+        FROM win
+        WHERE id IN (0, 1, 9001)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id   | s      |
+        | 0    | 100000 |
+        | 1    | 9000   |
+        | 9001 | 109007 |
