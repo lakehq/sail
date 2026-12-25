@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
+use arrow_schema::{DataType, Field, Fields, Schema};
 use async_trait::async_trait;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source_as_provider;
@@ -17,15 +20,21 @@ use sail_catalog::lakehouse::{
     LakehouseResolvedTable, ResolveLakehouseTableRequest, TableAccessPurpose,
 };
 use sail_catalog::manager::CatalogManager;
+use sail_catalog::provider::CatalogProvider;
 use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
+use sail_catalog::utils::{quote_name_if_needed, split_fqn_table};
 use sail_common::spec;
-use sail_common_datafusion::catalog::{LakehouseOperation, TableKind, TableStatus};
+use sail_common_datafusion::catalog::{
+    LakehouseOperation, TableKind, TableStatus, UnifiedViewCapturedSource,
+};
 use sail_common_datafusion::datasource::{DataSource, DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::{
     LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
     LakeRelationTimeTravel,
 };
+use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
+use sail_common_datafusion::variant::VARIANT_METADATA_MARKER_KEY;
 use sail_plan_analyzer::analysis::{
     ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,
     ResolvedSourcePayload,
@@ -106,7 +115,13 @@ pub async fn resolve_source_request(
                     .map(|p| p.as_ref().to_string())
                     .collect::<Vec<_>>();
                 return resolution
-                    .resolve_named_table(registry, attachments, name, options)
+                    .resolve_named_table(
+                        registry,
+                        attachments,
+                        name,
+                        options,
+                        Some(format.as_str()),
+                    )
                     .await;
             }
             let explicit_schema = attachments
@@ -150,7 +165,7 @@ pub async fn resolve_source_request(
             }
 
             resolution
-                .resolve_named_table(registry, attachments, name.clone(), options)
+                .resolve_named_table(registry, attachments, name.clone(), options, None)
                 .await
         }
         SourceLookupSyntax::LocalRelation { binding_id } => {
@@ -1164,21 +1179,86 @@ impl SourceResolutionContext<'_> {
 
     async fn lookup_catalog_object(
         catalog_manager: &CatalogManager,
+        attachments: &mut TranslationAttachments,
         parts: &[String],
     ) -> Result<(TableStatus, Option<LakehouseResolvedTable>), CatalogError> {
-        if let Some(view) = catalog_manager.find_temporary_view(parts).await? {
-            return Ok((view, None));
+        if let Some(cached) = attachments.catalog_lookup_cache.get(parts) {
+            return Ok(cached.clone());
         }
-        let fqn = catalog_manager.resolve_fully_qualified_object_name(parts)?;
+        if let Some(view) = catalog_manager.find_temporary_view(parts).await? {
+            let entry = (view, None);
+            attachments
+                .catalog_lookup_cache
+                .insert(parts.to_vec(), entry.clone());
+            return Ok(entry);
+        }
+        let (default_catalog, default_database) = match &attachments.statement_default_database {
+            Some(pair) => pair.clone(),
+            None => {
+                let cat = catalog_manager.default_catalog()?.to_string();
+                let db: Vec<String> = catalog_manager.default_database()?.into();
+                attachments.statement_default_database = Some((cat.clone(), db.clone()));
+                (cat, db)
+            }
+        };
+        let fqn: Vec<String> = match parts.len() {
+            0 => {
+                return Err(CatalogError::InvalidArgument(
+                    "empty object name".to_string(),
+                ));
+            }
+            1 => {
+                let mut out = Vec::with_capacity(default_database.len() + 2);
+                out.push(default_catalog);
+                out.extend(default_database);
+                out.push(parts[0].clone());
+                out
+            }
+            2 => vec![default_catalog, parts[0].clone(), parts[1].clone()],
+            _ => parts.to_vec(),
+        };
+        if let Some(cached) = attachments.catalog_lookup_cache.get(&fqn).cloned() {
+            attachments
+                .catalog_lookup_cache
+                .insert(parts.to_vec(), cached.clone());
+            return Ok(cached);
+        }
         let request = ResolveLakehouseTableRequest {
             catalog_table: fqn.clone(),
             operation: LakehouseOperation::Read,
             requested_format: None,
             options: Vec::new(),
         };
-        catalog_manager
-            .get_catalog_lakehouse_table_or_view(&fqn, request)
+        let result = match catalog_manager
+            .get_catalog_lakehouse_table_or_view(&fqn, request.clone())
             .await
+        {
+            Ok(found) => Ok(found),
+            Err(
+                orig_err @ (CatalogError::NotFound(_, _)
+                | CatalogError::InvalidNamespace(_)
+                | CatalogError::NotSupported(_)),
+            ) => {
+                if let Some(catalog_name) = fqn.first()
+                    && let Some(provider) = attachments.session_catalogs.get(catalog_name).cloned()
+                {
+                    let (_, database, table) = split_fqn_table(&fqn)?;
+                    provider
+                        .get_lakehouse_table(&database, table, request)
+                        .await
+                        .map(|(status, resolved)| (status, Some(resolved)))
+                        .map_err(|_| orig_err)
+                } else {
+                    Err(orig_err)
+                }
+            }
+            Err(other) => Err(other),
+        }?;
+        attachments.catalog_lookup_cache.insert(fqn, result.clone());
+        attachments
+            .catalog_lookup_cache
+            .insert(parts.to_vec(), result.clone());
+        Ok(result)
     }
 
     async fn resolve_named_table(
@@ -1187,9 +1267,10 @@ impl SourceResolutionContext<'_> {
         attachments: &mut TranslationAttachments,
         parts: Vec<String>,
         options: Vec<(String, String)>,
+        format_required: Option<&str>,
     ) -> PlanServiceResult<ResolvedSourcePayload> {
         let catalog_manager = self.context.extension::<CatalogManager>()?;
-        let lookup = Self::lookup_catalog_object(&catalog_manager, &parts).await;
+        let lookup = Self::lookup_catalog_object(&catalog_manager, attachments, &parts).await;
         let ((status, resolved), lake_relation) = match lookup {
             Ok(found) => (found, None),
             Err(error @ CatalogError::NotFound(_, _))
@@ -1202,7 +1283,9 @@ impl SourceResolutionContext<'_> {
                     return Err(error.into());
                 }
                 let base_lookup =
-                    match Self::lookup_catalog_object(&catalog_manager, base_parts).await {
+                    match Self::lookup_catalog_object(&catalog_manager, attachments, base_parts)
+                        .await
+                    {
                         Ok(found) => found,
                         Err(
                             CatalogError::NotFound(_, _)
@@ -1238,6 +1321,12 @@ impl SourceResolutionContext<'_> {
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some(required) = format_required
+            && let TableKind::Table { format, .. } = &status.kind
+            && !format.eq_ignore_ascii_case(required)
+        {
+            return Err(not_format_table_error(&parts.join("."), required));
+        }
         self.resolve_catalog_table_status(
             registry,
             attachments,
@@ -1486,11 +1575,36 @@ impl SourceResolutionContext<'_> {
                         &pinned,
                     )?));
                 }
-                let Some((plan, _)) = plan.as_unified() else {
+                let Some((plan, _, captured_sources)) = plan.as_unified() else {
                     return Err(PlanServiceError::Unsupported(format!(
                         "temporary view '{identifier}' was not created by the unified planner"
                     )));
                 };
+                let plan = Arc::clone(plan);
+                let captured_sources = captured_sources.to_vec();
+                let view_display =
+                    quote_names(status.database.iter().chain(std::iter::once(&status.name)));
+                let catalog_manager = self.context.extension::<CatalogManager>()?;
+                for captured in &captured_sources {
+                    if let Some(any_provider) = &captured.session_catalog
+                        && let Some(provider) =
+                            any_provider.downcast_ref::<Arc<dyn CatalogProvider>>()
+                        && let Some(cat_name) = captured.table_name.as_ref().and_then(|n| n.first())
+                    {
+                        attachments
+                            .session_catalogs
+                            .entry(cat_name.clone())
+                            .or_insert_with(|| Arc::clone(provider));
+                    }
+                    self.validate_captured_view_source(
+                        &catalog_manager,
+                        registry,
+                        attachments,
+                        &view_display,
+                        captured,
+                    )
+                    .await?;
+                }
                 let (mut fragment, _, sub_attachments) = translate_plan_with_attachments(
                     plan.as_ref(),
                     self.config.next_plan_context(),
@@ -1515,6 +1629,482 @@ impl SourceResolutionContext<'_> {
                     column_names,
                 }))
             }
+        }
+    }
+
+    async fn validate_captured_view_source(
+        &self,
+        catalog_manager: &CatalogManager,
+        registry: &mut ResourceRegistry,
+        attachments: &mut TranslationAttachments,
+        view_display: &str,
+        captured: &UnifiedViewCapturedSource,
+    ) -> PlanServiceResult<()> {
+        let data_source_registry = self.context.extension::<DataSourceRegistry>()?;
+        let (current_schema, table_display) = if let Some(fqn) = &captured.table_name {
+            let table_display = quote_names(fqn);
+            let (table_status, resolved) =
+                Self::lookup_catalog_object(catalog_manager, attachments, fqn)
+                    .await
+                    .map_err(|err| match err {
+                        CatalogError::NotFound(_, _) => PlanServiceError::InvalidInput(format!(
+                            "[TABLE_OR_VIEW_NOT_FOUND] The table or view {table_display} referenced by temporary view {view_display} cannot be found."
+                        )),
+                        other => PlanServiceError::from(other),
+                    })?;
+            let TableKind::Table {
+                columns,
+                location,
+                format,
+                partition_by,
+                sort_by,
+                bucket_by,
+                properties,
+                ..
+            } = table_status.kind
+            else {
+                return Ok(());
+            };
+            let format = format.to_ascii_lowercase();
+            if let Some(required) = &captured.format_required
+                && !format.eq_ignore_ascii_case(required)
+            {
+                return Err(not_format_table_error(&fqn.join("."), required));
+            }
+            let identifier = fqn.join(".");
+            let acquisition_key = SnapshotAcquisitionKey {
+                format: format.clone(),
+                identifier: identifier.clone(),
+                selector: "latest".to_string(),
+            };
+            let current_schema = if let Some(existing) = registry.pins().get(&acquisition_key) {
+                Arc::clone(&existing.arrow_schema)
+            } else {
+                let data_source = data_source_registry.get_data_source(&format)?;
+                let catalog_schema = Schema::new(
+                    columns
+                        .iter()
+                        .map(|column| column.field())
+                        .collect::<Vec<_>>(),
+                );
+                let lakehouse_table = if let Some(resolved) = resolved {
+                    let catalog_table = resolved.execution.catalog_table.clone();
+                    Some(
+                        begin_table_access_and_install_credentials(
+                            self.context,
+                            &catalog_table,
+                            None,
+                            resolved.execution,
+                            TableAccessPurpose::DataRead,
+                            resolved.initial_credentials,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                let source_info = SourceInfo {
+                    paths: location.into_iter().collect(),
+                    lakehouse_table,
+                    schema: Some(catalog_schema),
+                    constraints: Default::default(),
+                    partition_by: partition_by.into_iter().map(|p| p.column).collect(),
+                    bucket_by: bucket_by.map(Into::into),
+                    sort_order: sort_by.into_iter().map(Into::into).collect(),
+                    options: vec![
+                        OptionLayer::TablePropertyList { items: properties },
+                        OptionLayer::OptionList {
+                            items: captured.options.clone(),
+                        },
+                    ],
+                    read_case_sensitive: captured.read_case_sensitive,
+                    snapshot_pins: None,
+                };
+                let table_source = data_source
+                    .create_source(&self.context.state(), source_info)
+                    .await?;
+                let provider = DataSourceScanAdapter::into_pinned_provider(
+                    Arc::clone(&data_source),
+                    table_source,
+                );
+                let arrow_schema = provider.schema();
+                let pinned = PinnedSource {
+                    binding_key: ResourceBindingKey {
+                        format,
+                        identifier,
+                        snapshot_version: None,
+                    },
+                    provider,
+                    arrow_schema: Arc::clone(&arrow_schema),
+                    snapshot_version: None,
+                };
+                let pinned = registry.pins().get_or_insert(acquisition_key, pinned);
+                Arc::clone(&pinned.arrow_schema)
+            };
+            (current_schema, table_display)
+        } else {
+            let Some(format) = captured.format_required.as_deref() else {
+                return Ok(());
+            };
+            let table_display = format!("{}.`{}`", format, captured.paths.join(","));
+            let data_source = data_source_registry.get_data_source(format)?;
+            let source_info = SourceInfo {
+                paths: captured.paths.clone(),
+                lakehouse_table: None,
+                schema: None,
+                constraints: Default::default(),
+                partition_by: Vec::new(),
+                bucket_by: None,
+                sort_order: Vec::new(),
+                options: vec![OptionLayer::OptionList {
+                    items: captured.options.clone(),
+                }],
+                read_case_sensitive: captured.read_case_sensitive,
+                snapshot_pins: None,
+            };
+            let table_source = data_source
+                .create_source(&self.context.state(), source_info)
+                .await?;
+            (table_source.schema(), table_display)
+        };
+        validate_view_table_schema(
+            captured.schema.as_ref(),
+            current_schema.as_ref(),
+            captured.read_case_sensitive,
+            view_display,
+            &table_display,
+        )
+    }
+}
+
+fn not_format_table_error(name: &str, format: &str) -> PlanServiceError {
+    let article = if format
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u'))
+    {
+        "an"
+    } else {
+        "a"
+    };
+    PlanServiceError::InvalidInput(format!("Table `{name}` is not {article} {format} table."))
+}
+
+fn quote_names<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
+    names
+        .into_iter()
+        .map(|name| quote_name_if_needed(name.as_ref()))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn is_compatible_string_or_binary_storage(a: &DataType, b: &DataType) -> bool {
+    let is_str =
+        |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let is_bin = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+    };
+    (is_str(a) && is_str(b)) || (is_bin(a) && is_bin(b))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ViewFieldMatch {
+    Found(usize),
+    Missing,
+    Several(Vec<usize>),
+}
+
+fn match_view_fields(
+    stored: &Fields,
+    current: &Fields,
+    case_sensitive: bool,
+) -> Vec<ViewFieldMatch> {
+    fn group_key(field: &Field, case_sensitive: bool) -> Cow<'_, str> {
+        if case_sensitive {
+            Cow::Borrowed(field.name().as_str())
+        } else {
+            Cow::Owned(field.name().to_lowercase())
+        }
+    }
+
+    let mut stored_groups: HashMap<Cow<'_, str>, Vec<usize>> = HashMap::with_capacity(stored.len());
+    for (i, field) in stored.iter().enumerate() {
+        stored_groups
+            .entry(group_key(field, case_sensitive))
+            .or_default()
+            .push(i);
+    }
+    let mut current_groups: HashMap<Cow<'_, str>, Vec<usize>> =
+        HashMap::with_capacity(current.len());
+    for (i, field) in current.iter().enumerate() {
+        current_groups
+            .entry(group_key(field, case_sensitive))
+            .or_default()
+            .push(i);
+    }
+
+    let mut matches = Vec::with_capacity(stored.len());
+    matches.resize_with(stored.len(), || ViewFieldMatch::Missing);
+
+    for (key, stored_indices) in stored_groups {
+        let Some(current_indices) = current_groups.remove(&key) else {
+            continue;
+        };
+        if current_indices.len() > stored_indices.len() {
+            for s_idx in stored_indices {
+                matches[s_idx] = ViewFieldMatch::Several(current_indices.clone());
+            }
+            continue;
+        }
+        let mut stored_matched = vec![false; stored_indices.len()];
+        let mut current_matched = vec![false; current_indices.len()];
+        for k in 0..current_indices.len() {
+            let s_idx = stored_indices[k];
+            let c_idx = current_indices[k];
+            if stored[s_idx].name() == current[c_idx].name() {
+                stored_matched[k] = true;
+                current_matched[k] = true;
+                matches[s_idx] = ViewFieldMatch::Found(c_idx);
+            }
+        }
+        for (s_k, &s_idx) in stored_indices.iter().enumerate() {
+            if stored_matched[s_k] {
+                continue;
+            }
+            let s_name = stored[s_idx].name();
+            if let Some(c_k) = current_indices
+                .iter()
+                .enumerate()
+                .position(|(k, &c_idx)| !current_matched[k] && current[c_idx].name() == s_name)
+            {
+                stored_matched[s_k] = true;
+                current_matched[c_k] = true;
+                matches[s_idx] = ViewFieldMatch::Found(current_indices[c_k]);
+            }
+        }
+        let remaining_stored = stored_indices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, s_idx)| (!stored_matched[k]).then_some(s_idx));
+        let remaining_current = current_indices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, c_idx)| (!current_matched[k]).then_some(c_idx));
+        for (s_idx, c_idx) in remaining_stored.zip(remaining_current) {
+            matches[s_idx] = ViewFieldMatch::Found(c_idx);
+        }
+    }
+    matches
+}
+
+fn validate_view_table_schema(
+    stored: &Schema,
+    current: &Schema,
+    case_sensitive: bool,
+    view_display: &str,
+    table_display: &str,
+) -> PlanServiceResult<()> {
+    if stored.fields() == current.fields() {
+        return Ok(());
+    }
+    let mut changes = Vec::new();
+    let matches = match_view_fields(stored.fields(), current.fields(), case_sensitive);
+    let mut path = Vec::new();
+    for (field, found) in stored.fields().iter().zip(matches) {
+        match found {
+            ViewFieldMatch::Found(pos) => {
+                let current_field = current.field(pos);
+                if field.as_ref() != current_field {
+                    path.clear();
+                    path.push(field.name().clone());
+                    validate_view_field(
+                        field,
+                        current_field,
+                        case_sensitive,
+                        &mut path,
+                        &mut changes,
+                    );
+                }
+            }
+            ViewFieldMatch::Missing => {
+                changes.push(format!("{} has been removed", quote_names([field.name()])));
+            }
+            ViewFieldMatch::Several(positions) => {
+                let names: Vec<_> = positions
+                    .iter()
+                    .map(|&i| current.field(i).name().as_str())
+                    .collect();
+                changes.push(format!(
+                    "{} matches more than one field: [{}]",
+                    quote_names([field.name()]),
+                    names.join(", ")
+                ));
+            }
+        }
+    }
+    if !changes.is_empty() {
+        let details = changes
+            .iter()
+            .map(|c| format!("- {c}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(PlanServiceError::InvalidInput(format!(
+            concat!(
+                "[INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION] View {view_name} plan ",
+                "references table {table} whose data columns changed since the view plan was ",
+                "initially captured.\nColumn changes:\n{details}\nThis indicates the table has ",
+                "evolved and the view based on the plan must be recreated."
+            ),
+            view_name = view_display,
+            table = table_display,
+            details = details,
+        )));
+    }
+    Ok(())
+}
+
+fn validate_view_field(
+    stored: &Field,
+    current: &Field,
+    case_sensitive: bool,
+    path: &mut Vec<String>,
+    changes: &mut Vec<String>,
+) {
+    if stored == current {
+        return;
+    }
+    if stored.is_nullable() != current.is_nullable() {
+        changes.push(format!(
+            "{} nullability has changed",
+            quote_names(path.as_slice())
+        ));
+    }
+    for key in TYPE_METADATA_KEYS
+        .into_iter()
+        .chain(std::iter::once(VARIANT_METADATA_MARKER_KEY))
+    {
+        if stored.metadata().get(key) != current.metadata().get(key) {
+            changes.push(format!(
+                "{} logical type metadata ({key}) has changed",
+                quote_names(path.as_slice())
+            ));
+        }
+    }
+    validate_view_data_type(
+        stored.data_type(),
+        current.data_type(),
+        case_sensitive,
+        path,
+        changes,
+    );
+}
+
+fn validate_view_data_type(
+    stored: &DataType,
+    current: &DataType,
+    case_sensitive: bool,
+    path: &mut Vec<String>,
+    changes: &mut Vec<String>,
+) {
+    if stored == current {
+        return;
+    }
+    match (stored, current) {
+        (a, b) if is_compatible_string_or_binary_storage(a, b) => {}
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            let matches = match_view_fields(a, b, case_sensitive);
+            let mut claimed = vec![false; b.len()];
+            for (i, (field, found)) in a.iter().zip(matches).enumerate() {
+                path.push(field.name().clone());
+                match found {
+                    ViewFieldMatch::Found(j) => {
+                        claimed[j] = true;
+                        if j != i {
+                            changes.push(format!(
+                                "{} field position has changed",
+                                quote_names(path.as_slice())
+                            ));
+                        }
+                        validate_view_field(field, &b[j], case_sensitive, path, changes);
+                    }
+                    ViewFieldMatch::Missing => {
+                        changes.push(format!("{} has been removed", quote_names(path.as_slice())));
+                    }
+                    ViewFieldMatch::Several(positions) => {
+                        let names: Vec<_> =
+                            positions.iter().map(|&p| b[p].name().as_str()).collect();
+                        changes.push(format!(
+                            "{} matches more than one field: [{}]",
+                            quote_names(path.as_slice()),
+                            names.join(", ")
+                        ));
+                    }
+                }
+                path.pop();
+            }
+            for (j, field) in b.iter().enumerate() {
+                if !claimed[j] {
+                    path.push(field.name().clone());
+                    changes.push(format!(
+                        "nested field {} has been added",
+                        quote_names(path.as_slice())
+                    ));
+                    path.pop();
+                }
+            }
+        }
+        (DataType::List(a), DataType::List(b))
+        | (DataType::LargeList(a), DataType::LargeList(b))
+        | (DataType::ListView(a), DataType::ListView(b))
+        | (DataType::LargeListView(a), DataType::LargeListView(b)) => {
+            path.push("element".to_string());
+            validate_view_field(a, b, case_sensitive, path, changes);
+            path.pop();
+        }
+        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) if sa == sb => {
+            path.push("element".to_string());
+            validate_view_field(a, b, case_sensitive, path, changes);
+            path.pop();
+        }
+        (DataType::Map(a, sa), DataType::Map(b, sb)) if sa == sb => {
+            path.push("entries".to_string());
+            if a.is_nullable() != b.is_nullable() {
+                changes.push(format!(
+                    "{} nullability has changed",
+                    quote_names(path.as_slice())
+                ));
+            }
+            path.pop();
+            match (a.data_type(), b.data_type()) {
+                (DataType::Struct(af), DataType::Struct(bf)) if af.len() == 2 && bf.len() == 2 => {
+                    path.push("key".to_string());
+                    validate_view_field(&af[0], &bf[0], case_sensitive, path, changes);
+                    path.pop();
+                    path.push("value".to_string());
+                    validate_view_field(&af[1], &bf[1], case_sensitive, path, changes);
+                    path.pop();
+                }
+                _ => {
+                    changes.push(format!(
+                        "{} type has changed from {stored} to {current}",
+                        quote_names(path.as_slice())
+                    ));
+                }
+            }
+        }
+        (DataType::Dictionary(ka, va), DataType::Dictionary(kb, vb))
+            if ka == kb && ka.is_integer() =>
+        {
+            validate_view_data_type(va, vb, case_sensitive, path, changes);
+        }
+        _ => {
+            changes.push(format!(
+                "{} type has changed from {stored} to {current}",
+                quote_names(path.as_slice())
+            ));
         }
     }
 }

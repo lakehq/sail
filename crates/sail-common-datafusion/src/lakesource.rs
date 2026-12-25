@@ -138,8 +138,10 @@ pub struct PhysicalMergeRequest {
     pub source_alias: Option<String>,
     pub source_plan: Arc<dyn ExecutionPlan>,
     pub with_schema_evolution: bool,
+    pub merge_nested_type_coercion: bool,
     pub case_sensitive: bool,
     pub session_timezone: Arc<str>,
+    pub write_fields: Option<arrow::datatypes::Fields>,
     pub source_column_aliases: Vec<(String, String)>,
     pub on_condition: ExprWithSource,
     pub matched_clauses: Vec<MergeMatchedClause>,
@@ -889,7 +891,9 @@ pub trait LakeSource: DataSource {
                 .map(|(original, _)| original.clone())
                 .collect()
         };
-        let write_fields: arrow::datatypes::Fields = if request.with_schema_evolution {
+        let write_fields: arrow::datatypes::Fields = if let Some(explicit) = request.write_fields {
+            explicit
+        } else if request.with_schema_evolution {
             use datafusion_expr::ExprSchemable;
             let mut fields = resolved_target_schema.inner().fields().to_vec();
             let names_match = |a: &str, b: &str| {
@@ -986,7 +990,7 @@ pub trait LakeSource: DataSource {
             source_alias: request.source_alias,
             target: request.target,
             with_schema_evolution: request.with_schema_evolution,
-            merge_nested_type_coercion: false,
+            merge_nested_type_coercion: request.merge_nested_type_coercion,
             case_sensitive: request.case_sensitive,
             session_timezone: request.session_timezone,
             resolved_target_schema,

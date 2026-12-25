@@ -152,6 +152,18 @@ impl SparkSession {
             plan_config.default_warehouse_directory.clone();
         service_config.session_user_id = plan_config.session_user_id.clone();
         service_config.dynamic_partition_overwrite = plan_config.dynamic_partition_overwrite;
+        service_config.store_assignment_policy = match plan_config.store_assignment_policy {
+            sail_plan::config::StoreAssignmentPolicy::Ansi => {
+                sail_session::unified_planner::StoreAssignmentPolicy::Ansi
+            }
+            sail_plan::config::StoreAssignmentPolicy::Strict => {
+                sail_session::unified_planner::StoreAssignmentPolicy::Strict
+            }
+            sail_plan::config::StoreAssignmentPolicy::Legacy => {
+                sail_session::unified_planner::StoreAssignmentPolicy::Legacy
+            }
+        };
+        service_config.merge_nested_type_coercion = plan_config.merge_nested_type_coercion;
         service_config.lakehouse_options = plan_config.lakehouse_options.clone();
         service_config.property_redaction = plan_config.property_redaction.clone();
         Ok(service_config)

@@ -170,6 +170,55 @@ pub enum TableKind {
     },
 }
 
+/// A captured live table or lakehouse path reference stored inside a unified temporary view
+/// so reads can validate the underlying schema against Spark's `ALLOW_NEW_TOP_LEVEL_FIELDS` rules
+/// and preserve creating-session catalog access for global temporary views.
+#[derive(Clone)]
+pub struct UnifiedViewCapturedSource {
+    /// Fully qualified table name for catalog tables, or `None` for lakehouse path scans.
+    pub table_name: Option<Vec<String>>,
+    /// Data source format explicitly required by the read (e.g. `spark.read.format("iceberg").load(t)`).
+    pub format_required: Option<String>,
+    /// Data source paths for lakehouse path scans.
+    pub paths: Vec<String>,
+    /// Read options captured at view creation time.
+    pub options: Vec<(String, String)>,
+    /// Full underlying table Arrow schema captured at view creation time.
+    pub schema: SchemaRef,
+    /// Whether column resolution was case-sensitive when the view was created.
+    pub read_case_sensitive: bool,
+    /// Optional creating-session `CatalogProvider` (type-erased `Arc<dyn CatalogProvider>`)
+    /// for global temporary views referencing session-local catalogs.
+    pub session_catalog: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for UnifiedViewCapturedSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnifiedViewCapturedSource")
+            .field("table_name", &self.table_name)
+            .field("format_required", &self.format_required)
+            .field("paths", &self.paths)
+            .field("options", &self.options)
+            .field("schema", &self.schema)
+            .field("read_case_sensitive", &self.read_case_sensitive)
+            .field("has_session_catalog", &self.session_catalog.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for UnifiedViewCapturedSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.table_name == other.table_name
+            && self.format_required == other.format_required
+            && self.paths == other.paths
+            && self.options == other.options
+            && self.schema == other.schema
+            && self.read_case_sensitive == other.read_case_sensitive
+    }
+}
+
+impl Eq for UnifiedViewCapturedSource {}
+
 /// Stored definition of a temporary or global temporary view.
 ///
 /// The unified planner stores a lazy `spec::Plan` with its analyzed Arrow schema so that
@@ -185,6 +234,7 @@ pub enum TemporaryViewPlan {
     Unified {
         plan: Arc<spec::Plan>,
         schema: SchemaRef,
+        captured_sources: Vec<UnifiedViewCapturedSource>,
     },
 }
 
@@ -199,12 +249,14 @@ impl PartialEq for TemporaryViewPlan {
                 Self::Unified {
                     plan: p1,
                     schema: s1,
+                    captured_sources: c1,
                 },
                 Self::Unified {
                     plan: p2,
                     schema: s2,
+                    captured_sources: c2,
                 },
-            ) => p1 == p2 && s1 == s2,
+            ) => p1 == p2 && s1 == s2 && c1 == c2,
             _ => false,
         }
     }
@@ -235,9 +287,15 @@ impl TemporaryViewPlan {
         }
     }
 
-    pub fn as_unified(&self) -> Option<(&Arc<spec::Plan>, &SchemaRef)> {
+    pub fn as_unified(
+        &self,
+    ) -> Option<(&Arc<spec::Plan>, &SchemaRef, &[UnifiedViewCapturedSource])> {
         match self {
-            Self::Unified { plan, schema } => Some((plan, schema)),
+            Self::Unified {
+                plan,
+                schema,
+                captured_sources,
+            } => Some((plan, schema, captured_sources.as_slice())),
             _ => None,
         }
     }

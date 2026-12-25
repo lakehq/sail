@@ -12,7 +12,7 @@ use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccess
 pub use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
-pub use sail_plan_service::config::ServicePlanConfig;
+pub use sail_plan_service::config::{ServicePlanConfig, StoreAssignmentPolicy};
 pub use sail_plan_service::error::{PlanServiceError, PlanServiceResult};
 use sail_plan_service::execute::{analyze_schema, build_physical_plan};
 use sail_plan_service::explain::explain_plan;

@@ -32,7 +32,7 @@ pub struct LocalRelationPayload {
 }
 
 /// Out-of-band host payloads indexed by portable IDs stored in `PlanGraph`.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct TranslationAttachments {
     pub local_relations: HashMap<String, LocalRelationPayload>,
     pub commands: HashMap<u32, spec::CommandNode>,
@@ -42,6 +42,42 @@ pub struct TranslationAttachments {
     pub data_source_schemas: HashMap<u32, spec::Schema>,
     pub temporals: HashMap<u32, spec::TableTemporal>,
     pub metadata_references: Vec<Vec<String>>,
+    /// Creating-session `CatalogProvider`s inherited from global temporary views, keyed by catalog name.
+    pub session_catalogs:
+        HashMap<String, std::sync::Arc<dyn sail_catalog::provider::CatalogProvider>>,
+    /// Per-statement catalog lookup cache keyed by requested object name parts so repeated
+    /// reads of a view or table within one statement observe a single consistent definition.
+    pub catalog_lookup_cache: HashMap<
+        Vec<String>,
+        (
+            sail_common_datafusion::catalog::TableStatus,
+            Option<sail_catalog::lakehouse::LakehouseResolvedTable>,
+        ),
+    >,
+    /// Active default `(catalog, database)` captured once per statement so concurrent
+    /// `USE <db>` does not rebind subsequent unqualified lookups in the same statement.
+    pub statement_default_database: Option<(String, Vec<String>)>,
+}
+
+impl std::fmt::Debug for TranslationAttachments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslationAttachments")
+            .field("local_relations", &self.local_relations.len())
+            .field("commands", &self.commands.len())
+            .field("extensions", &self.extensions.len())
+            .field("inline_udfs", &self.inline_udfs.len())
+            .field("table_functions", &self.table_functions.len())
+            .field("data_source_schemas", &self.data_source_schemas.len())
+            .field("temporals", &self.temporals.len())
+            .field("metadata_references", &self.metadata_references.len())
+            .field("session_catalogs", &self.session_catalogs.len())
+            .field("catalog_lookup_cache", &self.catalog_lookup_cache.len())
+            .field(
+                "statement_default_database",
+                &self.statement_default_database,
+            )
+            .finish()
+    }
 }
 
 /// Translates a standalone `spec::DataType` into an Arrow `DataType` using the unified IR type

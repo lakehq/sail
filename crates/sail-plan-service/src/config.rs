@@ -7,6 +7,13 @@ use sail_plan_core::graph::{PlanContext, PlanningOptions, SemanticOptions};
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
+pub enum StoreAssignmentPolicy {
+    Ansi,
+    Strict,
+    Legacy,
+}
+
 /// Service-level planning configuration captured once at the start of an operation.
 #[derive(Debug, Clone)]
 pub struct ServicePlanConfig {
@@ -20,6 +27,8 @@ pub struct ServicePlanConfig {
     pub group_by_aliases: bool,
     pub group_by_ordinal: bool,
     pub dynamic_partition_overwrite: bool,
+    pub store_assignment_policy: StoreAssignmentPolicy,
+    pub merge_nested_type_coercion: bool,
     pub lakehouse_options: Vec<(String, String)>,
     pub property_redaction: sail_common_datafusion::catalog::display::PropertyRedaction,
     pub enable_predicate_simplification: bool,
@@ -45,6 +54,8 @@ impl Default for ServicePlanConfig {
             group_by_aliases: semantic.group_by_aliases,
             group_by_ordinal: semantic.group_by_ordinal,
             dynamic_partition_overwrite: false,
+            store_assignment_policy: StoreAssignmentPolicy::Ansi,
+            merge_nested_type_coercion: false,
             lakehouse_options: Vec::new(),
             property_redaction: Default::default(),
             enable_predicate_simplification: planning.enable_predicate_simplification,

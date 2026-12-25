@@ -7941,6 +7941,7 @@ dependencies = [
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",
+ "sail-logical-plan",
  "sail-physical-optimizer",
  "sail-physical-plan",
  "sail-plan-analyzer",
