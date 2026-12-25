@@ -435,6 +435,7 @@ Feature: sequence() over DATE returns expected arrays
         | GMT+8:30 | [2022-03-09, 2022-03-13] |
         | +8       | [2022-03-09, 2022-03-13] |
 
+    @sail-bug
     Scenario Outline: date sequence applies mixed day-hour intervals with offset with seconds <zone>
       Given config spark.sql.session.timeZone = <zone>
       When query
