@@ -184,6 +184,14 @@ struct CachedToken {
 }
 
 impl CachedToken {
+    fn new(token: String, refresh_at: Option<Instant>) -> Self {
+        Self {
+            credential: Arc::new(AzureCredential::BearerToken(token.clone())),
+            token,
+            refresh_at,
+        }
+    }
+
     fn is_fresh(&self, now: Instant) -> bool {
         self.refresh_at.is_none_or(|refresh_at| now < refresh_at)
     }
@@ -649,6 +657,7 @@ impl OneLakeCredentialProvider {
         )
         .map(|s| s.to_ascii_lowercase());
 
+        let mut initial_token = None;
         let source = match credential_type.as_deref() {
             Some("bearer_token" | "token") => {
                 let token = bearer_token.ok_or_else(|| object_store::Error::Generic {
@@ -712,6 +721,15 @@ impl OneLakeCredentialProvider {
             }
             Some("auto") | None => {
                 if let Some(fabric) = fabric_source() {
+                    // Like the Azure builder, use a fresh supplied token until Fabric needs
+                    // to refresh it. A rejected token must not be reused after invalidation.
+                    if let Some(token) = bearer_token
+                        && let Some(ttl) = jwt_remaining_ttl(&token, SystemTime::now())
+                        && ttl > DEFAULT_REFRESH_MARGIN
+                        && let Some(refresh_at) = Instant::now().checked_add(ttl - DEFAULT_REFRESH_MARGIN)
+                    {
+                        initial_token = Some(CachedToken::new(token, Some(refresh_at)));
+                    }
                     fabric
                 } else if let Some(token) = bearer_token
                     && token_file.is_none()
@@ -776,7 +794,7 @@ impl OneLakeCredentialProvider {
         Ok(Self {
             source,
             http_client,
-            cache: Mutex::new(None),
+            cache: Mutex::new(initial_token),
             refresh_lock: tokio::sync::Mutex::new(()),
             refresh_margin: DEFAULT_REFRESH_MARGIN,
         })
@@ -837,11 +855,7 @@ impl OneLakeCredentialProvider {
         let now = Instant::now();
         let refresh_at =
             compute_refresh_instant(now, acquired.ttl, acquired.refreshable, self.refresh_margin);
-        let entry = CachedToken {
-            credential: Arc::new(AzureCredential::BearerToken(acquired.token.clone())),
-            token: acquired.token,
-            refresh_at,
-        };
+        let entry = CachedToken::new(acquired.token, refresh_at);
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some(entry.clone());
         }
@@ -1929,6 +1943,32 @@ mod tests {
         let t3 = provider.get_bearer_token().await.unwrap();
         assert_ne!(t1, t3);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Auto selection can start with a supplied storage token and refresh via Fabric.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let supplied = make_jwt_with_exp(now + 1800);
+        env.insert("AZURE_STORAGE_TOKEN".to_string(), supplied.clone());
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert_eq!(provider.get_bearer_token().await.unwrap(), supplied);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        provider.invalidate_if_matching(&supplied);
+        assert_ne!(provider.get_bearer_token().await.unwrap(), supplied);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        env.insert("AZURE_CREDENTIAL_TYPE".to_string(), "fabric".to_string());
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert_ne!(provider.get_bearer_token().await.unwrap(), supplied);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        env.remove("AZURE_CREDENTIAL_TYPE");
+        let expiring = make_jwt_with_exp(now + 60);
+        env.insert("AZURE_STORAGE_TOKEN".to_string(), expiring.clone());
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert_ne!(provider.get_bearer_token().await.unwrap(), expiring);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[test]
