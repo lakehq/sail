@@ -8,6 +8,7 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::formats::temporal::FileTemporalOptions;
 use crate::options::r#gen::{
     JsonReadOptions, JsonReadPartialOptions, JsonWriteOptions, JsonWritePartialOptions,
 };
@@ -20,6 +21,11 @@ impl BuildPartialOptions<JsonReadPartialOptions> for JsonOptions {
             compression: Some(self.compression.to_string()),
             drop_field_if_all_null: None,
             path_glob_filter: None,
+            time_zone: None,
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_format: None,
         })
     }
 }
@@ -28,17 +34,37 @@ impl BuildPartialOptions<JsonWritePartialOptions> for JsonOptions {
     fn build_partial_options(self) -> DataSourceResult<JsonWritePartialOptions> {
         Ok(JsonWritePartialOptions {
             compression: Some(self.compression.to_string()),
+            time_zone: None,
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_format: None,
         })
     }
 }
 
 impl JsonReadOptions {
+    pub fn temporal_options(&self) -> FileTemporalOptions {
+        FileTemporalOptions {
+            time_zone: self.time_zone.clone(),
+            date_format: self.date_format.clone(),
+            timestamp_format: self.timestamp_format.clone(),
+            timestamp_ntz_format: self.timestamp_ntz_format.clone(),
+            time_format: self.time_format.clone(),
+        }
+    }
+
     pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
         let JsonReadOptions {
             schema_infer_max_records,
             compression,
             drop_field_if_all_null: _,
             path_glob_filter: _,
+            time_zone: _,
+            date_format: _,
+            timestamp_format: _,
+            timestamp_ntz_format: _,
+            time_format: _,
         } = self;
         let compression = FileCompressionType::from_str(&compression)
             .map_err(|e| DataSourceError::InvalidOption {
@@ -56,8 +82,25 @@ impl JsonReadOptions {
 }
 
 impl JsonWriteOptions {
+    pub fn temporal_options(&self) -> FileTemporalOptions {
+        FileTemporalOptions {
+            time_zone: self.time_zone.clone(),
+            date_format: self.date_format.clone(),
+            timestamp_format: self.timestamp_format.clone(),
+            timestamp_ntz_format: self.timestamp_ntz_format.clone(),
+            time_format: self.time_format.clone(),
+        }
+    }
+
     pub fn into_table_options(self) -> DataSourceResult<JsonOptions> {
-        let JsonWriteOptions { compression } = self;
+        let JsonWriteOptions {
+            compression,
+            time_zone: _,
+            date_format: _,
+            timestamp_format: _,
+            timestamp_ntz_format: _,
+            time_format: _,
+        } = self;
         let compression = FileCompressionType::from_str(&compression)
             .map_err(|e| DataSourceError::InvalidOption {
                 key: "compression".to_string(),
