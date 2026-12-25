@@ -375,3 +375,54 @@ def test_iceberg_migrate_rejects_case_colliding_backup_names(spark, tmp_path):
             spark.sql(f"CALL sail.system.migrate(table => '{db}.src4', backup_table_name => 'BAK4')").collect()
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_create_or_replace_view_rejects_case_insensitive_cycles(spark):
+    db1 = "cs_vcycle_direct"
+    db2 = "cs_vcycle_mutual"
+    db3 = "cs_vcycle_coexist"
+    try:
+        # 1. Direct qualified & unqualified self-cycle across case mismatch
+        spark.sql(f"CREATE DATABASE {db1}")
+        spark.sql(f"CREATE VIEW {db1}.v1 AS SELECT 1 AS a")
+        with pytest.raises(AnalysisException, match=r"(?i)recursive"):
+            spark.sql(f"CREATE OR REPLACE VIEW {db1.upper()}.V1 AS SELECT * FROM {db1}.v1").collect()
+        assert spark.sql(f"SELECT a FROM {db1}.v1").collect() == [(1,)]
+
+        spark.sql(f"USE {db1}")
+        with pytest.raises(AnalysisException, match=r"(?i)recursive"):
+            spark.sql("CREATE OR REPLACE VIEW V1 AS SELECT * FROM v1").collect()
+        assert spark.sql(f"SELECT a FROM {db1}.v1").collect() == [(1,)]
+        spark.sql("USE default")
+
+        # 2. Mutual cycle across case mismatch (V1 -> v2 -> v1)
+        spark.sql(f"CREATE DATABASE {db2}")
+        spark.sql(f"CREATE VIEW {db2}.v1 AS SELECT 10 AS a")
+        spark.sql(f"CREATE VIEW {db2}.v2 AS SELECT * FROM {db2}.v1")
+        with pytest.raises(AnalysisException, match=r"(?i)recursive"):
+            spark.sql(f"CREATE OR REPLACE VIEW {db2.upper()}.V1 AS SELECT * FROM {db2}.v2").collect()
+        assert spark.sql(f"SELECT a FROM {db2}.v1").collect() == [(10,)]
+        assert spark.sql(f"SELECT a FROM {db2}.v2").collect() == [(10,)]
+
+        # 3. Coexisting distinct-case views: replacing exact-case V1 with SELECT FROM v1 is NOT a cycle,
+        #    while replacing V1 with SELECT FROM V1 IS a cycle.
+        spark.sql(f"CREATE DATABASE {db3}")
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        try:
+            spark.sql(f"CREATE VIEW {db3}.v1 AS SELECT 1 AS a")
+            spark.sql(f"CREATE VIEW {db3}.V1 AS SELECT 2 AS a")
+        finally:
+            spark.conf.set("spark.sql.caseSensitive", "false")
+
+        spark.sql(f"CREATE OR REPLACE VIEW {db3.upper()}.V1 AS SELECT * FROM {db3}.v1").collect()
+        assert spark.sql(f"SELECT a FROM {db3}.v1").collect() == [(1,)]
+        assert spark.sql(f"SELECT a FROM {db3}.V1").collect() == [(1,)]
+
+        with pytest.raises(AnalysisException, match=r"(?i)recursive"):
+            spark.sql(f"CREATE OR REPLACE VIEW {db3.upper()}.V1 AS SELECT * FROM {db3}.V1").collect()
+        assert spark.sql(f"SELECT a FROM {db3}.V1").collect() == [(1,)]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql("USE default")
+        for db in (db1, db2, db3):
+            spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")

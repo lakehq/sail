@@ -6,6 +6,8 @@ use datafusion::arrow::datatypes::SchemaRef;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_object_store::VendedObjectStores;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
@@ -27,10 +29,49 @@ use crate::provider::{
     DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
     UnregisteredIcebergTable,
 };
+use crate::storage_credentials::{
+    evict_table_storage_credentials_from_stores,
+    prepare_resolved_table_storage_credentials_eviction,
+};
 use crate::utils::match_pattern;
 
 fn owned_table<T: AsRef<str>>(table: &[T]) -> Vec<String> {
     table.iter().map(|part| part.as_ref().to_string()).collect()
+}
+
+async fn unregister_iceberg_table_in_provider(
+    provider: &Arc<dyn CatalogProvider>,
+    database: &Namespace,
+    name: &str,
+    resolve_ci: bool,
+) -> (Namespace, String, CatalogResult<UnregisteredIcebergTable>) {
+    let mut unregistered_ns = database.clone();
+    let mut unregistered_name = name.to_string();
+    let result = match provider.unregister_iceberg_table(database, name).await {
+        Ok(unregistered) => Ok(unregistered),
+        Err(err) if resolve_ci && is_not_found_or_remote_404(&err) => {
+            match find_case_insensitive_object_in_provider(
+                provider,
+                database,
+                name,
+                ObjectLookupKind::TableOnly,
+            )
+            .await
+            {
+                Ok(Some(found)) if found.database != *database || found.name.as_str() != name => {
+                    unregistered_ns = found.database;
+                    unregistered_name = found.name;
+                    provider
+                        .unregister_iceberg_table(&unregistered_ns, &unregistered_name)
+                        .await
+                }
+                Ok(_) => Err(err),
+                Err(find_err) => Err(find_err),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    (unregistered_ns, unregistered_name, result)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -406,31 +447,64 @@ impl CatalogManager {
         table: &[String],
     ) -> CatalogResult<UnregisteredIcebergTable> {
         let (provider, database, table) = self.resolve_object(table)?;
-        match provider.unregister_iceberg_table(&database, &table).await {
-            Ok(unregistered) => Ok(unregistered),
-            Err(err)
-                if is_not_found_or_remote_404(&err)
-                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
-            {
-                if let Some(found) = self
-                    .find_case_insensitive_object(
-                        &provider,
-                        &database,
-                        &table,
-                        ObjectLookupKind::TableOnly,
-                    )
-                    .await?
-                    && (found.database != database || found.name.as_str() != table.as_ref())
+        let resolve_ci = self.should_resolve_case_insensitively(provider.as_ref());
+        let (_, _, result) =
+            unregister_iceberg_table_in_provider(&provider, &database, &table, resolve_ci).await;
+        result
+    }
+
+    /// Unregisters an Iceberg table (resolving case-insensitively when enabled) inside a
+    /// completion-preserving task so vended storage credentials for both the requested and
+    /// canonical table owner keys are evicted even if the caller is cancelled mid-flight or
+    /// the RPC ends in [`CatalogError::CommitStateUnknown`].
+    pub async fn unregister_iceberg_table_with_eviction<C: SessionExtensionAccessor + ?Sized>(
+        &self,
+        ctx: &C,
+        table: &[String],
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        let resolved = self.resolve_object_with_provider(table)?;
+        let catalog = resolved.catalog;
+        let provider = resolved.provider;
+        let database = resolved.database;
+        let name = resolved.name;
+        let resolve_ci = self.should_resolve_case_insensitively(provider.as_ref());
+        let cred_eviction = prepare_resolved_table_storage_credentials_eviction(
+            ctx,
+            &catalog,
+            &database,
+            &name,
+            provider.as_ref(),
+        );
+        let vended_stores = cred_eviction
+            .as_ref()
+            .and_then(|_| ctx.extension::<VendedObjectStores>().ok());
+        tokio::spawn(async move {
+            let (unregistered_ns, unregistered_name, result) =
+                unregister_iceberg_table_in_provider(&provider, &database, &name, resolve_ci).await;
+            if matches!(&result, Ok(_) | Err(CatalogError::CommitStateUnknown(_))) {
+                if let Some(evict) = cred_eviction {
+                    evict.evict();
+                }
+                if (unregistered_ns != database || unregistered_name.as_str() != name.as_ref())
+                    && let Some(stores) = &vended_stores
                 {
-                    provider
-                        .unregister_iceberg_table(&found.database, &found.name)
-                        .await
-                } else {
-                    Err(err)
+                    evict_table_storage_credentials_from_stores(
+                        stores.as_ref(),
+                        &catalog,
+                        &unregistered_ns,
+                        &unregistered_name,
+                        provider.as_ref(),
+                    );
                 }
             }
-            Err(e) => Err(e),
-        }
+            result
+        })
+        .await
+        .map_err(|error| {
+            CatalogError::CommitStateUnknown(
+                format!("UNREGISTER TABLE task failed: {error}").into(),
+            )
+        })?
     }
 
     pub async fn register_staged_delta_table<T: AsRef<str>>(

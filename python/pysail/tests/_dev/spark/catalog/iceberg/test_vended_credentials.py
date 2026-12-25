@@ -1442,13 +1442,16 @@ def test_zero_extra_round_trips_branches_procedures_and_case_sensitivity(
             spark.conf.set("spark.sql.caseSensitive", "false")
 
         # 6. Case-insensitive DDL installs routes under the canonical owner key so canonical
-        #    DROP TABLE evicts credentials installed via ALTER, CREATE OR REPLACE, and CREATE.
+        #    DROP TABLE evicts credentials installed via ALTER, CREATE OR REPLACE, and CREATE,
+        #    and case-mismatched CALL system.unregister_table evicts canonical credentials.
         ci_alter_name = _unique_name("ci_alter")
         ci_replace_name = _unique_name("ci_replace")
         ci_create_name = _unique_name("ci_create")
+        ci_unreg_name = _unique_name("ci_unreg")
         ci_alter = f"{NAMESPACE}.{ci_alter_name}"
         ci_replace = f"{NAMESPACE}.{ci_replace_name}"
         ci_create = f"{NAMESPACE}.{ci_create_name}"
+        ci_unreg = f"{NAMESPACE}.{ci_unreg_name}"
         try:
             spark.sql(f"CREATE TABLE {ci_alter} (id BIGINT) USING iceberg").collect()
             spark.sql(f"INSERT INTO {ci_alter} VALUES (1)").collect()
@@ -1490,8 +1493,25 @@ def test_zero_extra_round_trips_branches_procedures_and_case_sensitivity(
                 sess.sql(f"DROP TABLE {ci_create}").collect()
                 with pytest.raises(Exception):  # noqa: B017, PT011
                     sess.read.json(create_probe).collect()
+
+            spark.sql(f"CREATE TABLE {ci_unreg} (id BIGINT) USING iceberg").collect()
+            spark.sql(f"INSERT INTO {ci_unreg} VALUES (1)").collect()
+            unreg_loc = vending_catalog.resolve_location(NAMESPACE, ci_unreg_name)
+            assert unreg_loc is not None
+            unreg_probe = _put_probe_under_location(seaweedfs_host_endpoint, unreg_loc)
+
+            with spark_session_factory(remote) as sessions:
+                sess = sessions.create()
+                assert [
+                    r.id for r in sess.sql(f"SELECT id FROM {NAMESPACE.upper()}.{ci_unreg_name.upper()}").collect()
+                ] == [1]
+                assert sess.read.json(unreg_probe).collect() == [(1,)]
+                sess.sql(f"CALL sail.system.unregister_table('{NAMESPACE.upper()}.{ci_unreg_name.upper()}')").collect()
+                assert not sess.catalog.tableExists(ci_unreg)
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    sess.read.json(unreg_probe).collect()
         finally:
-            for tbl in (ci_alter, ci_replace, ci_create):
+            for tbl in (ci_alter, ci_replace, ci_create, ci_unreg):
                 spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
     finally:
         vending_catalog.clear_policy(conflict_name)

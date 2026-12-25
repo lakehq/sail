@@ -7,7 +7,6 @@ use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::storage_credentials::prepare_table_storage_credentials_eviction;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
 
@@ -24,23 +23,10 @@ pub(super) async fn execute(
     }
 
     let catalog_error = |error: CatalogError| DataFusionError::External(Box::new(error));
-    let cred_eviction = prepare_table_storage_credentials_eviction(ctx.as_ref(), &manager, &target);
-    let unregistered = tokio::spawn(async move {
-        let result = manager.unregister_iceberg_table(&target).await;
-        if matches!(&result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
-            && let Some(evict) = cred_eviction
-        {
-            evict.evict();
-        }
-        result
-    })
-    .await
-    .map_err(|error| {
-        catalog_error(CatalogError::CommitStateUnknown(
-            format!("UNREGISTER TABLE task failed: {error}").into(),
-        ))
-    })?
-    .map_err(catalog_error)?;
+    let unregistered = manager
+        .unregister_iceberg_table_with_eviction(ctx.as_ref(), &target)
+        .await
+        .map_err(catalog_error)?;
 
     Ok(RecordBatch::try_new(
         call.invocation.procedure.schema(),
@@ -267,5 +253,238 @@ mod tests {
             .is_ok(),
             "vended credentials should still be evicted after caller cancellation"
         );
+    }
+
+    struct CaseInsensitiveUnregisterCatalog {
+        fail_unknown_on_canonical: bool,
+    }
+
+    #[async_trait]
+    impl CatalogProvider for CaseInsensitiveUnregisterCatalog {
+        fn get_name(&self) -> &str {
+            "sail"
+        }
+
+        async fn create_database(
+            &self,
+            _: &Namespace,
+            _: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            if database.head.as_ref() == "db" && database.tail.is_empty() {
+                Ok(DatabaseStatus {
+                    catalog: "sail".to_string(),
+                    database: vec!["db".to_string()],
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            } else {
+                Err(CatalogError::NotFound(
+                    sail_catalog::error::CatalogObject::Database,
+                    database.head.to_string(),
+                ))
+            }
+        }
+
+        async fn list_databases(
+            &self,
+            prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            if prefix.is_some() {
+                return Ok(vec![]);
+            }
+            Ok(vec![DatabaseStatus {
+                catalog: "sail".to_string(),
+                database: vec!["db".to_string()],
+                comment: None,
+                location: None,
+                properties: vec![],
+            }])
+        }
+
+        async fn drop_database(&self, _: &Namespace, _: DropDatabaseOptions) -> CatalogResult<()> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn create_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn get_table(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            if database.head.as_ref() == "db" && database.tail.is_empty() {
+                Ok(vec![TableStatus {
+                    catalog: Some("sail".to_string()),
+                    database: vec!["db".to_string()],
+                    name: "t1".to_string(),
+                    kind: sail_common_datafusion::catalog::TableKind::Table {
+                        columns: vec![],
+                        comment: None,
+                        constraints: vec![],
+                        location: Some("s3://bucket/db/t1".to_string()),
+                        format: "iceberg".to_string(),
+                        partition_by: vec![],
+                        sort_by: vec![],
+                        bucket_by: None,
+                        is_external: false,
+                        properties: vec![],
+                    },
+                    catalog_metadata: vec![],
+                }])
+            } else {
+                Err(CatalogError::NotFound(
+                    sail_catalog::error::CatalogObject::Database,
+                    database.head.to_string(),
+                ))
+            }
+        }
+
+        async fn drop_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: DropTableOptions,
+        ) -> CatalogResult<()> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn alter_table(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn create_view(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn get_view(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn list_views(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            Ok(vec![])
+        }
+
+        async fn drop_view(&self, _: &Namespace, _: &str, _: DropViewOptions) -> CatalogResult<()> {
+            Err(CatalogError::NotSupported("unsupported".to_string()))
+        }
+
+        async fn unregister_iceberg_table(
+            &self,
+            database: &Namespace,
+            table: &str,
+        ) -> CatalogResult<UnregisteredIcebergTable> {
+            if database.head.as_ref() == "db" && database.tail.is_empty() && table == "t1" {
+                if self.fail_unknown_on_canonical {
+                    return Err(CatalogError::CommitStateUnknown(
+                        "simulated indeterminate unregister".to_string().into(),
+                    ));
+                }
+                Ok(UnregisteredIcebergTable {
+                    metadata_location: "s3://bucket/db/t1/metadata/v1.metadata.json".to_string(),
+                    current_snapshot_id: Some(9),
+                })
+            } else {
+                Err(CatalogError::NotFound(
+                    sail_catalog::error::CatalogObject::Table,
+                    table.to_string(),
+                ))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unregister_table_case_insensitive_evicts_canonical_credentials_on_ok_and_unknown() {
+        for fail_unknown_on_canonical in [false, true] {
+            let provider = Arc::new(CaseInsensitiveUnregisterCatalog {
+                fail_unknown_on_canonical,
+            });
+            let manager = Arc::new(
+                CatalogManager::try_new(CatalogManagerOptions {
+                    catalogs: std::iter::once((
+                        "sail".to_string(),
+                        provider as Arc<dyn CatalogProvider>,
+                    ))
+                    .collect(),
+                    default_catalog: "sail".to_string(),
+                    default_database: vec!["default".to_string()],
+                    global_temporary_database: vec!["global_temp".to_string()],
+                })
+                .unwrap(),
+            );
+            let location = "s3://bucket/db/t1";
+            let factory: VendedStoreFactory =
+                Arc::new(|_| Ok(Arc::new(InMemory::new()) as Arc<dyn ObjectStore>));
+            let runtime = Arc::new(RuntimeEnv::default());
+            runtime
+                .register_object_store(&Url::parse(location).unwrap(), Arc::new(InMemory::new()));
+            let stores = Arc::new(VendedObjectStores::with_factory(
+                VendedRegistryTarget::Generic(Arc::clone(&runtime.object_store_registry)),
+                factory,
+            ));
+            // Credentials installed under canonical lowercase owner key `sail.db.t1`.
+            let owner = TableOwnerKey::new("sail", &["db".to_string()], "t1", false);
+            drop(
+                stores
+                    .bind_table_id(&owner, None, Some(location), 1)
+                    .await
+                    .unwrap(),
+            );
+            assert!(stores.has_table_bindings());
+
+            let config = SessionConfig::new()
+                .with_extension(Arc::clone(&manager))
+                .with_extension(Arc::clone(&stores));
+            let state = SessionStateBuilder::new()
+                .with_config(config)
+                .with_runtime_env(runtime)
+                .build();
+            let ctx = state.task_ctx();
+
+            // Invoke procedure with uppercase namespace and table name.
+            let call = LakeProcedureCall {
+                invocation_id: LakeProcedureInvocationId("test-unregister-ci".to_string()),
+                catalog: "sail".to_string(),
+                namespace: vec!["system".to_string()],
+                lake_source: "iceberg".to_string(),
+                target: None,
+                invocation: LakeProcedureInvocation {
+                    procedure: IcebergProcedureType::UnregisterTable.descriptor().unwrap(),
+                    arguments: vec![LakeProcedureValue::Utf8("sail.DB.T1".to_string())],
+                },
+            };
+
+            let result = execute(&ctx, &call).await;
+            if fail_unknown_on_canonical {
+                assert!(result.is_err());
+            } else {
+                assert!(result.is_ok());
+            }
+            assert!(
+                !stores.has_table_bindings(),
+                "canonical vended credentials must be evicted after case-insensitive unregister (fail_unknown={fail_unknown_on_canonical})"
+            );
+        }
     }
 }

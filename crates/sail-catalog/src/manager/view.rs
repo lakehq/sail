@@ -347,8 +347,9 @@ impl CatalogManager {
         let (provider, database, view) = self.resolve_object(view)?;
         match provider.get_view(&database, &view).await {
             Ok(status) => Ok(status),
-            Err(CatalogError::NotFound(_, _))
-                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
             {
                 if let Some(found) = self
                     .find_case_insensitive_object(
@@ -454,7 +455,7 @@ impl CatalogManager {
             }
             (provider, database, name, target_database, target_name)
         };
-        if self.should_resolve_case_insensitively(provider.as_ref()) {
+        if !case_sensitive && !provider.case_insensitive_identifiers() {
             let found_source = self
                 .find_case_insensitive_object(
                     &provider,

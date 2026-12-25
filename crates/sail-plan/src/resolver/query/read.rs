@@ -237,11 +237,7 @@ impl PlanResolver<'_> {
             (status, Some(resolved)) => {
                 Ok(state.share_catalog_table(None, table, status, resolved))
             }
-            (status, None) => {
-                let lookup = Arc::new((status, None));
-                state.insert_catalog_table_lookup(None, table, Arc::clone(&lookup));
-                Ok(lookup)
-            }
+            (status, None) => Ok(state.share_catalog_view(None, table, status)),
         }
     }
 
