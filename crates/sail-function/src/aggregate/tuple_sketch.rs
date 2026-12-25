@@ -260,7 +260,8 @@ pub fn parse_mode(value: &ScalarValue) -> Result<SummaryMode> {
     }
 }
 
-/// Collects rows in an update sketch, and merges partial sketches in a union.
+/// Collects rows in an update sketch, and merges partial sketches in a union. The evaluation
+/// moves the collected rows to the union, if there is one.
 ///
 /// As in Spark, only the union trims its result to the nominal number of entries.
 struct TupleSketchAccumulator {
@@ -393,8 +394,16 @@ impl Accumulator for TupleSketchAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let sketch = match &self.union {
-            Some(union) => union.to_sketch(false),
+        let sketch = match &mut self.union {
+            Some(union) => {
+                if !self.sketch.is_empty() {
+                    union.update(&self.sketch).map_err(|e| {
+                        exec_datafusion_err!("{NAME} could not merge sketches: {e}")
+                    })?;
+                    self.sketch.reset();
+                }
+                union.to_sketch(false)
+            }
             None => self.sketch.compact(false),
         };
         let theta = if self.lg_nom_entries < MIN_LIBRARY_LG_NOM_ENTRIES {
@@ -422,12 +431,10 @@ impl Accumulator for TupleSketchAccumulator {
         let union = match &mut self.union {
             Some(union) => union,
             None => {
-                let mut union = TupleUnionBuilder::new(self.policy)
+                let union = TupleUnionBuilder::new(self.policy)
                     .lg_k(self.sketch.lg_k())
                     .build()
                     .map_err(error)?;
-                union.update(&self.sketch).map_err(error)?;
-                self.sketch.reset();
                 self.union.insert(union)
             }
         };
@@ -592,6 +599,55 @@ impl Accumulator for TupleSketchDistinctAccumulator {
                 self.update_batch(&[keys, summaries])?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Int64Array;
+
+    use super::*;
+
+    fn rows(key: i64, summary: f64) -> Vec<ArrayRef> {
+        vec![
+            Arc::new(Int64Array::from(vec![key])),
+            Arc::new(Float64Array::from(vec![summary])),
+        ]
+    }
+
+    fn summaries(accumulator: &mut TupleSketchAccumulator) -> Result<Vec<f64>> {
+        let ScalarValue::Binary(Some(bytes)) = accumulator.evaluate()? else {
+            return internal_err!("expected a sketch");
+        };
+        let mut summaries = deserialize_double_sketch(&bytes, NAME)?
+            .iter()
+            .map(|entry| entry.summary().value())
+            .collect::<Vec<_>>();
+        summaries.sort_by(f64::total_cmp);
+        Ok(summaries)
+    }
+
+    #[test]
+    fn test_update_after_merge() -> Result<()> {
+        let create =
+            || TupleSketchAccumulator::try_new(DEFAULT_LG_NOM_ENTRIES as u8, SummaryMode::Sum);
+        let mut partial = create()?;
+        partial.update_batch(&rows(1, 1.0))?;
+        let state = partial.state()?.remove(0).to_array()?;
+
+        let mut accumulator = create()?;
+        accumulator.update_batch(&rows(3, 30.0))?;
+        accumulator.merge_batch(&[Arc::clone(&state)])?;
+        accumulator.update_batch(&rows(1, 10.0))?;
+        accumulator.update_batch(&rows(2, 20.0))?;
+        assert_eq!(summaries(&mut accumulator)?, vec![11.0, 20.0, 30.0]);
+        // Evaluation does not add the rows again.
+        assert_eq!(summaries(&mut accumulator)?, vec![11.0, 20.0, 30.0]);
+
+        accumulator.merge_batch(&[state])?;
+        accumulator.update_batch(&rows(2, 5.0))?;
+        assert_eq!(summaries(&mut accumulator)?, vec![12.0, 25.0, 30.0]);
         Ok(())
     }
 }
