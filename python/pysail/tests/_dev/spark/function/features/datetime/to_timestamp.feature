@@ -207,8 +207,6 @@ Feature: to_timestamp (strict variant)
         | int_max             | int_min              | double_max          | double_min           |
         | 9223372036854775807 | -9223372036854775808 | 9223372036854775807 | -9223372036854775808 |
 
-    # show() cannot format timestamps outside Chrono's date range.
-    @sail-bug
     Scenario Outline: Saturating BIGINT bound: <case>
       When query
         """
@@ -236,8 +234,6 @@ Feature: to_timestamp (strict variant)
         | 1e18 seconds      | 1e18  |
         | minus 1e18        | -1e18 |
 
-    # show() cannot format timestamps outside Chrono's date range.
-    @sail-bug
     Scenario Outline: DOUBLE overflowing BIGINT saturates without ANSI: <case>
       Given config spark.sql.ansi.enabled = false
       When query
@@ -307,7 +303,6 @@ Feature: to_timestamp (strict variant)
         """
       Then query error Unrecognized datetime pattern
 
-    @sail-bug
     Scenario: a NULL value with an unrecognized pattern is NULL, not an error
       When query
         """
@@ -323,7 +318,6 @@ Feature: to_timestamp (strict variant)
     # TIME is cast to TIMESTAMP by adding today's date, so it is not asserted here
     # (the value is not stable); see the TIME rule in to_time.feature.
 
-    @sail-bug
     Scenario Outline: Non-string input without ANSI: <case>
       Given config spark.sql.ansi.enabled = false
       When query
@@ -470,7 +464,7 @@ Feature: to_timestamp (strict variant)
         """
         SELECT to_timestamp('<input>') AS result
         """
-      Then query error (?i)(invalid (timestamp|time zone)|CAST_INVALID_INPUT)
+      Then query error (?i)(CANNOT_PARSE_TIMESTAMP|invalid (timestamp|time zone)|CAST_INVALID_INPUT)
 
       Examples:
         | case           | input                         |
@@ -555,3 +549,179 @@ Feature: to_timestamp (strict variant)
         root
          |-- result: timestamp (nullable = true)
         """
+
+    Scenario: 1-arg vs 2-arg, try_to_timestamp, and TRY_CAST integer schema nullability matches Spark
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          to_timestamp(id) AS to_ts_i64,
+          try_to_timestamp(id) AS try_to_ts_i64,
+          TRY_CAST(id AS TIMESTAMP) AS try_cast_ts_i64,
+          to_timestamp(CAST(id AS INT)) AS to_ts_i32,
+          try_to_timestamp(CAST(id AS INT)) AS try_to_ts_i32,
+          TRY_CAST(CAST(id AS INT) AS TIMESTAMP) AS try_cast_ts_i32,
+          to_timestamp(CAST(id AS DOUBLE)) AS to_ts_f64,
+          to_timestamp('2024-01-15') AS to_ts_1arg_str,
+          to_timestamp('2024-01-15', 'yyyy-MM-dd') AS to_ts_2arg_str,
+          try_to_timestamp('2024-01-15', 'yyyy-MM-dd') AS try_to_ts_2arg_str
+        FROM range(2)
+        """
+      Then query schema
+        """
+        root
+         |-- to_ts_i64: timestamp (nullable = false)
+         |-- try_to_ts_i64: timestamp (nullable = false)
+         |-- try_cast_ts_i64: timestamp (nullable = false)
+         |-- to_ts_i32: timestamp (nullable = false)
+         |-- try_to_ts_i32: timestamp (nullable = false)
+         |-- try_cast_ts_i32: timestamp (nullable = true)
+         |-- to_ts_f64: timestamp (nullable = true)
+         |-- to_ts_1arg_str: timestamp (nullable = true)
+         |-- to_ts_2arg_str: timestamp (nullable = false)
+         |-- try_to_ts_2arg_str: timestamp (nullable = true)
+        """
+
+  Rule: Lazy format evaluation and typed-input handling
+
+    Scenario: from_unixtime returns NULL without validating format when string seconds fail legacy cast
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT from_unixtime('abc', 'INVALID') AS r
+        """
+      Then query result
+        | r    |
+        | NULL |
+
+    # Sail prunes unused format expressions on typed DATE/TIMESTAMP inputs and compiles format patterns lazily per non-null row.
+    @sail-only
+    Scenario: Unused format expression is pruned in to_date and to_timestamp when first argument is typed DATE or TIMESTAMP
+      When query
+        """
+        SELECT
+          to_date(DATE '2024-01-15', CAST(raise_error(CAST(id AS STRING)) AS STRING)) AS d,
+          CAST(to_timestamp(timestamp_micros(0), CAST(raise_error(CAST(id AS STRING)) AS STRING)) AS STRING) AS ts
+        FROM range(1)
+        """
+      Then query result
+        | d          | ts                  |
+        | 2024-01-15 | 1970-01-01 00:00:00 |
+
+    # Sail compiles format patterns lazily only when non-null values are formatted or parsed.
+    @sail-only
+    Scenario: Format pattern compilation is skipped on runtime NULL data and 0-row batches
+      When query
+        """
+        SELECT
+          to_timestamp(s, 'invalid_pattern_#') AS r1,
+          to_date(s, 'invalid_pattern_#') AS r2,
+          date_format(ts, 'invalid_pattern_#') AS r3,
+          unix_timestamp(s, 'invalid_pattern_#') AS r4,
+          from_unixtime(bi, 'invalid_pattern_#') AS r5
+        FROM (
+          SELECT
+            CASE WHEN id = 0 THEN CAST(NULL AS STRING) ELSE '2024-01-15' END AS s,
+            CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts,
+            CASE WHEN id = 0 THEN CAST(NULL AS BIGINT) ELSE 0L END AS bi
+          FROM range(1)
+        )
+        """
+      Then query result
+        | r1   | r2   | r3   | r4   | r5   |
+        | NULL | NULL | NULL | NULL | NULL |
+      When query
+        """
+        SELECT
+          to_timestamp(CAST(id AS STRING), 'invalid_pattern_#') AS r1,
+          to_date(CAST(id AS STRING), 'invalid_pattern_#') AS r2,
+          date_format(timestamp_micros(id), 'invalid_pattern_#') AS r3,
+          unix_timestamp(CAST(id AS STRING), 'invalid_pattern_#') AS r4,
+          from_unixtime(id, 'invalid_pattern_#') AS r5
+        FROM range(0)
+        """
+      Then query result
+        | r1 | r2 | r3 | r4 | r5 |
+
+    Scenario: Two-argument numeric inputs convert via string representation in to_timestamp_ntz and to_date
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          CAST(to_timestamp_ntz(20240115, 'yyyyMMdd') AS STRING) AS r_ntz,
+          CAST(to_date(20240115, 'yyyyMMdd') AS STRING) AS r_date
+        """
+      Then query result
+        | r_ntz               | r_date     |
+        | 2024-01-15 00:00:00 | 2024-01-15 |
+
+    # Sail coerces numeric first arguments to string in 2-argument to_timestamp consistently with to_timestamp_ntz/to_date (Spark treats INT as epoch seconds).
+    @sail-only
+    Scenario: Two-argument numeric input converts via string representation in to_timestamp
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT CAST(to_timestamp(20240115, 'yyyyMMdd') AS STRING) AS r_ltz
+        """
+      Then query result
+        | r_ltz               |
+        | 2024-01-15 00:00:00 |
+
+  Rule: FixedDateTimePattern fast path (yyyy/MM/dd HH:mm:ss and yyyy-MM-dd HH:mm:ss)
+
+    Scenario Outline: Fixed pattern valid, leap day, fixed offset, and DST transitions: <case>
+      Given config spark.sql.session.timeZone = <tz>
+      When query
+        """
+        SELECT
+          CAST(to_timestamp(<input>, <fmt>) AS STRING) AS wall,
+          unix_seconds(to_timestamp(<input>, <fmt>)) AS ep
+        """
+      Then query result
+        | wall   | ep   |
+        | <wall> | <ep> |
+
+      Examples:
+        | case                              | tz                  | input                 | fmt                   | wall                | ep         |
+        | UTC slash leap day                | UTC                 | '2024/02/29 12:34:56' | 'yyyy/MM/dd HH:mm:ss' | 2024-02-29 12:34:56 | 1709210096 |
+        | UTC dash leap day                 | UTC                 | '2024-02-29 12:34:56' | 'yyyy-MM-dd HH:mm:ss' | 2024-02-29 12:34:56 | 1709210096 |
+        | fixed offset +10:00 slash leap    | +10:00              | '2024/02/29 12:34:56' | 'yyyy/MM/dd HH:mm:ss' | 2024-02-29 12:34:56 | 1709174096 |
+        | fixed offset +10:00 dash leap     | +10:00              | '2024-02-29 12:34:56' | 'yyyy-MM-dd HH:mm:ss' | 2024-02-29 12:34:56 | 1709174096 |
+        | LA pre-DST slash                  | America/Los_Angeles | '2024/03/10 01:30:00' | 'yyyy/MM/dd HH:mm:ss' | 2024-03-10 01:30:00 | 1710063000 |
+        | LA DST spring-forward gap dash    | America/Los_Angeles | '2024-03-10 02:30:00' | 'yyyy-MM-dd HH:mm:ss' | 2024-03-10 03:30:00 | 1710066600 |
+        | LA DST fall-back overlap slash    | America/Los_Angeles | '2024/11/03 01:30:00' | 'yyyy/MM/dd HH:mm:ss' | 2024-11-03 01:30:00 | 1730622600 |
+        | proleptic year 0000 slash         | UTC                 | '0000/01/01 00:00:00' | 'yyyy/MM/dd HH:mm:ss' | 0000-01-01 00:00:00 | -62167219200 |
+        | proleptic year 0000 dash          | UTC                 | '0000-01-01 00:00:00' | 'yyyy-MM-dd HH:mm:ss' | 0000-01-01 00:00:00 | -62167219200 |
+
+    Scenario Outline: Fixed pattern rejects invalid calendar dates and YearOfEra year 0000 under ANSI: <case>
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT to_timestamp(<input>, <fmt>) AS result
+        """
+      Then query error (?i)(cannot be parsed|CANNOT_PARSE_TIMESTAMP|Invalid|YearOfEra)
+
+      Examples:
+        | case                       | input                    | fmt                     |
+        | non-leap Feb 29 slash      | '2023/02/29 12:34:56'    | 'yyyy/MM/dd HH:mm:ss'   |
+        | non-leap Feb 29 dash       | '2023-02-29 12:34:56'    | 'yyyy-MM-dd HH:mm:ss'   |
+        | month 13 slash             | '2024/13/01 00:00:00'    | 'yyyy/MM/dd HH:mm:ss'   |
+        | month 13 dash              | '2024-13-01 00:00:00'    | 'yyyy-MM-dd HH:mm:ss'   |
+        | year 0000 slash (YearOfEra)| '0000/01/01 00:00:00 AD' | 'yyyy/MM/dd HH:mm:ss G' |
+        | year 0000 dash (YearOfEra) | '0000-01-01 00:00:00 AD' | 'yyyy-MM-dd HH:mm:ss G' |
+
+    Scenario Outline: Fixed pattern returns NULL for invalid dates and YearOfEra year 0000 when ANSI is false: <case>
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT to_timestamp(<input>, <fmt>) AS result
+        """
+      Then query result
+        | result |
+        | NULL   |
+
+      Examples:
+        | case                  | input                    | fmt                     |
+        | non-leap Feb 29 slash | '2023/02/29 12:34:56'    | 'yyyy/MM/dd HH:mm:ss'   |
+        | month 13 dash         | '2024-13-01 00:00:00'    | 'yyyy-MM-dd HH:mm:ss'   |
+        | year 0000 dash + era  | '0000-01-01 00:00:00 AD' | 'yyyy-MM-dd HH:mm:ss G' |

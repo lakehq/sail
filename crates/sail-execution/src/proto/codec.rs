@@ -15,7 +15,9 @@ use datafusion::common::{
     Constraint, Constraints, JoinSide, Result, ScalarValue, Statistics, plan_datafusion_err,
     plan_err,
 };
+use datafusion::datasource::file_format::csv::CsvSink;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::file_format::json::JsonSink;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
@@ -108,7 +110,6 @@ use datafusion_spark::function::url::url_encode::UrlEncode;
 use prost::Message;
 use sail_cache::scope::ScopedParquetFileReaderFactory;
 use sail_catalog_system::physical_plan::SystemTableExec;
-use sail_common::spec::SparkIntervalMetadata;
 use sail_common_datafusion::array::record_batch::{read_record_batches, write_record_batches};
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, PartitionTransform,
@@ -125,12 +126,14 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
+use sail_common_datafusion::session::time_zone::{query_start, session_time_zone};
 use sail_common_datafusion::udf::StreamUDF;
 use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
-use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::csv::{CsvSource, SparkCsvSink};
+use sail_data_source::formats::json::{JsonSource as SailJsonSource, SparkJsonSink};
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -139,6 +142,7 @@ use sail_data_source::formats::python::{
 };
 use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
+use sail_data_source::formats::temporal::FileTemporalOptions;
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
 use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteMode};
@@ -198,35 +202,33 @@ use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::correlation_cast::CorrelationCast;
 use sail_function::scalar::csv::SchemaOfCsv;
 use sail_function::scalar::csv::from_csv::FromCSV;
 use sail_function::scalar::csv::to_csv::ToCsv;
-use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
+use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::date_format::DateFormat;
-use sail_function::scalar::datetime::date_part::{DatePart, IntegerDatePart};
+use sail_function::scalar::datetime::date_format::{DateFormat, FromUnixTime};
+use sail_function::scalar::datetime::date_part::DatePart;
 use sail_function::scalar::datetime::date_trunc::DateTrunc;
-use sail_function::scalar::datetime::interval::{
-    CalendarInterval, DayTimeInterval, DayTimeIntervalToCalendarInterval, YearMonthInterval,
-    YearMonthIntervalMonths,
-};
 use sail_function::scalar::datetime::last_day::LastDay;
 use sail_function::scalar::datetime::make_time::MakeTime;
-use sail_function::scalar::datetime::make_timestamp_ntz::MakeTimestampNtz;
+use sail_function::scalar::datetime::make_timestamp::{MakeDate, MakeTimestamp};
 use sail_function::scalar::datetime::make_ym_interval::MakeYmInterval;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
 use sail_function::scalar::datetime::next_day::NextDay;
-use sail_function::scalar::datetime::time::Time;
+use sail_function::scalar::datetime::time::{Time, TimeAddInterval};
 use sail_function::scalar::datetime::time_diff::TimeDiff;
 use sail_function::scalar::datetime::time_trunc::TimeTrunc;
 use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
-use sail_function::scalar::datetime::timestamp_now::TimestampNow;
+use sail_function::scalar::datetime::timestamp::numeric::EpochConvert;
+use sail_function::scalar::datetime::timestamp_add_interval::{
+    DateAddInterval, MonthsBetween, TimestampAddInterval, TimestampDiff,
+};
+use sail_function::scalar::datetime::timestamp_now::{ClockKind, SparkClock};
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
-use sail_function::scalar::datetime::year::Year;
 use sail_function::scalar::explode::{Explode, MapExplodeEntry, explode_name_to_kind};
 use sail_function::scalar::geo::st_asbinary::StAsBinary;
 use sail_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
@@ -326,7 +328,10 @@ use sail_function::scalar::xml::schema_of_xml::SchemaOfXml;
 use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
-use sail_function::window::{FirstLastValue, FirstLastValueKind, Ntile};
+use sail_function::window::{
+    FirstLastValue, FirstLastValueKind, Ntile, RangeBoundMode, SparkTemporalRangeUdwf,
+    TemporalRangeConfig, TemporalRangeInner,
+};
 use sail_iceberg::datasource::iceberg_schema_evolution_adapter;
 use sail_iceberg::datasource::imported_source::IcebergImportedFileSource;
 use sail_iceberg::physical_plan::merge_metadata_exec::UnsupportedIcebergRowScanExec;
@@ -413,6 +418,118 @@ use crate::proto::encode::{
 use crate::proto::encode::{try_encode_physical_expr, try_encode_physical_plan};
 
 pub struct RemoteExecutionCodec;
+
+impl RemoteExecutionCodec {
+    pub fn with_task_context(task_ctx: Arc<TaskContext>) -> TaskContextExecutionCodec {
+        TaskContextExecutionCodec { task_ctx }
+    }
+
+    fn encode_range_bound_mode(mode: RangeBoundMode) -> i32 {
+        match mode {
+            RangeBoundMode::Unbounded => r#gen::RangeBoundMode::Unbounded as i32,
+            RangeBoundMode::CurrentRow => r#gen::RangeBoundMode::CurrentRow as i32,
+            RangeBoundMode::Expr => r#gen::RangeBoundMode::Expr as i32,
+        }
+    }
+
+    fn try_decode_range_bound_mode(raw: i32) -> Result<RangeBoundMode> {
+        match r#gen::RangeBoundMode::try_from(raw)
+            .map_err(|_| plan_datafusion_err!("invalid RangeBoundMode value: {raw}"))?
+        {
+            r#gen::RangeBoundMode::Unbounded => Ok(RangeBoundMode::Unbounded),
+            r#gen::RangeBoundMode::CurrentRow => Ok(RangeBoundMode::CurrentRow),
+            r#gen::RangeBoundMode::Expr => Ok(RangeBoundMode::Expr),
+        }
+    }
+}
+
+pub struct TaskContextExecutionCodec {
+    task_ctx: Arc<TaskContext>,
+}
+
+impl Debug for TaskContextExecutionCodec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TaskContextExecutionCodec")
+    }
+}
+
+impl PhysicalExtensionCodec for TaskContextExecutionCodec {
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        RemoteExecutionCodec.try_decode(buf, inputs, ctx, proto_converter)
+    }
+
+    fn try_encode(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        buf: &mut Vec<u8>,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        RemoteExecutionCodec.try_encode(node, buf, proto_converter)
+    }
+
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        if buf.is_empty()
+            && let Some(udf) = self.task_ctx.scalar_functions().get(name).cloned()
+        {
+            return Ok(udf);
+        }
+        RemoteExecutionCodec.try_decode_udf(name, buf)
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udf(node, buf)
+    }
+
+    fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
+        if buf.is_empty()
+            && let Some(udaf) = self.task_ctx.aggregate_functions().get(name).cloned()
+        {
+            return Ok(udaf);
+        }
+        RemoteExecutionCodec.try_decode_udaf(name, buf)
+    }
+
+    fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udaf(node, buf)
+    }
+
+    fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
+        if buf.is_empty()
+            && let Some(udwf) = self.task_ctx.window_functions().get(name).cloned()
+        {
+            return Ok(udwf);
+        }
+        RemoteExecutionCodec.decode_udwf_with_codec(self, name, buf)
+    }
+
+    fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udwf(node, buf)
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn PhysicalExpr>],
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        RemoteExecutionCodec.try_decode_expr(buf, inputs, ctx)
+    }
+
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        RemoteExecutionCodec.try_encode_expr(node, buf, ctx)
+    }
+}
 
 impl Debug for RemoteExecutionCodec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -775,16 +892,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::NdJson(r#gen::NdJsonExecNode {
                 base_config,
                 file_compression_type,
+                temporal_options,
+                newline_delimited,
             }) => {
                 let file_compression_type: FileCompressionType =
                     self.try_decode_file_compression_type(file_compression_type)?;
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let config_options = ctx.session_config().options();
+                let source = SailJsonSource::new(table_schema)
+                    .with_newline_delimited(newline_delimited.unwrap_or(true))
+                    .with_session_timezone(session_time_zone(config_options).map(Arc::<str>::from))
+                    .with_query_start(query_start(config_options))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(JsonSource::new(table_schema)),
+                    Arc::new(source),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)
@@ -795,6 +920,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 base_config,
                 options,
                 eq_filters,
+                temporal_options,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -813,9 +939,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         Ok((column_index, filter.value))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let config_options = ctx.session_config().options();
                 let source = CsvSource::new(table_schema)
                     .with_csv_options(csv_options)
-                    .with_eq_filters(eq_filters);
+                    .with_eq_filters(eq_filters)
+                    .with_session_timezone(session_time_zone(config_options).map(Arc::<str>::from))
+                    .with_query_start(query_start(config_options))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
@@ -1688,23 +1818,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
                 };
                 let sink = ArrowSink::try_new(config, options)?;
-                let sort_order = sort_order
-                    .map(|order| {
-                        let nodes = order
-                            .physical_sort_expr_nodes
-                            .iter()
-                            .map(|node| try_decode_message(node))
-                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
-                        parse_physical_sort_exprs(
-                            &nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &input.schema(),
-                            proto_converter,
-                        )
-                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
                 Ok(Arc::new(DataSinkExec::new(
                     Arc::clone(input),
                     Arc::new(sink),
@@ -1725,23 +1840,54 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     return plan_err!("Avro sink schema does not match its input");
                 }
                 let sink = AvroSink::try_new(config)?;
-                let sort_order = sort_order
-                    .map(|order| {
-                        let nodes = order
-                            .physical_sort_expr_nodes
-                            .iter()
-                            .map(|node| try_decode_message(node))
-                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
-                        parse_physical_sort_exprs(
-                            &nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &input.schema(),
-                            proto_converter,
-                        )
-                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode {
+                sink,
+                sort_order,
+                temporal_options,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark CSV sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::CsvSink = try_decode_message(&sink)?;
+                let inner = CsvSink::try_from(&proto_sink)?;
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                let sink = SparkCsvSink::new(Arc::new(inner))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode {
+                sink,
+                sort_order,
+                temporal_options,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark JSON sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::JsonSink = try_decode_message(&sink)?;
+                let inner = JsonSink::try_from(&proto_sink)?;
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                let sink = SparkJsonSink::new(Arc::new(inner))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 Ok(Arc::new(DataSinkExec::new(
                     Arc::clone(input),
                     Arc::new(sink),
@@ -1773,31 +1919,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let file_sink_config = FileSinkConfig::try_from(&file_sink_config)?;
                 let writer_options = TextWriterOptions::new(line_sep, compression_type_variant);
                 let data_sink = TextSink::new(file_sink_config, writer_options);
-                let physical_sort_expr_nodes = if let Some(sort_order) = sort_order {
-                    let physical_sort_expr_nodes: Vec<PhysicalSortExprNode> = sort_order
-                        .physical_sort_expr_nodes
-                        .iter()
-                        .map(|x| try_decode_message(x))
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(physical_sort_expr_nodes)
-                } else {
-                    None
-                };
-                let sort_order = physical_sort_expr_nodes
-                    .as_ref()
-                    .map(|physical_sort_expr_nodes| {
-                        parse_physical_sort_exprs(
-                            physical_sort_expr_nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &schema,
-                            proto_converter,
-                        )
-                        .map(|sort_exprs| {
-                            LexRequirement::new(sort_exprs.into_iter().map(Into::into))
-                        })
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &schema, ctx, proto_converter)?;
                 Ok(Arc::new(DataSinkExec::new(
                     input,
                     Arc::new(data_sink),
@@ -3352,6 +3475,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         options,
                         eq_filters,
+                        temporal_options: encode_file_temporal_options(
+                            csv_source.temporal_options(),
+                        ),
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
                     // The Parquet node carries the adapter configuration separately.
@@ -3430,6 +3556,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
+                } else if let Some(json_source) = file_source.downcast_ref::<SailJsonSource>() {
+                    let base_config = try_encode_message(serialize_file_scan_config(
+                        file_scan,
+                        self,
+                        proto_converter,
+                    )?)?;
+                    let file_compression_type =
+                        self.try_encode_file_compression_type(file_scan.file_compression_type)?;
+                    NodeKind::NdJson(r#gen::NdJsonExecNode {
+                        base_config,
+                        file_compression_type,
+                        temporal_options: encode_file_temporal_options(
+                            json_source.temporal_options(),
+                        ),
+                        newline_delimited: (!json_source.is_newline_delimited()).then_some(false),
+                    })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
@@ -3441,6 +3583,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::NdJson(r#gen::NdJsonExecNode {
                         base_config,
                         file_compression_type,
+                        temporal_options: None,
+                        newline_delimited: None,
                     })
                 } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -3829,6 +3973,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
                     )?,
                     sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkCsvSink>() {
+                NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::CsvSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
+                    sort_order,
+                    temporal_options: encode_file_temporal_options(sink.temporal_options()),
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkJsonSink>() {
+                NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::JsonSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
+                    sort_order,
+                    temporal_options: encode_file_temporal_options(sink.temporal_options()),
                 })
             } else if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
                 let input = try_encode_physical_plan_with_converter(
@@ -4837,8 +4997,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     timestamp_ntz,
                 ))));
             }
-            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf { session_timezone }) => {
-                let udf = FromXml::new(Arc::from(session_timezone));
+            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf {
+                session_timezone,
+                default_timestamp_ntz,
+            }) => {
+                let udf = FromXml::new(Arc::from(session_timezone))
+                    .with_timestamp_ntz(default_timestamp_ntz);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkUnixTimestamp(r#gen::SparkUnixTimestampUdf {
@@ -4855,40 +5019,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = Sequence::new(Arc::from(session_timezone), ansi_mode);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkInterval(r#gen::SparkIntervalUdf { qualifier, safe }) => {
-                let qualifier = qualifier
-                    .as_deref()
-                    .map(SparkIntervalMetadata::from_json)
-                    .transpose()
-                    .map_err(|e| plan_datafusion_err!("{e}"))?;
-                let udf = match name {
-                    "spark_year_month_interval" => {
-                        ScalarUDF::from(YearMonthInterval::new(qualifier, safe))
-                    }
-                    "spark_day_time_interval" => {
-                        ScalarUDF::from(DayTimeInterval::new(qualifier, safe))
-                    }
-                    "spark_calendar_interval" => {
-                        ScalarUDF::from(CalendarInterval::new(qualifier, safe))
-                    }
-                    _ => return plan_err!("unknown interval conversion function: {name}"),
-                };
-                return Ok(Arc::new(udf));
-            }
-            UdfKind::SparkToString(r#gen::SparkToStringUdf { timezone }) => {
-                let timezone = timezone.map(Arc::from);
-                let udf = match name {
-                    "spark_to_utf8" => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
-                    "spark_to_large_utf8" => {
-                        ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
-                    }
-                    "spark_to_utf8_view" => {
-                        ScalarUDF::from(ToUtf8View::new().with_timezone(timezone))
-                    }
-                    _ => return plan_err!("unknown string conversion function: {name}"),
-                };
-                return Ok(Arc::new(udf));
-            }
             UdfKind::SparkFloatToDecimal(r#gen::SparkFloatToDecimalUdf {
                 precision,
                 scale,
@@ -4899,17 +5029,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let scale = i8::try_from(scale)
                     .map_err(|_| plan_datafusion_err!("invalid decimal scale: {scale}"))?;
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
-                return Ok(Arc::new(ScalarUDF::from(udf)));
-            }
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
-                session_timezone,
-                nullable,
-            }) => {
-                let udf = if nullable {
-                    DateFormat::new_nullable(Arc::from(session_timezone))
-                } else {
-                    DateFormat::new(Arc::from(session_timezone))
-                };
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkMapFromArrays(r#gen::SparkMapFromArraysUdf { last_value_wins }) => {
@@ -4936,29 +5055,208 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = UpdateStructField::new(field_names);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::TimestampNow(r#gen::TimestampNowUdf {
-                session_timezone,
-                time_unit,
-            }) => {
-                let time_unit = gen_datafusion_common::TimeUnit::from_str_name(time_unit.as_str())
-                    .ok_or_else(|| plan_datafusion_err!("invalid time unit: {time_unit}"))?;
-                let time_unit: TimeUnit = time_unit.into();
-                let udf = TimestampNow::new(Arc::from(session_timezone), time_unit);
-                return Ok(Arc::new(ScalarUDF::from(udf)));
-            }
-            UdfKind::SparkTimestamp(r#gen::SparkTimestampUdf {
+            UdfKind::SparkCast(r#gen::SparkCastUdf {
+                target_field,
                 timezone,
-                is_try,
                 ansi_mode,
+                is_try,
+                uses_query_start,
+                strict,
             }) => {
-                let udf = Timestamp::try_new(timezone.map(Arc::from), ansi_mode, is_try)?;
-                return Ok(Arc::new(ScalarUDF::from(udf)));
+                let target_field = try_decode_field_ref(&target_field)?;
+                return Ok(Arc::new(ScalarUDF::from(SparkCast::new(
+                    target_field,
+                    timezone.map(Arc::from),
+                    ansi_mode,
+                    is_try,
+                    uses_query_start,
+                    strict,
+                ))));
             }
-            UdfKind::SparkDate(r#gen::SparkDateUdf { is_try }) => {
-                return Ok(Arc::new(ScalarUDF::from(Date::new(is_try))));
+            UdfKind::SparkClock(r#gen::SparkClockUdf {
+                kind,
+                timezone,
+                time_unit,
+                precision,
+                day_offset,
+                is_ltz,
+                tod_micros,
+                embedded_tz,
+            }) => {
+                let proto_kind = r#gen::ClockKind::try_from(kind)
+                    .map_err(|_| plan_datafusion_err!("invalid SparkClockUdf kind: {kind}"))?;
+                let clock_kind = match proto_kind {
+                    r#gen::ClockKind::CurrentTimeZone => ClockKind::CurrentTimeZone,
+                    r#gen::ClockKind::CurrentTimestamp => {
+                        let tu = time_unit.ok_or_else(|| {
+                            plan_datafusion_err!("SparkClockUdf CurrentTimestamp missing time_unit")
+                        })?;
+                        let time_unit: TimeUnit = gen_datafusion_common::TimeUnit::try_from(tu)
+                            .map_err(|_| {
+                                plan_datafusion_err!("invalid SparkClockUdf time_unit: {tu}")
+                            })?
+                            .into();
+                        ClockKind::CurrentTimestamp { time_unit }
+                    }
+                    r#gen::ClockKind::CurrentDate => {
+                        let day_offset = i8::try_from(day_offset).map_err(|_| {
+                            plan_datafusion_err!("invalid SparkClockUdf day_offset: {day_offset}")
+                        })?;
+                        ClockKind::CurrentDate { day_offset }
+                    }
+                    r#gen::ClockKind::CurrentTime => {
+                        let precision = u8::try_from(precision)
+                            .ok()
+                            .filter(|&p| p <= 9)
+                            .ok_or_else(|| {
+                                plan_datafusion_err!("invalid SparkClockUdf precision: {precision}")
+                            })?;
+                        ClockKind::CurrentTime { precision }
+                    }
+                    r#gen::ClockKind::LocalTimestamp => {
+                        let precision = u8::try_from(precision)
+                            .ok()
+                            .filter(|&p| p <= 9)
+                            .ok_or_else(|| {
+                                plan_datafusion_err!("invalid SparkClockUdf precision: {precision}")
+                            })?;
+                        ClockKind::LocalTimestamp { precision }
+                    }
+                    r#gen::ClockKind::LocalDateMidnight => {
+                        let day_offset = i8::try_from(day_offset).map_err(|_| {
+                            plan_datafusion_err!("invalid SparkClockUdf day_offset: {day_offset}")
+                        })?;
+                        ClockKind::LocalDateMidnight { day_offset, is_ltz }
+                    }
+                    r#gen::ClockKind::LocalTimeToday => ClockKind::LocalTimeToday {
+                        tod_micros,
+                        embedded_tz: embedded_tz.map(Arc::from),
+                    },
+                };
+                return Ok(Arc::new(ScalarUDF::from(SparkClock::new(
+                    clock_kind,
+                    timezone.map(Arc::from),
+                ))));
             }
-            UdfKind::SparkTime(r#gen::SparkTimeUdf { is_try }) => {
-                return Ok(Arc::new(ScalarUDF::from(Time::new(is_try))));
+            UdfKind::SparkFormattedParse(r#gen::SparkFormattedParseUdf {
+                kind,
+                timezone,
+                ansi_mode,
+                is_try,
+            }) => {
+                let kind = r#gen::FormattedParseKind::try_from(kind).map_err(|_| {
+                    plan_datafusion_err!("invalid SparkFormattedParseUdf kind: {kind}")
+                })?;
+                let udf = match kind {
+                    r#gen::FormattedParseKind::Date => ScalarUDF::from(Date::from_parts(
+                        is_try,
+                        timezone.map(Arc::from),
+                        ansi_mode,
+                    )),
+                    r#gen::FormattedParseKind::TimestampLtz => ScalarUDF::from(
+                        Timestamp::try_new(timezone.map(Arc::from), ansi_mode, is_try)?
+                            .with_is_ltz(true),
+                    ),
+                    r#gen::FormattedParseKind::TimestampNtz => ScalarUDF::from(
+                        Timestamp::try_new(timezone.map(Arc::from), ansi_mode, is_try)?
+                            .with_is_ltz(false),
+                    ),
+                    r#gen::FormattedParseKind::Time => ScalarUDF::from(Time::new(is_try)),
+                };
+                return Ok(Arc::new(udf));
+            }
+            UdfKind::SparkTimeAddInterval(r#gen::SparkTimeAddIntervalUdf {
+                is_subtract,
+                is_try,
+                target_precision,
+            }) => {
+                let target_precision = u8::try_from(target_precision)
+                    .ok()
+                    .filter(|&p| p <= 9)
+                    .ok_or_else(|| {
+                        plan_datafusion_err!(
+                            "invalid SparkTimeAddIntervalUdf target_precision: {target_precision}"
+                        )
+                    })?;
+                return Ok(Arc::new(ScalarUDF::from(TimeAddInterval::new(
+                    is_subtract,
+                    is_try,
+                    target_precision,
+                ))));
+            }
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone,
+                ansi_mode,
+                nullable: _,
+            }) => {
+                let tz_arc = || Arc::from(timezone.as_deref().unwrap_or("UTC"));
+                let ansi = ansi_mode.unwrap_or(false);
+                let udf: ScalarUDF = match name {
+                    "date_trunc" | "datetrunc" => {
+                        ScalarUDF::from(DateTrunc::new().with_timezone(timezone.map(Arc::from)))
+                    }
+                    "spark_date_part" | "date_part" | "datepart" | "extract" => {
+                        ScalarUDF::from(DatePart::from_parts(timezone.map(Arc::from), false))
+                    }
+                    "spark_integer_date_part" => {
+                        ScalarUDF::from(DatePart::from_parts(timezone.map(Arc::from), true))
+                    }
+                    "spark_date_format" | "date_format" => {
+                        ScalarUDF::from(DateFormat::new(tz_arc()))
+                    }
+                    "from_unixtime" => ScalarUDF::from(FromUnixTime::new(tz_arc())),
+                    "make_date" => ScalarUDF::from(MakeDate::new(ansi)),
+                    "make_timestamp_ltz" => ScalarUDF::from(MakeTimestamp::new(
+                        timezone.map(Arc::from),
+                        true,
+                        ansi,
+                        false,
+                    )),
+                    "try_make_timestamp_ltz" => ScalarUDF::from(MakeTimestamp::new(
+                        timezone.map(Arc::from),
+                        true,
+                        ansi,
+                        true,
+                    )),
+                    "make_timestamp_ntz" => ScalarUDF::from(MakeTimestamp::new(
+                        timezone.map(Arc::from),
+                        false,
+                        ansi,
+                        false,
+                    )),
+                    "try_make_timestamp_ntz" => ScalarUDF::from(MakeTimestamp::new(
+                        timezone.map(Arc::from),
+                        false,
+                        ansi,
+                        true,
+                    )),
+                    "timestampdiff" => ScalarUDF::from(TimestampDiff::new(tz_arc())),
+                    "months_between" => ScalarUDF::from(MonthsBetween::new(tz_arc(), ansi)),
+                    "spark_date_add_interval" => {
+                        ScalarUDF::from(DateAddInterval::new(tz_arc(), false, ansi, false))
+                    }
+                    "spark_date_sub_interval" => {
+                        ScalarUDF::from(DateAddInterval::new(tz_arc(), true, ansi, false))
+                    }
+                    "spark_try_date_add_interval" => {
+                        ScalarUDF::from(DateAddInterval::new(tz_arc(), false, ansi, true))
+                    }
+                    "spark_try_date_sub_interval" => {
+                        ScalarUDF::from(DateAddInterval::new(tz_arc(), true, ansi, true))
+                    }
+                    "spark_timestamp_add_interval" => {
+                        ScalarUDF::from(TimestampAddInterval::from_parts(
+                            false,
+                            ansi_mode.unwrap_or(true),
+                            timezone.map(Arc::from),
+                        ))
+                    }
+                    "spark_try_timestamp_add_interval" => ScalarUDF::from(
+                        TimestampAddInterval::from_parts(true, ansi, timezone.map(Arc::from)),
+                    ),
+                    _ => return plan_err!("unknown SparkContextUdf: {name}"),
+                };
+                return Ok(Arc::new(udf));
             }
             UdfKind::SparkCeil(r#gen::SparkCeilUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(Ceil::new(ansi_mode))));
@@ -4966,21 +5264,47 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkFloor(r#gen::SparkFloorUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(Floor::new(ansi_mode))));
             }
-            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf { session_timezone }) => {
-                let udf = FromCSV::new(Arc::from(session_timezone));
+            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf {
+                session_timezone,
+                default_timestamp_ntz,
+            }) => {
+                let udf = FromCSV::new(Arc::from(session_timezone))
+                    .with_timestamp_ntz(default_timestamp_ntz);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkToCsv(r#gen::SparkToCsvUdf { session_timezone }) => {
                 let udf = ToCsv::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone }) => {
-                let udf = FromJson::new(Arc::from(session_timezone));
+            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf {
+                session_timezone,
+                default_timestamp_ntz,
+            }) => {
+                let udf = FromJson::new(Arc::from(session_timezone))
+                    .with_timestamp_ntz(default_timestamp_ntz);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
-            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf { safe, timezone }) => {
+            UdfKind::SparkSchemaOfTemporal(r#gen::SparkSchemaOfTemporalUdf { timestamp_ntz }) => {
+                let udf: ScalarUDF = match name {
+                    "spark_schema_of_json" | "schema_of_json" => {
+                        ScalarUDF::from(SchemaOfJson::new().with_timestamp_ntz(timestamp_ntz))
+                    }
+                    "schema_of_csv" => {
+                        ScalarUDF::from(SchemaOfCsv::new().with_timestamp_ntz(timestamp_ntz))
+                    }
+                    _ => return plan_err!("unknown SparkSchemaOfTemporalUdf: {name}"),
+                };
+                return Ok(Arc::new(udf));
+            }
+            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf {
+                safe,
+                timezone,
+                default_timestamp_ntz,
+            }) => {
                 let timezone = timezone.as_deref().unwrap_or("UTC").into();
-                return Ok(Arc::new(ScalarUDF::from(VariantGet::new(safe, timezone))));
+                return Ok(Arc::new(ScalarUDF::from(
+                    VariantGet::new(safe, timezone).with_timestamp_ntz(default_timestamp_ntz),
+                )));
             }
             UdfKind::SparkNextDay(r#gen::SparkNextDayUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(NextDay::new(ansi_mode))));
@@ -5014,29 +5338,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkNegative(r#gen::SparkNegativeUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(Negative::new(ansi_mode))));
             }
-            UdfKind::SparkMakeTimestampNtz(r#gen::SparkMakeTimestampNtzUdf { is_try }) => {
-                return Ok(Arc::new(ScalarUDF::from(MakeTimestampNtz::new(is_try))));
-            }
-            UdfKind::ConvertTz(r#gen::ConvertTzUdf {
-                classic,
-                null_short_circuit,
-                mode,
-                output_timezone,
-            }) => {
-                let func = match r#gen::ConvertTzMode::try_from(mode)
-                    .map_err(|_| plan_datafusion_err!("invalid convert_tz mode: {mode}"))?
-                {
-                    r#gen::ConvertTzMode::Function => ConvertTz::new(classic),
-                    r#gen::ConvertTzMode::Cast => ConvertTz::cast(false),
-                    r#gen::ConvertTzMode::TryCast => ConvertTz::cast(true),
-                }
-                .with_output_timezone(output_timezone.map(Arc::from));
-                let func = if null_short_circuit {
-                    func.with_null_short_circuit()
-                } else {
-                    func
-                };
-                return Ok(Arc::new(ScalarUDF::from(func)));
+            UdfKind::ConvertTz(r#gen::ConvertTzUdf { output_ltz }) => {
+                return Ok(Arc::new(ScalarUDF::from(ConvertTz::with_output_ltz(
+                    output_ltz,
+                ))));
             }
             UdfKind::SparkParseJson(r#gen::SparkParseJsonUdf { safe }) => {
                 return Ok(Arc::new(ScalarUDF::from(ParseJson::new(safe))));
@@ -5047,6 +5352,48 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         try_decode_field_ref(&target)?,
                         safe,
                     ),
+                )));
+            }
+            UdfKind::MetadataPreserving(r#gen::MetadataPreservingUdf {
+                inner_name,
+                inner_buf,
+                shape,
+            }) => {
+                use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
+                let inner = self.try_decode_udf(&inner_name, &inner_buf)?;
+                let shape = match r#gen::MetadataPreservingShape::try_from(shape)
+                    .map_err(|_| plan_datafusion_err!("invalid MetadataPreservingShape: {shape}"))?
+                {
+                    r#gen::MetadataPreservingShape::DirectAll => MetadataShape::DirectAll,
+                    r#gen::MetadataPreservingShape::DirectFirst => MetadataShape::DirectFirst,
+                    r#gen::MetadataPreservingShape::ListElemExtract => {
+                        MetadataShape::ListElemExtract
+                    }
+                    r#gen::MetadataPreservingShape::ListPreserveFirst => {
+                        MetadataShape::ListPreserveFirst
+                    }
+                    r#gen::MetadataPreservingShape::ListAppendElem => MetadataShape::ListAppendElem,
+                    r#gen::MetadataPreservingShape::ListPrependElem => {
+                        MetadataShape::ListPrependElem
+                    }
+                    r#gen::MetadataPreservingShape::ListWrapFirstElem => {
+                        MetadataShape::ListWrapFirstElem
+                    }
+                    r#gen::MetadataPreservingShape::ListMergeAll => MetadataShape::ListMergeAll,
+                    r#gen::MetadataPreservingShape::FlattenList => MetadataShape::FlattenList,
+                    r#gen::MetadataPreservingShape::MapKeys => MetadataShape::MapKeys,
+                    r#gen::MetadataPreservingShape::MapValues => MetadataShape::MapValues,
+                    r#gen::MetadataPreservingShape::Unspecified => {
+                        return plan_err!("unspecified MetadataPreservingShape for {inner_name}");
+                    }
+                };
+                return Ok(MetadataPreservingScalarUdf::wrap(inner, shape));
+            }
+            UdfKind::PreserveTypeMetadata(r#gen::PreserveTypeMetadataUdf { metadata }) => {
+                use sail_common_datafusion::udf::PreserveTypeMetadataUdf;
+                let btree = metadata.into_iter().collect();
+                return Ok(Arc::new(ScalarUDF::new_from_impl(
+                    PreserveTypeMetadataUdf::new(btree),
                 )));
             }
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
@@ -5188,10 +5535,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "json_object_keys" | "json_keys" => {
                 Ok(sail_function::scalar::json::json_object_keys_udf())
             }
-            "spark_schema_of_json" | "schema_of_json" => {
-                Ok(Arc::new(ScalarUDF::from(SchemaOfJson::new())))
-            }
-            "schema_of_csv" => Ok(Arc::new(ScalarUDF::from(SchemaOfCsv::new()))),
             "xpath" => Ok(Arc::new(ScalarUDF::from(Xpath::new()))),
             "spark_base64" | "base64" => Ok(Arc::new(ScalarUDF::from(Base64::new()))),
             "spark_bround" | "bround" => Ok(Arc::new(ScalarUDF::from(BRound::new()))),
@@ -5219,21 +5562,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_conv" | "conv" => Ok(Arc::new(ScalarUDF::from(Conv::new()))),
             "spark_signum" | "signum" => Ok(Arc::new(ScalarUDF::from(Signum::new()))),
             "spark_last_day" | "last_day" => Ok(Arc::new(ScalarUDF::from(LastDay::new()))),
-            "spark_date_part" | "date_part" | "datepart" | "extract" => {
-                Ok(Arc::new(ScalarUDF::from(DatePart::new())))
-            }
-            "spark_integer_date_part" => Ok(Arc::new(ScalarUDF::from(IntegerDatePart::new()))),
-            "spark_year" | "year" => Ok(Arc::new(ScalarUDF::from(Year::new()))),
             "spark_luhn_check" | "luhn_check" => {
                 Ok(Arc::new(ScalarUDF::from(SparkLuhnCheck::new())))
             }
             "negate_duration" => Ok(Arc::new(ScalarUDF::from(NegateDuration::new()))),
-            "spark_try_timestamp_add_interval" => Ok(Arc::new(ScalarUDF::from(
-                TimestampAddInterval::try_variant(),
-            ))),
-            "spark_timestamp_add_interval" => {
-                Ok(Arc::new(ScalarUDF::from(TimestampAddInterval::new())))
-            }
             "spark_make_dt_interval" | "make_dt_interval" => {
                 Ok(Arc::new(ScalarUDF::from(SparkMakeDtInterval::new())))
             }
@@ -5244,7 +5576,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(ScalarUDF::from(MakeYmInterval::new())))
             }
             "spark_make_time" | "make_time" => Ok(Arc::new(ScalarUDF::from(MakeTime::new()))),
-            "date_trunc" | "datetrunc" => Ok(Arc::new(ScalarUDF::from(DateTrunc::new()))),
             "spark_time_diff" | "time_diff" => Ok(Arc::new(ScalarUDF::from(TimeDiff::new()))),
             "spark_time_trunc" | "time_trunc" => Ok(Arc::new(ScalarUDF::from(TimeTrunc::new()))),
             "spark_mask" | "mask" => Ok(Arc::new(ScalarUDF::from(Mask::new()))),
@@ -5253,17 +5584,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_encode" | "encode" => Ok(Arc::new(ScalarUDF::from(Encode::new()))),
             "spark_elt" | "elt" => Ok(Arc::new(ScalarUDF::from(SparkElt::new()))),
             "spark_decode" | "decode" => Ok(Arc::new(ScalarUDF::from(Decode::new()))),
-            "spark_year_month_interval" => {
-                Ok(Arc::new(ScalarUDF::from(YearMonthInterval::default())))
-            }
-            "spark_day_time_interval" => Ok(Arc::new(ScalarUDF::from(DayTimeInterval::default()))),
-            "year_month_interval_months" => {
-                Ok(Arc::new(ScalarUDF::from(YearMonthIntervalMonths::new())))
-            }
-            "spark_day_time_interval_to_calendar_interval" => Ok(Arc::new(ScalarUDF::from(
-                DayTimeIntervalToCalendarInterval::new(),
-            ))),
-            "spark_calendar_interval" => Ok(Arc::new(ScalarUDF::from(CalendarInterval::default()))),
             "spark_date_format" | "date_format" => {
                 // Use UTC as default timezone when creating from name only
                 Ok(Arc::new(ScalarUDF::from(DateFormat::new(Arc::from("UTC")))))
@@ -5271,9 +5591,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_expm1" | "expm1" => Ok(Arc::new(ScalarUDF::from(SparkExpm1::new()))),
             "spark_sqrt" | "sqrt" => Ok(Arc::new(ScalarUDF::from(Sqrt::new()))),
             "with_metadata" => Ok(Arc::new(ScalarUDF::from(WithMetadataFunc::new()))),
-            "spark_to_utf8" => Ok(Arc::new(ScalarUDF::from(ToUtf8::new()))),
-            "spark_to_large_utf8" => Ok(Arc::new(ScalarUDF::from(ToLargeUtf8::new()))),
-            "spark_to_utf8_view" => Ok(Arc::new(ScalarUDF::from(ToUtf8View::new()))),
             "spark_try_add" | "try_add" => Ok(Arc::new(ScalarUDF::from(TryAdd::new()))),
             "spark_try_divide" | "try_divide" => Ok(Arc::new(ScalarUDF::from(TryDiv::new()))),
             "spark_try_mod" | "try_mod" => Ok(Arc::new(ScalarUDF::from(TryMod::new()))),
@@ -5296,7 +5613,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "url_encode" => Ok(Arc::new(ScalarUDF::from(UrlEncode::new()))),
             "delta_decode_path" => Ok(Arc::new(ScalarUDF::from(DeltaDecodePath::default()))),
             "delta_path_key" => Ok(Arc::new(ScalarUDF::from(DeltaPathKey::default()))),
-            _ => plan_err!("could not find scalar function: {name}"),
+            _ => {
+                if let Some(udf) = EpochConvert::from_name(name) {
+                    return Ok(Arc::new(ScalarUDF::from(udf)));
+                }
+                plan_err!("could not find scalar function: {name}")
+            }
         }
     }
 
@@ -5362,7 +5684,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MapFromEntries>()
             || node_inner.is::<MultiExpr>()
             || node_inner.is::<NegateDuration>()
-            || node_inner.is::<TimestampAddInterval>()
             || node_inner.is::<OverlayFunc>()
             || node_inner.is::<RepeatFunc>()
             || node_inner.is::<ParseUrl>()
@@ -5384,10 +5705,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Concat>()
             || node_inner.is::<Conv>()
             || node_inner.is::<SparkCrc32>()
-            || node_inner.is::<DatePart>()
-            || node_inner.is::<IntegerDatePart>()
-            || node_inner.is::<DateTrunc>()
-            || node_inner.is::<DayTimeIntervalToCalendarInterval>()
             || node_inner.is::<Decode>()
             || node_inner.is::<SparkElt>()
             || node_inner.is::<Encode>()
@@ -5400,13 +5717,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ToVariantObjectUdf>()
             || node_inner.is::<SchemaOfVariantUdf>()
             || node_inner.is::<LastDay>()
-            || node_inner.is::<Year>()
             || node_inner.is::<SparkLuhnCheck>()
             || node_inner.is::<SparkMakeDtInterval>()
             || node_inner.is::<SparkMakeInterval>()
             || node_inner.is::<MakeTime>()
             || node_inner.is::<TimeDiff>()
             || node_inner.is::<TimeTrunc>()
+            || node_inner.is::<EpochConvert>()
             || node_inner.is::<MakeYmInterval>()
             || node_inner.is::<Mask>()
             || node_inner.is::<ConcatWs>()
@@ -5414,8 +5731,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<RegexpExtract>()
             || node_inner.is::<RegexpExtractAll>()
             || node_inner.is::<Reverse>()
-            || node_inner.is::<SchemaOfCsv>()
-            || node_inner.is::<SchemaOfJson>()
             || node_inner.is::<Shuffle>()
             || node_inner.is::<SparkSha1>()
             || node_inner.is::<Signum>()
@@ -5449,7 +5764,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Version>()
             || node_inner.is::<SparkWidthBucket>()
             || node_inner.is::<SparkXxhash64>()
-            || node_inner.is::<YearMonthIntervalMonths>()
             || node_inner.is::<TryUrlDecode>()
             || node_inner.is::<UrlDecode>()
             || node_inner.is::<UrlEncode>()
@@ -5546,51 +5860,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })
         } else if let Some(func) = node.inner().downcast_ref::<FromXml>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf { session_timezone })
+            UdfKind::SparkFromXml(r#gen::SparkFromXmlUdf {
+                session_timezone,
+                default_timestamp_ntz: func.default_timestamp_ntz(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<UnixTimestamp>() {
             let session_timezone = func.session_timezone().to_string();
             let ansi_mode = func.ansi_mode();
             UdfKind::SparkUnixTimestamp(r#gen::SparkUnixTimestampUdf {
                 session_timezone,
                 ansi_mode,
-            })
-        } else if let Some((qualifier, safe)) = node_inner
-            .downcast_ref::<YearMonthInterval>()
-            .map(|func| (func.qualifier(), func.safe()))
-            .or_else(|| {
-                node_inner
-                    .downcast_ref::<DayTimeInterval>()
-                    .map(|func| (func.qualifier(), func.safe()))
-            })
-            .or_else(|| {
-                node_inner
-                    .downcast_ref::<CalendarInterval>()
-                    .map(|func| (func.qualifier(), func.safe()))
-            })
-        {
-            UdfKind::SparkInterval(r#gen::SparkIntervalUdf {
-                qualifier: qualifier
-                    .map(SparkIntervalMetadata::to_json)
-                    .transpose()
-                    .map_err(|e| plan_datafusion_err!("{e}"))?,
-                safe,
-            })
-        } else if let Some(timezone) = node_inner
-            .downcast_ref::<ToUtf8>()
-            .map(ToUtf8::timezone)
-            .or_else(|| {
-                node_inner
-                    .downcast_ref::<ToLargeUtf8>()
-                    .map(ToLargeUtf8::timezone)
-            })
-            .or_else(|| {
-                node_inner
-                    .downcast_ref::<ToUtf8View>()
-                    .map(ToUtf8View::timezone)
-            })
-        {
-            UdfKind::SparkToString(r#gen::SparkToStringUdf {
-                timezone: timezone.map(|x| x.to_string()),
             })
         } else if let Some(func) = node.inner().downcast_ref::<Sequence>() {
             let session_timezone = func.session_timezone().to_string();
@@ -5606,11 +5885,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_on_overflow: func.null_on_overflow(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
-            let session_timezone = func.session_timezone().to_string();
-            let nullable = func.nullable();
-            UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
-                session_timezone,
-                nullable,
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: Some(func.session_timezone().to_owned()),
+                ansi_mode: None,
+                nullable: false,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<MakeDate>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: None,
+                ansi_mode: Some(func.ansi_mode()),
+                nullable: false,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<MakeTimestamp>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: func.timezone().map(str::to_owned),
+                ansi_mode: Some(func.ansi_mode()),
+                nullable: false,
             })
         } else if let Some(func) = node.inner().downcast_ref::<StructFromFields>() {
             let field_names = func.field_names().to_vec();
@@ -5621,45 +5911,208 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<UpdateStructField>() {
             let field_names = func.field_names().to_vec();
             UdfKind::UpdateStructField(r#gen::UpdateStructFieldUdf { field_names })
-        } else if let Some(func) = node.inner().downcast_ref::<TimestampNow>() {
-            let session_timezone = func.session_timezone().to_string();
-            let time_unit: gen_datafusion_common::TimeUnit = func.time_unit().into();
-            let time_unit = time_unit.as_str_name().to_string();
-            UdfKind::TimestampNow(r#gen::TimestampNowUdf {
-                session_timezone,
+        } else if let Some(func) = node_inner.downcast_ref::<SparkCast>() {
+            UdfKind::SparkCast(r#gen::SparkCastUdf {
+                target_field: try_encode_field_ref(func.target_field())?,
+                timezone: func.timezone().map(str::to_owned),
+                ansi_mode: func.ansi_mode(),
+                is_try: func.is_try(),
+                uses_query_start: func.uses_query_start(),
+                strict: func.is_strict_cast(),
+            })
+        } else if let Some(func) = node_inner.downcast_ref::<SparkClock>() {
+            let (kind, time_unit, precision, day_offset, is_ltz, tod_micros, embedded_tz) =
+                match func.kind() {
+                    ClockKind::CurrentTimeZone => (
+                        r#gen::ClockKind::CurrentTimeZone,
+                        None,
+                        0,
+                        0,
+                        false,
+                        0,
+                        None,
+                    ),
+                    ClockKind::CurrentTimestamp { time_unit } => {
+                        let tu = gen_datafusion_common::TimeUnit::from(time_unit);
+                        (
+                            r#gen::ClockKind::CurrentTimestamp,
+                            Some(tu as i32),
+                            0,
+                            0,
+                            false,
+                            0,
+                            None,
+                        )
+                    }
+                    ClockKind::CurrentDate { day_offset } => (
+                        r#gen::ClockKind::CurrentDate,
+                        None,
+                        0,
+                        i32::from(*day_offset),
+                        false,
+                        0,
+                        None,
+                    ),
+                    ClockKind::CurrentTime { precision } => (
+                        r#gen::ClockKind::CurrentTime,
+                        None,
+                        u32::from(*precision),
+                        0,
+                        false,
+                        0,
+                        None,
+                    ),
+                    ClockKind::LocalTimestamp { precision } => (
+                        r#gen::ClockKind::LocalTimestamp,
+                        None,
+                        u32::from(*precision),
+                        0,
+                        false,
+                        0,
+                        None,
+                    ),
+                    ClockKind::LocalDateMidnight { day_offset, is_ltz } => (
+                        r#gen::ClockKind::LocalDateMidnight,
+                        None,
+                        0,
+                        i32::from(*day_offset),
+                        *is_ltz,
+                        0,
+                        None,
+                    ),
+                    ClockKind::LocalTimeToday {
+                        tod_micros,
+                        embedded_tz,
+                    } => (
+                        r#gen::ClockKind::LocalTimeToday,
+                        None,
+                        0,
+                        0,
+                        false,
+                        *tod_micros,
+                        embedded_tz.as_deref().map(str::to_owned),
+                    ),
+                };
+            UdfKind::SparkClock(r#gen::SparkClockUdf {
+                kind: kind as i32,
+                timezone: func.session_timezone().map(str::to_owned),
                 time_unit,
+                precision,
+                day_offset,
+                is_ltz,
+                tod_micros,
+                embedded_tz,
             })
-        } else if let Some(func) = node.inner().downcast_ref::<Timestamp>() {
-            let timezone = func.timezone().map(|x| x.to_string());
-            let is_try = func.is_try();
-            let ansi_mode = func.ansi_mode();
-            UdfKind::SparkTimestamp(r#gen::SparkTimestampUdf {
-                timezone,
-                is_try,
-                ansi_mode,
+        } else if let Some(func) = node_inner.downcast_ref::<Timestamp>() {
+            let kind = if func.is_ltz() {
+                r#gen::FormattedParseKind::TimestampLtz
+            } else {
+                r#gen::FormattedParseKind::TimestampNtz
+            };
+            UdfKind::SparkFormattedParse(r#gen::SparkFormattedParseUdf {
+                kind: kind as i32,
+                timezone: func.timezone().map(str::to_owned),
+                ansi_mode: func.ansi_mode(),
+                is_try: func.is_try(),
             })
-        } else if let Some(func) = node.inner().downcast_ref::<Date>() {
-            let is_try = func.is_try();
-            UdfKind::SparkDate(r#gen::SparkDateUdf { is_try })
-        } else if let Some(func) = node.inner().downcast_ref::<Time>() {
-            let is_try = func.is_try();
-            UdfKind::SparkTime(r#gen::SparkTimeUdf { is_try })
+        } else if let Some(func) = node_inner.downcast_ref::<Date>() {
+            UdfKind::SparkFormattedParse(r#gen::SparkFormattedParseUdf {
+                kind: r#gen::FormattedParseKind::Date as i32,
+                timezone: func.timezone().map(str::to_owned),
+                ansi_mode: func.ansi_mode(),
+                is_try: func.is_try(),
+            })
+        } else if let Some(func) = node_inner.downcast_ref::<Time>() {
+            UdfKind::SparkFormattedParse(r#gen::SparkFormattedParseUdf {
+                kind: r#gen::FormattedParseKind::Time as i32,
+                timezone: None,
+                ansi_mode: false,
+                is_try: func.is_try(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<TimeAddInterval>() {
+            UdfKind::SparkTimeAddInterval(r#gen::SparkTimeAddIntervalUdf {
+                is_subtract: func.is_subtract(),
+                is_try: func.is_try(),
+                target_precision: u32::from(func.target_precision()),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<FromUnixTime>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: Some(func.session_timezone().to_string()),
+                ansi_mode: None,
+                nullable: true,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<DateTrunc>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: func.timezone().map(str::to_owned),
+                ansi_mode: None,
+                nullable: false,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<DatePart>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: func.timezone().map(str::to_owned),
+                ansi_mode: None,
+                nullable: false,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<TimestampDiff>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: Some(func.session_timezone().to_owned()),
+                ansi_mode: None,
+                nullable: false,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<MonthsBetween>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: Some(func.session_timezone().to_owned()),
+                ansi_mode: Some(func.ansi_mode()),
+                nullable: false,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<DateAddInterval>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: Some(func.session_timezone().to_owned()),
+                ansi_mode: Some(func.ansi_mode()),
+                nullable: false,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<TimestampAddInterval>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: func.timezone().map(str::to_owned),
+                ansi_mode: Some(func.ansi_mode()),
+                nullable: false,
+            })
         } else if let Some(func) = node.inner().downcast_ref::<VariantGet>() {
             let safe = func.safe();
             let timezone = Some(func.timezone().to_owned());
-            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf { safe, timezone })
+            UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf {
+                safe,
+                timezone,
+                default_timestamp_ntz: func.default_timestamp_ntz(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ParseJson>() {
             let safe = func.safe();
             UdfKind::SparkParseJson(r#gen::SparkParseJsonUdf { safe })
         } else if let Some(func) = node.inner().downcast_ref::<FromCSV>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf { session_timezone })
+            UdfKind::SparkFromCsv(r#gen::SparkFromCsvUdf {
+                session_timezone,
+                default_timestamp_ntz: func.default_timestamp_ntz(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<ToCsv>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkToCsv(r#gen::SparkToCsvUdf { session_timezone })
         } else if let Some(func) = node.inner().downcast_ref::<FromJson>() {
             let session_timezone = func.session_timezone().to_string();
-            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone })
+            UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf {
+                session_timezone,
+                default_timestamp_ntz: func.default_timestamp_ntz(),
+            })
+        } else if let Some(timestamp_ntz) = node_inner
+            .downcast_ref::<SchemaOfCsv>()
+            .map(SchemaOfCsv::timestamp_ntz)
+            .or_else(|| {
+                node_inner
+                    .downcast_ref::<SchemaOfJson>()
+                    .map(SchemaOfJson::timestamp_ntz)
+            })
+        {
+            UdfKind::SparkSchemaOfTemporal(r#gen::SparkSchemaOfTemporalUdf { timestamp_ntz })
         } else if let Some(func) = node.inner().downcast_ref::<NextDay>() {
             let ansi_mode = func.ansi_mode();
             UdfKind::SparkNextDay(r#gen::SparkNextDayUdf { ansi_mode })
@@ -5693,22 +6146,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<Floor>() {
             let ansi_mode = func.ansi_mode();
             UdfKind::SparkFloor(r#gen::SparkFloorUdf { ansi_mode })
-        } else if let Some(func) = node.inner().downcast_ref::<MakeTimestampNtz>() {
-            let is_try = func.is_try();
-            UdfKind::SparkMakeTimestampNtz(r#gen::SparkMakeTimestampNtzUdf { is_try })
         } else if let Some(func) = node.inner().downcast_ref::<ConvertTz>() {
-            let classic = func.classic();
-            let null_short_circuit = func.null_short_circuit();
-            let mode = match func.mode() {
-                ConvertTzMode::Function => r#gen::ConvertTzMode::Function,
-                ConvertTzMode::Cast => r#gen::ConvertTzMode::Cast,
-                ConvertTzMode::TryCast => r#gen::ConvertTzMode::TryCast,
-            } as i32;
             UdfKind::ConvertTz(r#gen::ConvertTzUdf {
-                classic,
-                null_short_circuit,
-                mode,
-                output_timezone: func.output_timezone().map(|timezone| timezone.to_string()),
+                output_ltz: func.output_ltz(),
             })
         } else if let Some(func) = node
             .inner()
@@ -5717,6 +6157,46 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::UuidCast(r#gen::UuidCastUdf {
                 target: try_encode_field_ref(func.target())?,
                 safe: func.safe(),
+            })
+        } else if let Some(func) =
+            node.inner()
+                .downcast_ref::<sail_common_datafusion::udf::MetadataPreservingScalarUdf>()
+        {
+            use sail_common_datafusion::udf::MetadataShape;
+            let mut inner_buf = Vec::new();
+            self.try_encode_udf(func.inner_udf(), &mut inner_buf)?;
+            let shape = match func.shape() {
+                MetadataShape::DirectAll => r#gen::MetadataPreservingShape::DirectAll,
+                MetadataShape::DirectFirst => r#gen::MetadataPreservingShape::DirectFirst,
+                MetadataShape::ListElemExtract => r#gen::MetadataPreservingShape::ListElemExtract,
+                MetadataShape::ListPreserveFirst => {
+                    r#gen::MetadataPreservingShape::ListPreserveFirst
+                }
+                MetadataShape::ListAppendElem => r#gen::MetadataPreservingShape::ListAppendElem,
+                MetadataShape::ListPrependElem => r#gen::MetadataPreservingShape::ListPrependElem,
+                MetadataShape::ListWrapFirstElem => {
+                    r#gen::MetadataPreservingShape::ListWrapFirstElem
+                }
+                MetadataShape::ListMergeAll => r#gen::MetadataPreservingShape::ListMergeAll,
+                MetadataShape::FlattenList => r#gen::MetadataPreservingShape::FlattenList,
+                MetadataShape::MapKeys => r#gen::MetadataPreservingShape::MapKeys,
+                MetadataShape::MapValues => r#gen::MetadataPreservingShape::MapValues,
+            } as i32;
+            UdfKind::MetadataPreserving(r#gen::MetadataPreservingUdf {
+                inner_name: func.inner_udf().name().to_string(),
+                inner_buf,
+                shape,
+            })
+        } else if let Some(func) = node
+            .inner()
+            .downcast_ref::<sail_common_datafusion::udf::PreserveTypeMetadataUdf>()
+        {
+            UdfKind::PreserveTypeMetadata(r#gen::PreserveTypeMetadataUdf {
+                metadata: func
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
@@ -5932,9 +6412,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             Some(UdafKind::ArrayAgg(r#gen::ArrayAggUdaf {
                 is_input_pre_ordered,
-            })) => Ok(Arc::new(AggregateUDF::from(ArrayAgg::new(
-                is_input_pre_ordered,
-            )))),
+                is_reversed,
+            })) => Ok(Arc::new(AggregateUDF::from(
+                ArrayAgg::new(is_input_pre_ordered).with_reversed(is_reversed),
+            ))),
             Some(UdafKind::FirstValue(r#gen::FirstValueUdaf {
                 is_input_pre_ordered,
             })) => Ok(Arc::new(AggregateUDF::from(
@@ -6070,6 +6551,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<ArrayAgg>() {
             UdafKind::ArrayAgg(r#gen::ArrayAggUdaf {
                 is_input_pre_ordered: func.is_input_pre_ordered(),
+                is_reversed: func.is_reversed(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<FirstValue>() {
             UdafKind::FirstValue(r#gen::FirstValueUdaf {
@@ -6108,44 +6590,56 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     }
 
     fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
-        let udwf = ExtendedWindowUdf::decode(buf)
-            .map_err(|e| plan_datafusion_err!("failed to decode udwf: {e}"))?;
-        let ExtendedWindowUdf { udwf_kind } = udwf;
-        match udwf_kind {
-            Some(UdwfKind::Standard(r#gen::StandardUdwf {})) => match name {
-                "cume_dist" => Ok(cume_dist_udwf()),
-                "dense_rank" => Ok(dense_rank_udwf()),
-                "first" | "first_value" => Ok(first_value_udwf()),
-                "lag" => Ok(lag_udwf()),
-                "last" | "last_value" => Ok(last_value_udwf()),
-                "lead" => Ok(lead_udwf()),
-                "nth_value" => Ok(nth_value_udwf()),
-                "ntile" => Ok(Arc::new(WindowUDF::from(Ntile::new()))),
-                "rank" => Ok(rank_udwf()),
-                "row_number" => Ok(row_number_udwf()),
-                "percent_rank" => Ok(percent_rank_udwf()),
-                _ => plan_err!("Could not find Window Function: {name}"),
-            },
-            Some(UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
-                first,
-                ignore_nulls,
-            })) => {
-                let fun = if first {
-                    FirstLastValue::first(ignore_nulls)
-                } else {
-                    FirstLastValue::last(ignore_nulls)
-                };
-                Ok(Arc::new(WindowUDF::from(fun)))
-            }
-            None => plan_err!("ExtendedWindowUdf: no UDWF found for {name}"),
-        }
+        self.decode_udwf_with_codec(self, name, buf)
     }
 
     fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
         let udwf_kind = if let Some(func) = node.inner().downcast_ref::<FirstLastValue>() {
+            let mode = match func.kind() {
+                FirstLastValueKind::First => r#gen::FirstLastValueMode::First,
+                FirstLastValueKind::Last => r#gen::FirstLastValueMode::Last,
+                FirstLastValueKind::Nth => r#gen::FirstLastValueMode::Nth,
+                FirstLastValueKind::NthReversed => r#gen::FirstLastValueMode::NthReversed,
+            } as i32;
             UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
                 first: matches!(func.kind(), FirstLastValueKind::First),
                 ignore_nulls: func.ignore_nulls(),
+                mode,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<SparkTemporalRangeUdwf>() {
+            let cfg = func.config();
+            let (inner_is_udwf, inner_name, inner_definition, distinct) = match &cfg.inner {
+                TemporalRangeInner::Aggregate { udaf, distinct } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udaf(udaf, &mut inner_buf)?;
+                    (false, udaf.name().to_string(), inner_buf, *distinct)
+                }
+                TemporalRangeInner::WindowUdf { udwf } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udwf(udwf, &mut inner_buf)?;
+                    (true, udwf.name().to_string(), inner_buf, false)
+                }
+            };
+            let inner_arg_count = u32::try_from(cfg.inner_arg_count).map_err(|_| {
+                plan_datafusion_err!(
+                    "SparkTemporalRangeUdwf inner_arg_count {} does not fit in u32",
+                    cfg.inner_arg_count
+                )
+            })?;
+            UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound: Self::encode_range_bound_mode(cfg.start_bound),
+                end_bound: Self::encode_range_bound_mode(cfg.end_bound),
+                sort_options: Some(r#gen::SortOptions {
+                    descending: cfg.sort_options.descending,
+                    nulls_first: cfg.sort_options.nulls_first,
+                }),
+                inner_arg_count,
+                has_filter: cfg.has_filter,
+                ignore_nulls: cfg.ignore_nulls,
             })
         } else if node.inner().is::<Ntile>()
             || node.inner().is::<CumeDist>()
@@ -6403,6 +6897,121 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
 }
 
 impl RemoteExecutionCodec {
+    fn decode_udwf_with_codec(
+        &self,
+        inner_codec: &dyn PhysicalExtensionCodec,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<WindowUDF>> {
+        if buf.is_empty() {
+            static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<WindowUDF>>> =
+                LazyLock::new(|| {
+                    let mut functions = HashMap::new();
+                    for udwf in SessionStateDefaults::default_window_functions() {
+                        for name in std::iter::once(udwf.name())
+                            .chain(udwf.aliases().iter().map(String::as_str))
+                        {
+                            functions.insert(name.to_string(), Arc::clone(&udwf));
+                        }
+                    }
+                    functions
+                });
+            if let Some(udwf) = DEFAULT_FUNCTIONS.get(name) {
+                return Ok(Arc::clone(udwf));
+            }
+        }
+        let udwf = ExtendedWindowUdf::decode(buf)
+            .map_err(|e| plan_datafusion_err!("failed to decode udwf: {e}"))?;
+        let ExtendedWindowUdf { udwf_kind } = udwf;
+        match udwf_kind {
+            Some(UdwfKind::Standard(r#gen::StandardUdwf {})) => match name {
+                "cume_dist" => Ok(cume_dist_udwf()),
+                "dense_rank" => Ok(dense_rank_udwf()),
+                "first" | "first_value" => Ok(first_value_udwf()),
+                "lag" => Ok(lag_udwf()),
+                "last" | "last_value" => Ok(last_value_udwf()),
+                "lead" => Ok(lead_udwf()),
+                "nth_value" => Ok(nth_value_udwf()),
+                "ntile" => Ok(Arc::new(WindowUDF::from(Ntile::new()))),
+                "rank" => Ok(rank_udwf()),
+                "row_number" => Ok(row_number_udwf()),
+                "percent_rank" => Ok(percent_rank_udwf()),
+                _ => plan_err!("Could not find Window Function: {name}"),
+            },
+            Some(UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
+                first,
+                ignore_nulls,
+                mode,
+            })) => {
+                let fun = match r#gen::FirstLastValueMode::try_from(mode)
+                    .unwrap_or(r#gen::FirstLastValueMode::Unspecified)
+                {
+                    r#gen::FirstLastValueMode::First => FirstLastValue::first(ignore_nulls),
+                    r#gen::FirstLastValueMode::Last => FirstLastValue::last(ignore_nulls),
+                    r#gen::FirstLastValueMode::Nth => FirstLastValue::nth(ignore_nulls),
+                    r#gen::FirstLastValueMode::NthReversed => {
+                        FirstLastValue::nth_reversed(ignore_nulls)
+                    }
+                    r#gen::FirstLastValueMode::Unspecified => {
+                        if first {
+                            FirstLastValue::first(ignore_nulls)
+                        } else {
+                            FirstLastValue::last(ignore_nulls)
+                        }
+                    }
+                };
+                Ok(Arc::new(WindowUDF::from(fun)))
+            }
+            Some(UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound,
+                end_bound,
+                sort_options,
+                inner_arg_count,
+                has_filter,
+                ignore_nulls,
+            })) => {
+                let inner = if inner_is_udwf {
+                    TemporalRangeInner::WindowUdf {
+                        udwf: inner_codec.try_decode_udwf(&inner_name, &inner_definition)?,
+                    }
+                } else {
+                    TemporalRangeInner::Aggregate {
+                        udaf: inner_codec.try_decode_udaf(&inner_name, &inner_definition)?,
+                        distinct,
+                    }
+                };
+                let start_bound = Self::try_decode_range_bound_mode(start_bound)?;
+                let end_bound = Self::try_decode_range_bound_mode(end_bound)?;
+                let sort_options = sort_options.ok_or_else(|| {
+                    plan_datafusion_err!("SparkTemporalRangeUdwf missing sort_options")
+                })?;
+                let inner_arg_count = usize::try_from(inner_arg_count).map_err(|_| {
+                    plan_datafusion_err!(
+                        "SparkTemporalRangeUdwf inner_arg_count {inner_arg_count} does not fit in usize"
+                    )
+                })?;
+                let udwf = SparkTemporalRangeUdwf::new(TemporalRangeConfig {
+                    inner,
+                    start_bound,
+                    end_bound,
+                    sort_options: SortOptions {
+                        descending: sort_options.descending,
+                        nulls_first: sort_options.nulls_first,
+                    },
+                    inner_arg_count,
+                    has_filter,
+                    ignore_nulls,
+                });
+                Ok(Arc::new(WindowUDF::from(udwf)))
+            }
+            None => plan_err!("ExtendedWindowUdf: no UDWF found for {name}"),
+        }
+    }
+
     #[expect(clippy::type_complexity)]
     fn try_decode_cast_column_expr(
         &self,
@@ -7320,6 +7929,32 @@ impl RemoteExecutionCodec {
         }
     }
 
+    fn decode_sink_sort_order(
+        &self,
+        sort_order: Option<r#gen::PhysicalSortExprNodeCollection>,
+        schema: &Schema,
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Option<LexRequirement>> {
+        sort_order
+            .map(|order| {
+                let nodes = order
+                    .physical_sort_expr_nodes
+                    .iter()
+                    .map(|node| try_decode_message(node))
+                    .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                parse_physical_sort_exprs(
+                    &nodes,
+                    &PhysicalPlanDecodeContext::new(ctx, self),
+                    schema,
+                    proto_converter,
+                )
+                .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
     fn try_encode_lex_ordering(
         &self,
         lex_ordering: &LexOrdering,
@@ -8024,6 +8659,30 @@ fn decode_range_sample_options(
         sample_size: options.sample_size,
         partition_sample_size: usize::try_from(options.partition_sample_size)
             .map_err(|e| plan_datafusion_err!("{e}"))?,
+    })
+}
+
+fn encode_file_temporal_options(
+    opts: &FileTemporalOptions,
+) -> Option<r#gen::FileTemporalOptionsNode> {
+    (!opts.is_empty()).then(|| r#gen::FileTemporalOptionsNode {
+        time_zone: opts.time_zone.clone(),
+        date_format: opts.date_format.clone(),
+        timestamp_format: opts.timestamp_format.clone(),
+        timestamp_ntz_format: opts.timestamp_ntz_format.clone(),
+        time_format: opts.time_format.clone(),
+    })
+}
+
+fn decode_file_temporal_options(
+    node: Option<r#gen::FileTemporalOptionsNode>,
+) -> FileTemporalOptions {
+    node.map_or_else(FileTemporalOptions::default, |n| FileTemporalOptions {
+        time_zone: n.time_zone,
+        date_format: n.date_format,
+        timestamp_format: n.timestamp_format,
+        timestamp_ntz_format: n.timestamp_ntz_format,
+        time_format: n.time_format,
     })
 }
 
@@ -11367,9 +12026,9 @@ mod tests {
     fn test_round_trip_datetime_udfs_preserves_implementation() -> Result<()> {
         for udf in [
             ScalarUDF::from(DatePart::new()),
+            ScalarUDF::from(DatePart::integer().with_timezone(Some(Arc::from("+05:30:45")))),
             ScalarUDF::from(DatePartFunc::new()),
-            ScalarUDF::from(IntegerDatePart::new()),
-            ScalarUDF::from(DateTrunc::new()),
+            ScalarUDF::from(DateTrunc::new().with_timezone(Some(Arc::from("America/Los_Angeles")))),
             ScalarUDF::from(DateTruncFunc::new()),
         ] {
             let decoded = round_trip_udf(udf.clone())?;
@@ -11381,10 +12040,6 @@ mod tests {
             assert_eq!(
                 decoded.inner().is::<DatePartFunc>(),
                 udf.inner().is::<DatePartFunc>()
-            );
-            assert_eq!(
-                decoded.inner().is::<IntegerDatePart>(),
-                udf.inner().is::<IntegerDatePart>()
             );
             assert_eq!(
                 decoded.inner().is::<DateTrunc>(),
@@ -11711,10 +12366,7 @@ mod tests {
         ));
         let right_lambda = lambda(["__map_zip_right"], col("right"));
         let logical = Expr::HigherOrderFunction(HigherOrderFunction::new(
-            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-                false,
-                Arc::from("America/Los_Angeles"),
-            ))),
+            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(false))),
             vec![
                 col("left"),
                 right_lambda,
@@ -11739,10 +12391,6 @@ mod tests {
             return plan_err!("decoded UDF is not map_zip_with");
         };
         assert!(!decoded_map_zip_with.ansi_mode());
-        assert_eq!(
-            decoded_map_zip_with.session_timezone(),
-            "America/Los_Angeles"
-        );
         assert_same_result(
             &physical,
             &decoded,
@@ -11965,10 +12613,7 @@ mod tests {
             else_expr: Some(Box::new(v2)),
         });
         let logical = Expr::HigherOrderFunction(HigherOrderFunction::new(
-            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-                true,
-                Arc::from("UTC"),
-            ))),
+            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(true))),
             vec![col("left"), col("right"), lambda(["k", "v1", "v2"], body)],
         ));
         let physical = create_physical_expr(
@@ -13307,7 +13952,7 @@ mod tests {
         ];
         let schema = Arc::new(Schema::new(fields.clone()));
         let dfschema = DFSchema::from_unqualified_fields(fields.into(), HashMap::new())?;
-        let lazy = ConvertTzLazy::new(ConvertTz::new(true).with_null_short_circuit());
+        let lazy = ConvertTzLazy::new(ConvertTz::new());
         let logical = Expr::HigherOrderFunction(HigherOrderFunction::new(
             Arc::new(HigherOrderUDF::new_from_impl(lazy)),
             vec![
@@ -13329,8 +13974,7 @@ mod tests {
         let convert_tz = udf_any
             .downcast_ref::<ConvertTzLazy>()
             .ok_or_else(|| plan_datafusion_err!("decoded HOF should be ConvertTzLazy"))?;
-        assert!(convert_tz.classic());
-        assert!(convert_tz.null_short_circuit());
+        assert!(!convert_tz.inner().output_ltz());
 
         assert_same_result(
             &physical,
@@ -13738,17 +14382,16 @@ mod tests {
     }
 
     #[test]
-    fn test_round_trip_spark_to_string_preserves_timezone() -> Result<()> {
+    fn test_round_trip_spark_cast_preserves_options() -> Result<()> {
         let timezone = Some(Arc::from("Asia/Shanghai"));
-        let decoded = round_trip_udf(ScalarUDF::from(
-            ToUtf8View::new().with_timezone(timezone.clone()),
-        ))?;
-        let decoded = downcast_udf::<ToUtf8View>(&decoded, "SparkToUtf8View")?;
-        assert_eq!(decoded.timezone(), timezone.as_ref());
-
-        let decoded = round_trip_udf(ScalarUDF::from(ToUtf8::new()))?;
-        let decoded = downcast_udf::<ToUtf8>(&decoded, "SparkToUtf8")?;
-        assert_eq!(decoded.timezone(), None);
+        let target_field = Arc::new(Field::new("out", DataType::Utf8View, true));
+        let udf = SparkCast::new(target_field, timezone.clone(), true, false, false, true);
+        let decoded = round_trip_udf(ScalarUDF::from(udf))?;
+        let decoded = downcast_udf::<SparkCast>(&decoded, "SparkCast")?;
+        assert_eq!(decoded.timezone(), Some("Asia/Shanghai"));
+        assert!(decoded.ansi_mode());
+        assert!(!decoded.is_try());
+        assert!(decoded.is_strict_cast());
 
         Ok(())
     }
@@ -13778,51 +14421,76 @@ mod tests {
     #[test]
     fn test_round_trip_qualified_interval_parsing() -> Result<()> {
         use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{FieldRef, IntervalUnit, TimeUnit};
         use datafusion::common::DFSchema;
         use datafusion::logical_expr::col;
         use datafusion::physical_expr::create_physical_expr;
         use datafusion::physical_expr::execution_props::ExecutionProps;
         use sail_common::spec::{
-            DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField,
+            DayTimeIntervalField, SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata,
+            YearMonthIntervalField,
         };
 
-        let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
+        let src_field = Field::new("value", DataType::Utf8, true);
+        let schema = Arc::new(Schema::new(vec![src_field.clone()]));
         let dfschema = DFSchema::try_from(schema.as_ref().clone())?;
-        for safe in [false, true] {
-            for (udf, valid) in [
+        let with_meta = |dt: DataType, meta: Option<SparkIntervalMetadata>| -> Result<FieldRef> {
+            let mut f = Field::new("out", dt, true);
+            if let Some(m) = meta {
+                f = f.with_metadata(
+                    [(
+                        SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                        m.to_json().map_err(|e| plan_datafusion_err!("{e}"))?,
+                    )]
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>(),
+                );
+            }
+            Ok(Arc::new(f))
+        };
+        for is_try in [false, true] {
+            for (target_field, valid) in [
                 (
-                    ScalarUDF::from(DayTimeInterval::new(
+                    with_meta(
+                        DataType::Duration(TimeUnit::Microsecond),
                         Some(SparkIntervalMetadata::DayTime {
                             start_field: DayTimeIntervalField::Hour,
                             end_field: DayTimeIntervalField::Hour,
                         }),
-                        safe,
-                    )),
+                    )?,
                     "1",
                 ),
                 (
-                    ScalarUDF::from(YearMonthInterval::new(
+                    with_meta(
+                        DataType::Interval(IntervalUnit::YearMonth),
                         Some(SparkIntervalMetadata::YearMonth {
                             start_field: YearMonthIntervalField::Year,
                             end_field: YearMonthIntervalField::Year,
                         }),
-                        safe,
-                    )),
+                    )?,
                     "1",
                 ),
                 (
-                    ScalarUDF::from(DayTimeInterval::new(None, safe)),
+                    with_meta(DataType::Duration(TimeUnit::Microsecond), None)?,
                     "INTERVAL '1' HOUR",
                 ),
                 (
-                    ScalarUDF::from(YearMonthInterval::new(None, safe)),
+                    with_meta(DataType::Interval(IntervalUnit::YearMonth), None)?,
                     "INTERVAL '1' YEAR",
                 ),
                 (
-                    ScalarUDF::from(CalendarInterval::new(None, safe)),
+                    with_meta(DataType::Interval(IntervalUnit::MonthDayNano), None)?,
                     "1 month 2 days",
                 ),
             ] {
+                let udf = ScalarUDF::from(SparkCast::for_cast(
+                    &src_field,
+                    target_field,
+                    None,
+                    Some(Arc::from("UTC")),
+                    true,
+                    is_try,
+                ));
                 let decoded_udf = round_trip_udf(udf.clone())?;
                 assert_eq!(&udf, decoded_udf.as_ref());
                 let expression = udf.call(vec![col("value")]);
@@ -13833,7 +14501,7 @@ mod tests {
                     &PhysicalPlanningContext::default(),
                 )?;
                 let decoded = round_trip_expr(&physical, &schema)?;
-                let values = if safe {
+                let values = if is_try {
                     vec![Some(valid), Some("invalid"), None]
                 } else {
                     vec![Some(valid), Some(valid), None]
@@ -13846,19 +14514,6 @@ mod tests {
                 )?;
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_round_trip_day_time_interval_to_calendar_interval_udf() -> Result<()> {
-        let decoded = round_trip_udf(ScalarUDF::from(DayTimeIntervalToCalendarInterval::new()))?;
-
-        assert!(
-            decoded
-                .inner()
-                .downcast_ref::<DayTimeIntervalToCalendarInterval>()
-                .is_some()
-        );
         Ok(())
     }
 
@@ -13876,37 +14531,28 @@ mod tests {
 
     #[test]
     fn test_round_trip_spark_date_preserves_options() -> Result<()> {
-        let decoded = round_trip_udf(ScalarUDF::from(Date::new(true)))?;
+        let decoded = round_trip_udf(ScalarUDF::from(Date::from_parts(
+            true,
+            Some(Arc::from("America/Los_Angeles")),
+            false,
+        )))?;
 
         let decoded = downcast_udf::<Date>(&decoded, "SparkDate")?;
         assert!(decoded.is_try());
+        assert_eq!(decoded.timezone(), Some("America/Los_Angeles"));
+        assert!(!decoded.ansi_mode());
 
         Ok(())
     }
 
     #[test]
-    fn test_round_trip_convert_tz_preserves_null_short_circuit() -> Result<()> {
-        let udf = ConvertTz::new(true).with_null_short_circuit();
-        let decoded = round_trip_udf(ScalarUDF::from(udf))?;
-
-        let decoded = downcast_udf::<ConvertTz>(&decoded, "ConvertTz")?;
-        assert!(decoded.classic());
-        assert!(decoded.null_short_circuit());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_round_trip_convert_tz_preserves_cast_mode() -> Result<()> {
-        let udf = ConvertTz::cast(true).with_output_timezone(Some("America/Los_Angeles".into()));
-        let decoded = round_trip_udf(ScalarUDF::from(udf))?;
-
-        let decoded = downcast_udf::<ConvertTz>(&decoded, "ConvertTz")?;
-        assert_eq!(decoded.mode(), ConvertTzMode::TryCast);
-        assert_eq!(
-            decoded.output_timezone().map(|timezone| timezone.as_ref()),
-            Some("America/Los_Angeles")
-        );
+    fn test_round_trip_convert_tz_preserves_output_ltz() -> Result<()> {
+        for output_ltz in [false, true] {
+            let udf = ConvertTz::with_output_ltz(output_ltz);
+            let decoded = round_trip_udf(ScalarUDF::from(udf))?;
+            let decoded = downcast_udf::<ConvertTz>(&decoded, "ConvertTz")?;
+            assert_eq!(decoded.output_ltz(), output_ltz);
+        }
 
         Ok(())
     }
@@ -13958,12 +14604,6 @@ mod tests {
         let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new(Arc::from("UTC"))))?;
         let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
         assert_eq!(udf.session_timezone(), "UTC");
-        assert!(!udf.nullable());
-
-        let decoded = round_trip_udf(ScalarUDF::from(DateFormat::new_nullable(Arc::from("UTC"))))?;
-        let udf = downcast_udf::<DateFormat>(&decoded, "SparkDateFormat")?;
-        assert_eq!(udf.session_timezone(), "UTC");
-        assert!(udf.nullable());
         Ok(())
     }
 

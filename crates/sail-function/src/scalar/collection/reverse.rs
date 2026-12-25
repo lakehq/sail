@@ -11,6 +11,7 @@ use datafusion_expr::{
 };
 use datafusion_functions_nested::reverse::array_reverse_inner;
 use sail_common_datafusion::metadata::field_with_type_metadata;
+use sail_common_datafusion::udf::relabel_columnar_to_type;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -66,7 +67,11 @@ impl ScalarUDFImpl for Reverse {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 ReverseFunc::new().invoke_with_args(args)
             }
-            _ => make_scalar_function(array_reverse_inner)(&args.args),
+            _ => {
+                let return_type = args.return_field.data_type().clone();
+                let out = make_scalar_function(array_reverse_inner)(&args.args)?;
+                relabel_columnar_to_type(out, &return_type)
+            }
         }
     }
 }

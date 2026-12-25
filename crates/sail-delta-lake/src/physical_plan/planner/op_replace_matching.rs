@@ -196,14 +196,6 @@ pub(crate) async fn build_replace_plan(
         metadata
             .extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
     }
-    let timezone = ctx
-        .session()
-        .config()
-        .options()
-        .execution
-        .time_zone
-        .as_ref()
-        .map(|tz| tz.as_str());
     let align = |schema: SchemaRef, source: bool| -> Result<_> {
         let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
         for field in target.fields().iter().chain(&metadata) {
@@ -229,11 +221,13 @@ pub(crate) async fn build_replace_plan(
                 };
             let expr = if let Some((index, from)) = matched {
                 cast_expr_for_union(
+                    ctx.session(),
+                    schema.as_ref(),
                     Arc::new(PhysicalColumn::new(from.name(), index)),
-                    from.data_type(),
+                    from,
                     field.data_type(),
-                    timezone,
-                )
+                    case_sensitive,
+                )?
             } else if is_metadata || ctx.options().merge_schema {
                 Arc::new(Literal::new(ScalarValue::try_from(field.data_type())?))
             } else {

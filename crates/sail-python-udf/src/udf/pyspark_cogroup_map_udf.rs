@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray};
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::Result;
 use datafusion::logical_expr::{ColumnarValue, Signature, Volatility};
@@ -15,8 +14,7 @@ use pyo3::{Py, PyAny, Python};
 use crate::array::{build_list_array, get_list_field, get_struct_array_type};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy};
-use crate::error::PyUdfResult;
+use crate::conversion::{TryToPy, call_py_array_udf};
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
 use crate::python::with_blocking_python;
@@ -169,6 +167,14 @@ impl ScalarUDFImpl for PySparkCoGroupMapUDF {
     }
 
     fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        if self.is_pandas {
+            self.config.validate_pandas_timestamp_timezone(
+                self.left_types
+                    .iter()
+                    .chain(self.right_types.iter())
+                    .chain(std::iter::once(&self.output_type)),
+            )?;
+        }
         Ok(Arc::new(Field::new(
             self.name(),
             self.output_type.clone(),
@@ -191,22 +197,20 @@ impl ScalarUDFImpl for PySparkCoGroupMapUDF {
         }
         let udf = with_blocking_python(|py| self.udf(py))?;
         let field = get_list_field(self.output_type())?;
+        let large_var_types = self.config.arrow_use_large_var_types;
         let arrays = (0..left.len())
             .map(|i| {
                 let left = Self::get_group(&left, i)?;
                 let right = Self::get_group(&right, i)?;
-                let data = with_blocking_python(|py| -> PyUdfResult<_> {
-                    let output = udf.call1(
+                call_py_array_udf(field.data_type(), |py| {
+                    udf.call1(
                         py,
                         (
-                            left.try_to_py(py, self.config.arrow_use_large_var_types)?,
-                            right.try_to_py(py, self.config.arrow_use_large_var_types)?,
+                            left.try_to_py(py, large_var_types)?,
+                            right.try_to_py(py, large_var_types)?,
                         ),
-                    )?;
-                    Ok(ArrayData::try_from_py(py, &output)?)
-                })?;
-                let array = cast(&make_array(data), field.data_type())?;
-                Ok(array)
+                    )
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let array = build_list_array(&arrays, &self.output_type)?;

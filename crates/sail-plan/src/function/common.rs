@@ -14,15 +14,19 @@ use datafusion_expr::{
     AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, WindowFrame,
     WindowFunctionDefinition, WindowUDF, cast, expr, lit,
 };
-use sail_common_datafusion::metadata::field_with_type_metadata;
+use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::metadata::{cast_with_type_metadata, field_with_type_metadata};
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
 
 use crate::config::PlanConfig;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
+use crate::resolver::PlanResolver;
 
 pub struct FunctionContextInput<'a> {
     /// The names of function arguments.
@@ -35,6 +39,89 @@ pub struct FunctionContextInput<'a> {
     pub plan_config: &'a Arc<PlanConfig>,
     pub session_context: &'a SessionContext,
     pub schema: &'a DFSchemaRef,
+}
+
+impl FunctionContextInput<'_> {
+    pub(crate) fn evaluate_constant(&self, expr: expr::Expr) -> PlanResult<ScalarValue> {
+        if let expr::Expr::Literal(scalar, _) = expr {
+            return Ok(scalar);
+        }
+        let options = Arc::new(crate::build_query_config_options(
+            self.session_context,
+            self.plan_config,
+        )?);
+        Ok(PlanResolver::evaluate_constant_expr_with_options(
+            &options,
+            self.schema,
+            expr,
+        )?)
+    }
+}
+
+/// Preserves SQL interval qualifier metadata on `expr` when intermediate arithmetic stripped it
+/// from `field`, so downstream `SparkCast` sees the exact Spark interval qualifier.
+pub(crate) fn annotate_interval_expr(
+    expr: expr::Expr,
+    field: &Field,
+    schema: &DFSchemaRef,
+) -> PlanResult<expr::Expr> {
+    if field
+        .metadata()
+        .contains_key(SAIL_SPARK_INTERVAL_METADATA_KEY)
+    {
+        return Ok(expr);
+    }
+    if let Some(meta) = crate::resolver::spark_interval_metadata_for_expression(&expr, schema)? {
+        let mut metadata = field.metadata().clone();
+        metadata.insert(
+            SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+            meta.to_json()?,
+        );
+        let tagged = field.clone().with_metadata(metadata);
+        return Ok(cast_with_type_metadata(expr, &tagged));
+    }
+    Ok(expr)
+}
+
+/// Returns `true` if `expr` contains any raw `Expr::Cast` node whose Spark-semantic
+/// nullability is not yet known before `TypeCoercion` lowers casts to `SparkCast`.
+pub(crate) fn expr_contains_cast(expr: &expr::Expr) -> datafusion_common::Result<bool> {
+    expr.exists(|e| Ok(matches!(e, expr::Expr::Cast(_))))
+}
+
+/// Unpacks outer/nested `Dictionary` and `RunEndEncoded` wrappers from `data_type` before
+/// invoking pre-`TypeCoercion` coercion helpers (`comparison_coercion`, `case_result_type`,
+/// `try_type_union_resolution`), keeping `TypeCoercion` as the single owner of encoded coercion.
+pub(crate) fn normalize_pre_coercion_type(data_type: &DataType) -> DataType {
+    sail_common_datafusion::data_type::normalize_coercion_encoding(data_type, false)
+}
+
+/// Returns `true` if `data_type` is or recursively contains a temporal or interval type.
+pub(crate) fn contains_temporal_or_interval_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => contains_temporal_or_interval_type(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| contains_temporal_or_interval_type(f.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| contains_temporal_or_interval_type(f.data_type())),
+        DataType::Dictionary(_, v) => contains_temporal_or_interval_type(v),
+        _ => false,
+    }
 }
 
 pub struct ScalarFunctionInput<'a> {
@@ -151,15 +238,6 @@ impl ScalarFunctionBuilder {
                     right: Box::new(right),
                 }))
             },
-        )
-    }
-
-    pub fn cast(data_type: DataType) -> ScalarFunction {
-        Arc::new(
-            move |ScalarFunctionInput {
-                      arguments,
-                      function_context: _,
-                  }| { Ok(cast(arguments.one()?, data_type.clone())) },
         )
     }
 
@@ -545,6 +623,11 @@ pub fn expr_contains_spark_cast_to_variant(body: &expr::Expr) -> PlanResult<bool
             expression,
             expr::Expr::ScalarFunction(function)
                 if function.func.inner().is::<CastToVariant>()
+                    || function
+                        .func
+                        .inner()
+                        .downcast_ref::<SparkCast>()
+                        .is_some_and(|c| is_variant_storage_field(c.target_field().as_ref()))
         ))
     })?)
 }

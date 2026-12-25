@@ -461,7 +461,8 @@ pub enum Statement {
     SetTimeZone {
         set: (Set, Time, Zone),
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
-        timezone: TimeZoneValue,
+        timezone: Option<TimeZoneValue>,
+        rest: Option<ConfigValue>,
     },
     SetProperty {
         set: Set,
@@ -546,7 +547,7 @@ pub struct PropertyKeyList {
 #[parser(dependency = "Expr")]
 pub enum TimeZoneValue {
     Local(Local),
-    Literal(StringLiteral),
+    Literal(StringLiteral, Vec<StringLiteral>),
     Interval(
         Interval,
         #[parser(function = |e, o| boxed(compose(e, o)))] Box<IntervalExpr>,

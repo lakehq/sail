@@ -71,7 +71,9 @@ impl ServerSessionMutator for SparkSessionMutator {
             .plan_config()
             .map_err(|e| internal_datafusion_err!("{e}"))?;
         let mut config = config;
-        set_spark_session_time_zone(config.options_mut(), &plan_config.session_timezone)?;
+        let options = config.options_mut();
+        options.execution.enable_ansi_mode = plan_config.ansi_mode;
+        set_spark_session_time_zone(options, &plan_config.session_timezone)?;
         Ok(config
             .with_extension(Arc::new(plan_service))
             .with_extension(spark)

@@ -364,9 +364,8 @@ impl PythonDataSource {
             );
         }
 
-        // Use UTC for Spark timestamps at the Python data source boundary.
+        // Use canonical UTC for Spark timestamps at the Python data source boundary.
         let resolver = DataTypeResolver {
-            session_timezone: Arc::from("UTC"),
             default_timestamp_ltz: true,
             use_large_var_types: false,
         };

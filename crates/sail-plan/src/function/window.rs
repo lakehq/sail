@@ -10,7 +10,6 @@ use datafusion::functions_aggregate::{
 use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
-use datafusion::functions_window::nth_value::nth_value_udwf;
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
@@ -45,15 +44,17 @@ use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
+use sail_function::window::{
+    spark_first_value_udwf, spark_last_value_udwf, spark_nth_value_udwf, spark_ntile_udwf,
+};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
 use crate::function::common::{
     WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
-    theta_args_with_default_lg,
+    expr_contains_cast, get_arguments_and_null_treatment, get_null_treatment,
+    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -86,8 +87,17 @@ fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         ignore_nulls
     });
+    if args
+        .get(1)
+        .is_some_and(|offset| offset.is_volatile() || !offset.column_refs().is_empty())
+    {
+        return Err(PlanError::AnalysisError(
+            "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"nth_value\" due to data type mismatch: the input `offset` should be a foldable expression.".to_string(),
+        ));
+    }
+    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::WindowUDF(nth_value_udwf()),
+        fun: WindowFunctionDefinition::WindowUDF(spark_nth_value_udwf(ignore_nulls)),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -620,7 +630,7 @@ fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     // Spark joins the values without a delimiter when the delimiter is NULL.
     // <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/collect.scala#L586-L600>
     let delim = delim.cast_to(&DataType::Utf8, schema)?;
-    let delim = if delim.nullable(schema)? {
+    let delim = if delim.nullable(schema)? || expr_contains_cast(&delim)? {
         ScalarUDF::from(CoalesceFunc::new()).call(vec![delim, lit("")])
     } else {
         delim

@@ -102,6 +102,8 @@ message ExtendedPhysicalPlanNode {
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
     IcebergTableStatsExecNode iceberg_table_stats = 87;
+    SparkCsvSinkExecNode spark_csv_sink = 88;
+    SparkJsonSinkExecNode spark_json_sink = 89;
   }
 }
 
@@ -275,7 +277,6 @@ message CoalesceLazyUdf {
 
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
-  string session_timezone = 2;
 }
 
 message SparkArrayZipWithUdf {}
@@ -343,19 +344,16 @@ message ExtendedScalarUdf {
     SparkUnixTimestampUdf spark_unix_timestamp = 6;
     StructFunctionUdf struct_function = 7;
     UpdateStructFieldUdf update_struct_field = 8;
-    TimestampNowUdf timestamp_now = 9;
-    SparkTimestampUdf spark_timestamp = 10;
-    SparkDateUdf spark_date = 11;
+    SparkClockUdf spark_clock = 9;
+    SparkFormattedParseUdf spark_formatted_parse = 10;
     SparkFromCsvUdf spark_from_csv = 12;
     XpathTypedUdf xpath_typed = 13;
     SparkVariantGetUdf spark_variant_get = 14;
     SparkNextDayUdf spark_next_day = 15;
-    SparkTimeUdf spark_time = 16;
     SparkFromJsonUdf spark_from_json = 17;
     ArraysZipUdf arrays_zip = 18;
     SparkToNumberUdf spark_to_number = 19;
     SparkAbsUdf spark_abs = 20;
-    SparkMakeTimestampNtzUdf spark_make_timestamp_ntz = 21;
     ConvertTzUdf convert_tz = 22;
     SparkToCsvUdf spark_to_csv = 23;
     SparkPmodUdf spark_pmod = 24;
@@ -369,18 +367,21 @@ message ExtendedScalarUdf {
     SparkFromXmlUdf spark_from_xml = 32;
     SparkCeilUdf spark_ceil = 33;
     SparkFloorUdf spark_floor = 34;
-    SparkDateFormatUdf spark_date_format = 35;
     SparkMapFromArraysUdf spark_map_from_arrays = 36;
     SparkMapFromEntriesUdf spark_map_from_entries = 37;
     StrToMapUdf str_to_map = 38;
     SparkSequenceUdf spark_sequence = 39;
-    SparkToStringUdf spark_to_string = 40;
     UuidCastUdf uuid_cast = 41;
-    SparkIntervalUdf spark_interval = 42;
     SparkSchemaOfXmlUdf spark_schema_of_xml = 43;
+    SparkSchemaOfTemporalUdf spark_schema_of_temporal = 60;
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    MetadataPreservingUdf metadata_preserving = 47;
+    PreserveTypeMetadataUdf preserve_type_metadata = 48;
+    SparkContextUdf spark_context = 49;
+    SparkTimeAddIntervalUdf spark_time_add_interval = 50;
+    SparkCastUdf spark_cast = 51;
   }
 }
 
@@ -420,6 +421,7 @@ message PercentileDiscUdaf {
 
 message ArrayAggUdaf {
   bool is_input_pre_ordered = 1;
+  bool is_reversed = 2;
 }
 
 message FirstValueUdaf {
@@ -489,6 +491,7 @@ message SparkToXmlUdf {
 
 message SparkFromXmlUdf {
   string session_timezone = 1;
+  bool default_timestamp_ntz = 2;
 }
 
 message SparkUnixTimestampUdf {
@@ -501,19 +504,10 @@ message SparkSequenceUdf {
   bool ansi_mode = 2;
 }
 
-message SparkToStringUdf {
-  optional string timezone = 1;
-}
-
 message SparkFloatToDecimalUdf {
   uint32 precision = 1;
   int32 scale = 2;
   bool null_on_overflow = 3;
-}
-
-message SparkDateFormatUdf {
-  string session_timezone = 1;
-  bool nullable = 2;
 }
 
 message SparkMapFromArraysUdf {
@@ -540,24 +534,54 @@ message UpdateStructFieldUdf {
   repeated string field_names = 1;
 }
 
-message TimestampNowUdf {
-  string session_timezone = 1;
-  string time_unit = 2;
-}
-
-message SparkTimestampUdf {
-  optional string timezone = 1;
-  bool is_try = 2;
+message SparkCastUdf {
+  bytes target_field = 1;
+  optional string timezone = 2;
   bool ansi_mode = 3;
+  bool is_try = 4;
+  bool uses_query_start = 5;
+  bool strict = 6;
 }
 
-message SparkDateUdf {
-  bool is_try = 1;
+enum ClockKind {
+  CLOCK_KIND_CURRENT_TIME_ZONE = 0;
+  CLOCK_KIND_CURRENT_TIMESTAMP = 1;
+  CLOCK_KIND_CURRENT_DATE = 2;
+  CLOCK_KIND_CURRENT_TIME = 3;
+  CLOCK_KIND_LOCAL_TIMESTAMP = 4;
+  CLOCK_KIND_LOCAL_DATE_MIDNIGHT = 5;
+  CLOCK_KIND_LOCAL_TIME_TODAY = 6;
+}
+
+message SparkClockUdf {
+  ClockKind kind = 1;
+  optional string timezone = 2;
+  optional int32 time_unit = 3;
+  uint32 precision = 4;
+  sint32 day_offset = 5;
+  bool is_ltz = 6;
+  sint64 tod_micros = 7;
+  optional string embedded_tz = 8;
+}
+
+enum FormattedParseKind {
+  FORMATTED_PARSE_KIND_DATE = 0;
+  FORMATTED_PARSE_KIND_TIMESTAMP_LTZ = 1;
+  FORMATTED_PARSE_KIND_TIMESTAMP_NTZ = 2;
+  FORMATTED_PARSE_KIND_TIME = 3;
+}
+
+message SparkFormattedParseUdf {
+  FormattedParseKind kind = 1;
+  optional string timezone = 2;
+  bool ansi_mode = 3;
+  bool is_try = 4;
 }
 
 message SparkVariantGetUdf {
   bool safe = 1;
   optional string timezone = 2;
+  bool default_timestamp_ntz = 3;
 }
 
 message SparkCeilUdf {
@@ -600,12 +624,7 @@ message SparkNegativeUdf {
 
 message SparkFromCsvUdf {
   string session_timezone = 1;
-}
-
-message SparkIntervalUdf {
-  // SparkIntervalMetadata JSON, decoded once when reconstructing the UDF.
-  optional string qualifier = 1;
-  bool safe = 2;
+  bool default_timestamp_ntz = 2;
 }
 
 message UuidCastUdf {
@@ -623,12 +642,21 @@ message SparkToCsvUdf {
   string session_timezone = 1;
 }
 
-message SparkTimeUdf {
-  bool is_try = 1;
+message SparkTimeAddIntervalUdf {
+  bool is_subtract = 1;
+  bool is_try = 2;
+  uint32 target_precision = 3;
+}
+
+message SparkContextUdf {
+  optional string timezone = 1;
+  optional bool ansi_mode = 2;
+  bool nullable = 3;
 }
 
 message SparkFromJsonUdf {
   string session_timezone = 1;
+  bool default_timestamp_ntz = 2;
 }
 
 message SparkToNumberUdf {
@@ -639,21 +667,8 @@ message SparkToCharUdf {
   bool ansi_mode = 1;
 }
 
-message SparkMakeTimestampNtzUdf {
-  bool is_try = 1;
-}
-
-enum ConvertTzMode {
-  CONVERT_TZ_MODE_FUNCTION = 0;
-  CONVERT_TZ_MODE_CAST = 1;
-  CONVERT_TZ_MODE_TRY_CAST = 2;
-}
-
 message ConvertTzUdf {
-  bool classic = 1;
-  bool null_short_circuit = 2;
-  ConvertTzMode mode = 3;
-  optional string output_timezone = 4;
+  bool output_ltz = 1;
 }
 
 message StandardUdaf {}
@@ -662,14 +677,68 @@ message ExtendedWindowUdf {
   oneof UdwfKind {
     StandardUdwf standard = 1;
     SparkFirstLastValueUdwf spark_first_last_value = 2;
+    SparkTemporalRangeUdwf spark_temporal_range = 3;
   }
 }
 
 message StandardUdwf {}
 
+enum MetadataPreservingShape {
+  METADATA_PRESERVING_SHAPE_UNSPECIFIED = 0;
+  METADATA_PRESERVING_SHAPE_DIRECT_ALL = 1;
+  METADATA_PRESERVING_SHAPE_DIRECT_FIRST = 2;
+  METADATA_PRESERVING_SHAPE_LIST_ELEM_EXTRACT = 3;
+  METADATA_PRESERVING_SHAPE_LIST_PRESERVE_FIRST = 4;
+  METADATA_PRESERVING_SHAPE_LIST_APPEND_ELEM = 5;
+  METADATA_PRESERVING_SHAPE_LIST_PREPEND_ELEM = 6;
+  METADATA_PRESERVING_SHAPE_LIST_WRAP_FIRST_ELEM = 7;
+  METADATA_PRESERVING_SHAPE_LIST_MERGE_ALL = 8;
+  METADATA_PRESERVING_SHAPE_FLATTEN_LIST = 9;
+  METADATA_PRESERVING_SHAPE_MAP_KEYS = 10;
+  METADATA_PRESERVING_SHAPE_MAP_VALUES = 11;
+}
+
+message MetadataPreservingUdf {
+  string inner_name = 1;
+  bytes inner_buf = 2;
+  MetadataPreservingShape shape = 3;
+}
+
+message PreserveTypeMetadataUdf {
+  map<string, string> metadata = 1;
+}
+
+enum FirstLastValueMode {
+  FIRST_LAST_VALUE_MODE_UNSPECIFIED = 0;
+  FIRST_LAST_VALUE_MODE_FIRST = 1;
+  FIRST_LAST_VALUE_MODE_LAST = 2;
+  FIRST_LAST_VALUE_MODE_NTH = 3;
+  FIRST_LAST_VALUE_MODE_NTH_REVERSED = 4;
+}
+
 message SparkFirstLastValueUdwf {
   bool first = 1;
   bool ignore_nulls = 2;
+  FirstLastValueMode mode = 3;
+}
+
+enum RangeBoundMode {
+  RANGE_BOUND_MODE_UNBOUNDED = 0;
+  RANGE_BOUND_MODE_CURRENT_ROW = 1;
+  RANGE_BOUND_MODE_EXPR = 2;
+}
+
+message SparkTemporalRangeUdwf {
+  bool inner_is_udwf = 1;
+  string inner_name = 2;
+  bytes inner_definition = 3;
+  bool distinct = 4;
+  RangeBoundMode start_bound = 5;
+  RangeBoundMode end_bound = 6;
+  SortOptions sort_options = 7;
+  uint32 inner_arg_count = 8;
+  bool has_filter = 9;
+  bool ignore_nulls = 10;
 }
 
 // Distinguishes Pandas (202) vs Arrow-native (252) grouped aggregate UDFs
@@ -901,9 +970,19 @@ message ValuesExecNode {
   bytes schema = 2;
 }
 
+message FileTemporalOptionsNode {
+  optional string time_zone = 1;
+  optional string date_format = 2;
+  optional string timestamp_format = 3;
+  optional string timestamp_ntz_format = 4;
+  optional string time_format = 5;
+}
+
 message NdJsonExecNode {
   bytes base_config = 1;
   CompressionTypeVariant file_compression_type = 2;
+  optional FileTemporalOptionsNode temporal_options = 3;
+  optional bool newline_delimited = 4;
 }
 
 message CsvEqFilter {
@@ -915,6 +994,7 @@ message CsvExecNode {
   bytes base_config = 1;
   bytes options = 2;
   repeated CsvEqFilter eq_filters = 3;
+  optional FileTemporalOptionsNode temporal_options = 4;
 }
 
 message PartitionedFileValidator {
@@ -1188,6 +1268,20 @@ message ArrowSinkExecNode {
 message AvroSinkExecNode {
   bytes base_config = 1;
   optional PhysicalSortExprNodeCollection sort_order = 2;
+}
+
+// The input is carried by the enclosing extension node.
+message SparkCsvSinkExecNode {
+  bytes sink = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+  optional FileTemporalOptionsNode temporal_options = 3;
+}
+
+// The input is carried by the enclosing extension node.
+message SparkJsonSinkExecNode {
+  bytes sink = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+  optional FileTemporalOptionsNode temporal_options = 3;
 }
 
 message FileDeleteExecNode {
@@ -1729,6 +1823,10 @@ message DeltaOptimizeGroupAssignment {
 message SparkSchemaOfXmlUdf {
   bool case_sensitive = 1;
   bool timestamp_ntz = 2;
+}
+
+message SparkSchemaOfTemporalUdf {
+  bool timestamp_ntz = 1;
 }
 
 message IcebergImportedExecNode {

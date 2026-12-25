@@ -397,8 +397,7 @@ Feature: from_json function parses JSON strings into structured types
         | Timestamp NTZ field with non-string value returns null | '{"ts":true}', 'ts TIMESTAMP_NTZ' |
 
     # Spark reads a JSON number into a TIMESTAMP field as epoch seconds
-    # (`JacksonParser`: `VALUE_NUMBER_INT` -> `longToTimestamp`); Sail returns NULL.
-    @sail-bug
+    # (`JacksonParser`: `VALUE_NUMBER_INT` -> `longToTimestamp`).
     Scenario: Timestamp field with a numeric value is read as epoch seconds
       When query
         """
@@ -578,23 +577,23 @@ Feature: from_json function parses JSON strings into structured types
     # `DATE64` is an Arrow type name, and Spark caps DECIMAL precision at 38. Both are rejected
     # by Spark's DDL parser with `[PARSE_SYNTAX_ERROR]`, so these are Sail schema extensions.
     @sail-only
-    Scenario Outline: Unsupported scalar type, Sail-only schema type: <case>
+    Scenario Outline: Sail-only schema type: <case>
       When query
         """
         SELECT from_json(<args>) AS result
         """
       Then query result
-        | result |
-        | {NULL} |
+        | result   |
+        | <result> |
 
       Examples:
-        | case                                                              | args                             |
-        | Parse JSON to DATE64 field returns null                           | '{"d":"2024-01-15"}', 'd DATE64' |
-        | Parse JSON to DECIMAL with precision greater than 38 returns null | '{"v":3.14}', 'v DECIMAL(40,2)'  |
+        | case                                                              | args                             | result       |
+        | Parse JSON to DATE64 field                                        | '{"d":"2024-01-15"}', 'd DATE64' | {2024-01-15} |
+        | Parse JSON to DECIMAL with precision greater than 38 returns null | '{"v":3.14}', 'v DECIMAL(40,2)'  | {NULL}       |
 
     # Spark parses TIME fields in `from_json`: the `spark.sql.timeType.enabled` gate lives in
     # `TimeExpression`, not in the type itself, so no configuration is needed here.
-    @sail-bug
+    @spark-4.1
     Scenario Outline: TIME schema type: <case>
       When query
         """
@@ -790,6 +789,7 @@ Feature: from_json function parses JSON strings into structured types
     # Spark's JSON schema type names for TIME always carry a precision (`time(6)`), so the
     # bare `time` name is not recognized and the string falls through to the DDL parser,
     # which fails with `[PARSE_SYNTAX_ERROR] Syntax error at or near '{'`.
+    # Sail accepts bare `time` as default `TIME(6)`.
     @sail-only
     Scenario: Parse struct with time field using Spark JSON schema
       When query
@@ -797,10 +797,10 @@ Feature: from_json function parses JSON strings into structured types
         SELECT from_json('{"t":"12:00:00"}', '{"type":"struct","fields":[{"name":"t","type":"time","nullable":true,"metadata":{}}]}') AS result
         """
       Then query result
-        | result |
-        | {NULL} |
+        | result     |
+        | {12:00:00} |
 
-    @sail-bug
+    @spark-4.1
     Scenario: Parse struct with time(0) field using Spark JSON schema
       When query
         """

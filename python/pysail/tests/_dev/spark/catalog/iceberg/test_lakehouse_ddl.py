@@ -130,6 +130,82 @@ def test_rest_typed_defaults(spark, reference_catalog, operation):
         spark.sql(f"DROP NAMESPACE {namespace} CASCADE")
 
 
+@pytest.mark.parametrize("session_timezone", ["America/New_York"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+@pytest.mark.parametrize("operation", ["create", "replace_new", "replace_existing", "alter"])
+def test_rest_timestamp_defaults_session_timezone(spark, reference_catalog, operation):
+    namespace = f"rest_ts_defaults_{operation}"
+    table = f"{namespace}.t"
+    columns = [
+        ("ts_winter", "TIMESTAMP", "TIMESTAMP '2026-01-15 10:00:00'"),
+        ("ts_summer", "TIMESTAMP", "TIMESTAMP '2026-07-15 10:00:00'"),
+        ("ts_explicit", "TIMESTAMP", "TIMESTAMP '2026-01-15 10:00:00+02:00'"),
+        ("ts_str", "TIMESTAMP", "'2026-01-15 10:00:00'"),
+        ("ts_ntz", "TIMESTAMP_NTZ", "TIMESTAMP_NTZ '2026-01-15 10:00:00'"),
+    ]
+    expected_ny_json = {
+        "ts_winter": "2026-01-15T15:00:00+00:00",
+        "ts_summer": "2026-07-15T14:00:00+00:00",
+        "ts_explicit": "2026-01-15T08:00:00+00:00",
+        "ts_str": "2026-01-15T15:00:00+00:00",
+        "ts_ntz": "2026-01-15T10:00:00",
+    }
+    definitions = ", ".join(
+        f"{name} {data_type}" + (f" DEFAULT {value}" if operation != "alter" else "")
+        for name, data_type, value in columns
+    )
+    spark.sql(f"CREATE NAMESPACE {namespace}")
+    try:
+        if operation == "create":
+            spark.sql(
+                f"CREATE TABLE {table} (id INT, {definitions}) USING iceberg TBLPROPERTIES ('format-version'='3')"
+            )
+        elif operation == "replace_new":
+            spark.sql(
+                f"CREATE OR REPLACE TABLE {table} (id INT, {definitions}) "
+                "USING iceberg TBLPROPERTIES ('format-version'='3')"
+            )
+        elif operation == "replace_existing":
+            spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg TBLPROPERTIES ('format-version'='3')")
+            spark.sql(
+                f"CREATE OR REPLACE TABLE {table} (id INT, {definitions}) "
+                "USING iceberg TBLPROPERTIES ('format-version'='3')"
+            )
+        else:
+            spark.sql(
+                f"CREATE TABLE {table} (id INT, {definitions}) USING iceberg TBLPROPERTIES ('format-version'='3')"
+            )
+            for name, _, value in columns:
+                spark.sql(f"ALTER TABLE {table} ALTER COLUMN {name} SET DEFAULT {value}")
+
+        reference = reference_catalog.load_table(table)
+        fields = json.loads(reference.schema().model_dump_json())["fields"]
+        assert {f["name"]: f["write-default"] for f in fields if f["name"] != "id"} == expected_ny_json
+        if operation != "alter":
+            assert {f["name"]: f["initial-default"] for f in fields if f["name"] != "id"} == expected_ny_json
+
+        # Consecutive CREATE OR REPLACE after switching session TZ must resolve defaults in the active execution TZ.
+        if operation == "replace_existing":
+            spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+            spark.sql(
+                f"CREATE OR REPLACE TABLE {table} (id INT, {definitions}) "
+                "USING iceberg TBLPROPERTIES ('format-version'='3')"
+            )
+            expected_tokyo_json = {
+                "ts_winter": "2026-01-15T01:00:00+00:00",
+                "ts_summer": "2026-07-15T01:00:00+00:00",
+                "ts_explicit": "2026-01-15T08:00:00+00:00",
+                "ts_str": "2026-01-15T01:00:00+00:00",
+                "ts_ntz": "2026-01-15T10:00:00",
+            }
+            ref_tokyo = reference_catalog.load_table(table)
+            tokyo_fields = json.loads(ref_tokyo.schema().model_dump_json())["fields"]
+            assert {f["name"]: f["write-default"] for f in tokyo_fields if f["name"] != "id"} == expected_tokyo_json
+            assert {f["name"]: f["initial-default"] for f in tokyo_fields if f["name"] != "id"} == expected_tokyo_json
+    finally:
+        spark.sql(f"DROP NAMESPACE {namespace} CASCADE")
+
+
 def test_rest_invalid_ddl_preserves_metadata(spark, reference_catalog):
     namespace = "rest_ddl_invalid"
     table = f"{namespace}.t"
@@ -302,6 +378,79 @@ def test_rest_identifier_fields_rely_and_pruning(spark, reference_catalog):
     finally:
         try:  # noqa: SIM105
             spark.conf.unset("spark.sql.iceberg.identifier-fields-rely")
+        except Exception:  # noqa: BLE001, S110
+            pass
+        spark.sql(f"DROP NAMESPACE {namespace} CASCADE")
+
+
+@pytest.mark.usefixtures("session_timezone")
+@pytest.mark.parametrize("session_timezone", ["UTC"], indirect=True)
+def test_rest_wide_temporal_defaults_and_time_precision_narrowing(spark, iceberg_rest_endpoint):
+    import requests
+
+    namespace = "rest_wide_temporal_defaults"
+    table = f"{namespace}.t"
+    spark.conf.set("spark.sql.timeType.enabled", "true")
+    spark.sql(f"CREATE NAMESPACE {namespace}")
+    try:
+        with pytest.raises(Exception, match="microsecond"):
+            spark.sql(
+                f"CREATE TABLE {table} ("
+                "id INT, "
+                "tm TIME(6) DEFAULT TIME '10:00:00.123456789'"
+                ") USING iceberg TBLPROPERTIES ('format-version'='3')"
+            )
+
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "id INT, "
+            "d_y0 DATE DEFAULT DATE '0000-01-01', "
+            "d_bce DATE DEFAULT DATE '-0044-03-15', "
+            "d_wide DATE DEFAULT DATE '+200000-07-04', "
+            "ts_wide TIMESTAMP DEFAULT TIMESTAMP '+200000-07-04 15:30:00', "
+            "ts_frac TIMESTAMP DEFAULT TIMESTAMP '2026-01-15 10:00:12.120000', "
+            "ts_zero TIMESTAMP DEFAULT TIMESTAMP '2026-01-15 10:00:00.000000'"
+            ") USING iceberg TBLPROPERTIES ('format-version'='3')"
+        )
+
+        resp = requests.get(f"{iceberg_rest_endpoint}/v1/namespaces/{namespace}/tables/t", timeout=30)
+        resp.raise_for_status()
+        meta = resp.json()["metadata"]
+        schema = next(s for s in meta["schemas"] if s["schema-id"] == meta["current-schema-id"])
+        write_defaults = {f["name"]: f["write-default"] for f in schema["fields"] if f["name"] != "id"}
+        assert write_defaults == {
+            "d_y0": "0000-01-01",
+            "d_bce": "-0044-03-15",
+            "d_wide": "+200000-07-04",
+            "ts_wide": "+200000-07-04T15:30:00+00:00",
+            "ts_frac": "2026-01-15T10:00:12.12+00:00",
+            "ts_zero": "2026-01-15T10:00:00+00:00",
+        }
+
+        spark.sql(f"INSERT INTO {table} (id) VALUES (1)")
+        row = (
+            spark.table(table)
+            .selectExpr(
+                "CAST(d_y0 AS STRING) AS d_y0",
+                "CAST(d_bce AS STRING) AS d_bce",
+                "CAST(d_wide AS STRING) AS d_wide",
+                "CAST(ts_wide AS STRING) AS ts_wide",
+                "CAST(ts_frac AS STRING) AS ts_frac",
+                "CAST(ts_zero AS STRING) AS ts_zero",
+            )
+            .first()
+        )
+        assert row.asDict() == {
+            "d_y0": "0000-01-01",
+            "d_bce": "-0044-03-15",
+            "d_wide": "+200000-07-04",
+            "ts_wide": "+200000-07-04 15:30:00",
+            "ts_frac": "2026-01-15 10:00:12.12",
+            "ts_zero": "2026-01-15 10:00:00",
+        }
+    finally:
+        try:  # noqa: SIM105
+            spark.conf.unset("spark.sql.timeType.enabled")
         except Exception:  # noqa: BLE001, S110
             pass
         spark.sql(f"DROP NAMESPACE {namespace} CASCADE")

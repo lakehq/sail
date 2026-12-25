@@ -1,22 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
+use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::{MapFromArrays, MapFromEntries};
 use sail_function::scalar::map::str_to_map::StrToMap;
 
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
-};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, normalize_pre_coercion_type};
+
+fn df_map_keys(map: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions_nested::map_keys::map_keys_udf(),
+        MetadataShape::MapKeys,
+    )
+    .call(vec![map])
+}
+
+fn df_map_values(map: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions_nested::map_values::map_values_udf(),
+        MetadataShape::MapValues,
+    )
+    .call(vec![map])
+}
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -43,9 +61,6 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         (keys, values)
     };
-    let timezone = &input.function_context.plan_config.session_timezone;
-    let keys = coerce_timestamp_ntz_values(keys, schema, timezone)?;
-    let values = coerce_timestamp_ntz_values(values, schema, timezone)?;
 
     let array = ScalarUDF::from(ArrayFromValues::new());
     let keys = array.call(keys);
@@ -66,7 +81,10 @@ fn coerce_ansi_map_strings(
         .iter()
         .map(|argument| argument.get_type(schema.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
-    if !types.iter().any(DataType::is_string) {
+    if !types
+        .iter()
+        .any(|dt| unwrap_dictionary_and_ree(dt).is_string())
+    {
         return Ok(arguments);
     }
     let target = types
@@ -83,7 +101,7 @@ fn coerce_ansi_map_strings(
                 return Ok(argument);
             }
             let converted = cast(argument, target.clone());
-            if source.is_string() && !target.is_binary() {
+            if unwrap_dictionary_and_ree(&source).is_string() && !target.is_binary() {
                 // Spark retains nullable metadata for string-to-atomic casts in ANSI mode.
                 Ok(when(lit(true), converted).end()?)
             } else {
@@ -100,8 +118,13 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if left.is_null() {
         return Some(right.clone());
     }
+    let left = normalize_pre_coercion_type(left);
+    let right = normalize_pre_coercion_type(right);
+    if left == right {
+        return Some(left);
+    }
     if left.is_string() != right.is_string() {
-        let atomic = if left.is_string() { right } else { left };
+        let atomic = if left.is_string() { &right } else { &left };
         return if atomic.is_integer() {
             Some(DataType::Int64)
         } else if atomic.is_numeric() {
@@ -117,7 +140,7 @@ fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if left.is_numeric() && right.is_numeric() && (left.is_floating() || right.is_floating()) {
         return Some(DataType::Float64);
     }
-    comparison_coercion(left, right)
+    comparison_coercion(&left, &right)
 }
 
 fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -149,7 +172,7 @@ fn map_entries(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(ScalarUDF::from(MapEntries::new()).call(vec![map]))
 }
 
-fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+fn map_concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use datafusion_expr::Expr;
 
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -159,26 +182,43 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if input.arguments.is_empty() {
         return Ok(lit(ScalarValue::Null));
     }
-    input.arguments = coerce_timestamp_ntz_values(
-        input.arguments,
-        input.function_context.schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
+
+    let schema = input.function_context.schema;
+    let any_null_value = input.arguments.iter().any(|map| {
+        let Ok((_, map_field)) = map.to_field(schema.as_ref()) else {
+            return false;
+        };
+        let DataType::Map(entries, _) = unwrap_dictionary_and_ree(map_field.data_type()) else {
+            return false;
+        };
+        let DataType::Struct(fields) = entries.data_type() else {
+            return false;
+        };
+        fields.get(1).is_some_and(|value_field| {
+            value_field.is_nullable() && value_field.data_type().is_null()
+        })
+    });
 
     // Build the result expression
-    let (keys, values) = input
+    let (keys, values): (Vec<_>, Vec<_>) = input
         .arguments
         .iter()
         .map(|map| {
-            (
-                expr_fn::map_keys(map.clone()),
-                expr_fn::map_values(map.clone()),
-            )
+            let map_keys = df_map_keys(map.clone());
+            let mut map_values = df_map_values(map.clone());
+            if any_null_value
+                && let Ok(DataType::List(item_field)) = map_values.get_type(schema.as_ref())
+                && !item_field.is_nullable()
+            {
+                let nullable_item = Arc::new(item_field.as_ref().clone().with_nullable(true));
+                map_values = cast(map_values, DataType::List(nullable_item));
+            }
+            (map_keys, map_values)
         })
         .unzip();
 
-    let keys = expr_fn::array_concat(keys);
-    let values = expr_fn::array_concat(values);
+    let keys = ScalarUDF::from(Concat::new()).call(keys);
+    let values = ScalarUDF::from(Concat::new()).call(values);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
@@ -209,11 +249,10 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (map, key) = input.arguments.two()?;
-    let (keys, key) = coerce_timestamp_ntz_array_element(
-        expr_fn::map_keys(map),
+    let (keys, key) = super::array::coerce_array_and_element(
+        df_map_keys(map),
         key,
         input.function_context.schema,
-        &input.function_context.plan_config.session_timezone,
     )?;
     Ok(expr_fn::array_has(keys, key))
 }
@@ -244,8 +283,8 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
         ("map_entries", F::custom(map_entries)),
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
-        ("map_keys", F::unary(expr_fn::map_keys)),
-        ("map_values", F::unary(expr_fn::map_values)),
+        ("map_keys", F::unary(df_map_keys)),
+        ("map_values", F::unary(df_map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]
 }

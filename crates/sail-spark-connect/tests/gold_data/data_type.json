@@ -477,19 +477,32 @@
     {
       "input": "TIME(6) WITHOUT TIME ZONE",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "success": {
+          "time64": {
+            "timeUnit": "microsecond"
+          }
+        }
       }
     },
     {
       "input": "TIME(8)",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "success": {
+          "time64": {
+            "timeUnit": "nanosecond",
+            "precision": 8
+          }
+        }
       }
     },
     {
       "input": "TIME(9) WITHOUT TIME ZONE",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "success": {
+          "time64": {
+            "timeUnit": "nanosecond"
+          }
+        }
       }
     },
     {
@@ -806,7 +819,11 @@
     {
       "input": "TimE WiTHOUT TiME ZoNE",
       "output": {
-        "failure": "parse error: error in SQL parser: found WiTHOUT at 12:19 expected ':', or data type"
+        "success": {
+          "time64": {
+            "timeUnit": "microsecond"
+          }
+        }
       }
     },
     {
@@ -1401,8 +1418,9 @@
       "input": "time(0)",
       "output": {
         "success": {
-          "time32": {
-            "timeUnit": "second"
+          "time64": {
+            "timeUnit": "microsecond",
+            "precision": 0
           }
         }
       }
@@ -1424,7 +1442,12 @@
     {
       "input": "time(0) without time zone",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "success": {
+          "time64": {
+            "timeUnit": "microsecond",
+            "precision": 0
+          }
+        }
       }
     },
     {
@@ -1444,7 +1467,12 @@
     {
       "input": "time(7)",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "success": {
+          "time64": {
+            "timeUnit": "nanosecond",
+            "precision": 7
+          }
+        }
       }
     },
     {

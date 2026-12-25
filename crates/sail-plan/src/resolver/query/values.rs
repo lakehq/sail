@@ -3,15 +3,21 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{DFSchema, DFSchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::logical_plan::Values;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use sail_common::spec;
+use sail_common_datafusion::metadata::{
+    cast_expr_to_field, coerce_nested_type, coerced_type_field, field_has_type_metadata,
+    fields_have_same_logical_type,
+};
+use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::contains_temporal_or_interval_type;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::{NamedExpr, spark_interval_metadata_for_expression};
 use crate::resolver::state::PlanResolverState;
@@ -37,7 +43,7 @@ impl PlanResolver<'_> {
                 .map(|row| row.into_iter().map(|value| value.expr).collect())
                 .collect::<Vec<Vec<Expr>>>();
             let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
-            let _map_column_indices = Self::resolve_values_map_types(&mut results, &schema)?;
+            self.resolve_values_map_and_temporal_types(&mut results, &schema)?;
             Ok::<_, PlanError>(results)
         }
         .await?;
@@ -53,7 +59,7 @@ impl PlanResolver<'_> {
                     .map(|row| {
                         row.into_iter()
                             .zip(schema.fields())
-                            .map(|(value, field)| cast_nested_value(value, field.data_type()))
+                            .map(|(value, field)| cast_nested_value(value, field.as_ref()))
                             .collect()
                     })
                     .collect();
@@ -196,85 +202,122 @@ impl PlanResolver<'_> {
         Ok(nan_positions)
     }
 
-    fn resolve_values_map_types(
-        values: &mut Vec<Vec<Expr>>,
+    fn resolve_values_map_and_temporal_types(
+        &self,
+        values: &mut [Vec<Expr>],
         schema: &DFSchemaRef,
-    ) -> PlanResult<HashSet<usize>> {
-        let mut map_positions = HashSet::new();
-        for value in values.iter() {
-            value.iter().enumerate().for_each(|(idx, expr)| {
-                if matches!(expr.get_type(schema), Ok(DataType::Map(..))) {
-                    map_positions.insert(idx);
-                }
-            });
+    ) -> PlanResult<()> {
+        let Some(num_cols) = values.first().map(Vec::len) else {
+            return Ok(());
+        };
+        if values.len() < 2 || values.iter().any(|row| row.len() != num_cols) {
+            return Ok(());
         }
-
-        for idx in map_positions.clone() {
-            let override_types = values
-                .iter()
-                .map(|result| {
-                    let cur_map_type = result[idx].get_type(&schema)?;
-                    Ok(
-                        if matches!(cur_map_type.clone(), DataType::Map(inner_type, _)
-                        if matches!(inner_type.data_type(), DataType::Struct(fields)
-                            if matches!(fields.first().map(|f| f.data_type()), Some(DataType::Null))
-                        )) {
-                            None
-                        } else {
-                            Some(cur_map_type)
-                        },
-                    )
-                })
-                .collect::<Result<Vec<_>, PlanError>>()?;
-
-            if let Some(target_type) = override_types
-                .into_iter()
-                .flatten()
-                .reduce(merge_map_value_nullability)
-            {
-                for value in &mut *values {
-                    value[idx] = cast(value[idx].clone(), target_type.clone());
+        for col_idx in 0..num_cols {
+            let mut col_fields: Vec<Arc<Field>> = Vec::with_capacity(values.len());
+            let mut has_map = false;
+            let mut has_temporal_or_meta = false;
+            let mut all_same_type = true;
+            let mut all_same_meta = true;
+            for row in values.iter() {
+                let Some(expr) = row.get(col_idx) else {
+                    continue;
+                };
+                let (_, field) = expr.to_field(schema)?;
+                if let Some(first_field) = col_fields.first() {
+                    if first_field.data_type() != field.data_type() {
+                        all_same_type = false;
+                    }
+                    if first_field.metadata() != field.metadata() {
+                        all_same_meta = false;
+                    }
                 }
+                has_map |= matches!(field.data_type(), DataType::Map(..));
+                has_temporal_or_meta |= contains_temporal_or_interval_type(field.data_type())
+                    || field_has_type_metadata(field.as_ref());
+                col_fields.push(field);
             }
+            if (!has_map && !has_temporal_or_meta) || (all_same_type && all_same_meta) {
+                continue;
+            }
+            let contributing_fields: Vec<&Field> = col_fields
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|field| {
+                    !field.data_type().is_null()
+                        && (!has_map || !is_empty_null_key_map(field.data_type()))
+                })
+                .collect();
+            let Some((first_field, rest_fields)) = contributing_fields.split_first() else {
+                continue;
+            };
+            let Some(common_dt) = (if all_same_type {
+                Some(first_field.data_type().clone())
+            } else {
+                rest_fields
+                    .iter()
+                    .try_fold(first_field.data_type().clone(), |acc, next| {
+                        set_operation_coercion(&acc, next.data_type(), self.config.ansi_mode)
+                    })
+            }) else {
+                continue;
+            };
+            let contributing_types: Vec<&DataType> = contributing_fields
+                .iter()
+                .map(|field| field.data_type())
+                .collect();
+            let common_dt = coerce_nested_type(common_dt, &contributing_types)?;
+            let unified_field =
+                coerced_type_field(&Field::new("cast", common_dt, true), &contributing_fields)?;
+            apply_values_column_coercion(values, col_idx, &col_fields, &unified_field);
         }
-
-        Ok(map_positions)
+        Ok(())
     }
 }
 
-fn merge_map_value_nullability(left: DataType, right: DataType) -> DataType {
-    let (DataType::Map(left_entries, left_sorted), DataType::Map(right_entries, _)) =
-        (&left, &right)
-    else {
-        return left;
-    };
-    let (DataType::Struct(left_fields), DataType::Struct(right_fields)) =
-        (left_entries.data_type(), right_entries.data_type())
-    else {
-        return left;
-    };
-    let (Some(left_value), Some(right_value)) = (left_fields.get(1), right_fields.get(1)) else {
-        return left;
-    };
-    let value_nullable = left_value.is_nullable() || right_value.is_nullable();
-    if value_nullable == left_value.is_nullable() {
-        return left;
-    }
-    let Some(left_key) = left_fields.first() else {
-        return left;
-    };
-    let fields = vec![
-        left_key.clone(),
-        Arc::new(left_value.as_ref().clone().with_nullable(value_nullable)),
-    ]
-    .into();
-    DataType::Map(
-        Arc::new(
-            left_entries
-                .as_ref()
-                .clone()
-                .with_data_type(DataType::Struct(fields)),
-        ),
-        *left_sorted,
+fn is_empty_null_key_map(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Map(entries, _)
+            if matches!(
+                entries.data_type(),
+                DataType::Struct(fields)
+                    if matches!(
+                        (fields.first(), fields.get(1)),
+                        (Some(key), Some(value))
+                            if key.data_type().is_null()
+                                && value.data_type().is_null()
+                                && !value.is_nullable()
+                    )
+            )
     )
+}
+
+fn apply_values_column_coercion(
+    values: &mut [Vec<Expr>],
+    col_idx: usize,
+    col_fields: &[Arc<Field>],
+    unified_field: &Field,
+) {
+    let target_dt = unified_field.data_type();
+    let target_meta = unified_field.metadata();
+    let meta_opt = (!target_meta.is_empty()).then(|| FieldMetadata::from(target_meta.clone()));
+    for (row, src_field) in values.iter_mut().zip(col_fields.iter()) {
+        let Some(cell) = row.get_mut(col_idx) else {
+            continue;
+        };
+        if fields_have_same_logical_type(src_field.as_ref(), unified_field) {
+            continue;
+        }
+        let prev = std::mem::take(cell);
+        *cell = match prev {
+            Expr::Literal(ScalarValue::Null, _) => {
+                Expr::Literal(ScalarValue::Null, meta_opt.clone())
+            }
+            Expr::Literal(sv, _) if src_field.data_type() == target_dt => {
+                Expr::Literal(sv, meta_opt.clone())
+            }
+            other => cast_expr_to_field(other, src_field.as_ref(), unified_field),
+        };
+    }
 }

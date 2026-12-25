@@ -23,7 +23,8 @@ use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::session::config::builtin_config_entries;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::time_zone::{
-    insert_spark_session_time_zone, spark_session_time_zone,
+    QueryStartTimestamp, insert_spark_session_time_zone, query_start, set_query_start,
+    spark_session_time_zone,
 };
 use sail_object_store::{
     DynamicObjectStoreRegistry, FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageRoutes,
@@ -35,7 +36,7 @@ use tokio::time::Instant;
 use crate::driver::DriverClient;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_runner::apply_cluster_constraints;
-use crate::worker::r#gen::JobSession;
+use crate::worker::r#gen::{JobSession, QueryStartTimestamp as ProtoQueryStartTimestamp};
 
 const DATAFUSION_PREFIX: &str = "datafusion.";
 const PARQUET_PREFIX: &str = "datafusion.execution.parquet.";
@@ -121,6 +122,10 @@ impl JobSession {
             parquet,
             spark_time_zone: spark_session_time_zone(options).map(ToString::to_string),
             unset_options,
+            query_start: query_start(options).map(|ts| ProtoQueryStartTimestamp {
+                utc_secs: ts.utc_secs(),
+                subsec_nanos: ts.subsec_nanos(),
+            }),
         })
     }
 
@@ -128,7 +133,11 @@ impl JobSession {
     pub(crate) fn config_options(&self) -> Result<ConfigOptions> {
         let mut options = ConfigOptions::default();
         if let Some(time_zone) = &self.spark_time_zone {
-            insert_spark_session_time_zone(&mut options, time_zone);
+            insert_spark_session_time_zone(&mut options, time_zone)?;
+        }
+        if let Some(ts) = &self.query_start {
+            let query_start = QueryStartTimestamp::try_new(ts.utc_secs, ts.subsec_nanos)?;
+            set_query_start(&mut options, query_start);
         }
         for (key, value) in &self.options {
             let Some(field) = key.strip_prefix(DATAFUSION_PREFIX) else {
@@ -949,7 +958,7 @@ mod tests {
         );
 
         let mut ext_only = ConfigOptions::default();
-        insert_spark_session_time_zone(&mut ext_only, "+05:30:15");
+        insert_spark_session_time_zone(&mut ext_only, "+05:30:15")?;
         assert_eq!(ext_only.execution.time_zone, None);
         let (_, ext_only_options) = round_trip(&ext_only)?;
         assert_eq!(
