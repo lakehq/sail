@@ -166,9 +166,7 @@ pub(crate) fn v2_checkpoint_path_from_hint(hint: &LastCheckpointHint) -> DeltaRe
         return Ok(None);
     };
     let path = v2_checkpoint.path.trim_start_matches('/');
-    let filename = path
-        .strip_prefix(&format!("{DELTA_LOG_DIR}/"))
-        .unwrap_or(path);
+    let filename = path.trim_prefix(&format!("{DELTA_LOG_DIR}/"));
     if filename.is_empty() || filename.contains('/') || !is_uuid_checkpoint_filename(filename) {
         return Err(DeltaError::generic(format!(
             "_last_checkpoint contains an invalid V2 checkpoint path: {}",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -187,17 +188,11 @@ fn release_unexecuted_on_drop(
     stream: SendableRecordBatchStream,
     reads: Vec<ShuffleReadExec>,
 ) -> SendableRecordBatchStream {
-    struct Guard(Vec<ShuffleReadExec>);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            for read in &self.0 {
-                read.release_unexecuted();
-            }
+    let guard = DropGuard::new(reads, |reads| {
+        for read in &reads {
+            read.release_unexecuted();
         }
-    }
-
-    let guard = Guard(reads);
+    });
     let schema = stream.schema();
     Box::pin(RecordBatchStreamAdapter::new(
         schema,
