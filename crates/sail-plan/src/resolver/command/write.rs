@@ -748,31 +748,45 @@ impl PlanResolver<'_> {
                     | WriteMode::ReplaceOn(_)
                     | WriteMode::TruncatePartitions => LakehouseOperation::Write,
                 };
-                let resolved_info = self
-                    .resolve_table_info_with_relation(
+                // IF NOT EXISTS accepts either kind of permanent object. Use the same
+                // statement lookup as reads, without letting temporary views shadow a create.
+                let missing = if matches!(mode, WriteMode::IgnoreIfExists) {
+                    let manager = self.ctx.extension::<CatalogManager>()?;
+                    let name = Vec::<String>::from(table.clone());
+                    match Self::lookup_permanent_object(&manager, &name, true, state).await {
+                        Ok(lookup) if matches!(lookup.0.kind, TableKind::View { .. }) => {
+                            return Ok(LogicalPlanBuilder::empty(false).build()?);
+                        }
+                        Ok(_) => false,
+                        Err(CatalogError::NotFound(_, _)) => true,
+                        Err(e) => return Err(e.into()),
+                    }
+                } else {
+                    false
+                };
+                let resolved_info = if missing {
+                    None
+                } else {
+                    // An existing table reuses the statement lookup above.
+                    self.resolve_table_info_with_relation(
                         &table,
                         allow_lake_relation,
                         access_operation,
                         state,
                     )
-                    .await?;
+                    .await?
+                };
                 let info = resolved_info.as_ref().map(|resolved| &resolved.info);
-                // These modes can skip catalog creation while still running the writer.
-                // A permanent view must stop the write before reserving a location.
                 if info.is_none()
                     && matches!(
                         mode,
-                        WriteMode::IgnoreIfExists
-                            | WriteMode::Append {
-                                error_if_absent: false
-                            }
+                        WriteMode::Append {
+                            error_if_absent: false
+                        }
                     )
                 {
                     let manager = self.ctx.extension::<CatalogManager>()?;
                     match manager.get_view(table.parts()).await {
-                        Ok(_) if matches!(mode, WriteMode::IgnoreIfExists) => {
-                            return Ok(LogicalPlanBuilder::empty(false).build()?);
-                        }
                         Ok(_) => {
                             return Err(PlanError::analysis(
                                 "Saving data into a view is not allowed.",
@@ -1249,7 +1263,11 @@ impl PlanResolver<'_> {
                             (requested, None)
                         } else {
                             let default_target = spec::ObjectName::from(catalog_table.clone());
-                            self.resolve_default_table_location(&default_target).await?
+                            self.resolve_default_table_location(
+                                &default_target,
+                                matches!(mode, WriteMode::IgnoreIfExists),
+                            )
+                            .await?
                         };
                     sink_info.options.push(OptionLayer::OptionList {
                         items: vec![("path".to_string(), table_location.clone())],

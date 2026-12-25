@@ -1424,7 +1424,7 @@ impl CatalogManager {
     }
 
     /// A permanent CREATE target and a temporary view may share a name.
-    pub(crate) async fn get_catalog_table_or_view<T: AsRef<str>>(
+    pub async fn get_catalog_table_or_view<T: AsRef<str>>(
         &self,
         reference: &[T],
     ) -> CatalogResult<TableStatus> {

@@ -248,6 +248,15 @@ impl PlanResolver<'_> {
         reference: &[String],
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
+        Self::lookup_permanent_object(manager, reference, false, state).await
+    }
+
+    pub(in crate::resolver) async fn lookup_permanent_object(
+        manager: &CatalogManager,
+        reference: &[String],
+        include_views: bool,
+        state: &mut PlanResolverState,
+    ) -> Result<CatalogTableLookup, CatalogError> {
         let key = WrittenLookupKey::new(reference, true);
         if let Some(lookup) = state.get_written_lookup(&key)
             && lookup.1.is_some()
@@ -263,6 +272,7 @@ impl PlanResolver<'_> {
         let table = Self::qualify_catalog_read(manager, reference, state)?;
         let lookup = match state.get_catalog_table_lookup(None, &table) {
             Some(lookup) if lookup.1.is_some() => lookup,
+            _ if include_views => Self::lookup_catalog_object(manager, table, state).await?,
             _ => {
                 let (status, resolved) = manager
                     .get_lakehouse_table(&table, Self::catalog_table_lookup_request(&table))
@@ -270,7 +280,9 @@ impl PlanResolver<'_> {
                 state.share_catalog_table(None, table, status, resolved)
             }
         };
-        state.insert_written_lookup(key, Arc::clone(&lookup));
+        if lookup.1.is_some() {
+            state.insert_written_lookup(key, Arc::clone(&lookup));
+        }
         Ok(lookup)
     }
 

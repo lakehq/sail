@@ -272,6 +272,40 @@ def test_create_if_not_exists_cross_kind_case_insensitive(spark):
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
 
 
+@pytest.mark.parametrize("operation", ["create", "delta_check", "ctas", "ignore"])
+def test_create_if_missing_ignores_exact_view_with_case_distinct_table(spark, tmp_path, operation):
+    def create(target):
+        if operation == "create":
+            spark.sql(f"CREATE TABLE IF NOT EXISTS {target} (id INT) USING parquet")
+        elif operation == "delta_check":
+            spark.sql(
+                f"CREATE TABLE IF NOT EXISTS {target} (id INT) USING delta "
+                "TBLPROPERTIES ('delta.constraints.nonnegative'='id >= 0')"
+            )
+        elif operation == "ctas":
+            spark.sql(f"CREATE TABLE IF NOT EXISTS {target} USING parquet AS SELECT 30 AS id")
+        else:
+            spark.sql("SELECT 30 AS id").write.mode("ignore").format("parquet").saveAsTable(target)
+
+    db = "cs_exact_view"
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"CREATE TABLE {db}.Items USING parquet AS SELECT 10 AS id")
+        spark.sql(f"CREATE VIEW {db}.items AS SELECT 20 AS id")
+
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        create(f"{db.upper()}.items")
+        with pytest.raises((AnalysisException, IllegalArgumentException), match="ambiguous"):
+            create(f"{db}.ITEMS")
+
+        assert spark.table(f"{db}.items").collect() == [(20,)]
+        assert spark.table(f"{db}.Items").collect() == [(10,)]
+        assert [p.name for p in tmp_path.iterdir()] == ["Items"]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
 @pytest.mark.parametrize("operation", ["ctas", "ignore", "append"])
 def test_create_if_missing_does_not_write_files_for_a_catalog_view(spark, tmp_path, operation):
     db = "cs_existing_view"
