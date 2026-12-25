@@ -677,7 +677,10 @@ pub fn validate_arrow_schema_match(
         .enumerate()
     {
         if actual_field.name() != expected_field.name()
-            || actual_field.data_type() != expected_field.data_type()
+            || !arrow_types_admission_compatible(
+                actual_field.data_type(),
+                expected_field.data_type(),
+            )
             || actual_field.is_nullable() != expected_field.is_nullable()
             || actual_field.metadata() != expected_field.metadata()
         {
@@ -694,6 +697,43 @@ pub fn validate_arrow_schema_match(
         )));
     }
     Ok(())
+}
+
+fn arrow_types_admission_compatible(
+    actual: &arrow_schema::DataType,
+    expected: &arrow_schema::DataType,
+) -> bool {
+    use arrow_schema::DataType;
+    if actual == expected {
+        return true;
+    }
+    match (actual, expected) {
+        (DataType::ListView(a), DataType::List(e))
+        | (DataType::LargeListView(a), DataType::LargeList(e))
+        | (DataType::List(a), DataType::List(e))
+        | (DataType::LargeList(a), DataType::LargeList(e)) => {
+            a.is_nullable() == e.is_nullable()
+                && arrow_types_admission_compatible(a.data_type(), e.data_type())
+        }
+        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(e, se)) => {
+            sa == se
+                && a.is_nullable() == e.is_nullable()
+                && arrow_types_admission_compatible(a.data_type(), e.data_type())
+        }
+        (DataType::Struct(af), DataType::Struct(ef)) if af.len() == ef.len() => {
+            af.iter().zip(ef.iter()).all(|(a, e)| {
+                a.name() == e.name()
+                    && a.is_nullable() == e.is_nullable()
+                    && arrow_types_admission_compatible(a.data_type(), e.data_type())
+            })
+        }
+        (DataType::Map(a, sa), DataType::Map(e, se)) => {
+            sa == se
+                && a.is_nullable() == e.is_nullable()
+                && arrow_types_admission_compatible(a.data_type(), e.data_type())
+        }
+        _ => false,
+    }
 }
 
 fn time_unit_to_arrow(unit: TimeUnit) -> arrow_schema::TimeUnit {

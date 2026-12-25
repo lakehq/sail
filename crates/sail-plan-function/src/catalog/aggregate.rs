@@ -523,9 +523,9 @@ fn is_typed_null_literal(expression: &FunctionExpr, ctx: &TypeEvalContext<'_>) -
         return v.is_null();
     }
     match expression {
-        FunctionExpr::Alias { expr, .. } | FunctionExpr::Cast { expr, .. } => {
-            is_typed_null_literal(expr, ctx)
-        }
+        FunctionExpr::Alias { expr, .. }
+        | FunctionExpr::WithMetadata { expr, .. }
+        | FunctionExpr::Cast { expr, .. } => is_typed_null_literal(expr, ctx),
         _ => false,
     }
 }
@@ -535,7 +535,9 @@ fn is_non_null_literal(expression: &FunctionExpr, ctx: &TypeEvalContext<'_>) -> 
         return !v.is_null();
     }
     match expression {
-        FunctionExpr::Alias { expr, .. } => is_non_null_literal(expr, ctx),
+        FunctionExpr::Alias { expr, .. } | FunctionExpr::WithMetadata { expr, .. } => {
+            is_non_null_literal(expr, ctx)
+        }
         _ => false,
     }
 }

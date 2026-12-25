@@ -348,6 +348,34 @@ fn extract_raw_scalar(
     })?;
     match &expr.kind {
         ExpressionKind::Literal(tv) => typed_value_to_scalar(graph, *tv),
+        ExpressionKind::FunctionCall(call)
+            if call.arguments.len() == 2 && matches!(call.function, Deferred::Ready(_)) =>
+        {
+            let Deferred::Ready(function_id) = call.function else {
+                unreachable!()
+            };
+            let is_interval_metadata_wrapper = graph
+                .resources()
+                .function(function_id)
+                .and_then(|def| graph.symbols().get(def.primitive.name))
+                .is_some_and(|name| {
+                    let short = name.strip_prefix("spark.scalar.").unwrap_or(name);
+                    matches!(
+                        short,
+                        "spark_cast_to_day_time_interval"
+                            | "spark_try_cast_to_day_time_interval"
+                            | "spark_cast_to_year_month_interval"
+                            | "spark_try_cast_to_year_month_interval"
+                    )
+                });
+            if is_interval_metadata_wrapper {
+                extract_raw_scalar(graph, call.arguments[0].expression)
+            } else {
+                Err(PlanBackendError::Unsupported(
+                    "non-literal window frame boundary".to_string(),
+                ))
+            }
+        }
         _ => Err(PlanBackendError::Unsupported(
             "non-literal window frame boundary".to_string(),
         )),

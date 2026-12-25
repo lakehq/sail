@@ -40,6 +40,7 @@ pub struct TranslationAttachments {
     pub inline_udfs: HashMap<String, spec::CommonInlineUserDefinedFunction>,
     pub table_functions: HashMap<u32, spec::ReadUdtf>,
     pub data_source_schemas: HashMap<u32, spec::Schema>,
+    pub temporals: HashMap<u32, spec::TableTemporal>,
     pub metadata_references: Vec<Vec<String>>,
 }
 
@@ -210,6 +211,26 @@ impl SpecTranslator {
             spec::CommandNode::WithRelations { root, references } => {
                 if references.is_empty() {
                     return self.translate_command(root);
+                }
+                if let spec::CommandNode::CreateTemporaryView {
+                    view,
+                    is_global,
+                    definition,
+                } = &root.node
+                {
+                    let mut wrapped_def = definition.clone();
+                    wrapped_def.input =
+                        Box::new(spec::QueryPlan::new(spec::QueryNode::WithRelations {
+                            root: wrapped_def.input,
+                            references: references.clone(),
+                        }));
+                    let rewritten =
+                        spec::CommandPlan::new(spec::CommandNode::CreateTemporaryView {
+                            view: view.clone(),
+                            is_global: *is_global,
+                            definition: wrapped_def,
+                        });
+                    return self.translate_command(&rewritten);
                 }
                 let origin = self.origins.record("CommandWithRelations", plan_id);
                 let mut ref_rels = Vec::with_capacity(references.len());
@@ -438,10 +459,27 @@ impl SpecTranslator {
                         let options = self.translate_source_options(&table.options)?;
                         let selector = match &table.temporal {
                             None => SnapshotSelector::Latest,
-                            Some(spec::TableTemporal::Version { value }) => {
-                                let expr = self.translate_expression(value, plan_id)?;
-                                SnapshotSelector::VersionExpression(expr)
-                            }
+                            Some(spec::TableTemporal::Version { value }) => match value {
+                                spec::Expr::Literal(spec::Literal::Int64 { value: Some(v) }) => {
+                                    SnapshotSelector::Version(*v)
+                                }
+                                spec::Expr::Literal(spec::Literal::Int32 { value: Some(v) }) => {
+                                    SnapshotSelector::Version(i64::from(*v))
+                                }
+                                spec::Expr::Literal(spec::Literal::Int16 { value: Some(v) }) => {
+                                    SnapshotSelector::Version(i64::from(*v))
+                                }
+                                spec::Expr::Literal(spec::Literal::Int8 { value: Some(v) }) => {
+                                    SnapshotSelector::Version(i64::from(*v))
+                                }
+                                spec::Expr::Literal(spec::Literal::Utf8 { value: Some(s) }) => {
+                                    SnapshotSelector::BranchOrTag(self.intern(s)?)
+                                }
+                                _ => {
+                                    let expr = self.translate_expression(value, plan_id)?;
+                                    SnapshotSelector::VersionExpression(expr)
+                                }
+                            },
                             Some(spec::TableTemporal::Timestamp { value }) => {
                                 let expr = self.translate_expression(value, plan_id)?;
                                 SnapshotSelector::TimestampExpression(expr)
@@ -537,6 +575,11 @@ impl SpecTranslator {
                 };
                 let site = self.alloc_site()?;
                 match read_type {
+                    spec::ReadType::NamedTable(table) => {
+                        if let Some(temporal) = &table.temporal {
+                            self.attachments.temporals.insert(site.0, temporal.clone());
+                        }
+                    }
                     spec::ReadType::Udtf(udtf) => {
                         self.attachments
                             .table_functions
@@ -953,6 +996,13 @@ impl SpecTranslator {
             }
             spec::QueryNode::Tail { input, limit } => {
                 let origin = self.origins.record("Tail", plan_id);
+                if let Some(n) = try_extract_i64_literal(limit)
+                    && n < 0
+                {
+                    return Err(PlanServiceError::InvalidInput(format!(
+                        "The tail expression must be equal to or greater than 0, but got {n}."
+                    )));
+                }
                 let input_id = self.translate_query(input)?;
                 let limit_expr = self.translate_expression(limit, plan_id)?;
                 self.add_relation(Relation::new(
@@ -986,6 +1036,44 @@ impl SpecTranslator {
             } => {
                 let origin = self.origins.record("Hint", plan_id);
                 let input_id = self.translate_query(input)?;
+                if name.eq_ignore_ascii_case("coalesce")
+                    && parameters.len() == 1
+                    && let Some(n) = try_extract_i64_literal(&parameters[0])
+                    && n > 0
+                {
+                    return self.add_relation(Relation::new(
+                        RelationKind::Repartition(Repartition {
+                            input: input_id,
+                            num_partitions: Some(n as u32),
+                            kind: RepartitionKind::Coalesce,
+                        }),
+                        origin,
+                    ));
+                }
+                if name.eq_ignore_ascii_case("repartition") && !parameters.is_empty() {
+                    let (num_partitions, expr_slice) = match try_extract_i64_literal(&parameters[0])
+                    {
+                        Some(n) if n > 0 => (Some(n as u32), &parameters[1..]),
+                        _ => (None, parameters.as_slice()),
+                    };
+                    let kind = if expr_slice.is_empty() {
+                        RepartitionKind::RoundRobin
+                    } else {
+                        let exprs = expr_slice
+                            .iter()
+                            .map(|e| self.translate_expression(e, plan_id))
+                            .collect::<PlanServiceResult<Vec<_>>>()?;
+                        RepartitionKind::Hash(exprs)
+                    };
+                    return self.add_relation(Relation::new(
+                        RelationKind::Repartition(Repartition {
+                            input: input_id,
+                            num_partitions,
+                            kind,
+                        }),
+                        origin,
+                    ));
+                }
                 let name_sym = self.intern(name)?;
                 let params = parameters
                     .iter()
@@ -1823,6 +1911,66 @@ impl SpecTranslator {
                                 name: None,
                                 expression: inner_id,
                             }],
+                            is_distinct: false,
+                            ignore_nulls: None,
+                            filter: None,
+                            order_by: Vec::new(),
+                        }),
+                        origin,
+                    ));
+                }
+                if let spec::DataType::Interval {
+                    interval_unit,
+                    start_field,
+                    end_field,
+                } = cast_to_type
+                    && let Ok(Some(meta)) = spec::SparkIntervalMetadata::try_new(
+                        *interval_unit,
+                        *start_field,
+                        *end_field,
+                    )
+                    && let Ok(meta_json) = meta.to_json()
+                {
+                    let origin = self.origins.record("CastToInterval", plan_id);
+                    let inner_id = self.translate_expression(inner, plan_id)?;
+                    let meta_lit = self.translate_expression(
+                        &spec::Expr::Literal(spec::Literal::Utf8 {
+                            value: Some(meta_json),
+                        }),
+                        plan_id,
+                    )?;
+                    let fn_name_str = match (interval_unit, *is_try) {
+                        (spec::IntervalUnit::DayTime, false) => "spark_cast_to_day_time_interval",
+                        (spec::IntervalUnit::DayTime, true) => {
+                            "spark_try_cast_to_day_time_interval"
+                        }
+                        (_, false) => "spark_cast_to_year_month_interval",
+                        (_, true) => "spark_try_cast_to_year_month_interval",
+                    };
+                    let fn_name = self.intern(fn_name_str)?;
+                    let site = self.alloc_site()?;
+                    return self.add_expression(Expression::new(
+                        ExpressionKind::FunctionCall(FunctionCall {
+                            site,
+                            function: Deferred::Pending(FunctionSyntax {
+                                name: vec![fn_name],
+                                is_distinct: false,
+                                is_user_defined: false,
+                                is_internal: Some(true),
+                                ignore_nulls: None,
+                                filter: None,
+                                order_by: Vec::new(),
+                            }),
+                            arguments: vec![
+                                CallArgument {
+                                    name: None,
+                                    expression: inner_id,
+                                },
+                                CallArgument {
+                                    name: None,
+                                    expression: meta_lit,
+                                },
+                            ],
                             is_distinct: false,
                             ignore_nulls: None,
                             filter: None,
@@ -2832,11 +2980,84 @@ impl SpecTranslator {
         plan_id: Option<i64>,
     ) -> PlanServiceResult<ExpressionId> {
         let origin = self.origins.record("Literal", plan_id);
+        let interval_meta = match literal {
+            spec::Literal::IntervalYearMonth {
+                start_field,
+                end_field,
+                ..
+            } => spec::SparkIntervalMetadata::try_new(
+                spec::IntervalUnit::YearMonth,
+                *start_field,
+                *end_field,
+            )
+            .ok()
+            .flatten()
+            .map(|m| (false, m)),
+            spec::Literal::IntervalDayTimeMicrosecond {
+                start_field,
+                end_field,
+                ..
+            } => spec::SparkIntervalMetadata::try_new(
+                spec::IntervalUnit::DayTime,
+                *start_field,
+                *end_field,
+            )
+            .ok()
+            .flatten()
+            .map(|m| (true, m)),
+            _ => None,
+        };
         let typed_value = self.translate_literal_to_typed_value(literal)?;
-        self.add_expression(Expression::new(
+        let lit_id = self.add_expression(Expression::new(
             ExpressionKind::Literal(typed_value),
             origin,
-        ))
+        ))?;
+        if let Some((is_day_time, meta)) = interval_meta
+            && let Ok(meta_json) = meta.to_json()
+        {
+            let meta_lit = self.translate_literal(
+                &spec::Literal::Utf8 {
+                    value: Some(meta_json),
+                },
+                plan_id,
+            )?;
+            let fn_name = self.intern(if is_day_time {
+                "spark_cast_to_day_time_interval"
+            } else {
+                "spark_cast_to_year_month_interval"
+            })?;
+            let site = self.alloc_site()?;
+            return self.add_expression(Expression::new(
+                ExpressionKind::FunctionCall(FunctionCall {
+                    site,
+                    function: Deferred::Pending(FunctionSyntax {
+                        name: vec![fn_name],
+                        is_distinct: false,
+                        is_user_defined: false,
+                        is_internal: Some(true),
+                        ignore_nulls: None,
+                        filter: None,
+                        order_by: Vec::new(),
+                    }),
+                    arguments: vec![
+                        CallArgument {
+                            name: None,
+                            expression: lit_id,
+                        },
+                        CallArgument {
+                            name: None,
+                            expression: meta_lit,
+                        },
+                    ],
+                    is_distinct: false,
+                    ignore_nulls: None,
+                    filter: None,
+                    order_by: Vec::new(),
+                }),
+                origin,
+            ));
+        }
+        Ok(lit_id)
     }
 
     fn translate_literal_to_typed_value(

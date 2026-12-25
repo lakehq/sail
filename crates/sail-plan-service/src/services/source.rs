@@ -62,6 +62,8 @@ pub async fn resolve_source_request(
     let resolution = SourceResolutionContext {
         context,
         config,
+        kernels: Arc::clone(&kernels),
+        site: request.site.0,
         scope_id,
         selector_key: selector_tag(&request.selector),
         selector: &request.selector,
@@ -874,17 +876,24 @@ fn spec_schema_to_arrow_with_config(
 struct SourceResolutionContext<'a> {
     context: &'a SessionContext,
     config: &'a ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    site: u32,
     scope_id: u32,
     selector_key: String,
     selector: &'a SnapshotLookupSelector,
 }
 
 impl SourceResolutionContext<'_> {
-    fn selector_options(&self, format: &str) -> PlanServiceResult<Vec<(String, String)>> {
+    async fn selector_options(
+        &self,
+        format: &str,
+        attachments: Option<&TranslationAttachments>,
+    ) -> PlanServiceResult<Vec<(String, String)>> {
+        let is_iceberg = format.eq_ignore_ascii_case("iceberg");
         match self.selector {
             SnapshotLookupSelector::Latest => Ok(Vec::new()),
             SnapshotLookupSelector::Version(version) => {
-                let key = if format.eq_ignore_ascii_case("iceberg") {
+                let key = if is_iceberg {
                     "snapshotId"
                 } else {
                     "versionAsOf"
@@ -905,10 +914,176 @@ impl SourceResolutionContext<'_> {
                 )])
             }
             SnapshotLookupSelector::BranchOrTag(reference) => {
-                Ok(vec![("branch".to_string(), reference.clone())])
+                let key = if is_iceberg { "ref" } else { "versionAsOf" };
+                Ok(vec![(key.to_string(), reference.clone())])
             }
             SnapshotLookupSelector::VersionExpression { .. }
-            | SnapshotLookupSelector::TimestampExpression { .. } => Ok(Vec::new()),
+            | SnapshotLookupSelector::TimestampExpression { .. } => {
+                let Some(temporal) = attachments.and_then(|a| a.temporals.get(&self.site)) else {
+                    return Ok(Vec::new());
+                };
+                self.evaluate_temporal_options(format, temporal).await
+            }
+        }
+    }
+
+    async fn evaluate_temporal_options(
+        &self,
+        format: &str,
+        temporal: &spec::TableTemporal,
+    ) -> PlanServiceResult<Vec<(String, String)>> {
+        let is_iceberg = format.eq_ignore_ascii_case("iceberg");
+        match temporal {
+            spec::TableTemporal::Version { value } => {
+                let scalar = self.evaluate_constant_expr(value).await?;
+                match scalar {
+                    datafusion_common::ScalarValue::Int64(Some(v)) => Ok(vec![(
+                        if is_iceberg {
+                            "snapshotId"
+                        } else {
+                            "versionAsOf"
+                        }
+                        .to_string(),
+                        v.to_string(),
+                    )]),
+                    datafusion_common::ScalarValue::Int32(Some(v)) => Ok(vec![(
+                        if is_iceberg {
+                            "snapshotId"
+                        } else {
+                            "versionAsOf"
+                        }
+                        .to_string(),
+                        v.to_string(),
+                    )]),
+                    datafusion_common::ScalarValue::Int16(Some(v)) => Ok(vec![(
+                        if is_iceberg {
+                            "snapshotId"
+                        } else {
+                            "versionAsOf"
+                        }
+                        .to_string(),
+                        v.to_string(),
+                    )]),
+                    datafusion_common::ScalarValue::Int8(Some(v)) => Ok(vec![(
+                        if is_iceberg {
+                            "snapshotId"
+                        } else {
+                            "versionAsOf"
+                        }
+                        .to_string(),
+                        v.to_string(),
+                    )]),
+                    datafusion_common::ScalarValue::Utf8(Some(s))
+                    | datafusion_common::ScalarValue::LargeUtf8(Some(s))
+                    | datafusion_common::ScalarValue::Utf8View(Some(s)) => {
+                        let key = if is_iceberg { "ref" } else { "versionAsOf" };
+                        Ok(vec![(key.to_string(), s)])
+                    }
+                    other => Err(PlanServiceError::InvalidInput(format!(
+                        "invalid time travel version value: {other}"
+                    ))),
+                }
+            }
+            spec::TableTemporal::Timestamp { value } => {
+                let cast_expr = spec::Expr::Cast {
+                    expr: Box::new(value.clone()),
+                    cast_to_type: spec::DataType::Timestamp {
+                        time_unit: spec::TimeUnit::Microsecond,
+                        timestamp_type: spec::TimestampType::WithLocalTimeZone,
+                    },
+                    naming: spec::CastNaming::Cast,
+                    is_try: false,
+                };
+                let scalar = self.evaluate_constant_expr(&cast_expr).await?;
+                match scalar {
+                    datafusion_common::ScalarValue::TimestampMicrosecond(Some(micros), _) => {
+                        let seconds = micros.div_euclid(1_000_000);
+                        let nanos = (micros.rem_euclid(1_000_000) * 1_000) as u32;
+                        let dt =
+                            chrono::DateTime::from_timestamp(seconds, nanos).ok_or_else(|| {
+                                PlanServiceError::InvalidInput(format!(
+                                    "invalid time travel timestamp: {micros}"
+                                ))
+                            })?;
+                        Ok(vec![(
+                            "timestampAsOf".to_string(),
+                            dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                        )])
+                    }
+                    datafusion_common::ScalarValue::Utf8(Some(s))
+                    | datafusion_common::ScalarValue::LargeUtf8(Some(s))
+                    | datafusion_common::ScalarValue::Utf8View(Some(s)) => {
+                        Ok(vec![("timestampAsOf".to_string(), s)])
+                    }
+                    other => Err(PlanServiceError::InvalidInput(format!(
+                        "invalid time travel timestamp value: {other}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn evaluate_constant_expr(
+        &self,
+        expr: &spec::Expr,
+    ) -> PlanServiceResult<datafusion_common::ScalarValue> {
+        use arrow::record_batch::RecordBatchOptions;
+        use sail_plan_backend::kernel::build_physical_expression;
+        use sail_plan_core::graph::{PlanRoot, RelationKind, SelectItem};
+
+        let proj_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
+                produce_one_row: true,
+            }))),
+            expressions: vec![expr.clone()],
+        }));
+        let (analyzed, _) = Box::pin(crate::compile::analyze_spec(
+            self.context,
+            self.config,
+            Arc::clone(&self.kernels),
+            &proj_plan,
+        ))
+        .await?;
+        let graph = analyzed.graph();
+        let PlanRoot::Relation(root) = graph.root() else {
+            return Err(PlanServiceError::InvalidInput(
+                "invalid time travel expression plan".to_string(),
+            ));
+        };
+        let Some(rel) = graph.relation(root) else {
+            return Err(PlanServiceError::InvalidInput(
+                "invalid time travel expression relation".to_string(),
+            ));
+        };
+        let RelationKind::Project(proj) = &rel.kind else {
+            return Err(PlanServiceError::InvalidInput(
+                "invalid time travel expression projection".to_string(),
+            ));
+        };
+        let Some(SelectItem::Expression { expression, .. }) = proj.items.first() else {
+            return Err(PlanServiceError::InvalidInput(
+                "invalid time travel expression item".to_string(),
+            ));
+        };
+        let empty_schema = Arc::new(arrow_schema::Schema::empty());
+        let one_row = RecordBatch::try_new_with_options(
+            Arc::clone(&empty_schema),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )
+        .map_err(PlanBackendError::from)?;
+        let phys =
+            build_physical_expression(graph, *expression, &empty_schema, self.kernels.as_ref())?;
+        let cv = phys.evaluate(&one_row).map_err(PlanBackendError::from)?;
+        match cv {
+            datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
+            datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+                datafusion_common::ScalarValue::try_from_array(&arr, 0)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))
+            }
+            _ => Err(PlanServiceError::InvalidInput(
+                "time travel expression produced no value".to_string(),
+            )),
         }
     }
 
@@ -921,7 +1096,7 @@ impl SourceResolutionContext<'_> {
         mut options: Vec<(String, String)>,
         explicit_schema: Option<arrow_schema::Schema>,
     ) -> PlanServiceResult<ExternalSourceDescription> {
-        options.extend(self.selector_options(&format)?);
+        options.extend(self.selector_options(&format, None).await?);
         let identifier = paths.join(",");
         let meta_tag = metadata_selector_tag(metadata_references);
         let has_explicit_schema = explicit_schema.is_some();
@@ -1120,7 +1295,7 @@ impl SourceResolutionContext<'_> {
                     )));
                 }
                 let format = format.to_ascii_lowercase();
-                let temporal_options = self.selector_options(&format)?;
+                let temporal_options = self.selector_options(&format, Some(attachments)).await?;
                 let acquisition_key = SnapshotAcquisitionKey {
                     format: format.clone(),
                     identifier: identifier.clone(),
@@ -1330,6 +1505,8 @@ fn merge_translation_attachments(target: &mut TranslationAttachments, sub: Trans
     target.commands.extend(sub.commands);
     target.extensions.extend(sub.extensions);
     target.table_functions.extend(sub.table_functions);
+    target.data_source_schemas.extend(sub.data_source_schemas);
+    target.temporals.extend(sub.temporals);
     target.metadata_references.extend(sub.metadata_references);
 }
 

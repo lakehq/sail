@@ -513,10 +513,13 @@ fn build_physical_expression_inner(
             let child_dt = child_phys.data_type(schema.as_ref())?;
             match child_dt {
                 arrow_schema::DataType::Struct(_) => {
+                    let field_lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(
+                        ScalarValue::Utf8(Some(return_field.name().clone())),
+                    ));
                     Ok(Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
                         "get_field",
                         datafusion::functions::core::get_field(),
-                        vec![child_phys, ext_phys],
+                        vec![child_phys, field_lit],
                         return_field,
                         Arc::new(datafusion::config::ConfigOptions::default()),
                     )))
@@ -1318,7 +1321,7 @@ fn is_scalar_pandas_iter_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
     false
 }
 
-fn contains_scalar_pandas_iter_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
+pub(crate) fn contains_scalar_pandas_iter_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     let mut found = false;
     let _ = expr.apply(|node| {
@@ -1331,7 +1334,7 @@ fn contains_scalar_pandas_iter_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
     found
 }
 
-fn contains_async_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
+pub(crate) fn contains_async_udf(expr: &Arc<dyn PhysicalExpr>) -> bool {
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     let mut found = false;
     let _ = expr.apply(|node| {

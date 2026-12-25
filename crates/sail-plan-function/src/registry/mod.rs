@@ -912,6 +912,10 @@ fn extract_aggregate_node(
             expr: Box::new(extract_aggregate_node(*expr, out, slot_idx)?),
             name,
         }),
+        FunctionExpr::WithMetadata { expr, metadata } => Ok(FunctionExpr::WithMetadata {
+            expr: Box::new(extract_aggregate_node(*expr, out, slot_idx)?),
+            metadata,
+        }),
         FunctionExpr::Cast {
             expr,
             data_type,
@@ -995,6 +999,10 @@ fn extract_window_node(
         FunctionExpr::Alias { expr, name } => Ok(FunctionExpr::Alias {
             expr: Box::new(extract_window_node(*expr, out, slot_idx)?),
             name,
+        }),
+        FunctionExpr::WithMetadata { expr, metadata } => Ok(FunctionExpr::WithMetadata {
+            expr: Box::new(extract_window_node(*expr, out, slot_idx)?),
+            metadata,
         }),
         FunctionExpr::Cast {
             expr,

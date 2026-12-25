@@ -13,7 +13,9 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
 use sail_physical_optimizer::get_required_physical_optimizers;
 use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_to_arrow};
-use sail_plan_backend::datafusion::build_execution_plan;
+use sail_plan_backend::datafusion::{
+    build_execution_plan_for_optimization, finalize_execution_plan_output,
+};
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot};
@@ -104,8 +106,11 @@ pub async fn build_physical_plan(
     }
     let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
-    let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
+    let (execution_plan, exit_schema) =
+        build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
     let execution_plan = optimize_physical_plan(execution_plan, &state)?;
+    let execution_plan =
+        finalize_execution_plan_output(&compiled.admitted, execution_plan, exit_schema.as_deref())?;
     Ok(execution_plan)
 }
 

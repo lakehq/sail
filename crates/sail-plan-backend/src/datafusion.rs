@@ -31,6 +31,18 @@ pub async fn build_execution_plan(
     admitted: &AdmittedPlan,
     state: &SessionState,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let (plan, exit_schema) = build_execution_plan_for_optimization(admitted, state).await?;
+    finalize_execution_plan_output(admitted, plan, exit_schema.as_deref())
+}
+
+/// Assembles a DataFusion `ExecutionPlan` bottom-up keeping internal `#<attribute_id>` column names
+/// on `PlanRoot::Relation` so physical optimizers operate on unique field names and do not collapse
+/// the exit projection into leaf scans. Call [`finalize_execution_plan_output`] after physical
+/// optimization to restore user-facing column names and validate the root schema.
+pub async fn build_execution_plan_for_optimization(
+    admitted: &AdmittedPlan,
+    state: &SessionState,
+) -> PlanBackendResult<(Arc<dyn ExecutionPlan>, Option<Arc<arrow_schema::Schema>>)> {
     let graph = admitted.graph();
     let relation_count = graph.relations().len();
     let reachable_relations = graph.reachable_relations();
@@ -171,7 +183,13 @@ pub async fn build_execution_plan(
             }
             RelationKind::Repartition(rep) => {
                 let input = get_child(rep.input, "repartition")?;
-                build_repartition_execution_plan(graph, rep, input, admitted.kernels())?
+                build_repartition_execution_plan(
+                    graph,
+                    rep,
+                    input,
+                    admitted.kernels(),
+                    state.config_options().execution.target_partitions,
+                )?
             }
             RelationKind::Sample(sample) => {
                 let input = get_child(sample.input, "sample")?;
@@ -251,7 +269,7 @@ pub async fn build_execution_plan(
         built[i] = Some(plan);
     }
 
-    let root_plan = match graph.root() {
+    let (root_plan, exit_schema) = match graph.root() {
         PlanRoot::Relation(root_id) => {
             let plan = built
                 .get(root_id.0 as usize)
@@ -262,13 +280,13 @@ pub async fn build_execution_plan(
                         root_id.0
                     ))
                 })?;
-            project_to_schema(plan, admitted.output_schema().as_ref())?
+            (plan, Some(Arc::clone(admitted.output_schema())))
         }
         PlanRoot::Command(command_id) => {
             let command = graph.command(command_id).ok_or_else(|| {
                 PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
             })?;
-            match &command.kind {
+            let plan = match &command.kind {
                 CommandKind::Noop => {
                     Arc::new(EmptyExec::new(Arc::new(arrow_schema::Schema::empty())))
                 }
@@ -336,8 +354,25 @@ pub async fn build_execution_plan(
                         "Explain command should be handled by sail-plan-service".to_string(),
                     ));
                 }
-            }
+            };
+            (plan, None)
         }
+    };
+
+    Ok((root_plan, exit_schema))
+}
+
+/// Applies the exit-boundary projection (when `exit_schema` is `Some`) after physical optimization
+/// and validates the output schema against `admitted`.
+pub fn finalize_execution_plan_output(
+    admitted: &AdmittedPlan,
+    root_plan: Arc<dyn ExecutionPlan>,
+    exit_schema: Option<&arrow_schema::Schema>,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let graph = admitted.graph();
+    let root_plan = match exit_schema {
+        Some(target) => project_to_schema(root_plan, target)?,
+        None => root_plan,
     };
 
     // Check output schema compatibility against the admitted root schema.

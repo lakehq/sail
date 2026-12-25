@@ -25,7 +25,7 @@ use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::catalog::common::{ScalarFunction, ScalarFunctionInput};
 use crate::catalog::error::{PlanError, PlanResult};
-use crate::expr::{FunctionExpr, call_udf, cast, lit, not, udf_fn, when};
+use crate::expr::{FunctionExpr, call_udf, cast, lit, not, try_cast, udf_fn, when};
 
 fn assert_true(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
@@ -257,6 +257,81 @@ fn spark_cast_to_uuid(safe: bool) -> ScalarFunction {
     })
 }
 
+fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
+    crate::catalog::common::ScalarFunctionBuilder::custom(move |input| {
+        let (value_expr, qualifier_expr) = input.arguments.two()?;
+        let qualifier_json = match qualifier_expr.as_literal(input.function_context.type_ctx) {
+            Some(
+                ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s)),
+            ) => s.clone(),
+            _ => {
+                return Err(PlanError::invalid(
+                    "interval cast qualifier must be a string literal",
+                ));
+            }
+        };
+        let meta = sail_common::spec::SparkIntervalMetadata::from_json(&qualifier_json)
+            .map_err(|e| PlanError::invalid(format!("invalid interval qualifier: {e}")))?;
+        let input_dt = value_expr
+            .infer_field(input.function_context.type_ctx)?
+            .data_type()
+            .clone();
+        match input_dt {
+            arrow_schema::DataType::Utf8
+            | arrow_schema::DataType::LargeUtf8
+            | arrow_schema::DataType::Utf8View => {
+                if is_day_time {
+                    Ok(call_udf(
+                        ScalarUDF::from(
+                            sail_function::scalar::datetime::interval::DayTimeInterval::new(
+                                Some(meta),
+                                is_try,
+                            ),
+                        ),
+                        vec![value_expr],
+                    ))
+                } else {
+                    Ok(call_udf(
+                        ScalarUDF::from(
+                            sail_function::scalar::datetime::interval::YearMonthInterval::new(
+                                Some(meta),
+                                is_try,
+                            ),
+                        ),
+                        vec![value_expr],
+                    ))
+                }
+            }
+            _ => {
+                let target_dt = if is_day_time {
+                    arrow_schema::DataType::Duration(arrow_schema::TimeUnit::Microsecond)
+                } else {
+                    arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
+                };
+                let inner = if input_dt == target_dt {
+                    value_expr
+                } else if is_try {
+                    try_cast(value_expr, target_dt)
+                } else {
+                    cast(value_expr, target_dt)
+                };
+                let json = meta
+                    .to_json()
+                    .map_err(|e| PlanError::invalid(format!("invalid interval qualifier: {e}")))?;
+                Ok(FunctionExpr::WithMetadata {
+                    expr: Box::new(inner),
+                    metadata: std::collections::HashMap::from([(
+                        sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                        json,
+                    )]),
+                })
+            }
+        }
+    })
+}
+
 pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::catalog::common::ScalarFunctionBuilder as F;
 
@@ -278,6 +353,22 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("hmac", F::udf(Hmac::new())),
         ("spark_cast_to_uuid", spark_cast_to_uuid(false)),
         ("spark_try_cast_to_uuid", spark_cast_to_uuid(true)),
+        (
+            "spark_cast_to_year_month_interval",
+            spark_cast_to_interval(false, false),
+        ),
+        (
+            "spark_try_cast_to_year_month_interval",
+            spark_cast_to_interval(false, true),
+        ),
+        (
+            "spark_cast_to_day_time_interval",
+            spark_cast_to_interval(true, false),
+        ),
+        (
+            "spark_try_cast_to_day_time_interval",
+            spark_cast_to_interval(true, true),
+        ),
         ("approx_top_k_estimate", F::unknown("approx_top_k_estimate")),
         (
             "kll_sketch_get_n_bigint",

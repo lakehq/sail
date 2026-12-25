@@ -9,6 +9,7 @@
 
 pub mod udf_fn;
 
+use std::collections::HashMap;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Rem, Shl, Shr, Sub};
 use std::sync::Arc;
 
@@ -229,6 +230,12 @@ pub enum FunctionExpr {
         expr: Box<FunctionExpr>,
         name: String,
     },
+    /// Attaches Arrow field metadata (such as Spark interval qualifiers) during type inference
+    /// without introducing an extra physical UDF.
+    WithMetadata {
+        expr: Box<FunctionExpr>,
+        metadata: HashMap<String, String>,
+    },
     /// Direct invocation of a DataFusion or Sail `AggregateUDF`.
     AggregateUdf {
         udf: Arc<AggregateUDF>,
@@ -412,14 +419,14 @@ impl FunctionExpr {
 
     pub fn unalias(self) -> Self {
         match self {
-            Self::Alias { expr, .. } => expr.unalias(),
+            Self::Alias { expr, .. } | Self::WithMetadata { expr, .. } => expr.unalias(),
             other => other,
         }
     }
 
     pub fn unalias_ref(&self) -> &Self {
         match self {
-            Self::Alias { expr, .. } => expr.unalias_ref(),
+            Self::Alias { expr, .. } | Self::WithMetadata { expr, .. } => expr.unalias_ref(),
             other => other,
         }
     }
@@ -427,6 +434,7 @@ impl FunctionExpr {
     pub fn alias_name(&self, ctx: &TypeEvalContext<'_>) -> Option<String> {
         match self {
             Self::Alias { name, .. } => Some(name.clone()),
+            Self::WithMetadata { expr, .. } => expr.alias_name(ctx),
             Self::Arg(i) => ctx.arg_aliases.get(*i).and_then(|a| a.clone()),
             _ => None,
         }
@@ -436,7 +444,7 @@ impl FunctionExpr {
         match self {
             Self::Literal(v) => Some(v),
             Self::Arg(i) => ctx.arg_constants.get(*i).and_then(|c| c.as_ref()),
-            Self::Alias { expr, .. } => expr.as_literal(ctx),
+            Self::Alias { expr, .. } | Self::WithMetadata { expr, .. } => expr.as_literal(ctx),
             _ => None,
         }
     }
@@ -624,7 +632,8 @@ impl FunctionExpr {
             | Self::IsFalse(e)
             | Self::IsNotFalse(e)
             | Self::Cast { expr: e, .. }
-            | Self::Alias { expr: e, .. } => e.uses_lambda_param(param),
+            | Self::Alias { expr: e, .. }
+            | Self::WithMetadata { expr: e, .. } => e.uses_lambda_param(param),
             Self::Case {
                 expr,
                 when_then,
@@ -687,7 +696,8 @@ impl FunctionExpr {
             | Self::IsFalse(e)
             | Self::IsNotFalse(e)
             | Self::Cast { expr: e, .. }
-            | Self::Alias { expr: e, .. } => e.is_volatile(),
+            | Self::Alias { expr: e, .. }
+            | Self::WithMetadata { expr: e, .. } => e.is_volatile(),
             Self::Case {
                 expr,
                 when_then,
@@ -733,7 +743,8 @@ impl FunctionExpr {
             | Self::IsFalse(e)
             | Self::IsNotFalse(e)
             | Self::Cast { expr: e, .. }
-            | Self::Alias { expr: e, .. } => e.has_non_constant_arg(ctx),
+            | Self::Alias { expr: e, .. }
+            | Self::WithMetadata { expr: e, .. } => e.has_non_constant_arg(ctx),
             Self::Case {
                 expr,
                 when_then,
@@ -804,7 +815,8 @@ impl FunctionExpr {
             | Self::IsFalse(e)
             | Self::IsNotFalse(e)
             | Self::Cast { expr: e, .. }
-            | Self::Alias { expr: e, .. } => e.contains_udf_named(target_name),
+            | Self::Alias { expr: e, .. }
+            | Self::WithMetadata { expr: e, .. } => e.contains_udf_named(target_name),
             Self::Case {
                 expr,
                 when_then,
@@ -869,7 +881,8 @@ impl FunctionExpr {
             | Self::IsFalse(e)
             | Self::IsNotFalse(e)
             | Self::Cast { expr: e, .. }
-            | Self::Alias { expr: e, .. } => e.contains_python_udf(),
+            | Self::Alias { expr: e, .. }
+            | Self::WithMetadata { expr: e, .. } => e.contains_python_udf(),
             Self::Case {
                 expr,
                 when_then,
@@ -910,6 +923,12 @@ impl FunctionExpr {
             Self::Alias { expr, name } => {
                 let inner = expr.infer_field(ctx)?;
                 Ok(Arc::new(inner.as_ref().clone().with_name(name.clone())))
+            }
+            Self::WithMetadata { expr, metadata } => {
+                let inner = expr.infer_field(ctx)?;
+                let mut merged = inner.metadata().clone();
+                merged.extend(metadata.iter().map(|(k, v)| (k.clone(), v.clone())));
+                Ok(Arc::new(inner.as_ref().clone().with_metadata(merged)))
             }
             Self::Binary { left, op, right } => {
                 let lf = left.infer_field(ctx)?;
@@ -1089,7 +1108,9 @@ impl FunctionExpr {
                 PlanBackendError::Admission(format!("argument expression index {i} out of bounds"))
             }),
             Self::Literal(v) => Ok(Arc::new(Literal::new(v.clone()))),
-            Self::Alias { expr, .. } => expr.to_physical_expr(ctx),
+            Self::Alias { expr, .. } | Self::WithMetadata { expr, .. } => {
+                expr.to_physical_expr(ctx)
+            }
             Self::Binary { left, op, right } => {
                 let lf = left.infer_field(&type_ctx)?;
                 let rf = right.infer_field(&type_ctx)?;

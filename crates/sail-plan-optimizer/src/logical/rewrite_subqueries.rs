@@ -820,18 +820,47 @@ impl ScalarSubqueryExtractor<'_> {
             origin,
         )?;
         let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-        let (marked_sub, mark_attr) =
-            build_exists_marker_relation(graph, clean_sub, &sub_schema, self.boolean_type, origin)?;
-        let marked_schema = graph.require_relation_schema(marked_sub, origin)?.clone();
-        let (equi_keys, residual_filter) = split_join_equi_keys(
+        let (mut equi_keys, residual_filter) = split_join_equi_keys(
             graph,
             corr_filter,
             &left_schema,
-            &marked_schema,
+            &sub_schema,
             self.boolean_type,
             self.and_name,
             origin,
         )?;
+        let (dedup_sub, dedup_schema) = if residual_filter.is_none() {
+            if equi_keys.is_empty() {
+                let lim = graph.add_relation_detached(Relation {
+                    kind: RelationKind::Limit(Limit {
+                        input: clean_sub,
+                        skip: None,
+                        fetch: None,
+                        resolved_skip: None,
+                        resolved_fetch: Some(1),
+                    }),
+                    schema: Deferred::Ready(sub_schema),
+                    origin,
+                })?;
+                let lim_schema = graph.require_relation_schema(lim, origin)?.clone();
+                (lim, lim_schema)
+            } else {
+                let (proj_sub, proj_schema, new_keys) =
+                    project_subquery_equi_keys(graph, clean_sub, equi_keys.as_slice(), origin)?;
+                equi_keys = new_keys;
+                (proj_sub, proj_schema)
+            }
+        } else {
+            (clean_sub, sub_schema)
+        };
+        let (marked_sub, mark_attr) = build_exists_marker_relation(
+            graph,
+            dedup_sub,
+            &dedup_schema,
+            self.boolean_type,
+            origin,
+        )?;
+        let marked_schema = graph.require_relation_schema(marked_sub, origin)?.clone();
         let out_schema = build_join_schema(JoinKind::LeftOuter, &left_schema, &marked_schema);
         let joined = graph.add_relation_detached(Relation {
             kind: RelationKind::Join(Join {
@@ -876,14 +905,11 @@ impl ScalarSubqueryExtractor<'_> {
         let Some(first_attr) = sub_schema.attributes.first().cloned() else {
             return Err(PlanError::InvalidProjection { origin });
         };
-        let (marked_sub, mark_attr) =
-            build_exists_marker_relation(graph, clean_sub, &sub_schema, self.boolean_type, origin)?;
-        let marked_schema = graph.require_relation_schema(marked_sub, origin)?.clone();
         let (mut equi_keys, residual_filter) = split_join_equi_keys(
             graph,
             corr_filter,
             &left_schema,
-            &marked_schema,
+            &sub_schema,
             self.boolean_type,
             self.and_name,
             origin,
@@ -900,6 +926,22 @@ impl ScalarSubqueryExtractor<'_> {
             right: coerced_rhs,
             null_safe: false,
         });
+        let (dedup_sub, dedup_schema) = if residual_filter.is_none() {
+            let (proj_sub, proj_schema, new_keys) =
+                project_subquery_equi_keys(graph, clean_sub, equi_keys.as_slice(), origin)?;
+            equi_keys = new_keys;
+            (proj_sub, proj_schema)
+        } else {
+            (clean_sub, sub_schema)
+        };
+        let (marked_sub, mark_attr) = build_exists_marker_relation(
+            graph,
+            dedup_sub,
+            &dedup_schema,
+            self.boolean_type,
+            origin,
+        )?;
+        let marked_schema = graph.require_relation_schema(marked_sub, origin)?.clone();
         let out_schema = build_join_schema(JoinKind::LeftOuter, &left_schema, &marked_schema);
         let joined = graph.add_relation_detached(Relation {
             kind: RelationKind::Join(Join {
@@ -927,6 +969,62 @@ impl ScalarSubqueryExtractor<'_> {
             origin,
         )
     }
+}
+
+fn project_one_subquery_equi_key(
+    graph: &mut PlanGraph,
+    pair: JoinKeyPair,
+    origin: Origin,
+) -> PlanResult<(SelectItem, Attribute, JoinKeyPair)> {
+    let (rhs_field, rhs_props) =
+        graph.require_expression_field_and_properties(pair.right, origin)?;
+    let rhs_field = rhs_field.clone();
+    let attr_id = graph.allocate_attribute_id()?;
+    let attr = Attribute {
+        id: attr_id,
+        field: rhs_field.clone(),
+    };
+    let item = SelectItem::Expression {
+        expression: pair.right,
+        alias: Some(rhs_field.name),
+        metadata: None,
+    };
+    let new_rhs = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
+        field: Deferred::Ready(rhs_field),
+        properties: Deferred::Ready(rhs_props),
+        origin,
+    })?;
+    let new_key = JoinKeyPair {
+        left: pair.left,
+        right: new_rhs,
+        null_safe: pair.null_safe,
+    };
+    Ok((item, attr, new_key))
+}
+
+fn project_subquery_equi_keys(
+    graph: &mut PlanGraph,
+    sub: RelationId,
+    equi_keys: &[JoinKeyPair],
+    origin: Origin,
+) -> PlanResult<(RelationId, RelationSchema, Vec<JoinKeyPair>)> {
+    let mut items = Vec::with_capacity(equi_keys.len());
+    let mut attrs = Vec::with_capacity(equi_keys.len());
+    let mut new_keys = Vec::with_capacity(equi_keys.len());
+    for pair in equi_keys {
+        let (item, attr, new_key) = project_one_subquery_equi_key(graph, *pair, origin)?;
+        items.push(item);
+        attrs.push(attr);
+        new_keys.push(new_key);
+    }
+    let proj_schema = RelationSchema::new(attrs);
+    let proj = graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project { input: sub, items }),
+        schema: Deferred::Ready(proj_schema.clone()),
+        origin,
+    })?;
+    Ok((proj, proj_schema, new_keys))
 }
 
 fn build_exists_marker_relation(

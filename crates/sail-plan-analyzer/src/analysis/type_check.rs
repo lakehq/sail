@@ -1279,15 +1279,22 @@ impl TypeCheckRelationRewriter {
         };
         let expression = self.type_check_expression(graph, *expression, child_schema)?;
         let attribute = match graph.expression_field(expression) {
-            Some(field) => Attribute {
-                id: existing_attribute.id,
-                field: Field {
-                    name: existing_attribute.field.name,
-                    data_type: field.data_type,
-                    nullable: field.nullable,
-                    metadata: existing_attribute.field.metadata.clone(),
-                },
-            },
+            Some(field) => {
+                let out_metadata = if existing_attribute.field.metadata.entries.is_empty() {
+                    field.metadata.clone()
+                } else {
+                    existing_attribute.field.metadata.clone()
+                };
+                Attribute {
+                    id: existing_attribute.id,
+                    field: Field {
+                        name: existing_attribute.field.name,
+                        data_type: field.data_type,
+                        nullable: field.nullable,
+                        metadata: out_metadata,
+                    },
+                }
+            }
             None if !self.strict => existing_attribute.clone(),
             None => return Err(PlanError::InvalidStorage { origin }),
         };
@@ -2108,6 +2115,7 @@ impl TypeCheckRelationRewriter {
             self.default_name,
             origin,
         )?;
+        let extraction = coerce_map_extraction_key(graph, &child_dt, extraction, origin)?;
         graph.add_expression(Expression {
             kind: ExpressionKind::ExtractValue { child, extraction },
             field: Deferred::Ready(result_field),
@@ -2647,6 +2655,52 @@ fn remap_call_args_preserve_names(
         });
     }
     Ok(out)
+}
+
+fn read_ready_expression_meta(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<(DataTypeId, SymbolId, bool, ExpressionProperties)> {
+    let expr = graph.expression(id)?;
+    let Deferred::Ready(f) = &expr.field else {
+        return None;
+    };
+    let Deferred::Ready(p) = &expr.properties else {
+        return None;
+    };
+    Some((f.data_type, f.name, f.nullable, *p))
+}
+
+fn coerce_map_extraction_key(
+    graph: &mut PlanGraph,
+    child_dt: &DataType,
+    extraction: ExpressionId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let key_type = match child_dt {
+        DataType::Map { key, .. } => key.data_type,
+        _ => return Ok(extraction),
+    };
+    let Some((ext_dt, ext_name, ext_nullable, ext_props)) =
+        read_ready_expression_meta(graph, extraction)
+    else {
+        return Ok(extraction);
+    };
+    if ext_dt == key_type {
+        return Ok(extraction);
+    }
+    let is_try = !graph.context().semantic.ansi_mode;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Cast(CastExpression {
+            expression: extraction,
+            target_type: key_type,
+            naming: CastNaming::Cast,
+            is_try,
+        }),
+        field: Deferred::Ready(Field::new(ext_name, key_type, ext_nullable || is_try)),
+        properties: Deferred::Ready(ext_props),
+        origin,
+    })
 }
 
 fn resolve_extract_value_field(

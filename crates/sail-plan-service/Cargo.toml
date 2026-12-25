@@ -22,6 +22,7 @@ sail-common = { path = "../sail-common" }
 sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-cache = { path = "../sail-cache" }
 sail-catalog = { path = "../sail-catalog" }
+sail-data-source = { path = "../sail-data-source" }
 sail-physical-optimizer = { path = "../sail-physical-optimizer" }
 sail-physical-plan = { path = "../sail-physical-plan" }
 sail-python-udf = { path = "../sail-python-udf" }
@@ -40,7 +41,6 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 sail-catalog-memory = { path = "../sail-catalog-memory" }
-sail-data-source = { path = "../sail-data-source" }
 sail-plan-function = { path = "../sail-plan-function" }
 sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 arrow = { workspace = true }

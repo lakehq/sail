@@ -93,6 +93,18 @@ fn build_full_distinct(
     expected_schema: &arrow_schema::Schema,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
+    if input_schema.fields().is_empty() {
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        let single_part: Arc<dyn ExecutionPlan> =
+            if input.output_partitioning().partition_count() > 1 {
+                Arc::new(CoalescePartitionsExec::new(input))
+            } else {
+                input
+            };
+        return Ok(Arc::new(GlobalLimitExec::new(single_part, 0, Some(1))));
+    }
     let group_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = input_schema
         .fields()
         .iter()

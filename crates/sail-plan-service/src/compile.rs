@@ -35,6 +35,10 @@ pub async fn analyze_spec(
     let plan_context = config.next_plan_context();
     let resolved_plan = resolve_insert_defaults_in_plan(context, config, plan).await?;
     let effective_plan = resolved_plan.as_ref().unwrap_or(plan);
+    let resolved_pivots =
+        resolve_dynamic_pivots_in_plan(context, config, Arc::clone(&kernels), effective_plan)
+            .await?;
+    let effective_plan = resolved_pivots.as_ref().unwrap_or(effective_plan);
     let (graph, origins, mut attachments) =
         translate_plan_with_attachments(effective_plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
@@ -70,6 +74,10 @@ pub async fn compile_spec(
     let plan_context = config.next_plan_context();
     let resolved_plan = resolve_insert_defaults_in_plan(context, config, plan).await?;
     let effective_plan = resolved_plan.as_ref().unwrap_or(plan);
+    let resolved_pivots =
+        resolve_dynamic_pivots_in_plan(context, config, Arc::clone(&kernels), effective_plan)
+            .await?;
+    let effective_plan = resolved_pivots.as_ref().unwrap_or(effective_plan);
     let (graph, origins, mut attachments) =
         translate_plan_with_attachments(effective_plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
@@ -426,4 +434,368 @@ fn replace_default_in_expr(expr: &mut spec::Expr, replacement: spec::Expr) {
         }
         _ => {}
     }
+}
+
+/// Evaluates distinct pivot values for `spec::QueryNode::Pivot` nodes that omitted explicit
+/// `values` (e.g. `df.groupBy("g").pivot("p").sum("v")`), mirroring Spark `collectPivotValues`.
+async fn resolve_dynamic_pivots_in_plan(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Option<spec::Plan>> {
+    if !plan_has_dynamic_pivot(plan) {
+        return Ok(None);
+    }
+    let mut cloned = plan.clone();
+    match &mut cloned {
+        spec::Plan::Query(q) => {
+            Box::pin(resolve_dynamic_pivots_in_query(context, config, kernels, q)).await?;
+        }
+        spec::Plan::Command(cmd) => {
+            resolve_dynamic_pivots_in_command(context, config, kernels, cmd).await?;
+        }
+    }
+    Ok(Some(cloned))
+}
+
+fn plan_has_dynamic_pivot(plan: &spec::Plan) -> bool {
+    match plan {
+        spec::Plan::Query(q) => query_has_dynamic_pivot(q),
+        spec::Plan::Command(c) => command_has_dynamic_pivot(c),
+    }
+}
+
+fn command_has_dynamic_pivot(cmd: &spec::CommandPlan) -> bool {
+    match &cmd.node {
+        spec::CommandNode::ShowString(s) => query_has_dynamic_pivot(&s.input),
+        spec::CommandNode::HtmlString(s) => query_has_dynamic_pivot(&s.input),
+        spec::CommandNode::Explain { input, .. } => plan_has_dynamic_pivot(input),
+        spec::CommandNode::Write(w) => query_has_dynamic_pivot(&w.input),
+        spec::CommandNode::WriteTo(w) => query_has_dynamic_pivot(&w.input),
+        spec::CommandNode::InsertInto { input, .. } => query_has_dynamic_pivot(input),
+        spec::CommandNode::CreateTableAsSelect { query, .. } => query_has_dynamic_pivot(query),
+        spec::CommandNode::CreateTemporaryView { definition, .. } => {
+            query_has_dynamic_pivot(&definition.input)
+        }
+        spec::CommandNode::WithRelations { root, references } => {
+            command_has_dynamic_pivot(root) || references.iter().any(query_has_dynamic_pivot)
+        }
+        _ => false,
+    }
+}
+
+fn query_has_dynamic_pivot(q: &spec::QueryPlan) -> bool {
+    match &q.node {
+        spec::QueryNode::Pivot(p) => p.values.is_empty() || query_has_dynamic_pivot(&p.input),
+        spec::QueryNode::Project { input, .. } => {
+            input.as_deref().is_some_and(query_has_dynamic_pivot)
+        }
+        spec::QueryNode::Filter { input, .. }
+        | spec::QueryNode::SubqueryAlias { input, .. }
+        | spec::QueryNode::Sort { input, .. }
+        | spec::QueryNode::Limit { input, .. }
+        | spec::QueryNode::WithColumns { input, .. }
+        | spec::QueryNode::WithColumnsRenamed { input, .. }
+        | spec::QueryNode::Drop { input, .. } => query_has_dynamic_pivot(input),
+        spec::QueryNode::Aggregate(a) => query_has_dynamic_pivot(&a.input),
+        spec::QueryNode::Deduplicate(d) => query_has_dynamic_pivot(&d.input),
+        spec::QueryNode::Join(j) => {
+            query_has_dynamic_pivot(&j.left) || query_has_dynamic_pivot(&j.right)
+        }
+        spec::QueryNode::SetOperation(s) => {
+            query_has_dynamic_pivot(&s.left) || query_has_dynamic_pivot(&s.right)
+        }
+        spec::QueryNode::WithCtes { input, ctes, .. } => {
+            query_has_dynamic_pivot(input) || ctes.iter().any(|(_, c)| query_has_dynamic_pivot(c))
+        }
+        spec::QueryNode::WithRelations { root, references } => {
+            query_has_dynamic_pivot(root) || references.iter().any(query_has_dynamic_pivot)
+        }
+        _ => false,
+    }
+}
+
+async fn resolve_dynamic_pivots_in_command(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    cmd: &mut spec::CommandPlan,
+) -> PlanServiceResult<()> {
+    match &mut cmd.node {
+        spec::CommandNode::ShowString(s) => {
+            Box::pin(resolve_dynamic_pivots_in_query(
+                context,
+                config,
+                kernels,
+                &mut s.input,
+            ))
+            .await?;
+        }
+        spec::CommandNode::HtmlString(s) => {
+            Box::pin(resolve_dynamic_pivots_in_query(
+                context,
+                config,
+                kernels,
+                &mut s.input,
+            ))
+            .await?;
+        }
+        spec::CommandNode::Write(w) => {
+            Box::pin(resolve_dynamic_pivots_in_query(
+                context,
+                config,
+                kernels,
+                &mut w.input,
+            ))
+            .await?;
+        }
+        spec::CommandNode::WriteTo(w) => {
+            Box::pin(resolve_dynamic_pivots_in_query(
+                context,
+                config,
+                kernels,
+                &mut w.input,
+            ))
+            .await?;
+        }
+        spec::CommandNode::InsertInto { input, .. } => {
+            Box::pin(resolve_dynamic_pivots_in_query(
+                context, config, kernels, input,
+            ))
+            .await?;
+        }
+        spec::CommandNode::CreateTableAsSelect { query, .. } => {
+            Box::pin(resolve_dynamic_pivots_in_query(
+                context, config, kernels, query,
+            ))
+            .await?;
+        }
+        spec::CommandNode::CreateTemporaryView { definition, .. } => {
+            Box::pin(resolve_dynamic_pivots_in_query(
+                context,
+                config,
+                kernels,
+                &mut definition.input,
+            ))
+            .await?;
+        }
+        spec::CommandNode::WithRelations { root, references } => {
+            for r in references.iter_mut() {
+                Box::pin(resolve_dynamic_pivots_in_query(
+                    context,
+                    config,
+                    Arc::clone(&kernels),
+                    r,
+                ))
+                .await?;
+            }
+            Box::pin(resolve_dynamic_pivots_in_command(
+                context, config, kernels, root,
+            ))
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_dynamic_pivots_in_query<'a>(
+    context: &'a SessionContext,
+    config: &'a ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    query: &'a mut spec::QueryPlan,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlanServiceResult<()>> + Send + 'a>> {
+    Box::pin(async move {
+        match &mut query.node {
+            spec::QueryNode::Pivot(pivot) => {
+                resolve_dynamic_pivots_in_query(
+                    context,
+                    config,
+                    Arc::clone(&kernels),
+                    &mut pivot.input,
+                )
+                .await?;
+                if pivot.values.is_empty() && pivot.columns.len() == 1 {
+                    let max_values: usize = 10_000;
+                    let distinct_query =
+                        spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Limit {
+                            input: Box::new(spec::QueryPlan::new(spec::QueryNode::Aggregate(
+                                spec::Aggregate {
+                                    input: pivot.input.clone(),
+                                    grouping: vec![pivot.columns[0].clone()],
+                                    aggregate: Vec::new(),
+                                    having: None,
+                                    with_grouping_expressions: true,
+                                },
+                            ))),
+                            skip: None,
+                            limit: Some(spec::Expr::Literal(spec::Literal::Int64 {
+                                value: Some((max_values + 1) as i64),
+                            })),
+                        }));
+                    let mut stream = crate::execute::execute_plan(
+                        context,
+                        config,
+                        Arc::clone(&kernels),
+                        &distinct_query,
+                    )
+                    .await?;
+                    let mut scalars = Vec::new();
+                    use futures::TryStreamExt;
+                    while let Some(batch) = stream.try_next().await? {
+                        if batch.num_columns() > 0 {
+                            let col = batch.column(0);
+                            for row in 0..batch.num_rows() {
+                                scalars.push(datafusion_common::ScalarValue::try_from_array(
+                                    col, row,
+                                )?);
+                            }
+                        }
+                    }
+                    if scalars.len() > max_values {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "The pivot column has more than {max_values} distinct values."
+                        )));
+                    }
+                    scalars.sort_by(|a, b| {
+                        a.partial_cmp(b)
+                            .unwrap_or_else(|| a.to_string().cmp(&b.to_string()))
+                    });
+                    let mut pivot_values = Vec::with_capacity(scalars.len());
+                    for scalar in scalars {
+                        let alias = format_spark_pivot_value_alias(&scalar);
+                        let lit = scalar_to_spec_literal(&scalar)?;
+                        pivot_values.push(spec::PivotValue {
+                            values: vec![spec::Expr::Literal(lit)],
+                            alias: Some(spec::Identifier::from(alias)),
+                        });
+                    }
+                    pivot.values = pivot_values;
+                }
+            }
+            spec::QueryNode::Project { input, .. } => {
+                if let Some(child) = input.as_deref_mut() {
+                    resolve_dynamic_pivots_in_query(context, config, kernels, child).await?;
+                }
+            }
+            spec::QueryNode::Filter { input, .. }
+            | spec::QueryNode::SubqueryAlias { input, .. }
+            | spec::QueryNode::Sort { input, .. }
+            | spec::QueryNode::Limit { input, .. }
+            | spec::QueryNode::WithColumns { input, .. }
+            | spec::QueryNode::WithColumnsRenamed { input, .. }
+            | spec::QueryNode::Drop { input, .. } => {
+                resolve_dynamic_pivots_in_query(context, config, kernels, input).await?;
+            }
+            spec::QueryNode::Aggregate(a) => {
+                resolve_dynamic_pivots_in_query(context, config, kernels, &mut a.input).await?;
+            }
+            spec::QueryNode::Deduplicate(d) => {
+                resolve_dynamic_pivots_in_query(context, config, kernels, &mut d.input).await?;
+            }
+            spec::QueryNode::Join(j) => {
+                resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), &mut j.left)
+                    .await?;
+                resolve_dynamic_pivots_in_query(context, config, kernels, &mut j.right).await?;
+            }
+            spec::QueryNode::SetOperation(s) => {
+                resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), &mut s.left)
+                    .await?;
+                resolve_dynamic_pivots_in_query(context, config, kernels, &mut s.right).await?;
+            }
+            spec::QueryNode::WithCtes { input, ctes, .. } => {
+                for (_, c) in ctes.iter_mut() {
+                    resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), c)
+                        .await?;
+                }
+                resolve_dynamic_pivots_in_query(context, config, kernels, input).await?;
+            }
+            spec::QueryNode::WithRelations { root, references } => {
+                for r in references.iter_mut() {
+                    resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), r)
+                        .await?;
+                }
+                resolve_dynamic_pivots_in_query(context, config, kernels, root).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+fn format_spark_pivot_value_alias(scalar: &datafusion_common::ScalarValue) -> String {
+    use datafusion_common::ScalarValue;
+    if scalar.is_null() {
+        return "null".to_string();
+    }
+    match scalar {
+        ScalarValue::Float32(Some(v)) => {
+            if v.is_nan() {
+                "NaN".to_string()
+            } else if v.is_infinite() {
+                if *v > 0.0 {
+                    "Infinity".to_string()
+                } else {
+                    "-Infinity".to_string()
+                }
+            } else if v.fract() == 0.0 {
+                format!("{v:.1}")
+            } else {
+                v.to_string()
+            }
+        }
+        ScalarValue::Float64(Some(v)) => {
+            if v.is_nan() {
+                "NaN".to_string()
+            } else if v.is_infinite() {
+                if *v > 0.0 {
+                    "Infinity".to_string()
+                } else {
+                    "-Infinity".to_string()
+                }
+            } else if v.fract() == 0.0 {
+                format!("{v:.1}")
+            } else {
+                v.to_string()
+            }
+        }
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn scalar_to_spec_literal(
+    scalar: &datafusion_common::ScalarValue,
+) -> PlanServiceResult<spec::Literal> {
+    use datafusion_common::ScalarValue;
+    Ok(match scalar {
+        ScalarValue::Null => spec::Literal::Null,
+        ScalarValue::Boolean(v) => spec::Literal::Boolean { value: *v },
+        ScalarValue::Int8(v) => spec::Literal::Int8 { value: *v },
+        ScalarValue::Int16(v) => spec::Literal::Int16 { value: *v },
+        ScalarValue::Int32(v) => spec::Literal::Int32 { value: *v },
+        ScalarValue::Int64(v) => spec::Literal::Int64 { value: *v },
+        ScalarValue::UInt8(v) => spec::Literal::UInt8 { value: *v },
+        ScalarValue::UInt16(v) => spec::Literal::UInt16 { value: *v },
+        ScalarValue::UInt32(v) => spec::Literal::UInt32 { value: *v },
+        ScalarValue::UInt64(v) => spec::Literal::UInt64 { value: *v },
+        ScalarValue::Float32(v) => spec::Literal::Float32 { value: *v },
+        ScalarValue::Float64(v) => spec::Literal::Float64 { value: *v },
+        ScalarValue::Utf8(v) | ScalarValue::LargeUtf8(v) | ScalarValue::Utf8View(v) => {
+            spec::Literal::Utf8 { value: v.clone() }
+        }
+        ScalarValue::Date32(v) => spec::Literal::Date32 { days: *v },
+        ScalarValue::Decimal128(v, p, s) => spec::Literal::Decimal128 {
+            precision: *p,
+            scale: *s,
+            value: *v,
+        },
+        other if other.is_null() => spec::Literal::Null,
+        other => spec::Literal::Utf8 {
+            value: Some(other.to_string()),
+        },
+    })
 }

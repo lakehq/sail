@@ -17,7 +17,7 @@ use sail_plan_core::graph::{
 
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::kernel::expression::build_physical_expression;
+use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::sort::build_physical_sort_exprs;
 use crate::registry::{AggregateFunctionKernelContext, FunctionKernels};
 
@@ -52,6 +52,15 @@ pub fn build_aggregate_execution_plan(
         &input_schema,
         kernels,
     )?;
+    let (mut input, group_expr) = {
+        let (raw_exprs, names): (Vec<_>, Vec<_>) = group_expr.into_iter().unzip();
+        let (new_input, rewritten) = extract_async_exprs(input, raw_exprs)?;
+        (
+            new_input,
+            rewritten.into_iter().zip(names).collect::<Vec<_>>(),
+        )
+    };
+    let mut input_schema = input.schema();
     let num_groups = group_expr.len();
     let has_grouping_sets = has_grouping_set_expr || groups.len() > 1;
     let duplicate_sets = has_duplicate_grouping_sets(&groups);
@@ -165,6 +174,9 @@ pub fn build_aggregate_execution_plan(
             .iter()
             .map(|a| build_physical_expression(graph, a.expression, &input_schema, kernels))
             .collect::<PlanBackendResult<Vec<_>>>()?;
+        let (new_input, argument_expressions) = extract_async_exprs(input, argument_expressions)?;
+        input = new_input;
+        input_schema = input.schema();
         let mut argument_fields = Vec::with_capacity(call.arguments.len());
         let mut argument_constants = Vec::with_capacity(call.arguments.len());
         let mut argument_names = Vec::with_capacity(call.arguments.len());
@@ -186,10 +198,16 @@ pub fn build_aggregate_execution_plan(
             };
             argument_constants.push(constant);
         }
-        let filter = call
-            .filter
-            .map(|f| build_physical_expression(graph, f, &input_schema, kernels))
-            .transpose()?;
+        let filter = match call.filter {
+            Some(f) => {
+                let raw_f = build_physical_expression(graph, f, &input_schema, kernels)?;
+                let (new_input, mut rewritten) = extract_async_exprs(input, vec![raw_f])?;
+                input = new_input;
+                input_schema = input.schema();
+                Some(rewritten.remove(0))
+            }
+            None => None,
+        };
         let order_by = build_physical_sort_exprs(graph, &call.order_by, &input_schema, kernels)?;
         let ctx = AggregateFunctionKernelContext {
             input_schema: Arc::clone(&input_schema),

@@ -640,9 +640,20 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let input = require_mapped_relation(mapped, agg.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), agg.input, origin)?;
-        let grouping = self.desugar_expr_list(graph, agg.grouping.as_slice(), &input_scope)?;
+        let mut grouping = self.desugar_expr_list(graph, agg.grouping.as_slice(), &input_scope)?;
         let (aggregates, explicit_aliases, agg_names) =
             self.desugar_aggregate_list(graph, agg.aggregates.as_slice(), &input_scope)?;
+        if grouping.len() == 1
+            && is_group_by_all_keyword(
+                graph,
+                grouping[0],
+                &input_scope,
+                explicit_aliases.as_slice(),
+                self.case_sensitive,
+            )?
+        {
+            grouping = collect_non_aggregate_grouping_exprs(graph, aggregates.as_slice());
+        }
         let (input, grouping, aggregates) =
             extract_partition_ops_from_aggregate(graph, input, grouping, aggregates, origin)?;
         let flat_grouping =
@@ -4954,6 +4965,76 @@ fn all_bare_aggregate_calls(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
         }
     }
     true
+}
+
+fn extract_bare_unresolved_name(graph: &PlanGraph, expr_id: ExpressionId) -> Option<SymbolId> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind else {
+        return None;
+    };
+    if !u.qualifier.is_empty() || u.resolved_index.is_some() || u.plan_id.is_some() {
+        return None;
+    }
+    Some(u.name)
+}
+
+fn has_matching_scope_or_alias(
+    symbols: &sail_plan_core::graph::SymbolTable,
+    input_scope: &ScopeInfo,
+    explicit_aliases: &[Option<SymbolId>],
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    let mut found = false;
+    for col in &input_scope.columns {
+        if symbols.matches(col.name, name, case_sensitive) {
+            found = true;
+        }
+    }
+    for alias_opt in explicit_aliases {
+        if let Some(alias) = *alias_opt
+            && symbols.matches(alias, name, case_sensitive)
+        {
+            found = true;
+        }
+    }
+    found
+}
+
+fn is_group_by_all_keyword(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    input_scope: &ScopeInfo,
+    explicit_aliases: &[Option<SymbolId>],
+    case_sensitive: bool,
+) -> PlanResult<bool> {
+    let Some(name) = extract_bare_unresolved_name(graph, expr_id) else {
+        return Ok(false);
+    };
+    let all_sym = graph.intern_symbol("all")?;
+    if !graph.symbols().matches(name, all_sym, false) {
+        return Ok(false);
+    }
+    Ok(!has_matching_scope_or_alias(
+        graph.symbols(),
+        input_scope,
+        explicit_aliases,
+        name,
+        case_sensitive,
+    ))
+}
+
+fn collect_non_aggregate_grouping_exprs(
+    graph: &PlanGraph,
+    aggregates: &[ExpressionId],
+) -> Vec<ExpressionId> {
+    let mut out = Vec::new();
+    for &expr in aggregates {
+        if !expression_contains_aggregate(graph, expr) {
+            out.push(expr);
+        }
+    }
+    out
 }
 
 fn collect_window_function_ids(graph: &PlanGraph, root: ExpressionId) -> Vec<ExpressionId> {

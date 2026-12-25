@@ -63,12 +63,12 @@ structure logical.push_down_filter.PushDownFilterExpressionRewriter where
 def logical.rewrite_subqueries.RewriteSubqueries := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2754:0-2754:32 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2852:0-2852:32 -/
 @[reducible]
 def logical.rewrite_subqueries.OuterRefToColumnRewriter := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterFilterWrapper]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1061:0-1076:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1159:0-1174:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.OuterFilterWrapper where
 | Project :
@@ -143,7 +143,7 @@ inductive logical.rewrite_subqueries.OuterFilterWrapper where
   logical.rewrite_subqueries.OuterFilterWrapper
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::UnwrapJoinStep]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2280:0-2286:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2378:0-2384:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.UnwrapJoinStep where
 | Condition : logical.rewrite_subqueries.UnwrapJoinStep
@@ -153,7 +153,7 @@ inductive logical.rewrite_subqueries.UnwrapJoinStep where
 | None : logical.rewrite_subqueries.UnwrapJoinStep
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::JoinUnwrapDir]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1119:0-1124:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1217:0-1222:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.JoinUnwrapDir where
 | Left : logical.rewrite_subqueries.JoinUnwrapDir
@@ -162,7 +162,7 @@ inductive logical.rewrite_subqueries.JoinUnwrapDir where
 | None : logical.rewrite_subqueries.JoinUnwrapDir
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::FoundCorrSite]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1078:0-1082:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1176:0-1180:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.FoundCorrSite where
 | Filter :

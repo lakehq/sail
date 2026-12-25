@@ -7,7 +7,9 @@ use datafusion::physical_plan::displayable;
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_plan_backend::arrow::require_symbol;
-use sail_plan_backend::datafusion::build_execution_plan;
+use sail_plan_backend::datafusion::{
+    build_execution_plan_for_optimization, finalize_execution_plan_output,
+};
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{Deferred, PlanGraph, PlanRoot, RelationId, RelationKind};
 
@@ -27,8 +29,11 @@ pub async fn explain_plan(
     let (analyzed, _origins) = analyze_spec(context, config, Arc::clone(&kernels), plan).await?;
     let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
-    let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
+    let (execution_plan, exit_schema) =
+        build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
     let execution_plan = optimize_physical_plan(execution_plan, &state)?;
+    let execution_plan =
+        finalize_execution_plan_output(&compiled.admitted, execution_plan, exit_schema.as_deref())?;
     let physical_display = displayable(execution_plan.as_ref())
         .indent(true)
         .to_string();

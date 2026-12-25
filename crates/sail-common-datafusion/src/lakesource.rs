@@ -884,7 +884,78 @@ pub trait LakeSource: DataSource {
                 .map(|(original, _)| original.clone())
                 .collect()
         };
-        let write_fields = resolved_target_schema.inner().fields().clone();
+        let write_fields: arrow::datatypes::Fields = if request.with_schema_evolution {
+            use datafusion_expr::ExprSchemable;
+            let mut fields = resolved_target_schema.inner().fields().to_vec();
+            let names_match = |a: &str, b: &str| {
+                if request.case_sensitive {
+                    a == b
+                } else {
+                    a.eq_ignore_ascii_case(b)
+                }
+            };
+            let has_star_action = request
+                .matched_clauses
+                .iter()
+                .any(|c| matches!(c.action, MergeMatchedAction::UpdateAll))
+                || request
+                    .not_matched_by_target_clauses
+                    .iter()
+                    .any(|c| matches!(c.action, MergeNotMatchedByTargetAction::InsertAll));
+            if has_star_action {
+                for (src_field, src_name) in resolved_source_schema
+                    .inner()
+                    .fields()
+                    .iter()
+                    .zip(resolved_source_field_names.iter())
+                {
+                    if !fields.iter().any(|f| names_match(f.name(), src_name)) {
+                        fields.push(Arc::new(
+                            src_field
+                                .as_ref()
+                                .clone()
+                                .with_name(src_name.clone())
+                                .with_nullable(true),
+                        ));
+                    }
+                }
+            }
+            for clause in &request.matched_clauses {
+                if let MergeMatchedAction::UpdateSet(assignments) = &clause.action {
+                    for asgn in assignments {
+                        if !fields.iter().any(|f| names_match(f.name(), &asgn.column))
+                            && let Ok(dt) = asgn.value.get_type(&resolved_source_schema)
+                        {
+                            fields.push(Arc::new(arrow::datatypes::Field::new(
+                                asgn.column.clone(),
+                                dt,
+                                true,
+                            )));
+                        }
+                    }
+                }
+            }
+            for clause in &request.not_matched_by_target_clauses {
+                if let MergeNotMatchedByTargetAction::InsertColumns { columns, values } =
+                    &clause.action
+                {
+                    for (col, val) in columns.iter().zip(values.iter()) {
+                        if !fields.iter().any(|f| names_match(f.name(), col))
+                            && let Ok(dt) = val.get_type(&resolved_source_schema)
+                        {
+                            fields.push(Arc::new(arrow::datatypes::Field::new(
+                                col.clone(),
+                                dt,
+                                true,
+                            )));
+                        }
+                    }
+                }
+            }
+            fields.into()
+        } else {
+            resolved_target_schema.inner().fields().clone()
+        };
         let mut combined_fields = resolved_target_schema.inner().fields().to_vec();
         combined_fields.extend(resolved_source_schema.inner().fields().iter().cloned());
         let input_schema = Arc::new(DFSchema::try_from(arrow_schema::Schema::new(

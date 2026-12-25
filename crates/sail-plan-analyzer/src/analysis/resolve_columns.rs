@@ -241,8 +241,8 @@ fn step_bind_lambda_expr(
                 };
             }
         }
-        LambdaBindAction::RewriteStructPath(head, lid, fields, expr_origin) => {
-            rewrite_lambda_struct_path(graph, expr_id, head, lid, fields.as_slice(), expr_origin);
+        LambdaBindAction::RewriteStructPath(head, lid, fields, _expr_origin) => {
+            rewrite_lambda_struct_path(graph, expr_id, head, lid, fields.as_slice());
         }
         LambdaBindAction::EnterLambda(params, body) => {
             let saved = scope.len();
@@ -271,41 +271,19 @@ fn rewrite_lambda_struct_path(
     head: SymbolId,
     lid: LambdaId,
     fields: &[SymbolId],
-    expr_origin: Origin,
 ) {
-    let base = graph.add_expression(Expression::new(
-        ExpressionKind::LambdaVariable {
-            name: vec![head],
-            id: Some(lid),
-        },
-        expr_origin,
-    ));
-    let Ok(mut current_expr) = base else {
-        return;
-    };
+    let mut full_path = Vec::with_capacity(fields.len() + 1);
+    full_path.push(head);
     let mut f = 0;
-    while f + 1 < fields.len() {
-        let next = graph.add_expression(Expression::new(
-            ExpressionKind::GetStructField(GetStructField {
-                expression: current_expr,
-                field_name: fields[f],
-                field_index: 0,
-            }),
-            expr_origin,
-        ));
-        if let Ok(next_expr) = next {
-            current_expr = next_expr;
-        }
+    while f < fields.len() {
+        full_path.push(fields[f]);
         f += 1;
     }
-    if let Some(&last_field) = fields.last()
-        && let Some(slot) = graph.expression_mut(expr_id)
-    {
-        slot.kind = ExpressionKind::GetStructField(GetStructField {
-            expression: current_expr,
-            field_name: last_field,
-            field_index: 0,
-        });
+    if let Some(slot) = graph.expression_mut(expr_id) {
+        slot.kind = ExpressionKind::LambdaVariable {
+            name: full_path,
+            id: Some(lid),
+        };
     }
 }
 
@@ -1250,6 +1228,31 @@ impl ResolveColumnsRelationRewriter {
         child_schema: &RelationSchema,
         origin: Origin,
     ) -> PlanResult<Vec<SortOrderExpr>> {
+        if orders.len() == 1
+            && is_unresolved_all_keyword(
+                graph,
+                orders[0].expression,
+                child_schema,
+                self.case_sensitive,
+                origin,
+            )?
+        {
+            let mut expanded = Vec::with_capacity(child_schema.attributes.len());
+            for attr in &child_schema.attributes {
+                let expr = graph.add_expression(Expression::new(
+                    ExpressionKind::Column(ColumnReference::Resolved(attr.id)),
+                    origin,
+                ))?;
+                expanded.push(SortOrderExpr {
+                    expression: expr,
+                    ascending: orders[0].ascending,
+                    nulls_first: orders[0].nulls_first,
+                    explicit_direction: orders[0].explicit_direction,
+                    explicit_nulls: orders[0].explicit_nulls,
+                });
+            }
+            return Ok(expanded);
+        }
         let mut resolved = Vec::with_capacity(orders.len());
         for order in orders {
             let expr = if let Some(ord) = extract_positive_ordinal(graph, order.expression) {
@@ -1792,6 +1795,23 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                     origin,
                 ))
             }
+            ExpressionKind::LambdaVariable { name, id } => {
+                if name.len() > 1 {
+                    let base = graph.add_expression(Expression::new(
+                        ExpressionKind::LambdaVariable {
+                            name: vec![name[0]],
+                            id,
+                        },
+                        origin,
+                    ))?;
+                    build_extract_value_chain(graph, base, &name[1..], origin)
+                } else {
+                    graph.add_expression(Expression::new(
+                        ExpressionKind::LambdaVariable { name, id },
+                        origin,
+                    ))
+                }
+            }
             other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
         }
     }
@@ -2034,12 +2054,94 @@ fn try_resolve_struct_path(
         path.push(part);
     }
     path.push(leaf);
-    let Some(steps) = resolve_struct_field_steps(graph, root_type, path.as_slice(), case_sensitive)
-    else {
-        return Ok(None);
+    if let Some(steps) =
+        resolve_struct_field_steps(graph, root_type, path.as_slice(), case_sensitive)
+    {
+        let expr = build_struct_field_chain(graph, root_expr, steps.as_slice(), origin)?;
+        return Ok(Some(expr));
+    }
+    if is_null_or_map_data_type(graph, root_type) {
+        let expr = build_extract_value_chain(graph, root_expr, path.as_slice(), origin)?;
+        return Ok(Some(expr));
+    }
+    Ok(None)
+}
+
+fn is_null_or_map_data_type(graph: &PlanGraph, dt: DataTypeId) -> bool {
+    matches!(
+        graph.data_type(dt),
+        Some(DataType::Null) | Some(DataType::Map { .. })
+    )
+}
+
+fn extract_unqualified_unresolved_name(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<SymbolId> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind else {
+        return None;
     };
-    let expr = build_struct_field_chain(graph, root_expr, steps.as_slice(), origin)?;
-    Ok(Some(expr))
+    if !u.qualifier.is_empty() || u.resolved_index.is_some() || u.plan_id.is_some() {
+        return None;
+    }
+    Some(u.name)
+}
+
+fn is_unresolved_all_keyword(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    child_schema: &RelationSchema,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<bool> {
+    let Some(name) = extract_unqualified_unresolved_name(graph, expr_id) else {
+        return Ok(false);
+    };
+    let all_sym = graph.intern_symbol("all")?;
+    if !graph.symbols().matches(name, all_sym, false) {
+        return Ok(false);
+    }
+    let matched = find_column_optional(graph, child_schema, name, case_sensitive, origin)?;
+    Ok(matched.is_none())
+}
+
+fn append_extract_value_step(
+    graph: &mut PlanGraph,
+    current_expr: ExpressionId,
+    utf8_type: DataTypeId,
+    field_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let val_id = graph.add_value(sail_plan_core::graph::Value::Utf8(field_name))?;
+    let ext_expr = graph.add_expression(Expression::new(
+        ExpressionKind::Literal(sail_plan_core::graph::TypedValue {
+            data_type: utf8_type,
+            value: Some(val_id),
+        }),
+        origin,
+    ))?;
+    graph.add_expression(Expression::new(
+        ExpressionKind::ExtractValue {
+            child: current_expr,
+            extraction: ext_expr,
+        },
+        origin,
+    ))
+}
+
+fn build_extract_value_chain(
+    graph: &mut PlanGraph,
+    mut current_expr: ExpressionId,
+    path: &[SymbolId],
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let utf8_type = graph.add_data_type(DataType::Utf8)?;
+    for &field_name in path {
+        current_expr =
+            append_extract_value_step(graph, current_expr, utf8_type, field_name, origin)?;
+    }
+    Ok(current_expr)
 }
 
 fn resolve_struct_field_steps(

@@ -967,6 +967,54 @@ pub(crate) async fn resolve_merge(
     let (join_key_pairs, residual_predicates, target_only_predicates) =
         split_merge_on_predicates(&on_expr, &target_col_names, &source_col_names);
 
+    let is_iceberg = resolved.target.format.eq_ignore_ascii_case("iceberg");
+    let with_schema_evolution = merge.with_schema_evolution
+        && (!is_iceberg
+            || table_property_bool(
+                &resolved.target.options,
+                "write.spark.auto-schema-evolution.enabled",
+            )
+            .unwrap_or(true));
+
+    let evolved_target_schema = if with_schema_evolution {
+        let mut fields = resolved.schema.fields().to_vec();
+        let names_match = |a: &str, b: &str| {
+            if config.case_sensitive {
+                a == b
+            } else {
+                a.eq_ignore_ascii_case(b)
+            }
+        };
+        let has_star = merge.clauses.iter().any(|clause| {
+            matches!(
+                clause,
+                spec::MergeClause::Matched(spec::MergeMatchedClause {
+                    action: spec::MergeMatchedAction::UpdateAll,
+                    ..
+                }) | spec::MergeClause::NotMatchedByTarget(spec::MergeNotMatchedByTargetClause {
+                    action: spec::MergeNotMatchedByTargetAction::InsertAll,
+                    ..
+                })
+            )
+        });
+        if has_star {
+            for src_field in source_schema.fields() {
+                if !fields
+                    .iter()
+                    .any(|f| names_match(f.name(), src_field.name()))
+                {
+                    fields.push(Arc::new(src_field.as_ref().clone().with_nullable(true)));
+                }
+            }
+        }
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            resolved.schema.metadata().clone(),
+        ))
+    } else {
+        Arc::clone(&resolved.schema)
+    };
+
     let mut matched_clauses = Vec::new();
     let mut not_matched_by_source_clauses = Vec::new();
     let mut not_matched_by_target_clauses = Vec::new();
@@ -981,7 +1029,7 @@ pub(crate) async fn resolve_merge(
                             config,
                             Arc::clone(&kernels),
                             &cond.expr,
-                            &resolved.schema,
+                            &evolved_target_schema,
                             &source_schema,
                             &source_column_aliases,
                             target_alias.as_deref().or(target_leaf.as_deref()),
@@ -1001,16 +1049,17 @@ pub(crate) async fn resolve_merge(
                         for (col_name, val_expr) in assignments {
                             let target_col = match_merge_target_column(
                                 col_name,
-                                &resolved.schema,
+                                &evolved_target_schema,
                                 config.case_sensitive,
-                                merge.with_schema_evolution,
+                                with_schema_evolution,
                             )?;
                             let effective_expr =
                                 if matches!(val_expr, spec::Expr::DefaultColumnValue) {
-                                    let field =
-                                        resolved.schema.field_with_name(&target_col).map_err(
-                                            |e| PlanServiceError::InvalidInput(e.to_string()),
-                                        )?;
+                                    let field = evolved_target_schema
+                                        .field_with_name(&target_col)
+                                        .map_err(|e| {
+                                            PlanServiceError::InvalidInput(e.to_string())
+                                        })?;
                                     resolve_default_column_spec_expr(
                                         field,
                                         DefaultColumnContext::MergeUpdate,
@@ -1023,7 +1072,7 @@ pub(crate) async fn resolve_merge(
                                 config,
                                 Arc::clone(&kernels),
                                 &effective_expr,
-                                &resolved.schema,
+                                &evolved_target_schema,
                                 &source_schema,
                                 &source_column_aliases,
                                 target_alias.as_deref().or(target_leaf.as_deref()),
@@ -1052,7 +1101,7 @@ pub(crate) async fn resolve_merge(
                             config,
                             Arc::clone(&kernels),
                             &cond.expr,
-                            &resolved.schema,
+                            &evolved_target_schema,
                             target_alias.as_deref(),
                             target_leaf.as_deref(),
                         )
@@ -1070,16 +1119,17 @@ pub(crate) async fn resolve_merge(
                         for (col_name, val_expr) in assignments {
                             let target_col = match_merge_target_column(
                                 col_name,
-                                &resolved.schema,
+                                &evolved_target_schema,
                                 config.case_sensitive,
-                                merge.with_schema_evolution,
+                                with_schema_evolution,
                             )?;
                             let effective_expr =
                                 if matches!(val_expr, spec::Expr::DefaultColumnValue) {
-                                    let field =
-                                        resolved.schema.field_with_name(&target_col).map_err(
-                                            |e| PlanServiceError::InvalidInput(e.to_string()),
-                                        )?;
+                                    let field = evolved_target_schema
+                                        .field_with_name(&target_col)
+                                        .map_err(|e| {
+                                            PlanServiceError::InvalidInput(e.to_string())
+                                        })?;
                                     resolve_default_column_spec_expr(
                                         field,
                                         DefaultColumnContext::MergeUpdate,
@@ -1092,7 +1142,7 @@ pub(crate) async fn resolve_merge(
                                 config,
                                 Arc::clone(&kernels),
                                 &effective_expr,
-                                &resolved.schema,
+                                &evolved_target_schema,
                                 target_alias.as_deref(),
                                 target_leaf.as_deref(),
                             )
@@ -1139,7 +1189,7 @@ pub(crate) async fn resolve_merge(
                                 col_name,
                                 &resolved.schema,
                                 config.case_sensitive,
-                                merge.with_schema_evolution,
+                                with_schema_evolution,
                             )?);
                         }
                         let mut vals = Vec::with_capacity(values.len());
@@ -1200,7 +1250,7 @@ pub(crate) async fn resolve_merge(
         target_alias,
         source_alias,
         source_table_plan,
-        with_schema_evolution: merge.with_schema_evolution,
+        with_schema_evolution,
         source_column_aliases,
         on_condition: ExprWithSource::new(on_expr, merge.on_condition.source.clone()),
         matched_clauses,
@@ -1650,4 +1700,31 @@ fn expr_column_names(expr: &datafusion_expr::Expr) -> Vec<String> {
         Ok(TreeNodeRecursion::Continue)
     });
     names
+}
+
+fn table_property_bool(
+    options: &[sail_common_datafusion::datasource::OptionLayer],
+    key: &str,
+) -> Option<bool> {
+    let mut value: Option<&str> = None;
+    for layer in options {
+        if let sail_common_datafusion::datasource::OptionLayer::TablePropertyList { items }
+        | sail_common_datafusion::datasource::OptionLayer::OptionList { items } = layer
+        {
+            for (k, v) in items {
+                if k.eq_ignore_ascii_case(key) {
+                    value = Some(v.as_str());
+                }
+            }
+        }
+    }
+    value.and_then(|v| {
+        if v.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if v.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    })
 }

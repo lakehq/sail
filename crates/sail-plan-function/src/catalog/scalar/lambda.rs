@@ -200,7 +200,8 @@ fn has_bare_lambda(expr: &FunctionExpr) -> bool {
         | FunctionExpr::IsFalse(e)
         | FunctionExpr::IsNotFalse(e)
         | FunctionExpr::Cast { expr: e, .. }
-        | FunctionExpr::Alias { expr: e, .. } => has_bare_lambda(e),
+        | FunctionExpr::Alias { expr: e, .. }
+        | FunctionExpr::WithMetadata { expr: e, .. } => has_bare_lambda(e),
         FunctionExpr::Case {
             expr,
             when_then,

@@ -74,6 +74,7 @@ pub(crate) fn project_to_schema(
                 a.name() == e.name()
                     && a.metadata() == e.metadata()
                     && !is_timestamp_relabel_only(a.data_type(), e.data_type())
+                    && !needs_list_view_cast(a.data_type(), e.data_type())
             });
     if already_matches {
         return Ok(plan);
@@ -85,7 +86,9 @@ pub(crate) fn project_to_schema(
         .enumerate()
         .map(|(i, (a, e))| {
             let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(a.name(), i));
-            let expr = if is_timestamp_relabel_only(a.data_type(), e.data_type()) {
+            let expr = if is_timestamp_relabel_only(a.data_type(), e.data_type())
+                || needs_list_view_cast(a.data_type(), e.data_type())
+            {
                 Arc::new(CastExpr::new(col, e.data_type().clone(), None)) as Arc<dyn PhysicalExpr>
             } else {
                 col
@@ -95,6 +98,29 @@ pub(crate) fn project_to_schema(
         .collect();
     let proj = ProjectionExec::try_new_with_schema_metadata(exprs, plan, target_schema)?;
     Ok(Arc::new(proj))
+}
+
+fn needs_list_view_cast(actual: &arrow_schema::DataType, target: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType;
+    match (actual, target) {
+        (DataType::ListView(_), DataType::List(_))
+        | (DataType::LargeListView(_), DataType::LargeList(_))
+        | (DataType::ListView(_), DataType::LargeList(_))
+        | (DataType::LargeListView(_), DataType::List(_)) => true,
+        (DataType::List(a), DataType::List(t))
+        | (DataType::LargeList(a), DataType::LargeList(t))
+        | (DataType::FixedSizeList(a, _), DataType::FixedSizeList(t, _)) => {
+            needs_list_view_cast(a.data_type(), t.data_type())
+        }
+        (DataType::Struct(af), DataType::Struct(tf)) if af.len() == tf.len() => af
+            .iter()
+            .zip(tf.iter())
+            .any(|(a, t)| needs_list_view_cast(a.data_type(), t.data_type())),
+        (DataType::Map(a, _), DataType::Map(t, _)) => {
+            needs_list_view_cast(a.data_type(), t.data_type())
+        }
+        _ => false,
+    }
 }
 
 /// Renames top-level fields of `plan` positionally to `new_names` while preserving the plan

@@ -104,8 +104,10 @@ pub fn build_local_relation_execution_plan(
     Ok(Arc::clone(plan))
 }
 
-/// Builds a `SparkGenerateExec` for Spark generator functions (`explode`, `explode_outer`,
-/// `posexplode`, `posexplode_outer`, `inline`, `inline_outer`).
+/// Builds a standard DataFusion `UnnestExec` pipeline for Spark generator functions (`explode`,
+/// `explode_outer`, `posexplode`, `posexplode_outer`, `inline`, `inline_outer`,
+/// `variant_explode`, `stack`). Using `UnnestExec` provides native distributed codec support
+/// and preserves `input_file_name()` metadata pushdown.
 pub fn build_generate_execution_plan(
     graph: &PlanGraph,
     generate: &Generate,
@@ -113,7 +115,19 @@ pub fn build_generate_execution_plan(
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use datafusion::physical_plan::unnest::{ListUnnest, UnnestExec};
+    use datafusion_common::{NullHandling, ScalarValue, UnnestOptions};
+    use datafusion_expr::{ReturnFieldArgs, ScalarUDF};
+    use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
+    use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use sail_function::scalar::array::array_item_with_position::ArrayItemWithPosition;
+    use sail_function::scalar::explode::MapExplodeEntry;
+    use sail_function::scalar::map::map_entries::MapEntries;
+    use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
+
     let input_schema = input.schema();
+    let input_len = input_schema.fields().len();
     let gen_node = graph.expression(generate.generator).ok_or_else(|| {
         PlanBackendError::Admission(format!("invalid generator expr {}", generate.generator.0))
     })?;
@@ -144,10 +158,10 @@ pub fn build_generate_execution_plan(
     } else {
         GenerateKind::Explode
     };
-    let arg_expr = if is_inline_wrapped {
+    let mut raw_arg = if is_inline_wrapped {
         let gen_expr =
             build_physical_expression(graph, generate.generator, &input_schema, kernels)?;
-        if let Some(sf) = gen_expr.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+        if let Some(sf) = gen_expr.downcast_ref::<ScalarFunctionExpr>()
             && let Some(inner) = sf.args().first()
         {
             Arc::clone(inner)
@@ -162,13 +176,250 @@ pub fn build_generate_execution_plan(
         };
         build_physical_expression(graph, first_arg.expression, &input_schema, kernels)?
     };
-    Ok(Arc::new(SparkGenerateExec::new(
-        input,
-        arg_expr,
-        kind,
-        generate.outer,
-        expected_schema,
-    )))
+
+    if matches!(
+        raw_arg.data_type(input_schema.as_ref())?,
+        arrow_schema::DataType::Null
+    ) {
+        let list_null = arrow_schema::DataType::List(Arc::new(arrow_schema::Field::new(
+            "item",
+            arrow_schema::DataType::Null,
+            true,
+        )));
+        raw_arg = Arc::new(CastExpr::new(raw_arg, list_null, None));
+    }
+
+    let wrap_udf = |udf: ScalarUDF,
+                    args: Vec<Arc<dyn PhysicalExpr>>,
+                    schema: &arrow_schema::Schema|
+     -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+        let arg_fields: Vec<arrow_schema::FieldRef> =
+            args.iter()
+                .map(|a| a.return_field(schema))
+                .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let scalar_args: Vec<Option<&ScalarValue>> = args
+            .iter()
+            .map(|a| a.downcast_ref::<Literal>().map(|l| l.value()))
+            .collect();
+        let ret_field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &scalar_args,
+        })?;
+        let udf_name = udf.name().to_string();
+        Ok(Arc::new(ScalarFunctionExpr::new(
+            &udf_name,
+            Arc::new(udf),
+            args,
+            ret_field,
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        )))
+    };
+
+    let arg_field = raw_arg.return_field(input_schema.as_ref())?;
+    let (is_map, map_key_name, map_val_name) = match arg_field.data_type() {
+        arrow_schema::DataType::Map(entries_field, _) => match entries_field.data_type() {
+            arrow_schema::DataType::Struct(fields) if fields.len() == 2 => {
+                (true, fields[0].name().clone(), fields[1].name().clone())
+            }
+            other => {
+                return Err(PlanBackendError::Admission(format!(
+                    "invalid map entries type in generator: {other:?}"
+                )));
+            }
+        },
+        _ => (false, "key".to_string(), "value".to_string()),
+    };
+
+    let null_handling = if generate.outer {
+        NullHandling::PreserveAndExpandEmpty
+    } else {
+        NullHandling::Drop
+    };
+    let options = UnnestOptions::new().with_null_handling(null_handling);
+
+    let mut pre_exprs: Vec<ProjectionExpr> = input_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name().clone()))
+        .collect();
+
+    if kind == GenerateKind::Inline {
+        let elem_fields = match arg_field.data_type() {
+            arrow_schema::DataType::List(f)
+            | arrow_schema::DataType::LargeList(f)
+            | arrow_schema::DataType::FixedSizeList(f, _) => match f.data_type() {
+                arrow_schema::DataType::Struct(fields) => fields.clone(),
+                other => {
+                    return Err(PlanBackendError::Admission(format!(
+                        "inline expects list of structs, got {other:?}"
+                    )));
+                }
+            },
+            other => {
+                return Err(PlanBackendError::Admission(format!(
+                    "inline expects list of structs, got {other:?}"
+                )));
+            }
+        };
+        let mut list_unnests = Vec::with_capacity(elem_fields.len());
+        let mut unnest_fields: Vec<arrow_schema::FieldRef> = input_schema.fields().to_vec();
+        for (idx, sf) in elem_fields.iter().enumerate() {
+            let col_name = format!("__sail_gen_{idx}");
+            let field_lit: Arc<dyn PhysicalExpr> =
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(sf.name().clone()))));
+            let arr_expr = wrap_udf(
+                ScalarUDF::from(ArrayStructField::new()),
+                vec![Arc::clone(&raw_arg), field_lit],
+                input_schema.as_ref(),
+            )?;
+            pre_exprs.push(ProjectionExpr::new(arr_expr, col_name.clone()));
+            list_unnests.push(ListUnnest {
+                index_in_input_schema: input_len + idx,
+                depth: 1,
+            });
+            unnest_fields.push(Arc::new(
+                sf.as_ref().clone().with_name(col_name).with_nullable(true),
+            ));
+        }
+        let pre_proj: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(pre_exprs, input)?);
+        let unnest_schema = Arc::new(arrow_schema::Schema::new(unnest_fields));
+        let unnest: Arc<dyn ExecutionPlan> = Arc::new(UnnestExec::new(
+            pre_proj,
+            list_unnests,
+            Vec::new(),
+            unnest_schema,
+            options,
+        )?);
+        return crate::kernel::project::project_to_schema(unnest, expected_schema.as_ref());
+    }
+
+    let mut unnest_arg = if is_map {
+        wrap_udf(
+            ScalarUDF::from(MapEntries::new()),
+            vec![raw_arg],
+            input_schema.as_ref(),
+        )?
+    } else {
+        raw_arg
+    };
+    if kind == GenerateKind::PosExplode {
+        unnest_arg = wrap_udf(
+            ScalarUDF::from(ArrayItemWithPosition::new()),
+            vec![unnest_arg],
+            input_schema.as_ref(),
+        )?;
+    }
+
+    let gen_col_name = "__sail_gen_0".to_string();
+    let unnest_arg_field = unnest_arg.return_field(input_schema.as_ref())?;
+    let elem_field = match unnest_arg_field.data_type() {
+        arrow_schema::DataType::List(f)
+        | arrow_schema::DataType::LargeList(f)
+        | arrow_schema::DataType::FixedSizeList(f, _) => Arc::new(
+            f.as_ref()
+                .clone()
+                .with_name(gen_col_name.clone())
+                .with_nullable(true),
+        ),
+        other => {
+            return Err(PlanBackendError::Admission(format!(
+                "generator expects list or map, got {other:?}"
+            )));
+        }
+    };
+    pre_exprs.push(ProjectionExpr::new(unnest_arg, gen_col_name.clone()));
+    let pre_proj: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(pre_exprs, input)?);
+    let mut unnest_fields: Vec<arrow_schema::FieldRef> = input_schema.fields().to_vec();
+    unnest_fields.push(elem_field);
+    let unnest_schema = Arc::new(arrow_schema::Schema::new(unnest_fields));
+    let unnest: Arc<dyn ExecutionPlan> = Arc::new(UnnestExec::new(
+        pre_proj,
+        vec![ListUnnest {
+            index_in_input_schema: input_len,
+            depth: 1,
+        }],
+        Vec::new(),
+        Arc::clone(&unnest_schema),
+        options,
+    )?);
+
+    if !is_map && kind == GenerateKind::Explode {
+        return crate::kernel::project::project_to_schema(unnest, expected_schema.as_ref());
+    }
+
+    // Extract struct fields (`pos`/`col` or `key`/`value` or `pos`/`key`/`value`) from the unnested entry.
+    let mut entry_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&gen_col_name, input_len));
+    if !generate.outer {
+        entry_expr = wrap_udf(
+            ScalarUDF::from(MapExplodeEntry::default()),
+            vec![entry_expr],
+            unnest_schema.as_ref(),
+        )?;
+    }
+    let get_field_expr = |parent: Arc<dyn PhysicalExpr>,
+                          field_name: &str|
+     -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+        let lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Utf8(Some(
+            field_name.to_string(),
+        ))));
+        wrap_udf(
+            datafusion::functions::core::get_field().as_ref().clone(),
+            vec![parent, lit],
+            unnest_schema.as_ref(),
+        )
+    };
+    let mut post_exprs: Vec<ProjectionExpr> = (0..input_len)
+        .map(|i| {
+            let f = unnest_schema.field(i);
+            let out_name = expected_schema.field(i).name().clone();
+            ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), out_name)
+        })
+        .collect();
+    match (is_map, kind) {
+        (false, GenerateKind::PosExplode) => {
+            post_exprs.push(ProjectionExpr::new(
+                get_field_expr(Arc::clone(&entry_expr), "pos")?,
+                expected_schema.field(input_len).name().clone(),
+            ));
+            post_exprs.push(ProjectionExpr::new(
+                get_field_expr(entry_expr, "col")?,
+                expected_schema.field(input_len + 1).name().clone(),
+            ));
+        }
+        (true, GenerateKind::Explode) => {
+            post_exprs.push(ProjectionExpr::new(
+                get_field_expr(Arc::clone(&entry_expr), &map_key_name)?,
+                expected_schema.field(input_len).name().clone(),
+            ));
+            post_exprs.push(ProjectionExpr::new(
+                get_field_expr(entry_expr, &map_val_name)?,
+                expected_schema.field(input_len + 1).name().clone(),
+            ));
+        }
+        (true, GenerateKind::PosExplode) => {
+            let pos = get_field_expr(Arc::clone(&entry_expr), "pos")?;
+            let col_struct = get_field_expr(entry_expr, "col")?;
+            post_exprs.push(ProjectionExpr::new(
+                pos,
+                expected_schema.field(input_len).name().clone(),
+            ));
+            post_exprs.push(ProjectionExpr::new(
+                get_field_expr(Arc::clone(&col_struct), &map_key_name)?,
+                expected_schema.field(input_len + 1).name().clone(),
+            ));
+            post_exprs.push(ProjectionExpr::new(
+                get_field_expr(col_struct, &map_val_name)?,
+                expected_schema.field(input_len + 2).name().clone(),
+            ));
+        }
+        _ => unreachable!(),
+    }
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        post_exprs,
+        unnest,
+        expected_schema.as_ref(),
+    )?))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,336 +429,38 @@ enum GenerateKind {
     Inline,
 }
 
-#[derive(Debug)]
-struct SparkGenerateExec {
-    input: Arc<dyn ExecutionPlan>,
-    arg_expr: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-    kind: GenerateKind,
-    outer: bool,
-    schema: Arc<arrow_schema::Schema>,
-    properties: Arc<datafusion::physical_plan::PlanProperties>,
-}
-
-impl SparkGenerateExec {
-    fn new(
-        input: Arc<dyn ExecutionPlan>,
-        arg_expr: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-        kind: GenerateKind,
-        outer: bool,
-        schema: Arc<arrow_schema::Schema>,
-    ) -> Self {
-        let partitioning = input.properties().output_partitioning().clone();
-        let properties = Arc::new(datafusion::physical_plan::PlanProperties::new(
-            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&schema)),
-            partitioning,
-            datafusion::physical_plan::execution_plan::EmissionType::Incremental,
-            datafusion::physical_plan::execution_plan::Boundedness::Bounded,
-        ));
-        Self {
-            input,
-            arg_expr,
-            kind,
-            outer,
-            schema,
-            properties,
-        }
-    }
-}
-
-impl datafusion::physical_plan::DisplayAs for SparkGenerateExec {
-    fn fmt_as(
-        &self,
-        _t: datafusion::physical_plan::DisplayFormatType,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        write!(
-            f,
-            "SparkGenerateExec(kind={:?}, outer={})",
-            self.kind, self.outer
-        )
-    }
-}
-
-impl ExecutionPlan for SparkGenerateExec {
-    fn name(&self) -> &str {
-        "SparkGenerateExec"
-    }
-
-    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
-        &self.properties
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
-    }
-
-    fn apply_expressions(
-        &self,
-        f: &mut dyn FnMut(
-            &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-        ) -> datafusion_common::Result<
-            datafusion_common::tree_node::TreeNodeRecursion,
-        >,
-    ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion> {
-        f(&self.arg_expr)
-    }
-
-    fn with_new_children(
-        self: Arc<Self>,
-        children: Vec<Arc<dyn ExecutionPlan>>,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let child = children.into_iter().next().ok_or_else(|| {
-            datafusion_common::DataFusionError::Plan("SparkGenerateExec requires 1 child".into())
-        })?;
-        Ok(Arc::new(Self::new(
-            child,
-            Arc::clone(&self.arg_expr),
-            self.kind,
-            self.outer,
-            Arc::clone(&self.schema),
-        )))
-    }
-
-    fn execute(
-        &self,
-        partition: usize,
-        context: Arc<datafusion::execution::TaskContext>,
-    ) -> datafusion_common::Result<datafusion::execution::SendableRecordBatchStream> {
-        use futures::StreamExt;
-
-        let input_stream = self.input.execute(partition, context)?;
-        let arg_expr = Arc::clone(&self.arg_expr);
-        let kind = self.kind;
-        let outer = self.outer;
-        let out_schema = Arc::clone(&self.schema);
-        let stream_schema = Arc::clone(&self.schema);
-        let mapped = input_stream.map(move |batch_res| {
-            let batch = batch_res?;
-            eval_generate_batch(&batch, arg_expr.as_ref(), kind, outer, &out_schema)
-        });
-        Ok(Box::pin(
-            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(stream_schema, mapped),
-        ))
-    }
-}
-
-fn eval_generate_batch(
-    batch: &RecordBatch,
-    arg_expr: &dyn datafusion_physical_expr::PhysicalExpr,
-    kind: GenerateKind,
-    outer: bool,
-    out_schema: &Arc<arrow_schema::Schema>,
-) -> datafusion_common::Result<RecordBatch> {
-    use datafusion::arrow::array::{
-        Array, ArrayRef, Int32Array, LargeListArray, ListArray, MapArray, UInt32Array,
-        new_null_array,
-    };
-    use datafusion::arrow::compute::take;
-
-    let num_rows = batch.num_rows();
-    if num_rows == 0 {
-        return Ok(RecordBatch::new_empty(Arc::clone(out_schema)));
-    }
-    let val = arg_expr.evaluate(batch)?.into_array(num_rows)?;
-    let input_col_count = batch.num_columns();
-    let gen_col_count = out_schema.fields().len() - input_col_count;
-
-    let mut row_indices: Vec<u32> = Vec::new();
-    let mut elem_indices: Vec<Option<u32>> = Vec::new();
-    let mut pos_values: Vec<Option<i32>> = Vec::new();
-
-    // Extract offsets & values array for List, LargeList, or Map.
-    enum Container<'a> {
-        List(&'a ListArray),
-        LargeList(&'a LargeListArray),
-        Map(&'a MapArray),
-    }
-
-    let container = if let Some(a) = val.as_any().downcast_ref::<ListArray>() {
-        Container::List(a)
-    } else if let Some(a) = val.as_any().downcast_ref::<LargeListArray>() {
-        Container::LargeList(a)
-    } else if let Some(a) = val.as_any().downcast_ref::<MapArray>() {
-        Container::Map(a)
-    } else {
-        return datafusion_common::exec_err!(
-            "generator expects List, LargeList, or Map array, got {:?}",
-            val.data_type()
-        );
-    };
-
-    for row in 0..num_rows {
-        let (is_null, start, end) = match container {
-            Container::List(a) => {
-                let offsets = a.value_offsets();
-                (
-                    a.is_null(row),
-                    offsets[row] as usize,
-                    offsets[row + 1] as usize,
-                )
-            }
-            Container::LargeList(a) => {
-                let offsets = a.value_offsets();
-                (
-                    a.is_null(row),
-                    offsets[row] as usize,
-                    offsets[row + 1] as usize,
-                )
-            }
-            Container::Map(a) => {
-                let offsets = a.value_offsets();
-                (
-                    a.is_null(row),
-                    offsets[row] as usize,
-                    offsets[row + 1] as usize,
-                )
-            }
-        };
-        if is_null || start == end {
-            if outer {
-                row_indices.push(row as u32);
-                elem_indices.push(None);
-                pos_values.push(None);
-            }
-        } else {
-            for (pos, elem_idx) in (start..end).enumerate() {
-                row_indices.push(row as u32);
-                elem_indices.push(Some(elem_idx as u32));
-                pos_values.push(Some(pos as i32));
-            }
-        }
-    }
-
-    let out_len = row_indices.len();
-    if out_len == 0 {
-        return Ok(RecordBatch::new_empty(Arc::clone(out_schema)));
-    }
-
-    let row_idx_arr = UInt32Array::from(row_indices);
-    let elem_idx_arr = UInt32Array::from(elem_indices);
-
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(out_schema.fields().len());
-    for c in 0..input_col_count {
-        columns.push(take(batch.column(c).as_ref(), &row_idx_arr, None)?);
-    }
-
-    match container {
-        Container::Map(map_arr) => {
-            if kind == GenerateKind::PosExplode {
-                columns.push(Arc::new(Int32Array::from(pos_values)));
-            }
-            columns.push(take(map_arr.keys().as_ref(), &elem_idx_arr, None)?);
-            columns.push(take(map_arr.values().as_ref(), &elem_idx_arr, None)?);
-        }
-        Container::List(list_arr) => {
-            push_list_generated_columns(
-                list_arr.values(),
-                &elem_idx_arr,
-                &pos_values,
-                kind,
-                gen_col_count,
-                out_schema,
-                input_col_count,
-                &mut columns,
-            )?;
-        }
-        Container::LargeList(list_arr) => {
-            push_list_generated_columns(
-                list_arr.values(),
-                &elem_idx_arr,
-                &pos_values,
-                kind,
-                gen_col_count,
-                out_schema,
-                input_col_count,
-                &mut columns,
-            )?;
-        }
-    }
-
-    // Ensure generated column count matches expected schema.
-    while columns.len() < out_schema.fields().len() {
-        let f = out_schema.field(columns.len());
-        columns.push(new_null_array(f.data_type(), out_len));
-    }
-
-    Ok(RecordBatch::try_new(Arc::clone(out_schema), columns)?)
-}
-
-fn push_list_generated_columns(
-    values: &datafusion::arrow::array::ArrayRef,
-    elem_idx_arr: &datafusion::arrow::array::UInt32Array,
-    pos_values: &[Option<i32>],
-    kind: GenerateKind,
-    _gen_col_count: usize,
-    _out_schema: &Arc<arrow_schema::Schema>,
-    _input_col_count: usize,
-    columns: &mut Vec<datafusion::arrow::array::ArrayRef>,
-) -> datafusion_common::Result<()> {
-    use datafusion::arrow::array::{Array, Int32Array, StructArray, make_array};
-    use datafusion::arrow::buffer::NullBuffer;
-    use datafusion::arrow::compute::take;
-
-    match kind {
-        GenerateKind::Explode => {
-            columns.push(take(values.as_ref(), elem_idx_arr, None)?);
-        }
-        GenerateKind::PosExplode => {
-            columns.push(Arc::new(Int32Array::from(pos_values.to_vec())));
-            columns.push(take(values.as_ref(), elem_idx_arr, None)?);
-        }
-        GenerateKind::Inline => {
-            let taken = take(values.as_ref(), elem_idx_arr, None)?;
-            let struct_arr = taken
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Execution(format!(
-                        "inline expects list of structs, got {:?}",
-                        taken.data_type()
-                    ))
-                })?;
-            // Propagate parent struct null bitmap onto each extracted child column (Spark inline
-            // yields NULL for every struct field when the struct element itself is NULL).
-            let struct_nulls = struct_arr.nulls();
-            for child in struct_arr.columns() {
-                if let Some(parent_nulls) = struct_nulls {
-                    let combined = NullBuffer::union(Some(parent_nulls), child.nulls());
-                    let data = child.to_data().into_builder().nulls(combined).build()?;
-                    columns.push(make_array(data));
-                } else {
-                    columns.push(Arc::clone(child));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Builds a `RepartitionExec` or `CoalescePartitionsExec`.
+/// Builds an `ExplicitRepartitionExec` that physical optimizers lower to `CoalesceExec`,
+/// `CoalescePartitionsExec`, or `RepartitionExec` while preserving `input_file_name()` pushdown.
 pub fn build_repartition_execution_plan(
     graph: &PlanGraph,
     rep: &Repartition,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    default_partitions: usize,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let num_partitions = rep.num_partitions.unwrap_or(1).max(1) as usize;
     match &rep.kind {
         RepartitionKind::Coalesce => {
-            if num_partitions == 1 {
-                Ok(Arc::new(CoalescePartitionsExec::new(input)))
-            } else {
-                Ok(Arc::new(ExplicitRepartitionExec::new(
-                    input,
-                    Partitioning::RoundRobinBatch(num_partitions),
-                )))
-            }
+            let num_partitions = rep.num_partitions.unwrap_or(1).max(1) as usize;
+            Ok(Arc::new(ExplicitRepartitionExec::new(
+                input,
+                Partitioning::UnknownPartitioning(num_partitions),
+            )))
         }
-        RepartitionKind::RoundRobin => Ok(Arc::new(ExplicitRepartitionExec::new(
-            input,
-            Partitioning::RoundRobinBatch(num_partitions),
-        ))),
+        RepartitionKind::RoundRobin => {
+            let num_partitions = rep
+                .num_partitions
+                .map(|n| n.max(1) as usize)
+                .unwrap_or_else(|| default_partitions.max(1));
+            Ok(Arc::new(ExplicitRepartitionExec::new(
+                input,
+                Partitioning::RoundRobinBatch(num_partitions),
+            )))
+        }
         RepartitionKind::Hash(exprs) => {
+            let num_partitions = rep
+                .num_partitions
+                .map(|n| n.max(1) as usize)
+                .unwrap_or_else(|| default_partitions.max(1));
             let input_schema = input.schema();
             let phys_exprs = exprs
                 .iter()

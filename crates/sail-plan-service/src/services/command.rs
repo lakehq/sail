@@ -30,7 +30,9 @@ use sail_catalog::provider::{
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions,
     DropViewOptions,
 };
-use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
+use sail_catalog::storage_credentials::{
+    begin_table_access_and_install_credentials, install_replacement_storage_credentials,
+};
 use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
@@ -44,6 +46,7 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::session::job::JobService;
+use sail_data_source::listing::partition_write::format_partition_scalar_value;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::remote_checkpoint::{
     RemoteCheckpointCommitExec, RemoteCheckpointWriteExec, checkpoint_storage_schema,
@@ -1305,9 +1308,13 @@ fn inline_temp_views_in_query<'a>(
             spec::QueryNode::Read {
                 read_type: spec::ReadType::NamedTable(ref nt),
                 is_streaming,
-            } if nt.temporal.is_none() && nt.sample.is_none() && nt.options.is_empty() => {
+            } => {
                 let parts: Vec<String> = nt.name.clone().into();
-                if let Ok(Some(status)) = manager.find_temporary_view(&parts).await {
+                if nt.temporal.is_none()
+                    && nt.sample.is_none()
+                    && nt.options.is_empty()
+                    && let Ok(Some(status)) = manager.find_temporary_view(&parts).await
+                {
                     let stored_plan = match status.kind {
                         TableKind::TemporaryView {
                             plan: TemporaryViewPlan::Unified { plan, .. },
@@ -1342,8 +1349,17 @@ fn inline_temp_views_in_query<'a>(
                         };
                     }
                 }
+                let mut nt_cloned = nt.clone();
+                // Qualify catalog tables/views with the active database at view-creation time
+                // so subsequent `USE <other_db>` does not rebind the view to another database.
+                if parts.len() <= 2
+                    && manager.get_table_or_view(&parts).await.is_ok()
+                    && let Ok(fqn) = manager.resolve_fully_qualified_object_name(&parts)
+                {
+                    nt_cloned.name = spec::ObjectName::from(fqn);
+                }
                 spec::QueryNode::Read {
-                    read_type: spec::ReadType::NamedTable(nt.clone()),
+                    read_type: spec::ReadType::NamedTable(nt_cloned),
                     is_streaming,
                 }
             }
@@ -1436,10 +1452,44 @@ fn inline_temp_views_in_query<'a>(
                     ctes: new_ctes,
                 }
             }
+            spec::QueryNode::WithRelations { root, references } => {
+                let mut new_refs = Vec::with_capacity(references.len());
+                for r in references {
+                    new_refs.push(inline_temp_views_in_query(manager, r).await);
+                }
+                spec::QueryNode::WithRelations {
+                    root: Box::new(inline_temp_views_in_query(manager, *root).await),
+                    references: new_refs,
+                }
+            }
             other => other,
         };
         query
     })
+}
+
+fn query_may_change_output_columns(query: &spec::QueryPlan) -> bool {
+    match &query.node {
+        spec::QueryNode::Read { .. } => true,
+        spec::QueryNode::Project { expressions, .. } => expressions
+            .iter()
+            .any(|e| matches!(e, spec::Expr::UnresolvedStar { .. })),
+        spec::QueryNode::Filter { input, .. }
+        | spec::QueryNode::SubqueryAlias { input, .. }
+        | spec::QueryNode::Sort { input, .. }
+        | spec::QueryNode::Limit { input, .. }
+        | spec::QueryNode::WithCtes { input, .. } => query_may_change_output_columns(input),
+        spec::QueryNode::WithRelations { root, .. } => query_may_change_output_columns(root),
+        _ => false,
+    }
+}
+
+fn has_unique_case_insensitive_fields(schema: &arrow_schema::Schema) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(schema.fields().len());
+    schema
+        .fields()
+        .iter()
+        .all(|f| seen.insert(f.name().to_ascii_lowercase()))
 }
 
 struct CreateTempViewBuilder {
@@ -1487,9 +1537,34 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
                 .collect();
             (renamed_schema, col_opts)
         } else {
-            (orig_schema, Vec::new())
+            (Arc::clone(&orig_schema), Vec::new())
         };
-        let plan = Arc::new(spec::Plan::Query(*self.definition.input.clone()));
+        let stored_query = if !orig_schema.fields().is_empty()
+            && has_unique_case_insensitive_fields(orig_schema.as_ref())
+            && query_may_change_output_columns(&self.definition.input)
+        {
+            let expressions = orig_schema
+                .fields()
+                .iter()
+                .zip(schema.fields().iter())
+                .map(|(orig_f, out_f)| spec::Expr::Alias {
+                    expr: Box::new(spec::Expr::UnresolvedAttribute {
+                        name: spec::ObjectName::bare(orig_f.name().clone()),
+                        plan_id: None,
+                        is_metadata_column: false,
+                    }),
+                    name: vec![spec::Identifier::from(out_f.name().clone())],
+                    metadata: None,
+                })
+                .collect();
+            spec::QueryPlan::new(spec::QueryNode::Project {
+                input: Some(self.definition.input.clone()),
+                expressions,
+            })
+        } else {
+            *self.definition.input.clone()
+        };
+        let plan = Arc::new(spec::Plan::Query(stored_query));
         Ok(Arc::new(CreateUnifiedTempViewExec::new(
             self.view_name.clone(),
             self.is_global,
@@ -2988,35 +3063,67 @@ async fn prepare_physical_writer(
                     .map(|name| name.clone().into())
                     .collect::<Vec<Vec<String>>>()
             });
-            let properties: Vec<(String, String)> = definition
-                .properties
-                .into_iter()
-                .chain(
-                    definition
-                        .options
-                        .iter()
-                        .map(|(k, v)| (format!("option.{k}"), v.clone())),
-                )
-                .collect();
+            let properties =
+                filter_create_table_properties(&format, definition.properties, &definition.options);
+            validate_write_options_before_create(
+                session_ctx,
+                &state,
+                config,
+                &format,
+                &properties,
+                &definition.options,
+                definition.mode.is_replace(),
+            )?;
             let table_parts: Vec<String> = table.into();
             let manager = task_ctx.extension::<CatalogManager>()?;
+            let create_options = CreateTableOptions {
+                columns,
+                comment: definition.comment,
+                constraints: Vec::new(),
+                location: Some(location.clone()),
+                format: format.clone(),
+                partition_by: partition_by.clone(),
+                sort_by: Vec::new(),
+                bucket_by: None,
+                cluster_by,
+                mode: definition.mode,
+                properties: properties.clone(),
+                is_external: definition.external,
+                is_write_precondition: true,
+            };
+            if format.eq_ignore_ascii_case("iceberg")
+                && definition.mode.is_replace()
+                && let Some((replacement, lakehouse_table, out_path)) =
+                    stage_iceberg_table_replacement(
+                        session_ctx,
+                        manager.as_ref(),
+                        &table_parts,
+                        create_options.clone(),
+                    )
+                    .await?
+            {
+                return build_streaming_writer(
+                    session_ctx,
+                    &state,
+                    config,
+                    input,
+                    format,
+                    out_path,
+                    SinkMode::ReplaceTable {
+                        replacement: Box::new(replacement),
+                        mode: spec::SaveMode::Overwrite,
+                    },
+                    properties,
+                    definition.options,
+                    partition_by,
+                    lakehouse_table,
+                    false,
+                )
+                .await;
+            }
             let create_cmd = CatalogCommand::CreateTable {
                 table: table_parts.clone(),
-                options: CreateTableOptions {
-                    columns,
-                    comment: definition.comment,
-                    constraints: Vec::new(),
-                    location: Some(location.clone()),
-                    format: format.clone(),
-                    partition_by: partition_by.clone(),
-                    sort_by: Vec::new(),
-                    bucket_by: None,
-                    cluster_by,
-                    mode: definition.mode,
-                    properties: properties.clone(),
-                    is_external: definition.external,
-                    is_write_precondition: true,
-                },
+                options: create_options,
             };
             create_cmd
                 .execute(task_ctx.as_ref(), manager.as_ref())
@@ -3220,16 +3327,34 @@ async fn prepare_physical_writer(
                 &config.session_timezone,
             )?;
             let target_schema = aligned_input.schema();
-            let sink_mode = resolve_insert_overwrite_mode(
-                session_ctx,
-                config,
-                kernels,
-                overwrite,
-                &partition,
-                &target_schema,
-            )
-            .await?;
-            build_streaming_writer_with_identities(
+            let is_listing_table = session_ctx
+                .extension::<DataSourceRegistry>()
+                .ok()
+                .and_then(|reg| reg.get_data_source(&format).ok())
+                .is_some_and(|ds| ds.supports_registered_partitions());
+            let (sink_mode, overwrite_static_partition) = if is_listing_table {
+                resolve_listing_insert_overwrite_mode(
+                    config,
+                    overwrite,
+                    &partition,
+                    &target_columns,
+                    &partition_by,
+                )?
+            } else {
+                (
+                    resolve_insert_overwrite_mode(
+                        session_ctx,
+                        config,
+                        kernels,
+                        overwrite,
+                        &partition,
+                        &target_schema,
+                    )
+                    .await?,
+                    Vec::new(),
+                )
+            };
+            build_streaming_writer_full(
                 session_ctx,
                 &state,
                 config,
@@ -3243,6 +3368,7 @@ async fn prepare_physical_writer(
                 lakehouse_table,
                 true,
                 identity_to_track,
+                overwrite_static_partition,
             )
             .await
         }
@@ -3430,29 +3556,156 @@ async fn prepare_physical_writer(
                             .await
                         }
                         spec::TableSaveMethod::SaveAsTable => {
+                            let existing_table = manager.get_table(&table_parts).await.ok();
                             if matches!(write.mode, Some(spec::SaveMode::IgnoreIfExists))
-                                && manager.get_table(&table_parts).await.is_ok()
+                                && existing_table.is_some()
                             {
                                 return Ok(Arc::new(EmptyExec::new(Arc::new(
                                     arrow_schema::Schema::empty(),
                                 ))));
+                            }
+                            let fmt = write
+                                .source
+                                .as_deref()
+                                .unwrap_or(&config.default_table_file_format)
+                                .to_ascii_lowercase();
+                            // V1 `saveAsTable(overwrite)` on an existing Delta table performs an
+                            // in-place overwrite (preserving the existing table location, schema,
+                            // and metadata for `replaceWhere` / schema compatibility checks).
+                            if matches!(write.mode, Some(spec::SaveMode::Overwrite))
+                                && let Some(status) = existing_table.as_ref()
+                                && let TableKind::Table {
+                                    columns: existing_cols,
+                                    location: Some(existing_loc),
+                                    format: existing_fmt,
+                                    partition_by: existing_parts,
+                                    properties: existing_props,
+                                    ..
+                                } = &status.kind
+                                && existing_fmt.eq_ignore_ascii_case("delta")
+                                && (write.source.is_none()
+                                    || write
+                                        .source
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case("delta")))
+                            {
+                                validate_write_options_before_create(
+                                    session_ctx,
+                                    &state,
+                                    config,
+                                    "delta",
+                                    existing_props,
+                                    &write.options,
+                                    false,
+                                )?;
+                                let lakehouse_table = resolve_write_lakehouse_table(
+                                    session_ctx,
+                                    manager.as_ref(),
+                                    &table_parts,
+                                )
+                                .await;
+                                let (live_cols, live_parts) =
+                                    if let Some((refreshed_cols, refreshed_parts, _)) =
+                                        infer_lake_path_metadata_with_ctx(
+                                            session_ctx,
+                                            &state,
+                                            config,
+                                            "delta",
+                                            existing_loc,
+                                            lakehouse_table.clone(),
+                                            existing_props,
+                                        )
+                                        .await
+                                    {
+                                        (
+                                            if refreshed_cols.is_empty() {
+                                                existing_cols.clone()
+                                            } else {
+                                                refreshed_cols
+                                            },
+                                            if refreshed_parts.is_empty() {
+                                                existing_parts.clone()
+                                            } else {
+                                                refreshed_parts
+                                            },
+                                        )
+                                    } else {
+                                        (existing_cols.clone(), existing_parts.clone())
+                                    };
+                                let target_schema = if live_cols.is_empty() {
+                                    input.schema()
+                                } else {
+                                    Arc::new(arrow_schema::Schema::new(
+                                        live_cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                                    ))
+                                };
+                                let overwrite_schema = write.options.iter().rev().any(|(k, v)| {
+                                    (k.eq_ignore_ascii_case("overwriteSchema")
+                                        || k.eq_ignore_ascii_case("overwrite_schema"))
+                                        && v.eq_ignore_ascii_case("true")
+                                });
+                                let has_replace_where = write.options.iter().any(|(k, _)| {
+                                    k.eq_ignore_ascii_case("replaceWhere")
+                                        || k.eq_ignore_ascii_case("replace_where")
+                                });
+                                let effective_sink_mode = if overwrite_schema && !has_replace_where
+                                {
+                                    SinkMode::Overwrite
+                                } else {
+                                    resolve_effective_overwrite_mode(
+                                        session_ctx,
+                                        config,
+                                        kernels,
+                                        SinkMode::Overwrite,
+                                        &target_schema,
+                                        &write.options,
+                                        None,
+                                    )
+                                    .await?
+                                };
+                                let out_parts = if partition_by.is_empty() {
+                                    live_parts
+                                } else {
+                                    partition_by
+                                };
+                                return build_streaming_writer(
+                                    session_ctx,
+                                    &state,
+                                    config,
+                                    input,
+                                    "delta".to_string(),
+                                    existing_loc.clone(),
+                                    effective_sink_mode,
+                                    existing_props.clone(),
+                                    write.options,
+                                    out_parts,
+                                    lakehouse_table,
+                                    false,
+                                )
+                                .await;
                             }
                             let create_mode = match write
                                 .mode
                                 .as_ref()
                                 .unwrap_or(&spec::SaveMode::ErrorIfExists)
                             {
-                                spec::SaveMode::Overwrite => spec::CreateTableMode::Replace,
+                                spec::SaveMode::Overwrite => spec::CreateTableMode::CreateOrReplace,
                                 spec::SaveMode::IgnoreIfExists | spec::SaveMode::Append => {
                                     spec::CreateTableMode::CreateIfNotExists
                                 }
                                 spec::SaveMode::ErrorIfExists => spec::CreateTableMode::Create,
                             };
-                            let fmt = write
-                                .source
-                                .as_deref()
-                                .unwrap_or(&config.default_table_file_format)
-                                .to_ascii_lowercase();
+                            let properties =
+                                filter_create_table_properties(&fmt, Vec::new(), &write.options);
+                            validate_write_options_before_create(
+                                session_ctx,
+                                &state,
+                                config,
+                                &fmt,
+                                &properties,
+                                &write.options,
+                                create_mode.is_replace(),
+                            )?;
                             let explicit_path = write
                                 .options
                                 .iter()
@@ -3485,23 +3738,57 @@ async fn prepare_physical_writer(
                                     identity: None,
                                 })
                                 .collect();
+                            let create_options = CreateTableOptions {
+                                columns,
+                                comment: None,
+                                constraints: Vec::new(),
+                                location: Some(location.clone()),
+                                format: fmt.clone(),
+                                partition_by: partition_by.clone(),
+                                sort_by: Vec::new(),
+                                bucket_by: None,
+                                cluster_by: None,
+                                mode: create_mode,
+                                properties: properties.clone(),
+                                is_external: write
+                                    .options
+                                    .iter()
+                                    .any(|(k, _)| k.eq_ignore_ascii_case("path")),
+                                is_write_precondition: true,
+                            };
+                            if fmt.eq_ignore_ascii_case("iceberg")
+                                && create_mode.is_replace()
+                                && let Some((replacement, lakehouse_table, out_path)) =
+                                    stage_iceberg_table_replacement(
+                                        session_ctx,
+                                        manager.as_ref(),
+                                        &table_parts,
+                                        create_options.clone(),
+                                    )
+                                    .await?
+                            {
+                                return build_streaming_writer(
+                                    session_ctx,
+                                    &state,
+                                    config,
+                                    input,
+                                    fmt,
+                                    out_path,
+                                    SinkMode::ReplaceTable {
+                                        replacement: Box::new(replacement),
+                                        mode: spec::SaveMode::Overwrite,
+                                    },
+                                    properties,
+                                    write.options,
+                                    partition_by,
+                                    lakehouse_table,
+                                    false,
+                                )
+                                .await;
+                            }
                             let create_cmd = CatalogCommand::CreateTable {
                                 table: table_parts.clone(),
-                                options: CreateTableOptions {
-                                    columns,
-                                    comment: None,
-                                    constraints: Vec::new(),
-                                    location: Some(location.clone()),
-                                    format: fmt.clone(),
-                                    partition_by: partition_by.clone(),
-                                    sort_by: Vec::new(),
-                                    bucket_by: None,
-                                    cluster_by: None,
-                                    mode: create_mode,
-                                    properties: Vec::new(),
-                                    is_external: false,
-                                    is_write_precondition: true,
-                                },
+                                options: create_options,
                             };
                             create_cmd
                                 .execute(task_ctx.as_ref(), manager.as_ref())
@@ -3519,7 +3806,7 @@ async fn prepare_physical_writer(
                                     properties,
                                     ..
                                 } => (format.to_ascii_lowercase(), loc, partition_by, properties),
-                                _ => (fmt, location, partition_by, Vec::new()),
+                                _ => (fmt, location, partition_by, properties),
                             };
                             let lakehouse_table = resolve_write_lakehouse_table(
                                 session_ctx,
@@ -3656,8 +3943,9 @@ async fn prepare_physical_writer(
                 | spec::WriteToMode::Replace => {
                     let create_mode = match write_to.mode {
                         spec::WriteToMode::Create => spec::CreateTableMode::Create,
-                        spec::WriteToMode::CreateOrReplace | spec::WriteToMode::Replace => {
-                            spec::CreateTableMode::Replace
+                        spec::WriteToMode::Replace => spec::CreateTableMode::Replace,
+                        spec::WriteToMode::CreateOrReplace => {
+                            spec::CreateTableMode::CreateOrReplace
                         }
                         _ => unreachable!(),
                     };
@@ -3666,6 +3954,20 @@ async fn prepare_physical_writer(
                         .as_deref()
                         .unwrap_or(&config.default_table_file_format)
                         .to_ascii_lowercase();
+                    let properties = filter_create_table_properties(
+                        &fmt,
+                        write_to.table_properties.clone(),
+                        &write_to.options,
+                    );
+                    validate_write_options_before_create(
+                        session_ctx,
+                        &state,
+                        config,
+                        &fmt,
+                        &properties,
+                        &write_to.options,
+                        create_mode.is_replace(),
+                    )?;
                     let explicit_path = write_to
                         .options
                         .iter()
@@ -3700,23 +4002,57 @@ async fn prepare_physical_writer(
                             identity: None,
                         })
                         .collect();
+                    let create_options = CreateTableOptions {
+                        columns,
+                        comment: None,
+                        constraints: Vec::new(),
+                        location: Some(location.clone()),
+                        format: fmt.clone(),
+                        partition_by: partition_by.clone(),
+                        sort_by: Vec::new(),
+                        bucket_by: None,
+                        cluster_by,
+                        mode: create_mode,
+                        properties: properties.clone(),
+                        is_external: write_to
+                            .options
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("path")),
+                        is_write_precondition: true,
+                    };
+                    if fmt.eq_ignore_ascii_case("iceberg")
+                        && create_mode.is_replace()
+                        && let Some((replacement, lakehouse_table, out_path)) =
+                            stage_iceberg_table_replacement(
+                                session_ctx,
+                                manager.as_ref(),
+                                &table_parts,
+                                create_options.clone(),
+                            )
+                            .await?
+                    {
+                        return build_streaming_writer(
+                            session_ctx,
+                            &state,
+                            config,
+                            input,
+                            fmt,
+                            out_path,
+                            SinkMode::ReplaceTable {
+                                replacement: Box::new(replacement),
+                                mode: spec::SaveMode::Overwrite,
+                            },
+                            properties,
+                            write_to.options,
+                            partition_by,
+                            lakehouse_table,
+                            false,
+                        )
+                        .await;
+                    }
                     let create_cmd = CatalogCommand::CreateTable {
                         table: table_parts.clone(),
-                        options: CreateTableOptions {
-                            columns,
-                            comment: None,
-                            constraints: Vec::new(),
-                            location: Some(location.clone()),
-                            format: fmt.clone(),
-                            partition_by: partition_by.clone(),
-                            sort_by: Vec::new(),
-                            bucket_by: None,
-                            cluster_by,
-                            mode: create_mode,
-                            properties: write_to.table_properties.clone(),
-                            is_external: false,
-                            is_write_precondition: true,
-                        },
+                        options: create_options,
                     };
                     create_cmd
                         .execute(task_ctx.as_ref(), manager.as_ref())
@@ -3734,7 +4070,7 @@ async fn prepare_physical_writer(
                             properties,
                             ..
                         } => (format.to_ascii_lowercase(), loc, partition_by, properties),
-                        _ => (fmt, location, partition_by, write_to.table_properties),
+                        _ => (fmt, location, partition_by, properties),
                     };
                     let lakehouse_table =
                         resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts)
@@ -3927,11 +4263,47 @@ async fn build_streaming_writer_with_identities(
     path: String,
     mode: SinkMode,
     table_properties: Vec<(String, String)>,
+    options: Vec<(String, String)>,
+    partition_by: Vec<CatalogPartitionField>,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+    sql_insert: bool,
+    identity_columns_to_track: Vec<String>,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    build_streaming_writer_full(
+        context,
+        state,
+        config,
+        input,
+        format,
+        path,
+        mode,
+        table_properties,
+        options,
+        partition_by,
+        lakehouse_table,
+        sql_insert,
+        identity_columns_to_track,
+        Vec::new(),
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn build_streaming_writer_full(
+    context: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    input: Arc<dyn ExecutionPlan>,
+    format: String,
+    path: String,
+    mode: SinkMode,
+    table_properties: Vec<(String, String)>,
     mut options: Vec<(String, String)>,
     partition_by: Vec<CatalogPartitionField>,
     lakehouse_table: Option<LakehouseExecutionContext>,
     sql_insert: bool,
     identity_columns_to_track: Vec<String>,
+    overwrite_static_partition: Vec<(String, String)>,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let registry = context.extension::<DataSourceRegistry>()?;
     let data_source = registry.get_data_source(&format)?;
@@ -3964,10 +4336,179 @@ async fn build_streaming_writer_with_identities(
         options: option_layers,
         lakehouse_table,
         snapshot_pins: None,
-        overwrite_static_partition: Vec::new(),
+        overwrite_static_partition,
         catalog_commit: None,
     };
     data_source.create_physical_writer(state, sink_info).await
+}
+
+fn filter_create_table_properties(
+    format: &str,
+    base_properties: Vec<(String, String)>,
+    options: &[(String, String)],
+) -> Vec<(String, String)> {
+    let is_iceberg = format.eq_ignore_ascii_case("iceberg");
+    base_properties
+        .into_iter()
+        .chain(options.iter().filter_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("path")
+                || k.eq_ignore_ascii_case("location")
+                || k.eq_ignore_ascii_case("partitionOverwriteMode")
+                || k.eq_ignore_ascii_case("partition_overwrite_mode")
+                || (is_iceberg
+                    && (k.to_ascii_lowercase().starts_with("snapshot-property.")
+                        || k.eq_ignore_ascii_case("delete-granularity")
+                        || k.eq_ignore_ascii_case("delete_granularity")
+                        || k.eq_ignore_ascii_case("deleteGranularity")
+                        || k.eq_ignore_ascii_case("target-delete-file-size-bytes")
+                        || k.eq_ignore_ascii_case("target_delete_file_size_bytes")
+                        || k.eq_ignore_ascii_case("targetDeleteFileSizeBytes")))
+            {
+                None
+            } else {
+                Some((format!("option.{k}"), v.clone()))
+            }
+        }))
+        .collect()
+}
+
+fn validate_write_options_before_create(
+    context: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    format: &str,
+    table_properties: &[(String, String)],
+    options: &[(String, String)],
+    is_replace: bool,
+) -> datafusion_common::Result<()> {
+    let registry = context.extension::<DataSourceRegistry>()?;
+    let Some(data_source) = registry.get_data_source_if_registered(format)? else {
+        return Ok(());
+    };
+    let mut option_layers = Vec::new();
+    if !table_properties.is_empty() {
+        option_layers.push(OptionLayer::TablePropertyList {
+            items: table_properties.to_vec(),
+        });
+    }
+    if !config.lakehouse_options.is_empty() {
+        option_layers.push(OptionLayer::OptionList {
+            items: config.lakehouse_options.clone(),
+        });
+    }
+    if !options.is_empty() {
+        option_layers.push(OptionLayer::OptionList {
+            items: options.to_vec(),
+        });
+    }
+    data_source.validate_write_options(state, &option_layers, is_replace)
+}
+
+async fn stage_iceberg_table_replacement(
+    session_ctx: &SessionContext,
+    manager: &CatalogManager,
+    table_parts: &[String],
+    create_options: CreateTableOptions,
+) -> datafusion_common::Result<
+    Option<(
+        sail_common_datafusion::catalog::TableReplacement,
+        Option<LakehouseExecutionContext>,
+        String,
+    )>,
+> {
+    let fqn = manager
+        .resolve_fully_qualified_object_name(table_parts)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let Some(mut staged) = manager
+        .stage_table_replacement(&fqn, create_options)
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let _cleanup = install_replacement_storage_credentials(session_ctx, &fqn, &mut staged)
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let replacement = staged.replacement;
+    let lakehouse_table = replacement.authority.execution().cloned();
+    let out_path = replacement.location.clone();
+    Ok(Some((replacement, lakehouse_table, out_path)))
+}
+
+fn resolve_listing_insert_overwrite_mode(
+    config: &ServicePlanConfig,
+    overwrite: bool,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+    target_columns: &[TableColumnStatus],
+    partition_by: &[CatalogPartitionField],
+) -> datafusion_common::Result<(SinkMode, Vec<(String, String)>)> {
+    if !overwrite {
+        return Ok((SinkMode::Append, Vec::new()));
+    }
+    let has_dynamic = partition.iter().any(|(_, v)| v.is_none());
+    if has_dynamic
+        || (partition.is_empty() && config.dynamic_partition_overwrite && !partition_by.is_empty())
+    {
+        return Ok((SinkMode::OverwritePartitions, Vec::new()));
+    }
+    let names_equal = |left: &str, right: &str| {
+        if config.case_sensitive {
+            left == right
+        } else {
+            spark_case_insensitive_name_eq(left, right)
+        }
+    };
+    let empty_schema = arrow_schema::Schema::empty();
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::new(empty_schema.clone()),
+        vec![],
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    let mut overwrite_static_partition = Vec::new();
+    for (ident, value_opt) in partition {
+        let Some(value_expr) = value_opt else {
+            continue;
+        };
+        let Some(target) = target_columns
+            .iter()
+            .find(|c| names_equal(&c.name, ident.as_ref()))
+        else {
+            return Err(DataFusionError::Plan(format!(
+                "PARTITION clause cannot contain the non-partition column: {}",
+                ident.as_ref()
+            )));
+        };
+        let target_field = target.field();
+        let lit_expr = eval_static_partition_literal(
+            value_expr,
+            &target_field,
+            config.ansi_mode,
+            &config.session_timezone,
+            &empty_schema,
+        )?;
+        let cv = lit_expr.evaluate(&one_row)?;
+        let scalar = match cv {
+            datafusion_expr::ColumnarValue::Scalar(s) => s,
+            datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+                ScalarValue::try_from_array(&arr, 0)?
+            }
+            _ => ScalarValue::try_from(target_field.data_type())?,
+        };
+        let formatted = format_partition_scalar_value(
+            &target_field,
+            &scalar,
+            Some(&config.session_timezone),
+            config.ansi_mode,
+        )?;
+        overwrite_static_partition.push((target_field.name().clone(), formatted));
+    }
+    if config.dynamic_partition_overwrite
+        && !partition_by.is_empty()
+        && overwrite_static_partition.len() < partition_by.len()
+    {
+        return Ok((SinkMode::OverwritePartitions, Vec::new()));
+    }
+    Ok((SinkMode::Overwrite, overwrite_static_partition))
 }
 
 type InferredLakeMetadata = (
