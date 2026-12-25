@@ -587,9 +587,9 @@ Feature: from_json function parses JSON strings into structured types
         | <result> |
 
       Examples:
-        | case                                                              | args                             | result       |
-        | Parse JSON to DATE64 field                                        | '{"d":"2024-01-15"}', 'd DATE64' | {2024-01-15} |
-        | Parse JSON to DECIMAL with precision greater than 38 returns null | '{"v":3.14}', 'v DECIMAL(40,2)'  | {NULL}       |
+        | case                                                 | args                             | result       |
+        | Parse JSON to DATE64 field                           | '{"d":"2024-01-15"}', 'd DATE64' | {2024-01-15} |
+        | Parse JSON to DECIMAL with precision greater than 38 | '{"v":3.14}', 'v DECIMAL(40,2)'  | {3.14}       |
 
     # Spark parses TIME fields in `from_json`: the `spark.sql.timeType.enabled` gate lives in
     # `TimeExpression`, not in the type itself, so no configuration is needed here.
