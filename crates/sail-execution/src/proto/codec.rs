@@ -205,7 +205,7 @@ use sail_function::scalar::csv::from_csv::FromCSV;
 use sail_function::scalar::csv::to_csv::ToCsv;
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
 use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::date_format::DateFormat;
+use sail_function::scalar::datetime::date_format::{DateFormat, FromUnixTime};
 use sail_function::scalar::datetime::date_part::{DatePart, IntegerDatePart};
 use sail_function::scalar::datetime::date_trunc::DateTrunc;
 use sail_function::scalar::datetime::interval::{
@@ -218,10 +218,11 @@ use sail_function::scalar::datetime::make_timestamp_ntz::MakeTimestampNtz;
 use sail_function::scalar::datetime::make_ym_interval::MakeYmInterval;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
 use sail_function::scalar::datetime::next_day::NextDay;
-use sail_function::scalar::datetime::time::Time;
+use sail_function::scalar::datetime::time::{Time, TimeAddInterval};
 use sail_function::scalar::datetime::time_diff::TimeDiff;
 use sail_function::scalar::datetime::time_trunc::TimeTrunc;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp::numeric::EpochConvert;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
@@ -4960,6 +4961,44 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::SparkTime(r#gen::SparkTimeUdf { is_try }) => {
                 return Ok(Arc::new(ScalarUDF::from(Time::new(is_try))));
             }
+            UdfKind::SparkTimeAddInterval(r#gen::SparkTimeAddIntervalUdf {
+                is_subtract,
+                is_try,
+                target_precision,
+            }) => {
+                let target_precision = u8::try_from(target_precision)
+                    .ok()
+                    .filter(|&p| p <= 9)
+                    .ok_or_else(|| {
+                        plan_datafusion_err!(
+                            "invalid SparkTimeAddIntervalUdf target_precision: {target_precision}"
+                        )
+                    })?;
+                return Ok(Arc::new(ScalarUDF::from(TimeAddInterval::new(
+                    is_subtract,
+                    is_try,
+                    target_precision,
+                ))));
+            }
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone,
+                ansi_mode: _,
+                nullable,
+            }) => {
+                let tz_arc = || Arc::from(timezone.as_deref().unwrap_or("UTC"));
+                let udf: ScalarUDF = match name {
+                    "spark_date_format" | "date_format" => {
+                        if nullable {
+                            ScalarUDF::from(DateFormat::new_nullable(tz_arc()))
+                        } else {
+                            ScalarUDF::from(DateFormat::new(tz_arc()))
+                        }
+                    }
+                    "from_unixtime" => ScalarUDF::from(FromUnixTime::new(tz_arc())),
+                    _ => return plan_err!("unknown SparkContextUdf: {name}"),
+                };
+                return Ok(Arc::new(udf));
+            }
             UdfKind::SparkCeil(r#gen::SparkCeilUdf { ansi_mode }) => {
                 return Ok(Arc::new(ScalarUDF::from(Ceil::new(ansi_mode))));
             }
@@ -5338,7 +5377,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "url_encode" => Ok(Arc::new(ScalarUDF::from(UrlEncode::new()))),
             "delta_decode_path" => Ok(Arc::new(ScalarUDF::from(DeltaDecodePath::default()))),
             "delta_path_key" => Ok(Arc::new(ScalarUDF::from(DeltaPathKey::default()))),
-            _ => plan_err!("could not find scalar function: {name}"),
+            _ => {
+                if let Some(udf) = EpochConvert::from_name(name) {
+                    return Ok(Arc::new(ScalarUDF::from(udf)));
+                }
+                plan_err!("could not find scalar function: {name}")
+            }
         }
     }
 
@@ -5449,6 +5493,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MakeTime>()
             || node_inner.is::<TimeDiff>()
             || node_inner.is::<TimeTrunc>()
+            || node_inner.is::<EpochConvert>()
             || node_inner.is::<MakeYmInterval>()
             || node_inner.is::<Mask>()
             || node_inner.is::<ConcatWs>()
@@ -5686,6 +5731,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<Time>() {
             let is_try = func.is_try();
             UdfKind::SparkTime(r#gen::SparkTimeUdf { is_try })
+        } else if let Some(func) = node.inner().downcast_ref::<TimeAddInterval>() {
+            UdfKind::SparkTimeAddInterval(r#gen::SparkTimeAddIntervalUdf {
+                is_subtract: func.is_subtract(),
+                is_try: func.is_try(),
+                target_precision: u32::from(func.target_precision()),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<FromUnixTime>() {
+            UdfKind::SparkContext(r#gen::SparkContextUdf {
+                timezone: Some(func.session_timezone().to_string()),
+                ansi_mode: None,
+                nullable: true,
+            })
         } else if let Some(func) = node.inner().downcast_ref::<VariantGet>() {
             let safe = func.safe();
             let timezone = Some(func.timezone().to_owned());

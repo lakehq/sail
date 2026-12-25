@@ -383,6 +383,8 @@ message ExtendedScalarUdf {
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
     MetadataPreservingUdf metadata_preserving = 47;
     PreserveTypeMetadataUdf preserve_type_metadata = 48;
+    SparkContextUdf spark_context = 49;
+    SparkTimeAddIntervalUdf spark_time_add_interval = 50;
   }
 }
 
@@ -628,6 +630,18 @@ message SparkToCsvUdf {
 
 message SparkTimeUdf {
   bool is_try = 1;
+}
+
+message SparkTimeAddIntervalUdf {
+  bool is_subtract = 1;
+  bool is_try = 2;
+  uint32 target_precision = 3;
+}
+
+message SparkContextUdf {
+  optional string timezone = 1;
+  optional bool ansi_mode = 2;
+  bool nullable = 3;
 }
 
 message SparkFromJsonUdf {

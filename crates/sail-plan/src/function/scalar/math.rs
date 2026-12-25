@@ -11,6 +11,7 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{cast_with_type_metadata, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
@@ -19,6 +20,7 @@ use sail_function::error::generic_exec_err;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::interval::DayTimeIntervalToCalendarInterval;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
+use sail_function::scalar::datetime::time::{TimeAddInterval, compute_time_add_precision};
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::math::abs::Abs;
@@ -44,11 +46,56 @@ use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     coerce_timestamp_ntz_values, is_interval, session_timestamp_interval_arithmetic,
     session_timestamp_subtraction,
 };
+
+fn resolve_time_add_sub(
+    left: &Expr,
+    right: &Expr,
+    is_sub: bool,
+    context: &FunctionContextInput<'_>,
+) -> PlanResult<Option<Expr>> {
+    let (Ok((_, left_field)), Ok((_, right_field))) = (
+        left.to_field(context.schema),
+        right.to_field(context.schema),
+    ) else {
+        return Ok(None);
+    };
+    let left_raw = unwrap_dictionary_and_ree(left_field.data_type());
+    let right_raw = unwrap_dictionary_and_ree(right_field.data_type());
+    let is_time = |dt: &DataType| matches!(dt, DataType::Time32(_) | DataType::Time64(_));
+    let is_dt_iv = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime)
+        )
+    };
+    let matched = match (left_raw, right_raw) {
+        (t, r) if is_time(t) && (is_dt_iv(r) || r.is_null()) => {
+            Some((left, left_field.as_ref(), right, right_field.as_ref(), r))
+        }
+        (l, t) if !is_sub && is_time(t) && (is_dt_iv(l) || l.is_null()) => {
+            Some((right, right_field.as_ref(), left, left_field.as_ref(), l))
+        }
+        _ => None,
+    };
+    let Some((time_e, time_field, iv_e, iv_field, iv_raw)) = matched else {
+        return Ok(None);
+    };
+    let target_precision = compute_time_add_precision(time_field, iv_field)?;
+    let iv_arg = if iv_raw.is_null() {
+        cast(iv_e.clone(), DataType::Duration(TimeUnit::Microsecond))
+    } else {
+        iv_e.clone()
+    };
+    Ok(Some(
+        ScalarUDF::from(TimeAddInterval::new(is_sub, false, target_precision))
+            .call(vec![time_e.clone(), iv_arg]),
+    ))
+}
 
 fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<Expr> {
     let (left, right) = input.arguments.two()?;
@@ -135,6 +182,9 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
         Ok(arguments.one()?)
     } else {
         let (left, right) = arguments.two()?;
+        if let Some(expr) = resolve_time_add_sub(&left, &right, false, &function_context)? {
+            return Ok(expr);
+        }
         let (left_type, right_type) = (
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
@@ -224,6 +274,9 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
         ))
     } else {
         let (left, right) = arguments.two()?;
+        if let Some(expr) = resolve_time_add_sub(&left, &right, true, &function_context)? {
+            return Ok(expr);
+        }
         let (left_type, right_type) = (
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
