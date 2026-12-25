@@ -411,20 +411,6 @@ fn is_endpoint_not_found_type(error_type: Option<&str>) -> bool {
     error_type.is_some_and(|t| t.trim().eq_ignore_ascii_case("ENDPOINT_NOT_FOUND"))
 }
 
-fn is_delta_rename_endpoint_unavailable(error: &ApiError<delta_gen::RenameTableError>) -> bool {
-    match error.status() {
-        Some(reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED) => {
-            true
-        }
-        Some(reqwest::StatusCode::NOT_FOUND) => {
-            let code = legacy_error_code(error);
-            is_endpoint_not_found_type(code.as_deref())
-                || (!rename_table_recognized_delta_error(error) && code.is_none())
-        }
-        _ => false,
-    }
-}
-
 fn is_patch_rename_endpoint_unavailable<E>(error: &ApiError<E>) -> bool {
     match error.status() {
         Some(reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED) => {
@@ -1178,9 +1164,15 @@ impl UnityCatalogProvider {
             match result {
                 Ok(_) => return Ok(()),
                 Err(e) if e.status().is_some_and(|s| s.is_success()) => return Ok(()),
-                Err(e) if is_delta_rename_endpoint_unavailable(&e) => {
-                    // Latch unavailability for this catalog so subsequent renames skip the
-                    // unsupported endpoint and go straight to `PATCH /tables/{full_name}`.
+                Err(e)
+                    if matches!(
+                        e.status(),
+                        Some(
+                            reqwest::StatusCode::METHOD_NOT_ALLOWED
+                                | reqwest::StatusCode::NOT_IMPLEMENTED
+                        )
+                    ) =>
+                {
                     capabilities.mark_rename_unavailable();
                 }
                 Err(e) if is_delta_already_exists_error(&e) => {
@@ -1190,12 +1182,19 @@ impl UnityCatalogProvider {
                     ));
                 }
                 Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
-                    return Err(delta_not_found_error(
-                        &e,
-                        &source_catalog,
-                        &source_schema,
-                        Some(&canonical_source_name),
-                    ));
+                    let code = legacy_error_code(&e);
+                    if is_endpoint_not_found_type(code.as_deref()) {
+                        capabilities.mark_rename_unavailable();
+                    } else if code.is_some() || rename_table_recognized_delta_error(&e) {
+                        return Err(delta_not_found_error(
+                            &e,
+                            &source_catalog,
+                            &source_schema,
+                            Some(&canonical_source_name),
+                        ));
+                    }
+                    // A bare 404 can also mean the table disappeared. Try PATCH for
+                    // this rename without disabling V1 for other tables.
                 }
                 Err(e)
                     if e.status() == Some(reqwest::StatusCode::BAD_REQUEST)

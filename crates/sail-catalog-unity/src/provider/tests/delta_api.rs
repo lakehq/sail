@@ -644,6 +644,9 @@ async fn test_rename_delta_table_rejects_cross_schema_legacy_non_delta_and_maps_
     assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
 
     for (src_name, status, body, check_kind) in [
+        // A proxy can strip a missing table's error code. Fall back for this rename
+        // without disabling V1 for the other tables in the catalog.
+        ("t_ambiguous", 404, json!({}), "not_supported"),
         (
             "t_conflict",
             409,
@@ -680,12 +683,14 @@ async fn test_rename_delta_table_rejects_cross_schema_legacy_non_delta_and_maps_
         Mock::given(method("POST"))
             .and(delta_rename_path(src_name))
             .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
             .mount(&server)
             .await;
         if check_kind == "not_supported" {
             Mock::given(method("PATCH"))
                 .and(legacy_table_path(src_name))
                 .respond_with(ResponseTemplate::new(405).set_body_string("method not allowed"))
+                .expect(1)
                 .mount(&server)
                 .await;
         }
