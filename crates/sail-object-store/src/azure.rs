@@ -11,12 +11,14 @@ use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use log::debug;
-use object_store::azure::{
-    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzure, MicrosoftAzureBuilder,
+use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+    ReqwestConnector,
 };
 use object_store::{ClientConfigKey, ClientOptions, CredentialProvider, RetryConfig};
 use percent_encoding::percent_decode_str;
-use reqwest::header::HeaderValue;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Certificate, NoProxy, Proxy};
 use sail_common_datafusion::catalog::is_onelake_storage_host;
 use serde::Deserialize;
@@ -343,7 +345,9 @@ fn build_http_client(
     env: Option<&HashMap<String, String>>,
     bypass_proxy: bool,
 ) -> object_store::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
     if let Some(ct) = connect_timeout {
         builder = builder.connect_timeout(ct);
     }
@@ -596,7 +600,7 @@ impl OneLakeCredentialProvider {
         .map(PathBuf::from);
         let bearer_token = env_var(env, &["AZURE_STORAGE_TOKEN", "AZURE_ACCESS_TOKEN"]);
         let use_azure_cli = env_var(env, &["AZURE_STORAGE_USE_AZURE_CLI", "AZURE_USE_AZURE_CLI"])
-            .is_some_and(|v| parse_env_bool(&v));
+            .map(|v| parse_env_bool(&v));
 
         let fabric_source = || {
             let service_url = env_var(
@@ -735,14 +739,14 @@ impl OneLakeCredentialProvider {
                     }
                 } else if let Some(path) = token_file {
                     OneLakeTokenSource::TokenFile(path)
-                } else if use_azure_cli {
+                } else if use_azure_cli == Some(true) {
                     OneLakeTokenSource::AzureCli(AzureCliConfig {
                         tenant_id,
                         timeout: DEFAULT_AZURE_CLI_TIMEOUT,
                     })
                 } else {
                     let (msi, is_explicit) = msi_config_from_env(env, true)?;
-                    if is_explicit {
+                    if is_explicit || use_azure_cli == Some(false) {
                         OneLakeTokenSource::ManagedIdentity(msi)
                     } else {
                         OneLakeTokenSource::AutoManagedIdentityThenCli {
@@ -1422,6 +1426,78 @@ fn apply_azure_env_transport_options(mut builder: MicrosoftAzureBuilder) -> Micr
         .with_retry(RetryConfig::default())
 }
 
+#[derive(Debug)]
+struct OneLakeConnector(Arc<OneLakeCredentialProvider>);
+
+impl HttpConnector for OneLakeConnector {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(OneLakeStorageClient {
+            inner: ReqwestConnector::default().connect(options)?,
+            credentials: Arc::clone(&self.0),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct OneLakeStorageClient {
+    inner: HttpClient,
+    credentials: Arc<OneLakeCredentialProvider>,
+}
+
+#[async_trait]
+impl HttpService for OneLakeStorageClient {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let authorization = request.headers().get(AUTHORIZATION).cloned();
+        // Replay only the rejected read, even for paginated listings. Writes still
+        // invalidate the token so the next operation can use a rotated credential.
+        let retry = request.method().is_safe().then(|| request.clone());
+        let response = self.inner.execute(request).await?;
+        if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let Some(rejected) = authorization
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+        else {
+            return Ok(response);
+        };
+        self.credentials.invalidate_if_matching(rejected);
+        let Some(mut retry) = retry else {
+            return Ok(response);
+        };
+        if matches!(self.credentials.source, OneLakeTokenSource::StaticBearer(_)) {
+            return Ok(response);
+        }
+
+        let token = self
+            .credentials
+            .get_bearer_token()
+            .await
+            .map_err(|e| HttpError::new(HttpErrorKind::Unknown, e))?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|e| HttpError::new(HttpErrorKind::Unknown, e))?;
+        authorization.set_sensitive(true);
+        retry.headers_mut().insert(AUTHORIZATION, authorization);
+        let response = self.inner.execute(retry).await?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.credentials.invalidate_if_matching(&token);
+        }
+        Ok(response)
+    }
+}
+
+fn build_onelake_store(
+    builder: MicrosoftAzureBuilder,
+    credentials: Arc<OneLakeCredentialProvider>,
+) -> object_store::Result<MicrosoftAzure> {
+    builder
+        .with_http_connector(OneLakeConnector(Arc::clone(&credentials)))
+        .with_credentials(credentials)
+        .with_skip_signature(false)
+        .build()
+}
+
 /// Builds a [`MicrosoftAzure`] object store for `url`.
 ///
 /// OneLake URLs (`*.fabric.microsoft.com`) use [`OneLakeCredentialProvider`] for dynamic
@@ -1429,13 +1505,10 @@ fn apply_azure_env_transport_options(mut builder: MicrosoftAzureBuilder) -> Micr
 /// Non-OneLake Azure Storage URLs keep `MicrosoftAzureBuilder::from_env()` unchanged.
 pub(crate) fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
     if is_onelake_url(url) {
-        let credentials: AzureCredentialProvider = Arc::new(OneLakeCredentialProvider::from_env()?);
+        let credentials = Arc::new(OneLakeCredentialProvider::from_env()?);
         let builder = apply_azure_env_transport_options(MicrosoftAzureBuilder::new());
         let builder = apply_onelake_url(builder, url)?;
-        return builder
-            .with_credentials(credentials)
-            .with_skip_signature(false)
-            .build();
+        return build_onelake_store(builder, credentials);
     }
 
     MicrosoftAzureBuilder::from_env()
@@ -1686,6 +1759,148 @@ mod tests {
         let env = HashMap::from([("AZURE_USE_AZURE_CLI".to_string(), "Y".to_string())]);
         let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
         assert!(matches!(provider.source, OneLakeTokenSource::AzureCli(_)));
+    }
+
+    #[test]
+    fn onelake_cli_fallback_requires_an_unset_flag() {
+        let mut env = HashMap::new();
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert!(matches!(
+            provider.source,
+            OneLakeTokenSource::AutoManagedIdentityThenCli { .. }
+        ));
+
+        for key in ["AZURE_USE_AZURE_CLI", "AZURE_STORAGE_USE_AZURE_CLI"] {
+            env.insert(key.into(), "false".into());
+            let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+            assert!(matches!(
+                provider.source,
+                OneLakeTokenSource::ManagedIdentity(_)
+            ));
+            // The storage-specific flag takes precedence over the general flag.
+            env.insert(key.into(), "true".into());
+            let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+            assert!(matches!(provider.source, OneLakeTokenSource::AzureCli(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn token_requests_do_not_follow_redirects() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let redirected = Arc::clone(&hits);
+        let app = Router::new()
+            .route(
+                "/tenant/oauth2/v2.0/token",
+                post(|| async { axum::response::Redirect::temporary("/other") }),
+            )
+            .route(
+                "/other",
+                post(move || async move {
+                    redirected.fetch_add(1, Ordering::SeqCst);
+                    r#"{"access_token":"unexpected"}"#
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let env = HashMap::from([
+            ("AZURE_CLIENT_ID".into(), "client".into()),
+            ("AZURE_CLIENT_SECRET".into(), "secret".into()),
+            ("AZURE_TENANT_ID".into(), "tenant".into()),
+            ("AZURE_AUTHORITY_HOST".into(), format!("http://{addr}")),
+        ]);
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        let error = provider.get_bearer_token().await.unwrap_err();
+        assert!(error.to_string().contains("HTTP 307"), "{error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn storage_401_refreshes_only_the_rejected_token_and_retries_only_reads() {
+        use object_store::ObjectStoreExt;
+        use object_store::path::Path;
+        use reqwest::{Method, StatusCode};
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&requests);
+        let app = Router::new().fallback(move |method: Method, headers: axum::http::HeaderMap| {
+            let auth = headers[AUTHORIZATION].to_str().unwrap();
+            observed.lock().unwrap().push((method, auth.to_string()));
+            let status = match auth {
+                "Bearer rotated" => StatusCode::OK,
+                "Bearer forbidden" => StatusCode::FORBIDDEN,
+                _ => StatusCode::UNAUTHORIZED,
+            };
+            async move {
+                (
+                    status,
+                    [
+                        ("etag", "version"),
+                        ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+                    ],
+                    "data",
+                )
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        std::fs::write(&file, "old").unwrap();
+        let env = HashMap::from([(
+            "AZURE_STORAGE_TOKEN_FILE".into(),
+            file.to_string_lossy().into_owned(),
+        )]);
+        let credentials = Arc::new(OneLakeCredentialProvider::from_env_map(&env).unwrap());
+        let builder = MicrosoftAzureBuilder::new()
+            .with_account("onelake")
+            .with_container_name("workspace")
+            .with_endpoint(format!("http://{addr}"))
+            .with_allow_http(true);
+        let store = build_onelake_store(builder, Arc::clone(&credentials)).unwrap();
+        let path = Path::from("file");
+        assert_eq!(credentials.get_bearer_token().await.unwrap(), "old");
+        std::fs::write(&file, "rotated").unwrap();
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), b"data");
+
+        // The second rejection must also clear the cached token.
+        credentials.invalidate();
+        std::fs::write(&file, "rejected").unwrap();
+        assert!(matches!(
+            store.head(&path).await,
+            Err(object_store::Error::Unauthenticated { .. })
+        ));
+        std::fs::write(&file, "write").unwrap();
+        assert!(matches!(
+            store.put(&path, "data".into()).await,
+            Err(object_store::Error::Unauthenticated { .. })
+        ));
+        std::fs::write(&file, "forbidden").unwrap();
+        assert!(matches!(
+            store.get(&path).await,
+            Err(object_store::Error::PermissionDenied { .. })
+        ));
+        std::fs::write(&file, "unused").unwrap();
+        assert_eq!(credentials.get_bearer_token().await.unwrap(), "forbidden");
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                (Method::GET, "Bearer old".to_string()),
+                (Method::GET, "Bearer rotated".to_string()),
+                (Method::HEAD, "Bearer rejected".to_string()),
+                (Method::HEAD, "Bearer rejected".to_string()),
+                (Method::PUT, "Bearer write".to_string()),
+                (Method::GET, "Bearer forbidden".to_string()),
+            ]
+        );
     }
 
     #[tokio::test]
