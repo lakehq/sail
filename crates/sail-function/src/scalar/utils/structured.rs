@@ -212,11 +212,10 @@ pub(crate) fn write_primitive_cell_display(
 
 pub(crate) fn resolve_structured_data_type(
     dt: &spec::DataType,
-    session_timezone: &str,
+    _session_timezone: &str,
     timestamp_ntz: bool,
 ) -> Result<DataType> {
     let resolver = DataTypeResolver {
-        session_timezone: Arc::from(session_timezone),
         default_timestamp_ltz: !timestamp_ntz,
         use_large_var_types: false,
     };

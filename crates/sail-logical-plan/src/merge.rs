@@ -8,6 +8,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use datafusion::functions_aggregate::count::count_udaf;
+use datafusion_common::arrow::datatypes::Field;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_common::{
@@ -22,20 +23,23 @@ use datafusion_expr::logical_plan::{
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator,
-    ScalarUDF, UserDefinedLogicalNodeCore, cast, col, lit, when,
+    ScalarUDF, UserDefinedLogicalNodeCore, col, lit, when,
 };
 use educe::Educe;
 use log::trace;
 use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::utils::datetime::arrow_timezone_label;
+use sail_common_datafusion::metadata::fields_have_same_logical_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::check_constraints::apply_delta_check_constraint_filter;
 use crate::monotonic_id::MonotonicIdNode;
-use crate::row_level::{RowLevelEffectRequirements, StructFieldAlignment, align_row_level_value};
+use crate::row_level::{
+    RowLevelEffectRequirements, StructFieldAlignment, align_row_level_value, cast_to_target_field,
+    typed_null_for_field,
+};
 
 pub const SOURCE_PRESENT_COLUMN: &str = "__sail_merge_source_row_present";
 pub const TARGET_PRESENT_COLUMN: &str = "__sail_merge_target_row_present";
@@ -326,11 +330,10 @@ pub fn expand_merge(
             let field = target_plan.schema().field(index);
             align_row_level_value(
                 Expr::Column(Column::from_name(field.name().clone())),
-                field.data_type(),
-                target.data_type(),
+                field,
+                target,
                 options.case_sensitive,
                 StructFieldAlignment::FillMissingWithNull,
-                &arrow_timezone_label(&options.session_timezone),
             )?
         } else {
             if is_reserved_merge_column(
@@ -346,7 +349,7 @@ pub fn expand_merge(
                     target.name()
                 );
             }
-            lit(ScalarValue::try_new_null(target.data_type())?)
+            typed_null_for_field(target)?
         };
         target_proj_exprs.push(value.alias(target.name().clone()));
     }
@@ -969,7 +972,7 @@ fn build_default_merge_expansion(
                 .into_iter()
                 .map(Expr::Column)
                 .collect::<Vec<_>>();
-            expressions.push(lit(ScalarValue::try_new_null(field.data_type())?).alias(name));
+            expressions.push(typed_null_for_field(field)?.alias(name));
             source_metric_projected = LogicalPlanBuilder::from(source_metric_projected)
                 .project(expressions)?
                 .build()?;
@@ -1098,7 +1101,7 @@ fn build_cow_target_preserving_write_join(
             when(Expr::Column(match_mark.clone()), lit(true))
                 .otherwise(lit(ScalarValue::Boolean(None)))?
         } else {
-            lit(ScalarValue::try_new_null(field.data_type())?)
+            typed_null_for_field(field)?
         };
         target_rows_projection.push(expression.alias(field.name().clone()));
     }
@@ -1126,9 +1129,7 @@ fn build_cow_target_preserving_write_join(
     let mut source_only_projection = target_schema
         .fields()
         .iter()
-        .map(|field| {
-            Ok(lit(ScalarValue::try_new_null(field.data_type())?).alias(field.name().clone()))
-        })
+        .map(|field| Ok(typed_null_for_field(field)?.alias(field.name().clone())))
         .collect::<Result<Vec<_>>>()?;
     source_only_projection.extend(
         source_only_rows
@@ -1596,24 +1597,24 @@ fn align_merge_value(
 
 fn align_merge_value_with_alignment(
     value: Expr,
-    target_field: &datafusion_common::arrow::datatypes::Field,
+    target_field: &Field,
     value_schema: &DFSchemaRef,
     options: &MergeIntoOptions,
     alignment: StructFieldAlignment,
 ) -> Result<Expr> {
-    let source_type = value.get_type(value_schema)?;
-    if &source_type == target_field.data_type()
+    let (_, source_field) = value.to_field(value_schema)?;
+    if fields_have_same_logical_type(&source_field, target_field)
         && !alignment.expands_null_for(target_field.data_type())
+        && !alignment.needs_nested_null_expansion(target_field.data_type())
     {
-        return Ok(cast(value, target_field.data_type().clone()));
+        return Ok(cast_to_target_field(value, target_field));
     }
     align_row_level_value(
         value,
-        &source_type,
-        target_field.data_type(),
+        &source_field,
+        target_field,
         options.case_sensitive,
         alignment,
-        &arrow_timezone_label(&options.session_timezone),
     )
 }
 
@@ -1703,8 +1704,7 @@ fn build_insert_only_noop_projection(
         ) {
             continue;
         }
-        let null_value = ScalarValue::try_new_null(field.data_type())?;
-        projections.push(lit(null_value).alias(field.name().clone()));
+        projections.push(typed_null_for_field(field)?.alias(field.name().clone()));
     }
     projections.push(lit(RowLevelOperationType::Noop.as_i32()).alias(OPERATION_COLUMN));
     Ok(projections)
@@ -1737,8 +1737,7 @@ fn build_source_metric_plan(
 
     for field in target_schema.fields().iter() {
         if field.name() == path_column {
-            let null_value = ScalarValue::try_new_null(field.data_type())?;
-            path_expr = Some(lit(null_value).alias(path_column.to_string()));
+            path_expr = Some(typed_null_for_field(field)?.alias(path_column.to_string()));
             continue;
         }
         if is_merge_metadata_column(
@@ -1749,8 +1748,7 @@ fn build_source_metric_plan(
         ) {
             continue;
         }
-        let null_value = ScalarValue::try_new_null(field.data_type())?;
-        projections.push(lit(null_value).alias(field.name().clone()));
+        projections.push(typed_null_for_field(field)?.alias(field.name().clone()));
     }
 
     let Some(path_expr) = path_expr else {
@@ -1771,8 +1769,7 @@ fn build_source_metric_plan(
                         "MERGE source metric projection is missing metadata column '{metadata_column}'"
                     ))
                 })?;
-            let null_value = ScalarValue::try_new_null(field.data_type())?;
-            projections.push(lit(null_value).alias(metadata_column.to_string()));
+            projections.push(typed_null_for_field(field)?.alias(metadata_column.to_string()));
         }
     }
     projections.push(lit(RowLevelOperationType::SourceMetric.as_i32()).alias(OPERATION_COLUMN));

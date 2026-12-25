@@ -41,7 +41,7 @@ Feature: CAST date to numeric types follows Arrow cast rules
         """
         SELECT CAST(DATE '2023-01-15' AS <type>) AS result
         """
-      Then query error (?i)unsupported cast
+      Then query error (?i)(DATATYPE_MISMATCH\.CAST_WITHOUT_SUGGESTION|cannot cast|unsupported cast)
 
       Examples:
         | case                    | type          |

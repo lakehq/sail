@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Decimal128Array, Int64Array,
-    PrimitiveArray, PrimitiveBuilder, Time64MicrosecondArray, TimestampMicrosecondArray,
-    downcast_integer_array, new_empty_array, new_null_array,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, Decimal128Array, Float64Array,
+    Int64Array, PrimitiveArray, PrimitiveBuilder, Time64MicrosecondArray,
+    TimestampMicrosecondArray, downcast_integer_array, new_empty_array, new_null_array,
 };
+use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     ArrowTimestampType, DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
     DecimalType, Field, FieldRef, Float16Type, Float32Type, Float64Type, Int64Type,
@@ -17,109 +18,300 @@ use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::calendar::{MICROS_PER_SECOND, NANOS_PER_DAY, ticks_per_second};
+use sail_common::datetime::calendar::{NANOS_PER_DAY, ticks_per_second};
 use sail_common_datafusion::array::encoding::invoke_lifted_columnar;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
     short_circuit_empty_or_null, time_tick_i64, to_primitive_array, with_time_array,
-    with_timestamp_array,
+    with_timestamp_array, with_timestamp_unit,
 };
 
-// [CREDIT]: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala
-pub(super) fn timestamp_from_seconds(
-    seconds: &ArrayRef,
-    zone: &Arc<str>,
-    safe: bool,
-) -> Result<ArrayRef> {
-    let micros: TimestampMicrosecondArray = match seconds.data_type() {
-        DataType::Float16 => float_micros(
-            &to_primitive_array::<Float16Type>(seconds, "seconds", "timestamp")?,
-            safe,
-        )?,
-        DataType::Float32 => float_micros(
-            &to_primitive_array::<Float32Type>(seconds, "seconds", "timestamp")?,
-            safe,
-        )?,
-        DataType::Float64 => float_micros(
-            &to_primitive_array::<Float64Type>(seconds, "seconds", "timestamp")?,
-            safe,
-        )?,
-        DataType::Decimal32(..) => decimal_micros(
-            &to_primitive_array::<Decimal32Type>(seconds, "seconds", "timestamp")?,
-            i64::from,
-        ),
-        DataType::Decimal64(..) => decimal_micros(
-            &to_primitive_array::<Decimal64Type>(seconds, "seconds", "timestamp")?,
-            |x| x,
-        ),
-        DataType::Decimal128(..) => decimal_micros(
-            &to_primitive_array::<Decimal128Type>(seconds, "seconds", "timestamp")?,
-            |x| x as i64,
-        ),
-        DataType::Decimal256(..) => decimal_micros(
-            &to_primitive_array::<Decimal256Type>(seconds, "seconds", "timestamp")?,
-            |x| x.as_i128() as i64,
-        ),
-        _ => downcast_integer_array!(seconds => {
-            seconds.unary(|value| {
-                let micros = i128::from(value) * i128::from(MICROS_PER_SECOND);
-                micros.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-            })
-        }
-        dt => return exec_err!("expected numeric timestamp seconds, got {dt}")),
-    };
-    Ok(Arc::new(micros.with_timezone(Arc::clone(zone))))
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NumericTimestampMode {
+    #[default]
+    Ansi,
+    Legacy,
+    TryCast,
 }
 
-fn float_micros<T: ArrowPrimitiveType>(
-    values: &PrimitiveArray<T>,
-    safe: bool,
-) -> Result<TimestampMicrosecondArray>
-where
-    T::Native: Into<f64>,
-{
-    if safe {
-        return Ok(values.unary_opt(|value| {
-            let seconds = value.into();
-            seconds
-                .is_finite()
-                .then_some((seconds * MICROS_PER_SECOND as f64) as i64)
-        }));
+fn unit_scale(unit: TimeUnit) -> (i128, f64, i32) {
+    match unit {
+        TimeUnit::Second => (1, 1.0, 0),
+        TimeUnit::Millisecond => (1_000, 1_000.0, 3),
+        TimeUnit::Microsecond => (1_000_000, 1_000_000.0, 6),
+        TimeUnit::Nanosecond => (1_000_000_000, 1_000_000_000.0, 9),
     }
-    values.try_unary(|value| {
-        let seconds = value.into();
-        if !seconds.is_finite() {
-            return exec_err!(
-                "[CAST_INVALID_INPUT] The value {seconds} cannot be cast to \"TIMESTAMP\" because it is malformed"
-            );
-        }
-        let micros = seconds * MICROS_PER_SECOND as f64;
-        if !(i64::MIN as f64..=i64::MAX as f64).contains(&micros) {
-            return exec_err!(
-                "[CAST_OVERFLOW] The value {micros} cannot be cast to \"BIGINT\" due to an overflow"
-            );
-        }
-        Ok(micros as i64)
+}
+
+// [CREDIT]: https://github.com/apache/spark/blob/v4.3.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala
+pub(crate) fn timestamp_from_seconds(
+    seconds: &ArrayRef,
+    target_unit: TimeUnit,
+    is_ltz: bool,
+    mode: NumericTimestampMode,
+) -> Result<ArrayRef> {
+    let leaf_dt = unwrap_dictionary_and_ree(seconds.data_type()).clone();
+    let unpacked = if &leaf_dt != seconds.data_type() {
+        arrow::compute::cast(seconds.as_ref(), &leaf_dt)?
+    } else {
+        Arc::clone(seconds)
+    };
+    let tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
+    with_timestamp_unit!(target_unit, |T| {
+        let arr: PrimitiveArray<T> = timestamp_ticks::<T>(&unpacked, target_unit, mode)?;
+        Ok(Arc::new(arr.with_timezone_opt(tz)) as ArrayRef)
     })
 }
 
-// BigDecimal.longValue truncates towards zero and takes the low 64 bits.
-fn decimal_micros<T: DecimalType>(
-    values: &PrimitiveArray<T>,
-    low_bits: impl Fn(T::Native) -> i64,
-) -> TimestampMicrosecondArray
+fn timestamp_ticks<Out>(
+    seconds: &ArrayRef,
+    target_unit: TimeUnit,
+    mode: NumericTimestampMode,
+) -> Result<PrimitiveArray<Out>>
 where
-    T::Native: From<i32> + ArrowNativeTypeOp,
+    Out: ArrowPrimitiveType<Native = i64>,
 {
-    let shift = 6 - i32::from(values.scale());
+    let (ticks_per_sec, ticks_per_sec_f64, target_decimals) = unit_scale(target_unit);
+    macro_rules! prim {
+        ($T:ty) => {
+            seconds
+                .as_primitive_opt::<$T>()
+                .ok_or_else(|| exec_datafusion_err!("expected {} array", stringify!($T)))?
+        };
+    }
+    match seconds.data_type() {
+        DataType::Float16 => float_ticks(prim!(Float16Type), ticks_per_sec_f64, mode),
+        DataType::Float32 => float_ticks(prim!(Float32Type), ticks_per_sec_f64, mode),
+        DataType::Float64 => float_ticks(prim!(Float64Type), ticks_per_sec_f64, mode),
+        DataType::Decimal32(..) => Ok(decimal_ticks_i128(
+            prim!(Decimal32Type),
+            target_decimals,
+            i128::from,
+        )),
+        DataType::Decimal64(..) => Ok(decimal_ticks_i128(
+            prim!(Decimal64Type),
+            target_decimals,
+            i128::from,
+        )),
+        DataType::Decimal128(..) => Ok(decimal_ticks_i128(
+            prim!(Decimal128Type),
+            target_decimals,
+            |x| x,
+        )),
+        DataType::Decimal256(..) => Ok(decimal_ticks_i256(prim!(Decimal256Type), target_decimals)),
+        _ => downcast_integer_array!(seconds => {
+            Ok(seconds.unary(|value| {
+                let ticks = i128::from(value).saturating_mul(ticks_per_sec);
+                ticks.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            }))
+        }
+        dt => exec_err!("expected numeric timestamp seconds, got {dt}")),
+    }
+}
+
+fn float_ticks<T, Out>(
+    values: &PrimitiveArray<T>,
+    ticks_per_sec_f64: f64,
+    mode: NumericTimestampMode,
+) -> Result<PrimitiveArray<Out>>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<f64>,
+    Out: ArrowPrimitiveType<Native = i64>,
+{
+    const UPPER_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0_f64;
+    match mode {
+        NumericTimestampMode::Legacy => Ok(values.unary_opt(|value| {
+            let seconds = value.into();
+            seconds
+                .is_finite()
+                .then_some((seconds * ticks_per_sec_f64) as i64)
+        })),
+        NumericTimestampMode::TryCast => Ok(values.unary_opt(|value| {
+            let seconds = value.into();
+            if !seconds.is_finite() {
+                return None;
+            }
+            let ticks = seconds * ticks_per_sec_f64;
+            if ticks >= (i64::MIN as f64) && ticks < UPPER_EXCLUSIVE_F64 {
+                Some(ticks as i64)
+            } else {
+                None
+            }
+        })),
+        NumericTimestampMode::Ansi => values.try_unary(|value| {
+            let seconds = value.into();
+            if !seconds.is_finite() {
+                return exec_err!(
+                    "[CAST_INVALID_INPUT] The value {seconds} cannot be cast to \"TIMESTAMP\" because it is malformed"
+                );
+            }
+            let ticks = seconds * ticks_per_sec_f64;
+            if !(ticks >= (i64::MIN as f64) && ticks < UPPER_EXCLUSIVE_F64) {
+                return exec_err!(
+                    "[CAST_OVERFLOW] The value {ticks} cannot be cast to \"BIGINT\" due to an overflow"
+                );
+            }
+            Ok(ticks as i64)
+        }),
+    }
+}
+
+// BigDecimal.longValue truncates towards zero and takes the low 64 bits.
+fn decimal_ticks_i128<D, Out>(
+    values: &PrimitiveArray<D>,
+    target_decimals: i32,
+    to_i128: impl Fn(D::Native) -> i128,
+) -> PrimitiveArray<Out>
+where
+    D: DecimalType,
+    Out: ArrowPrimitiveType<Native = i64>,
+{
+    let shift = target_decimals - i32::from(values.scale());
     if shift >= 0 {
-        let factor = 10_i64.wrapping_pow(shift as u32);
-        values.unary(|x| low_bits(x).wrapping_mul(factor))
+        let exp = shift as u32;
+        if exp >= 64 {
+            values.unary(|_| 0_i64)
+        } else {
+            let factor = 10_u64.wrapping_pow(exp);
+            values.unary(|x| (to_i128(x) as u64).wrapping_mul(factor) as i64)
+        }
     } else {
-        let divisor = T::Native::from(10).pow_wrapping(shift.unsigned_abs());
-        values.unary(|x| low_bits(x.div_wrapping(divisor)))
+        let Some(divisor) = 10_i128.checked_pow(shift.unsigned_abs()) else {
+            return values.unary(|_| 0_i64);
+        };
+        values.unary(|x| (to_i128(x) / divisor) as i64)
+    }
+}
+
+fn decimal_ticks_i256<Out>(
+    values: &PrimitiveArray<Decimal256Type>,
+    target_decimals: i32,
+) -> PrimitiveArray<Out>
+where
+    Out: ArrowPrimitiveType<Native = i64>,
+{
+    let shift = target_decimals - i32::from(values.scale());
+    if shift >= 0 {
+        let exp = shift as u32;
+        if exp >= 64 {
+            values.unary(|_| 0_i64)
+        } else {
+            let factor = 10_u64.wrapping_pow(exp);
+            values.unary(|x| (x.as_i128() as u64).wrapping_mul(factor) as i64)
+        }
+    } else {
+        let Ok(divisor) = i256::from_i128(10).pow_checked(shift.unsigned_abs()) else {
+            return values.unary(|_| 0_i64);
+        };
+        values.unary(|x| x.wrapping_div(divisor).as_i128() as i64)
+    }
+}
+
+/// Converts a `Timestamp(LTZ)` or `Time32`/`Time64` array to an integer, floating-point, or
+/// decimal array using Spark's exact temporal-to-numeric semantics (called by `SparkCast`).
+pub(crate) fn eval_temporal_to_numeric_array(
+    array: &ArrayRef,
+    target_type: &DataType,
+    null_on_error: bool,
+    is_time: bool,
+) -> Result<ArrayRef> {
+    if array.data_type() == &DataType::Null {
+        return Ok(new_null_array(target_type, array.len()));
+    }
+    let (ticks, unit): (Int64Array, TimeUnit) = if is_time {
+        with_time_array!(array, |_T, arr, unit| {
+            Ok((arr.unary::<_, Int64Type>(time_tick_i64), unit))
+        })?
+    } else {
+        match array.data_type() {
+            DataType::Timestamp(_, None) => {
+                return exec_err!(
+                    "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast TIMESTAMP_NTZ to {target_type}"
+                );
+            }
+            DataType::Timestamp(_, Some(_)) => with_timestamp_array!(array, |T, arr| {
+                Ok((
+                    Int64Array::new(arr.values().clone(), arr.nulls().cloned()),
+                    <T as ArrowTimestampType>::UNIT,
+                ))
+            })?,
+            other => {
+                return Err(unsupported_data_type_exec_err(
+                    "spark_cast",
+                    "TIMESTAMP_LTZ",
+                    other,
+                ));
+            }
+        }
+    };
+
+    let factor = ticks_per_second(unit);
+    let src_scale: i8 = match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 3,
+        TimeUnit::Microsecond => 6,
+        TimeUnit::Nanosecond => 9,
+    };
+    let opts = CastOptions {
+        safe: null_on_error,
+        ..Default::default()
+    };
+
+    match target_type {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => {
+            let secs = if factor == 1 {
+                ticks
+            } else {
+                ticks.unary::<_, Int64Type>(|t| t.div_euclid(factor))
+            };
+            if target_type == &DataType::Int64 {
+                Ok(Arc::new(secs))
+            } else {
+                cast_with_options(&secs, target_type, &opts).map_err(|e| {
+                    exec_datafusion_err!(
+                        "[CAST_OVERFLOW] Cannot cast temporal value to \"{target_type}\": {e}"
+                    )
+                })
+            }
+        }
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            if is_time {
+                return exec_err!(
+                    "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast TIME to {target_type}"
+                );
+            }
+            let f64_arr: Float64Array =
+                ticks.unary::<_, Float64Type>(|t| (t as f64) / (factor as f64));
+            if target_type == &DataType::Float64 {
+                Ok(Arc::new(f64_arr))
+            } else {
+                Ok(cast_with_options(&f64_arr, target_type, &opts)?)
+            }
+        }
+        DataType::Decimal32(..)
+        | DataType::Decimal64(..)
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..) => {
+            let dec128: Decimal128Array = ticks
+                .unary::<_, Decimal128Type>(i128::from)
+                .with_precision_and_scale(20, src_scale)?;
+            cast_with_options(&dec128, target_type, &opts).map_err(|e| {
+                exec_datafusion_err!(
+                    "[NUMERIC_VALUE_OUT_OF_RANGE] Cannot represent temporal value as {target_type}: {e}"
+                )
+            })
+        }
+        other => exec_err!("unsupported temporal-to-numeric target type: {other}"),
     }
 }
 
