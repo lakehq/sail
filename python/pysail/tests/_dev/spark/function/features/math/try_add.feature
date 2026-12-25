@@ -101,3 +101,20 @@ Feature: try_add output schema
       Then query result
         | result            |
         | INTERVAL '3' YEAR |
+
+  Rule: Time and day-time interval addition
+
+    @spark-4.1
+    Scenario: try_add on TIME and day-time interval returns NULL on 24-hour overflow
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          try_add(TIME '23:00:00', INTERVAL '2' HOUR) AS ovf_lhs,
+          try_add(INTERVAL '2' HOUR, TIME '23:00:00') AS ovf_rhs,
+          CAST(try_add(TIME '10:15:30.25', INTERVAL '2' HOUR) AS STRING) AS ok_add,
+          try_add(TIME '01:00:00', INTERVAL '-2' HOUR) AS ovf_neg
+        """
+      Then query result
+        | ovf_lhs | ovf_rhs | ok_add      | ovf_neg |
+        | NULL    | NULL    | 12:15:30.25 | NULL    |

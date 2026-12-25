@@ -335,3 +335,95 @@ Feature: TIMESTAMP interval arithmetic uses the session time zone
     Then query result
       | values |
       | 2      |
+
+  Scenario: DATE + DayTimeInterval(DAY) stays DATE while sub-day DayTimeInterval promotes to TIMESTAMP_LTZ
+    Given config spark.sql.session.timeZone = America/Los_Angeles
+    Given config spark.sql.timestampType = TIMESTAMP_NTZ
+    When query
+      """
+      SELECT
+        typeof(DATE '2024-03-10' + INTERVAL '1' DAY) AS day_type,
+        DATE '2024-03-10' + INTERVAL '1' DAY AS day_add,
+        typeof(DATE '2024-03-10' + INTERVAL '02:30:00' HOUR TO SECOND) AS subday_type,
+        CAST(DATE '2024-03-10' + INTERVAL '02:30:00' HOUR TO SECOND AS STRING) AS subday_dst_gap,
+        DATE '2024-03-15' - DATE '2024-03-10' AS d_sub_d,
+        '2024-03-15' - DATE '2024-03-10' AS str_sub_d
+      """
+    Then query result
+      | day_type | day_add    | subday_type | subday_dst_gap      | d_sub_d          | str_sub_d        |
+      | date     | 2024-03-11 | timestamp   | 2024-03-10 03:30:00 | INTERVAL '5' DAY | INTERVAL '5' DAY |
+
+  Scenario: DATE + CalendarInterval with microseconds differs between ANSI, Legacy, and try_add
+    Given config spark.sql.session.timeZone = America/Los_Angeles
+    Given config spark.sql.ansi.enabled = false
+    When query
+      """
+      SELECT
+        DATE '2024-01-15' + make_interval(0, 0, 0, 1, 30, 0, 0) AS legacy_add,
+        try_add(DATE '2024-01-15', make_interval(0, 0, 0, 1, 2, 0, 0)) AS try_add_us
+      """
+    Then query result
+      | legacy_add | try_add_us |
+      | 2024-01-17 | NULL       |
+
+  Scenario: ANSI DATE + CalendarInterval with nonzero microseconds raises INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION
+    Given config spark.sql.ansi.enabled = true
+    When query
+      """
+      SELECT DATE '2024-01-15' + make_interval(0, 0, 0, 1, 2, 0, 0)
+      """
+    Then query error (?i)INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION
+
+  Scenario: TIMESTAMP - DATE localizes DATE at midnight in session timezone across midnight DST spring-forward
+    Given config spark.sql.session.timeZone = America/Sao_Paulo
+    When query
+      """
+      SELECT
+        TIMESTAMP '2018-11-04 02:00:00' - DATE '2018-11-04' AS ts_minus_midnight_dst_date,
+        '2018-11-04 02:00:00' + INTERVAL '1' HOUR AS str_plus_hour
+      """
+    Then query result
+      | ts_minus_midnight_dst_date          | str_plus_hour       |
+      | INTERVAL '0 01:00:00' DAY TO SECOND | 2018-11-04 03:00:00 |
+
+  Scenario: DATE BETWEEN string literal and date-interval bounds coerces accurately
+    When query
+      """
+      SELECT
+        d,
+        d BETWEEN '2002-05-08' AND CAST('2002-05-08' AS DATE) + INTERVAL 1 MONTH AS in_first_month,
+        d BETWEEN CAST('2002-05-08' AS DATE) + INTERVAL 1 MONTH AND '2002-12-08' AS in_later_range
+      FROM VALUES (DATE '2002-05-20'), (DATE '2002-07-01') AS t(d)
+      ORDER BY d
+      """
+    Then query result ordered
+      | d          | in_first_month | in_later_range |
+      | 2002-05-20 | true           | false          |
+      | 2002-07-01 | false          | true           |
+
+  Scenario: wide-year UTC calendar interval addition and nanosecond TIME minus string preserve precision
+    Given config spark.sql.session.timeZone = UTC
+    When query
+      """
+      SELECT
+        unix_seconds(timestamp_seconds(8500000000000) + INTERVAL '1' MONTH) AS wide_utc_add_month,
+        TIME '10:00:00.123456789' - '10:00:00.000000999' AS ns_time_sub_str
+      """
+    Then query result
+      | wide_utc_add_month | ns_time_sub_str                            |
+      | 8500002592000      | INTERVAL '00:00:00.123455' HOUR TO SECOND  |
+
+  Scenario Outline: DATE overflow raises DATETIME_OVERFLOW regardless of ANSI mode: <case>
+    Given config spark.sql.ansi.enabled = false
+    When query
+      """
+      SELECT <expr>
+      """
+    Then query error (?i)DATETIME_OVERFLOW
+
+    Examples:
+      | case                   | expr                                                                  |
+      | datediff i32::MIN      | datediff(DATE '1970-01-01', date_from_unix_date(-2147483648))         |
+      | date_sub i32::MIN      | date_sub(date_from_unix_date(-2147483648), 1)                         |
+      | DATE minus int         | date_from_unix_date(-2147483648) - 1                                  |
+      | DATE minus DATE micros | date_from_unix_date(2147483647) - date_from_unix_date(-2147483648)    |

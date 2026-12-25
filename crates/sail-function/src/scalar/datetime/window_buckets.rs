@@ -6,10 +6,13 @@ use datafusion::arrow::array::{Array, ListArray, StructArray, TimestampMicroseco
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use datafusion_common::cast::as_timestamp_microsecond_array;
-use datafusion_common::{Result, exec_err, internal_err, plan_err};
+use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+
+use crate::scalar::datetime::utils::common::unpack_columnar_to_array;
 
 /// Computes Spark `window` candidates at execute time, so the plan stays bounded
 /// regardless of the `windowDuration / slideDuration` ratio. For each input
@@ -63,7 +66,8 @@ impl ScalarUDFImpl for WindowBuckets {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let tz = if let [field] = args.arg_fields
-            && let DataType::Timestamp(TimeUnit::Microsecond, tz) = field.data_type()
+            && let DataType::Timestamp(TimeUnit::Microsecond, tz) =
+                unwrap_dictionary_and_ree(field.data_type())
         {
             tz.clone()
         } else {
@@ -99,7 +103,10 @@ impl ScalarUDFImpl for WindowBuckets {
             [t] => t,
             _ => return exec_err!("window_buckets requires 1 argument"),
         };
-        let array = time.to_array(number_rows)?;
+        if self.window_duration <= 0 || self.slide_duration <= 0 {
+            return exec_err!("window_buckets durations must be positive");
+        }
+        let array = unpack_columnar_to_array(time, number_rows)?;
         let times = as_timestamp_microsecond_array(&array)?;
 
         let DataType::List(item_field) = return_field.data_type() else {
@@ -113,7 +120,10 @@ impl ScalarUDFImpl for WindowBuckets {
             _ => return exec_err!("window_buckets bucket field type must be Timestamp(us, *)"),
         };
 
-        let n = (self.window_duration + self.slide_duration - 1) / self.slide_duration;
+        let win_dur = i128::from(self.window_duration);
+        let slide_dur = i128::from(self.slide_duration);
+        let start_t = i128::from(self.start_time);
+        let n = (win_dur + slide_dur - 1) / slide_dur;
         let mut starts: Vec<i64> = Vec::new();
         let mut ends: Vec<i64> = Vec::new();
         let mut offsets: Vec<i32> = Vec::with_capacity(times.len() + 1);
@@ -121,36 +131,42 @@ impl ScalarUDFImpl for WindowBuckets {
 
         for i in 0..times.len() {
             if !times.is_null(i) {
-                let ts = times.value(i);
-                let offset_us = (ts - self.start_time).rem_euclid(self.slide_duration);
+                let ts = i128::from(times.value(i));
+                let offset_us = (ts - start_t).rem_euclid(slide_dur);
                 let last_start = ts - offset_us;
                 for j in 0..n {
-                    let ws = last_start - j * self.slide_duration;
-                    let we = ws + self.window_duration;
-                    if ws <= ts && ts < we {
-                        starts.push(ws);
-                        ends.push(we);
+                    let ws = last_start - j * slide_dur;
+                    let we = ws + win_dur;
+                    if ws <= ts
+                        && ts < we
+                        && let (Ok(ws_i64), Ok(we_i64)) = (i64::try_from(ws), i64::try_from(we))
+                    {
+                        starts.push(ws_i64);
+                        ends.push(we_i64);
                     }
                 }
             }
-            offsets.push(starts.len() as i32);
+            let next_off = i32::try_from(starts.len()).map_err(|_| {
+                exec_datafusion_err!("window_buckets output exceeds Arrow List capacity")
+            })?;
+            offsets.push(next_off);
         }
 
         let start_arr = TimestampMicrosecondArray::from(starts).with_timezone_opt(tz.clone());
         let end_arr = TimestampMicrosecondArray::from(ends).with_timezone_opt(tz);
 
-        let struct_arr = StructArray::new(
+        let struct_arr = StructArray::try_new(
             struct_fields.clone(),
             vec![Arc::new(start_arr), Arc::new(end_arr)],
             None,
-        );
+        )?;
 
-        let list = ListArray::new(
+        let list = ListArray::try_new(
             item_field.clone(),
             OffsetBuffer::new(offsets.into()),
             Arc::new(struct_arr),
             None,
-        );
+        )?;
 
         Ok(ColumnarValue::Array(Arc::new(list)))
     }
