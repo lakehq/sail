@@ -147,14 +147,15 @@ Feature: Structured JSON, CSV, XML, and Variant temporal options and read vs wri
         SELECT
           to_csv(s) AS csv_out,
           to_json(s) AS json_out,
-          trim(to_xml(s, map('rowTag', 'r', 'indent', ''))) AS xml_out,
+          trim(BOTH ' \n\r' FROM to_xml(s, map('rowTag', 'r', 'indent', ''))) AS xml_out,
           CAST(from_json('{"d": 123.45}', 'd DECIMAL(50, 2)').d AS STRING) AS fj_num,
           CAST(from_json(to_json(s), 'd DECIMAL(50, 2)').d AS STRING) AS fj_wide,
+          CAST(from_json('{"d": 1234567890123456789012345678.95}', 'd DECIMAL(38, 2)').d AS STRING) AS fj_dec128,
           CAST(from_xml('<r><d>123.45</d></r>', 'd DECIMAL(50, 2)').d AS STRING) AS fx_num,
           CAST(from_xml(to_xml(s, map('rowTag', 'r')), 'd DECIMAL(50, 2)').d AS STRING) AS fx_wide,
           CAST(from_csv(to_csv(s), 'd DECIMAL(50, 2)').d AS STRING) AS fc_wide
         FROM wide
         """
       Then query result
-        | csv_out                                     | json_out                                          | xml_out                                                | fj_num | fj_wide                                     | fx_num | fx_wide                                     | fc_wide                                     |
-        | 1234567890123456789012345678901234567890.45 | {"d":1234567890123456789012345678901234567890.45} | <r><d>1234567890123456789012345678901234567890.45</d></r> | 123.45 | 1234567890123456789012345678901234567890.45 | 123.45 | 1234567890123456789012345678901234567890.45 | 1234567890123456789012345678901234567890.45 |
+        | csv_out                                     | json_out                                          | xml_out                                                | fj_num | fj_wide                                     | fj_dec128                       | fx_num | fx_wide                                     | fc_wide                                     |
+        | 1234567890123456789012345678901234567890.45 | {"d":1234567890123456789012345678901234567890.45} | <r><d>1234567890123456789012345678901234567890.45</d></r> | 123.45 | 1234567890123456789012345678901234567890.45 | 1234567890123456789012345678.95 | 123.45 | 1234567890123456789012345678901234567890.45 | 1234567890123456789012345678901234567890.45 |
