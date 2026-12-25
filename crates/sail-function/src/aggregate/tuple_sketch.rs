@@ -296,9 +296,6 @@ impl TupleSketchAccumulator {
 
     fn update(&mut self, keys: &ArrayRef, summaries: &Float64Array) -> Result<()> {
         // Spark ignores empty strings, binary values and arrays.
-        let string = |x: Option<&'_ str>| -> Option<Vec<u8>> {
-            x.filter(|x| !x.is_empty()).map(|x| x.as_bytes().to_vec())
-        };
         match keys.data_type() {
             DataType::Null => {}
             DataType::Int32 => {
@@ -325,15 +322,24 @@ impl TupleSketchAccumulator {
             }
             DataType::Utf8 => {
                 let keys = keys.as_string::<i32>().iter();
-                self.update_all(keys.map(|x| string(x).map(raw_bytes::from_vec)), summaries)
+                self.update_all(
+                    keys.map(|x| x.filter(|x| !x.is_empty()).map(raw_bytes::from_str)),
+                    summaries,
+                )
             }
             DataType::LargeUtf8 => {
                 let keys = keys.as_string::<i64>().iter();
-                self.update_all(keys.map(|x| string(x).map(raw_bytes::from_vec)), summaries)
+                self.update_all(
+                    keys.map(|x| x.filter(|x| !x.is_empty()).map(raw_bytes::from_str)),
+                    summaries,
+                )
             }
             DataType::Utf8View => {
                 let keys = keys.as_string_view().iter();
-                self.update_all(keys.map(|x| string(x).map(raw_bytes::from_vec)), summaries)
+                self.update_all(
+                    keys.map(|x| x.filter(|x| !x.is_empty()).map(raw_bytes::from_str)),
+                    summaries,
+                )
             }
             DataType::List(_) => {
                 let keys = as_list_array(keys)?
