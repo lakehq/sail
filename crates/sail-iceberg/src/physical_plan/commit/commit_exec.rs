@@ -369,27 +369,38 @@ impl IcebergCommitExec {
         self.expected_snapshot_id
     }
 
-    fn apply_schema_update(table_meta: &mut TableMetadata, new_schema: IcebergSchema) {
+    fn apply_schema_update(
+        table_meta: &mut TableMetadata,
+        new_schema: &IcebergSchema,
+    ) -> Result<bool> {
         let schema_id = new_schema.schema_id();
         let highest_field_id = new_schema.highest_field_id();
 
-        let mut replaced = false;
-        for schema in table_meta.schemas.iter_mut() {
-            if schema.schema_id() == schema_id {
-                *schema = new_schema.clone();
-                replaced = true;
-                break;
+        let added = if let Some(previous) = table_meta
+            .schemas
+            .iter()
+            .find(|schema| schema.schema_id() == schema_id)
+        {
+            if previous.fields() != new_schema.fields()
+                || previous.identifier_field_ids().collect::<HashSet<_>>()
+                    != new_schema.identifier_field_ids().collect::<HashSet<_>>()
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Cannot replace Iceberg schema {schema_id} with a different definition"
+                )));
             }
-        }
-        if !replaced {
+            false
+        } else {
             table_meta.schemas.push(new_schema.clone());
-        }
+            true
+        };
 
         table_meta.current_schema_id = schema_id;
         table_meta.last_column_id = table_meta.last_column_id.max(highest_field_id);
         table_meta.format_version = table_meta
             .format_version
-            .max(format_version_for_schema(&new_schema));
+            .max(format_version_for_schema(new_schema));
+        Ok(added)
     }
 
     fn apply_partition_spec_update(
@@ -1358,10 +1369,22 @@ impl IcebergCommitExec {
                 let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
                 Self::validate_requirements(Some(&table_meta), &commit_info.requirements)?;
                 if let Some(writer_schema) = writer_schema.as_ref() {
-                    crate::schema_evolution::validate_writer_schema_compatibility(
-                        writer_schema,
-                        &table_meta,
-                    )?;
+                    if commit_info.requirements.iter().any(|requirement| {
+                        matches!(requirement, TableRequirement::UuidMatch { .. })
+                    }) {
+                        crate::schema_evolution::validate_writer_schema_compatibility(
+                            writer_schema,
+                            &table_meta,
+                        )?;
+                    } else if table_meta.table_uuid.is_some()
+                        || table_meta.current_schema() != Some(writer_schema)
+                    {
+                        // A recreated v1 table can reuse both schema and field IDs.
+                        return Err(DataFusionError::Plan(
+                            "Iceberg commit failed: table UUID or schema changed for a table without a UUID"
+                                .to_string(),
+                        ));
+                    }
                 }
                 let mut attempt_removed_data_file_paths = removed_data_file_paths.clone();
                 let mut attempt_removed_delete_files = removed_delete_files.clone();
@@ -1455,13 +1478,8 @@ impl IcebergCommitExec {
                 let mut metadata_updates = Vec::new();
                 if let Some(new_schema) = commit_info.schema.clone() {
                     let schema_id = new_schema.schema_id();
-                    let should_add_schema = !table_meta
-                        .schemas
-                        .iter()
-                        .any(|schema| schema.schema_id() == schema_id);
                     let should_set_current_schema = table_meta.current_schema_id != schema_id;
-                    Self::apply_schema_update(&mut table_meta, new_schema.clone());
-                    if should_add_schema {
+                    if Self::apply_schema_update(&mut table_meta, &new_schema)? {
                         metadata_updates.push(TableUpdate::AddSchema {
                             schema: Box::new(new_schema),
                         });
@@ -3706,7 +3724,7 @@ mod tests {
                 .build()
                 .expect("long schema");
 
-            crate::operations::bootstrap::bootstrap_empty_table_metadata(
+            let base = crate::operations::bootstrap::bootstrap_empty_table_metadata(
                 &table_url,
                 &store_ctx,
                 string_schema,
@@ -3728,6 +3746,9 @@ mod tests {
                         encode_commit_meta(CommitMeta {
                             table_uri: table_url.to_string(),
                             row_count: 1,
+                            requirements: vec![TableRequirement::UuidMatch {
+                                uuid: base.table_metadata.table_uuid.expect("table UUID"),
+                            }],
                             writer_schema: Some(schema),
                             ..Default::default()
                         })
@@ -3768,7 +3789,7 @@ mod tests {
                 Url::parse("file:///tmp/writer-schema-compat-ok/").expect("table URL ok");
             let store_ok: Arc<dyn ObjectStore> = memory;
             let store_ctx_ok = StoreContext::new(store_ok, &table_url_ok).expect("store context");
-            crate::operations::bootstrap::bootstrap_empty_table_metadata(
+            let base = crate::operations::bootstrap::bootstrap_empty_table_metadata(
                 &table_url_ok,
                 &store_ctx_ok,
                 long_schema,
@@ -3789,6 +3810,9 @@ mod tests {
                     encode_commit_meta(CommitMeta {
                         table_uri: table_url_ok.to_string(),
                         row_count: 1,
+                        requirements: vec![TableRequirement::UuidMatch {
+                            uuid: base.table_metadata.table_uuid.expect("table UUID"),
+                        }],
                         writer_schema: Some(writer_schema),
                         ..Default::default()
                     })

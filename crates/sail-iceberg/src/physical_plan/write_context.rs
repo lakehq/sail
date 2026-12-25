@@ -68,6 +68,9 @@ pub struct IcebergWriteContext {
     pub(crate) rewrite_sort: Option<crate::procedure::RewriteSort>,
     pub base_table: Option<IcebergBaseWriteContext>,
     pub writer_schema: IcebergSchema,
+    /// Original schema for UUID-less tables when the writer itself evolves the schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_base_schema: Option<IcebergSchema>,
     pub writer_partition_spec: Option<PartitionSpec>,
     pub data_location: String,
     pub commit_writer_schema: bool,
@@ -251,19 +254,13 @@ pub fn prepare_iceberg_write_context(
         }
 
         let commit_writer_schema = schema_outcome.changed;
-        let commit_writer_partition_spec =
-            matches!(schema_mode, Some(SchemaMode::Overwrite)) && partition_spec.is_some();
-        // Match Apache Iceberg's `UpdateRequirements`: always assert table UUID for existing
-        // tables, and require unchanged schema/field-id state when this commit itself evolves
-        // the table schema. Non-schema-evolving writes validate writer-schema compatibility
-        // against the current table schema at commit time so compatible concurrent DDL (such
-        // as column renames, optional additions, and valid promotions) succeeds while
-        // incompatible schema replacements are rejected.
+        // Only a UUID lets us trust field IDs across compatible concurrent DDL.
+        // Schema updates also depend on the pinned schema and field ID allocation.
         let mut requirements = Vec::new();
         if let Some(uuid) = table_metadata.table_uuid {
             requirements.push(TableRequirement::UuidMatch { uuid });
         }
-        if commit_writer_schema {
+        if commit_writer_schema || table_metadata.table_uuid.is_none() {
             requirements.push(TableRequirement::LastAssignedFieldIdMatch {
                 last_assigned_field_id: table_metadata.last_column_id,
             });
@@ -271,6 +268,22 @@ pub fn prepare_iceberg_write_context(
                 current_schema_id: table_metadata.current_schema_id,
             });
         }
+        let commit_writer_partition_spec = if matches!(schema_mode, Some(SchemaMode::Overwrite))
+            && let Some(spec) = &partition_spec
+        {
+            // Even reusing the pinned default would undo a concurrent partition change.
+            requirements.push(TableRequirement::DefaultSpecIdMatch {
+                default_spec_id: table_metadata.default_spec_id,
+            });
+            if !table_metadata.partition_specs.contains(spec) {
+                requirements.push(TableRequirement::LastAssignedPartitionIdMatch {
+                    last_assigned_partition_id: table_metadata.last_partition_id,
+                });
+            }
+            true
+        } else {
+            false
+        };
         (
             schema_outcome.iceberg_schema,
             partition_spec,
@@ -335,6 +348,10 @@ pub fn prepare_iceberg_write_context(
         rewrite_lineage: false,
         rewrite_sort: None,
         base_table: base_metadata.map(IcebergBaseWriteContext::from_metadata),
+        legacy_base_schema: base_metadata
+            .filter(|metadata| commit_writer_schema && metadata.table_uuid.is_none())
+            .and_then(TableMetadata::current_schema)
+            .cloned(),
         writer_schema,
         writer_partition_spec,
         data_location: data_location.to_string(),

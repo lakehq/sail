@@ -814,8 +814,11 @@ impl ExecutionPlan for IcebergWriterExec {
                 schema: write_context
                     .commit_writer_schema
                     .then(|| write_context.writer_schema.clone()),
-                writer_schema: (!write_context.commit_writer_schema)
-                    .then(|| write_context.writer_schema.clone()),
+                writer_schema: if write_context.commit_writer_schema {
+                    write_context.legacy_base_schema.clone()
+                } else {
+                    Some(write_context.writer_schema.clone())
+                },
                 partition_spec: write_context
                     .commit_writer_partition_spec
                     .then(|| write_context.writer_partition_spec.clone())

@@ -1092,10 +1092,11 @@ fn validate_type_compatibility(
             )
         }
         (Type::Map(writer_map), Type::Map(current_map)) => {
-            if writer_map.key_field.id != current_map.key_field.id {
+            // Compare the entire key recursively. Dropping a struct field can collapse
+            // distinct keys even when all remaining field IDs are unchanged.
+            if writer_map.key_field != current_map.key_field {
                 return Err(DataFusionError::Plan(format!(
-                    "Iceberg commit failed: map key field id changed for '{}' from {} to {}. Reload table metadata and retry.",
-                    path, writer_map.key_field.id, current_map.key_field.id
+                    "Iceberg commit failed: map key changed for '{path}'. Reload table metadata and retry."
                 )));
             }
             if writer_map.value_field.id != current_map.value_field.id {
@@ -1104,14 +1105,6 @@ fn validate_type_compatibility(
                     path, writer_map.value_field.id, current_map.value_field.id
                 )));
             }
-            let key_path = qualified_field_name(path, "key");
-            validate_nested_field_compatibility(
-                &writer_map.key_field,
-                &current_map.key_field,
-                current_root,
-                format_version,
-                &key_path,
-            )?;
             let value_path = qualified_field_name(path, "value");
             validate_nested_field_compatibility(
                 &writer_map.value_field,
@@ -1551,6 +1544,54 @@ mod tests {
             msg.contains("Partition field"),
             "expected partition validation error, got {msg}"
         );
+    }
+
+    #[test]
+    fn writer_schema_compatibility_rejects_map_key_changes_but_allows_value_changes() -> Result<()>
+    {
+        use crate::datasource::type_converter::arrow_schema_to_iceberg;
+
+        let map_schema = |key: Vec<Field>, value: Vec<Field>| {
+            Schema::new(vec![Field::new_map(
+                "m",
+                "entries",
+                Field::new_struct("key", key, false),
+                Field::new_struct("value", value, true),
+                false,
+                true,
+            )])
+        };
+        let a = || Field::new("a", DataType::Int32, true);
+        let b = || Field::new("b", DataType::Int32, true);
+        let both = || vec![a(), b()];
+        let input = arrow_schema_to_iceberg(&map_schema(both(), both()))?;
+        let writer = SchemaEvolver::assign_schema_field_ids(&input)?;
+        let metadata = test_table_metadata(writer.clone(), None);
+        let validate_overwrite = |schema: Schema| {
+            let current = SchemaEvolver::evolve(&metadata, &schema, Some(SchemaMode::Overwrite))
+                .expect("overwrite schema");
+            assert_eq!(
+                writer.field_id_by_name("m.key"),
+                current.iceberg_schema.field_id_by_name("m.key")
+            );
+            validate_writer_schema_compatibility(
+                &writer,
+                &test_table_metadata(current.iceberg_schema, None),
+            )
+        };
+
+        validate_overwrite(map_schema(both(), vec![a()]))?;
+        for changed_key in [
+            vec![a()],
+            vec![a(), b(), Field::new("c", DataType::Int32, true)],
+            vec![a(), Field::new("b", DataType::Int64, true)],
+        ] {
+            assert!(matches!(
+                validate_overwrite(map_schema(changed_key, both())),
+                Err(DataFusionError::Plan(_))
+            ));
+        }
+        Ok(())
     }
 
     #[test]

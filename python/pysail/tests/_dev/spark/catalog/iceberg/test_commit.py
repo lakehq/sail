@@ -376,6 +376,19 @@ def test_ctas_records_rest_catalog_metadata_location(
     assert [(row["id"], row["name"]) for row in rows] == [(1, "a")]
 
 
+def test_ctas_from_commented_iceberg_column(spark: SparkSession, iceberg_rest_endpoint: str) -> None:
+    source = f"{NAMESPACE}.ctas_source"
+    target = f"{NAMESPACE}.ctas_copy"
+    spark.sql(f"CREATE TABLE {source} (id INT COMMENT 'source id', name STRING) USING iceberg")
+    spark.sql(f"INSERT INTO {source} VALUES (1, 'a')")  # noqa: S608
+    spark.sql(f"CREATE TABLE {target} USING iceberg AS SELECT name, id AS copied_id FROM {source}")  # noqa: S608
+
+    metadata = _load_table(iceberg_rest_endpoint, "ctas_copy")["metadata"]
+    assert metadata["current-schema-id"] == metadata["snapshots"][-1]["schema-id"]
+    assert len(metadata["schemas"]) == 1
+    assert [(row.name, row.copied_id) for row in spark.table(target).collect()] == [("a", 1)]
+
+
 def test_insert_advances_rest_catalog_metadata_location(
     spark: SparkSession,
     iceberg_rest_endpoint: str,

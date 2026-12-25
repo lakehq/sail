@@ -68,7 +68,7 @@ pub struct CommitMetaAction {
     pub lakehouse_table_json: Option<String>,
     /// Optional Iceberg Schema JSON (rare) to avoid huge Arrow schema.
     pub schema_json: Option<String>,
-    /// Planned Iceberg writer schema JSON for commit-time compatibility validation.
+    /// Schema to validate at commit, before any schema update by this writer.
     pub writer_schema_json: Option<String>,
     /// Optional PartitionSpec JSON (rare) to avoid huge Arrow schema.
     pub partition_spec_json: Option<String>,

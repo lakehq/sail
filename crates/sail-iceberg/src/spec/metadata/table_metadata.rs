@@ -17,7 +17,7 @@ use crate::spec::snapshots::{MAIN_BRANCH, Snapshot, SnapshotReference};
 use crate::spec::sort::SortOrder;
 
 /// Iceberg table metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TableMetadata {
     /// Integer Version for the format
@@ -85,7 +85,7 @@ pub struct TableMetadata {
 }
 
 /// Snapshot log entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SnapshotLog {
     /// Timestamp when the snapshot became current
@@ -95,7 +95,7 @@ pub struct SnapshotLog {
 }
 
 /// Metadata log entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct MetadataLog {
     /// Timestamp when the metadata file was created

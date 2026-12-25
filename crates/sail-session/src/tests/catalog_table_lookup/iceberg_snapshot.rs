@@ -242,6 +242,87 @@ async fn test_iceberg_onelake_different_authority_metadata_shares_pin_with_direc
     Ok(())
 }
 
+const FRIENDLY_ROOT: &str = "memory://friendly/ws/i/";
+const CANONICAL_ROOT: &str = "memory://guid/i/";
+
+async fn canonical_root_fixture() -> TestResult<(Fixture, Arc<InMemory>, Arc<InMemory>)> {
+    let fixture = Fixture::try_new(&[]).await?;
+    fixture
+        .session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(Arc::new(IcebergLakeSource))?;
+    let friendly = register_memory_store(&fixture, "memory://friendly")?;
+    let guid = register_memory_store(&fixture, "memory://guid")?;
+    Ok((fixture, friendly, guid))
+}
+
+#[tokio::test]
+async fn test_iceberg_canonical_root_path_pin_applies_to_catalog_alias() -> TestResult {
+    let (fixture, _, guid) = canonical_root_fixture().await?;
+    let (path, contents) = metadata(1);
+    guid.put(&path, contents.replace(LOCATION, CANONICAL_ROOT).into())
+        .await?;
+
+    let mut options = create_table_options(&["k", "v"]);
+    options.location = Some(FRIENDLY_ROOT.to_string());
+    options.properties = vec![
+        ("table_type".to_string(), "ICEBERG".to_string()),
+        (
+            "metadata_location".to_string(),
+            format!("{CANONICAL_ROOT}metadata/v2.metadata.json"),
+        ),
+    ];
+    fixture
+        .session
+        .extension::<CatalogManager>()?
+        .create_table(&["i"], options)
+        .await?;
+    // Publish the catalog version after the direct path read has pinned v1.
+    fixture.on_request("i", async move {
+        let (path, contents) = metadata(2);
+        let _ = guid
+            .put(&path, contents.replace(LOCATION, CANONICAL_ROOT).into())
+            .await;
+    })?;
+
+    let plan = union_all([
+        select(read_path("iceberg", CANONICAL_ROOT, &[]), &["k"]),
+        select(read_table(&["i"], &[]), &["k"]),
+    ])?;
+    assert_eq!(iceberg_columns(&fixture, plan).await?, vec![1, 1]);
+    assert_eq!(
+        iceberg_columns(&fixture, read(read_table(&["i"], &[]))).await?,
+        vec![2]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_canonical_root_paths_with_distinct_uuids_read_separate_tables() -> TestResult
+{
+    let (fixture, friendly, guid) = canonical_root_fixture().await?;
+    let (path, contents) = metadata(1);
+    friendly
+        .put(
+            &Path::from(format!("ws/{path}")),
+            contents.replace(LOCATION, CANONICAL_ROOT).into(),
+        )
+        .await?;
+
+    // Both metadata files name the same root, but the direct path has a different UUID.
+    let other = metadata(2).1.replace(LOCATION, CANONICAL_ROOT).replace(
+        "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+        "11111111-2222-4333-8444-555555555555",
+    );
+    guid.put(&path, other.into()).await?;
+    let plan = union_all([
+        select(read_path("iceberg", FRIENDLY_ROOT, &[]), &["k"]),
+        select(read_path("iceberg", CANONICAL_ROOT, &[]), &["k"]),
+    ])?;
+    assert_eq!(iceberg_columns(&fixture, plan).await?, vec![1, 2]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_iceberg_time_travel_does_not_hijack_or_block_pins() -> TestResult {
     let (fixture, store) = try_new_with_iceberg_table().await?;
@@ -1029,6 +1110,148 @@ async fn test_iceberg_self_reading_append_rejects_recreated_uuid_and_deleted_tar
 }
 
 #[tokio::test]
+async fn test_iceberg_mixed_authorities_reject_recreated_table() -> TestResult {
+    const CREATE: &str = "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/' TBLPROPERTIES ('table_type'='ICEBERG')";
+    for plan in [
+        from_ast_statement(parse_one_statement(
+            "INSERT INTO i SELECT k, v FROM iceberg.`memory:///i/` UNION ALL SELECT k, v FROM hook",
+        )?)?,
+        make_iceberg_path_write_plan(
+            parse_query_plan("SELECT k, v FROM i UNION ALL SELECT k, v FROM hook")?,
+            spec::SaveMode::Overwrite,
+            vec![],
+        ),
+    ] {
+        let (fixture, store) = try_new_sql_iceberg_table(CREATE).await?;
+        let session = fixture.session.clone();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        fixture.on_request("hook", async move {
+            let result = tokio::spawn(async move {
+                run_sql_collect(&session, "DROP TABLE i").await?;
+                let entries = store
+                    .list(Some(&Path::from("i/metadata")))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                for entry in entries {
+                    store
+                        .delete(&entry.location)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                run_sql_collect(&session, CREATE).await?;
+                run_sql_collect(&session, "INSERT INTO i VALUES (9, 90)").await?;
+                Ok::<_, String>(())
+            })
+            .await;
+            let _ = tx.send(result);
+        })?;
+
+        let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+            .await?
+            .plan;
+        rx.try_recv()???;
+        let err = require_err(
+            Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+            "a mixed path/catalog write must reject a changed table UUID",
+        )?;
+        assert!(err.to_string().contains("UUID"), "unexpected error: {err}");
+        assert_eq!(
+            query_kv_rows(&fixture.session, "SELECT k, v FROM i").await?,
+            vec![(9, 90)]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_catalog_write_rechecks_legacy_path_pin() -> TestResult {
+    let (fixture, store) = try_new_with_iceberg_table().await?;
+    let file = Path::from("i/metadata/v1.metadata.json");
+    let legacy = |name: &str| {
+        format!(
+            r#"{{"format-version":1,"location":"{LOCATION}","last-updated-ms":0,"last-column-id":1,
+                 "schema":{{"type":"struct","fields":[{{"id":1,"name":"{name}","type":"long","required":false}}]}},
+                 "partition-spec":[]}}"#
+        )
+    };
+    store.put(&file, legacy("k").into()).await?;
+    let mut options = create_table_options(&["k"]);
+    options.location = Some(LOCATION.to_string());
+    options.properties = vec![
+        ("table_type".to_string(), "ICEBERG".to_string()),
+        ("metadata_location".to_string(), format!("memory:///{file}")),
+    ];
+    fixture
+        .session
+        .extension::<CatalogManager>()?
+        .create_table(&["i_named"], options)
+        .await?;
+    let sql = "INSERT INTO i_named SELECT k FROM iceberg.`memory:///i/`";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+
+    // The catalog pointer, schema ID, field ID and timestamp are all unchanged.
+    store.put(&file, legacy("v").into()).await?;
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "a catalog write must reject a reused metadata file without a UUID",
+    )?;
+    assert!(err.to_string().contains("UUID"), "unexpected error: {err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_rest_write_rejects_reused_metadata_location_with_new_uuid() -> TestResult {
+    use datafusion::logical_expr::Extension;
+    use sail_common_datafusion::catalog::MetadataPointerAuthority;
+    use sail_iceberg::IcebergWriteNode;
+
+    let (fixture, _) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/' TBLPROPERTIES ('table_type'='ICEBERG')",
+    ).await?;
+    let sql = "INSERT INTO i SELECT k, v FROM iceberg.`memory:///i/`";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let mut write = None;
+    logical.apply(|plan| {
+        if let LogicalPlan::Extension(ext) = plan
+            && let Some(node) = ext.node.as_any().downcast_ref::<IcebergWriteNode>()
+        {
+            write = Some((ext.node.inputs()[0].clone(), node.options().clone()));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let (input, mut options) = write.ok_or("missing Iceberg write")?;
+    // Simulate a REST catalog reporting a new identity at the same file.
+    let context = options
+        .lakehouse_table
+        .as_mut()
+        .ok_or("missing catalog context")?;
+    context.pointer = MetadataPointerAuthority::IcebergRest;
+    context.table_identity.table_id = Some("11111111-2222-3333-4444-555555555555".to_string());
+    let logical = LogicalPlan::Extension(Extension {
+        node: Arc::new(IcebergWriteNode::new(Arc::new(input), options)?),
+    });
+    let err = require_err(
+        Box::pin(fixture.session.state().create_physical_plan(&logical)).await,
+        "a REST UUID change must override a matching metadata location",
+    )?;
+    assert!(err.to_string().contains("UUID"), "unexpected error: {err}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_iceberg_mixed_path_and_catalog_managed_pins_share_table_root() -> TestResult {
     // Case 1: Live path read -> concurrent append -> catalog-managed INSERT OVERWRITE.
     let (fixture, _store) = try_new_sql_iceberg_table(
@@ -1135,28 +1358,73 @@ async fn test_iceberg_mixed_path_and_catalog_managed_pins_share_table_root() -> 
             recreated_meta.into(),
         )
         .await?;
-    let mut other_options = create_table_options(&["k", "v"]);
-    other_options.format = "iceberg".to_string();
-    other_options.location = Some(LOCATION.to_string());
-    other_options.properties = vec![
-        ("table_type".to_string(), "ICEBERG".to_string()),
-        (
-            "metadata_location".to_string(),
-            "memory:///i/metadata_other/v1.metadata.json".to_string(),
-        ),
-    ];
-    fixture3
-        .session
-        .extension::<CatalogManager>()?
-        .create_table(&["i_other"], other_options)
+    let register = |file: &str| {
+        let mut options = create_table_options(&["k", "v"]);
+        options.location = Some(LOCATION.to_string());
+        options.properties = vec![
+            ("table_type".to_string(), "ICEBERG".to_string()),
+            ("metadata_location".to_string(), format!("{LOCATION}{file}")),
+        ];
+        options
+    };
+    let manager = fixture3.session.extension::<CatalogManager>()?;
+    manager
+        .create_table(&["i_other"], register("metadata_other/v1.metadata.json"))
         .await?;
     let plan3 = union_all([
         select(read_path("iceberg", LOCATION, &[]), &["k"]),
         select(read_table(&["i_other"], &[]), &["k"]),
     ])?;
-    // First read sees original 1-column table (UUID 9c12d441...); second read sees distinct
-    // 2-column table (UUID 11111111...) without aliasing the TableRoot pin.
     assert_eq!(iceberg_columns(&fixture3, plan3).await?, vec![1, 2]);
+
+    // A second read of the path must retain its own pin even if the catalog table
+    // acquired the first pin at this root.
+    let log = Arc::clone(&store3);
+    fixture3.on_request("i", async move {
+        let (path, contents) = metadata(2);
+        let _ = log.put(&path, contents.into()).await;
+    })?;
+    let plan3 = union_all([
+        select(read_table(&["i_other"], &[]), &["k"]),
+        select(read_path("iceberg", LOCATION, &[]), &["k"]),
+        select(read_table(&["i"], &[]), &["k"]),
+        select(
+            read_path("iceberg", LOCATION, &[("metadataAsDataRead", "true")]),
+            &["k"],
+        ),
+    ])?;
+    assert_eq!(iceberg_columns(&fixture3, plan3).await?, vec![2, 1, 1, 1]);
+    assert_eq!(
+        iceberg_columns(&fixture3, read(read_path("iceberg", LOCATION, &[]))).await?,
+        vec![2]
+    );
+
+    // Distinct catalog names can deliberately target different UUIDs at the same root.
+    manager
+        .create_table(&["i_named"], register("metadata/v2.metadata.json"))
+        .await?;
+    let sql = "INSERT INTO i_other SELECT k, v FROM i_named";
+    let logical = Box::pin(
+        fixture3
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let physical = Box::pin(fixture3.session.state().create_physical_plan(&logical)).await?;
+    let expected = sail_iceberg::TableRequirement::UuidMatch {
+        uuid: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555")?,
+    };
+    let mut found_target = false;
+    physical.apply(|plan| {
+        if let Some(writer) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<sail_iceberg::physical_plan::IcebergWriterExec>()
+        {
+            found_target = writer.write_context().requirements.contains(&expected);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(found_target, "the writer must require i_other's UUID");
     Ok(())
 }
 
