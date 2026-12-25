@@ -55,31 +55,6 @@ impl DateFormat {
     }
 }
 
-pub(crate) fn format_timestamp_value(
-    value: i64,
-    time_unit: &TimeUnit,
-    tz: Option<&Arc<str>>,
-    format: &DateTimeFormat,
-) -> Result<String> {
-    let mut out = String::with_capacity(32);
-    match tz {
-        Some(raw_tz) => {
-            let zone = SparkTimeZone::parse(raw_tz).map_err(|e| exec_datafusion_err!("{e}"))?;
-            let zone_rule = resolve_zone_rule(zone, raw_tz);
-            let mut span = None;
-            let input = WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
-                value, *time_unit, zone, raw_tz, zone_rule, &mut span,
-            )?;
-            format.write_into(input, &mut out)?;
-        }
-        None => {
-            let input = WideDateTimeFormatInput::from_ntz_ticks(value, *time_unit)?;
-            format.write_into(input, &mut out)?;
-        }
-    }
-    Ok(out)
-}
-
 impl ScalarUDFImpl for DateFormat {
     fn name(&self) -> &str {
         "spark_date_format"

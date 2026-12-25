@@ -598,3 +598,32 @@ Feature: Variant type functions (parse_json, is_variant_null, variant_get)
         | America/Los_Angeles | 1561939200120000 | 2019-06-30 17:00:00.12 | -07:00 |
         | UTC                 | 0                | 1970-01-01 00:00:00    | +00:00 |
         | +05:30              | 0                | 1970-01-01 05:30:00    | +05:30 |
+
+  Rule: Variant extraction preserves declared TIME(p) precision
+
+    @spark-4.1
+    Scenario: variant_get and try_variant_get from VARIANT to TIME(p) preserve declared precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(7)') AS vg7,
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(8)') AS vg8,
+          try_variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(4)') AS vg4,
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(1)') AS vg1,
+          typeof(variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(7)')) AS ty7,
+          typeof(try_variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(4)')) AS ty4
+        """
+      Then query schema
+        """
+        root
+         |-- vg7: time(7) (nullable = true)
+         |-- vg8: time(8) (nullable = true)
+         |-- vg4: time(4) (nullable = true)
+         |-- vg1: time(1) (nullable = true)
+         |-- ty7: string (nullable = false)
+         |-- ty4: string (nullable = false)
+        """
+      And query result
+        | vg7              | vg8               | vg4           | vg1        | ty7     | ty4     |
+        | 12:34:56.1234567 | 12:34:56.12345678 | 12:34:56.1234 | 12:34:56.1 | time(7) | time(4) |
