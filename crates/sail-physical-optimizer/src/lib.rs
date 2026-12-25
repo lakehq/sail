@@ -5,7 +5,6 @@ use std::sync::Arc;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
-use datafusion::physical_optimizer::eliminate_constant_join::EliminateConstantJoin;
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::hash_join_buffering::HashJoinBuffering;
@@ -46,6 +45,7 @@ mod correlation_cast;
 mod explicit_repartition;
 mod filter_pushdown;
 mod input_file_name;
+mod join_hint;
 mod join_reorder;
 mod key_distribution;
 mod mixed_numeric;
@@ -74,12 +74,13 @@ pub fn get_physical_optimizers(
     // FIXME: DataFusion's CAST statistics can retain invalid exact bounds/null
     // counts. Fix their propagation for non-order-preserving and fallible casts.
     rules.push(Arc::new(AggregateStatistics::new()));
-    rules.push(Arc::new(EliminateConstantJoin::new()));
+    rules.push(Arc::new(join_hint::EliminateConstantJoin));
     if options.enable_join_reorder {
         rules.push(Arc::new(JoinReorder::new(options.join_reorder)));
     }
     rules.push(Arc::new(JoinSelection::new()));
     rules.push(Arc::new(SelectSemiJoinBuildSide));
+    rules.push(Arc::new(join_hint::ApplyJoinHints));
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));
     rules.push(Arc::new(FilterPushdown::new()));

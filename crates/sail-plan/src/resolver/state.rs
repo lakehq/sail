@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
+use datafusion_common::{
+    DFSchema, DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference,
+};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
@@ -20,6 +22,27 @@ use crate::resolver::query::{
     MissingInputResolution, TableOrigin,
 };
 use crate::shared_cte::CteDefinition;
+
+type SchemaKey = Vec<(Option<TableReference>, String)>;
+
+/// Controls how outer named join hints traverse a synthetic `INTERSECT`/`EXCEPT` join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpHintBarrier {
+    /// Outer named hints may traverse both branches and override any lifted left-branch hint.
+    None,
+    /// A non-relation barrier hint was lifted from the left branch; block left-branch traversal
+    /// while still allowing outer named hints to reach the right branch.
+    LeftOnly,
+    /// An unnamed hint was placed directly on the set operation itself; block both branches.
+    Both,
+}
+
+fn schema_key(schema: &DFSchema) -> SchemaKey {
+    schema
+        .iter()
+        .map(|(qualifier, field)| (qualifier.cloned(), field.name().clone()))
+        .collect()
+}
 
 /// Identifies what a catalog table read scans.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -326,11 +349,23 @@ pub(super) struct PlanResolverState {
     next_lateral_id: usize,
     pub metadata_references: Vec<spec::ObjectName>,
     pub has_metadata_distinct: bool,
+    /// Whether this statement has entered a subquery scope, even after returning to its parent.
+    pub has_subqueries: bool,
     /// Metadata fields already referenced by a resolved child operator.
     pub bound_metadata: HashSet<String>,
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
+    /// Original relation boundaries, including temporary views without a SubqueryAlias.
+    hint_relations: Vec<(
+        std::mem::Discriminant<LogicalPlan>,
+        SchemaKey,
+        Option<SchemaKey>,
+        TableReference,
+    )>,
+    /// Synthetic semi/anti joins lowered from INTERSECT/EXCEPT set operations:
+    /// `(left_schema_key, right_schema_key, barrier)`.
+    synthetic_set_op_joins: Vec<(SchemaKey, SchemaKey, SetOpHintBarrier)>,
     /// A map from the generated opaque field ID to field information.
     fields: HashMap<String, FieldInfo>,
     /// An output schema of each DataFrame plan ID, for checking references against it.
@@ -405,9 +440,12 @@ impl PlanResolverState {
             next_lateral_id: 0,
             metadata_references: vec![],
             has_metadata_distinct: false,
+            has_subqueries: false,
             bound_metadata: HashSet::new(),
             next_origin: 0,
             relation_names: HashMap::new(),
+            hint_relations: vec![],
+            synthetic_set_op_joins: vec![],
             fields: HashMap::new(),
             plan_schemas: HashMap::new(),
             outer_query_schema: None,
@@ -440,6 +478,85 @@ impl PlanResolverState {
         let reference = TableReference::bare(format!("#relation:{}", uuid::Uuid::new_v4()));
         self.relation_names.insert(reference.clone(), name);
         reference
+    }
+
+    pub fn register_hint_relation(&mut self, plan: &LogicalPlan, name: TableReference) {
+        let input = plan
+            .inputs()
+            .first()
+            .map(|input| schema_key(input.schema()));
+        self.hint_relations.push((
+            std::mem::discriminant(plan),
+            schema_key(plan.schema()),
+            input,
+            name,
+        ));
+    }
+
+    pub fn hint_relation(&self, plan: &LogicalPlan) -> Option<&TableReference> {
+        let discriminant = std::mem::discriminant(plan);
+        let output = schema_key(plan.schema());
+        let input = plan
+            .inputs()
+            .first()
+            .map(|input| schema_key(input.schema()));
+        self.hint_relations.iter().rev().find_map(
+            |(expected_kind, expected_output, expected_input, name)| {
+                (*expected_kind == discriminant
+                    && *expected_output == output
+                    && *expected_input == input)
+                    .then_some(name)
+            },
+        )
+    }
+
+    pub fn register_synthetic_set_op_join(
+        &mut self,
+        plan: &LogicalPlan,
+        barrier: SetOpHintBarrier,
+    ) {
+        if let LogicalPlan::Join(join) = plan {
+            self.synthetic_set_op_joins.push((
+                schema_key(join.left.schema()),
+                schema_key(join.right.schema()),
+                barrier,
+            ));
+        }
+    }
+
+    pub fn is_synthetic_set_op_join(&self, join: &datafusion_expr::Join) -> bool {
+        let left = schema_key(join.left.schema());
+        let right = schema_key(join.right.schema());
+        self.synthetic_set_op_joins
+            .iter()
+            .any(|(l, r, _)| *l == left && *r == right)
+    }
+
+    pub fn set_op_hint_barrier(&self, join: &datafusion_expr::Join) -> SetOpHintBarrier {
+        let left = schema_key(join.left.schema());
+        let right = schema_key(join.right.schema());
+        self.synthetic_set_op_joins
+            .iter()
+            .rev()
+            .find(|(l, r, _)| *l == left && *r == right)
+            .map_or(SetOpHintBarrier::None, |(_, _, barrier)| *barrier)
+    }
+
+    pub fn set_set_op_hint_barrier(
+        &mut self,
+        join: &datafusion_expr::Join,
+        barrier: SetOpHintBarrier,
+    ) {
+        let left = schema_key(join.left.schema());
+        let right = schema_key(join.right.schema());
+        if let Some(entry) = self
+            .synthetic_set_op_joins
+            .iter_mut()
+            .rev()
+            .find(|(l, r, _)| *l == left && *r == right)
+        {
+            entry.2 = barrier;
+        }
     }
 
     pub fn relation_name<'a>(&'a self, reference: &'a TableReference) -> Vec<&'a str> {
@@ -706,6 +823,7 @@ impl PlanResolverState {
     }
 
     pub fn enter_query_scope(&mut self, schema: DFSchemaRef) -> QueryScope<'_> {
+        self.has_subqueries = true;
         QueryScope::new(self, schema)
     }
 

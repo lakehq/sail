@@ -468,7 +468,7 @@ impl PlanResolver<'_> {
                     state,
                 ))
                 .await?;
-                self.resolve_catalog_table_scans(sources, table_reference, origin, state)?
+                self.resolve_catalog_table_scans(sources, table_reference.clone(), origin, state)?
             }
             TableKind::View {
                 definition,
@@ -503,7 +503,8 @@ impl PlanResolver<'_> {
                 }
                 let plan = Box::pin(self.resolve_stored_view_plan(plan, status, state)).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
-                let plan = rename_logical_plan_with_qualifier(plan, &names, table_reference)?;
+                let plan =
+                    rename_logical_plan_with_qualifier(plan, &names, table_reference.clone())?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.
                 state.register_missing_input_boundary(&plan);
@@ -511,6 +512,7 @@ impl PlanResolver<'_> {
             }
         };
 
+        state.register_hint_relation(&plan, table_reference);
         if let Some(table_sample) = sample {
             self.apply_table_sample(plan, table_sample, state).await
         } else {

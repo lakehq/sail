@@ -11,7 +11,9 @@ use datafusion_expr::{
     Aggregate, Expr, Extension, LogicalPlan, LogicalPlanBuilder, Projection, Window,
 };
 use sail_common::spec;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
+use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::sort::SortWithinPartitionsNode;
 
 use crate::error::PlanResult;
@@ -298,11 +300,64 @@ impl PlanResolver<'_> {
     /// ```sql
     /// SELECT a, sum(b) AS s FROM VALUES (1, 2) AS t(a, b) GROUP BY a ORDER BY sum(b)
     /// ```
+    fn is_hint_wrapper(plan: &LogicalPlan) -> bool {
+        matches!(
+            plan,
+            LogicalPlan::Extension(ext)
+                if ext.node.as_any().is::<JoinHintNode>()
+                    || ext.node.as_any().is::<ExplicitRepartitionNode>()
+        )
+    }
+
+    fn unwrap_hint_projection(mut plan: &LogicalPlan) -> Option<(&Projection, bool)> {
+        let mut crossed_hint = false;
+        loop {
+            match plan {
+                _ if Self::is_hint_wrapper(plan) => {
+                    crossed_hint = true;
+                    plan = plan.inputs().into_iter().next()?;
+                }
+                LogicalPlan::Projection(projection)
+                    if Self::is_hint_wrapper(projection.input.as_ref())
+                        && projection
+                            .expr
+                            .iter()
+                            .all(|expr| matches!(expr, Expr::Column(_))) =>
+                {
+                    crossed_hint = true;
+                    plan = projection.input.as_ref();
+                }
+                LogicalPlan::Projection(projection) => return Some((projection, crossed_hint)),
+                _ => return None,
+            }
+        }
+    }
+
+    fn unwrap_hint_aggregate(mut plan: &LogicalPlan) -> Option<&Aggregate> {
+        let mut crossed_hint = false;
+        while Self::is_hint_wrapper(plan) {
+            crossed_hint = true;
+            plan = plan.inputs().into_iter().next()?;
+        }
+        crossed_hint.then(|| Self::input_aggregate(plan)).flatten()
+    }
+
     fn rebase_query_sort_orders(sorts: Vec<Sort>, plan: &LogicalPlan) -> PlanResult<Vec<Sort>> {
-        let LogicalPlan::Projection(Projection { input, expr, .. }) = plan else {
+        let Some((Projection { input, expr, .. }, crossed_hint)) =
+            Self::unwrap_hint_projection(plan)
+        else {
+            if let Some(aggregate) = Self::unwrap_hint_aggregate(plan) {
+                return sorts
+                    .into_iter()
+                    .map(|sort| Self::rewrite_sort_grouping_expr(sort, aggregate))
+                    .collect();
+            }
             return Ok(sorts);
         };
         let aggregate = Self::input_aggregate(input.as_ref());
+        if crossed_hint && aggregate.is_none() {
+            return Ok(sorts);
+        }
         let sorts = sorts
             .iter()
             .map(|x| Self::rebase_sort_to_projection_input(x.clone(), expr))
@@ -320,7 +375,7 @@ impl PlanResolver<'_> {
             .map(|x| Self::rebase_sort_to_projection_output(x.clone(), expr))
             .collect::<PlanResult<Vec<_>>>()?;
 
-        if let Some(aggregate) = aggregate {
+        if !crossed_hint && let Some(aggregate) = aggregate {
             let Aggregate {
                 input,
                 group_expr,

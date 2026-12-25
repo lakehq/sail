@@ -23,11 +23,12 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_optimizer::type_coercion::TypeCoercion;
+use sail_logical_plan::join_hint::JoinHintNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, SetOpHintBarrier};
 
 impl PlanResolver<'_> {
     /// Align nested structs by name before UNION type coercion. The null parent
@@ -114,6 +115,15 @@ impl PlanResolver<'_> {
         let right = self.resolve_query_plan(*right, state).await?;
         match set_op_type {
             SetOpType::Union => {
+                // Drop join hints from UNION branches before empty-branch pruning can
+                // collapse the union and leak a branch hint onto an enclosing join.
+                let (left, left_hint) = JoinHintNode::take_from_input(left)?;
+                let (right, right_hint) = JoinHintNode::take_from_input(right)?;
+                for strategy in [left_hint, right_hint].into_iter().flatten() {
+                    log::warn!(
+                        "Join hint {strategy:?} has no enclosing join in set operation input"
+                    );
+                }
                 let (left, right) = if by_name {
                     let left_names = Self::get_field_names(left.schema(), state)?;
                     let right_names = Self::get_field_names(right.schema(), state)?;
@@ -210,6 +220,16 @@ impl PlanResolver<'_> {
                 }
             }
             SetOpType::Except | SetOpType::Intersect => {
+                // Propagate a left-side hint past the synthetic semi/anti join and discard any
+                // right-side hint, matching Spark's `EliminateResolvedHint`.
+                let left_barrier = left_hint_barrier(&left, state);
+                let (left, left_hint) = JoinHintNode::take_from_input(left)?;
+                let (right, right_hint) = JoinHintNode::take_from_input(right)?;
+                if let Some(strategy) = right_hint {
+                    log::warn!(
+                        "Join hint {strategy:?} has no enclosing join in set operation input"
+                    );
+                }
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
                 let config = self.ctx.state();
@@ -347,7 +367,7 @@ impl PlanResolver<'_> {
                         Column::from_name(left_row_number_alias),
                         Column::from_name(right_row_number_alias),
                     ));
-                    LogicalPlanBuilder::from(left)
+                    let join = LogicalPlanBuilder::from(left)
                         .join_detailed(
                             right,
                             join_type,
@@ -355,10 +375,17 @@ impl PlanResolver<'_> {
                             None,
                             NullEquality::NullEqualsNull,
                         )?
+                        .build()?;
+                    state.register_synthetic_set_op_join(&join, left_barrier);
+                    let join = match left_hint {
+                        Some(strategy) => JoinHintNode::wrap(join, strategy),
+                        None => join,
+                    };
+                    LogicalPlanBuilder::from(join)
                         .project(left_join_columns)?
                         .build()
                 } else {
-                    LogicalPlanBuilder::from(left)
+                    let join = LogicalPlanBuilder::from(left)
                         .distinct()?
                         .join_detailed(
                             right,
@@ -367,7 +394,12 @@ impl PlanResolver<'_> {
                             None,
                             NullEquality::NullEqualsNull,
                         )?
-                        .build()
+                        .build()?;
+                    state.register_synthetic_set_op_join(&join, left_barrier);
+                    Ok(match left_hint {
+                        Some(strategy) => JoinHintNode::wrap(join, strategy),
+                        None => join,
+                    })
                 }?;
                 Ok(plan)
             }
@@ -534,5 +566,45 @@ impl PlanResolver<'_> {
             project(left, left_expressions)?,
             project(right, right_expressions)?,
         ))
+    }
+}
+
+/// Classifies whether an output join hint on the left branch of an `INTERSECT` / `EXCEPT`
+/// was placed directly on a relation / nested set-op boundary (overridable by an outer
+/// named hint) or on a non-relation wrapper like `Filter` (blocking only the left branch).
+fn left_hint_barrier(plan: &LogicalPlan, state: &PlanResolverState) -> SetOpHintBarrier {
+    let mut current = plan;
+    loop {
+        if let Some(hint) = JoinHintNode::from_plan(current) {
+            let inner = hint.input.as_ref();
+            let is_relation = matches!(
+                inner,
+                LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_)
+            ) || state.hint_relation(inner).is_some();
+            if is_relation {
+                return SetOpHintBarrier::None;
+            }
+            let inner_join = match inner {
+                LogicalPlan::Join(join) => Some(join),
+                LogicalPlan::Projection(projection) => {
+                    let child = JoinHintNode::from_plan(projection.input.as_ref())
+                        .map(|h| h.input.as_ref())
+                        .unwrap_or(projection.input.as_ref());
+                    match child {
+                        LogicalPlan::Join(join) => Some(join),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if inner_join.is_some_and(|join| state.is_synthetic_set_op_join(join)) {
+                return SetOpHintBarrier::None;
+            }
+            return SetOpHintBarrier::LeftOnly;
+        }
+        match current.inputs().as_slice() {
+            [child] => current = child,
+            _ => return SetOpHintBarrier::None,
+        }
     }
 }

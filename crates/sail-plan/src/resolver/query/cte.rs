@@ -14,6 +14,7 @@ use sail_common::spec;
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_data_source::reuse::{is_python_source, is_reusable_source};
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::map_partitions::MapPartitionsNode;
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::range::RangeNode;
@@ -223,6 +224,12 @@ impl PlanResolver<'_> {
             } else {
                 self.resolve_query_plan(query, state).await?
             };
+            // Spark's `EliminateResolvedHint` does not propagate join hints across CTE
+            // boundaries; strip any top-level output hint while keeping hints on internal joins.
+            let (plan, discarded_hint) = JoinHintNode::take_from_input(plan)?;
+            if let Some(strategy) = discarded_hint {
+                log::warn!("Join hint {strategy:?} has no enclosing join in CTE definition");
+            }
             let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
                 Arc::new(plan),
                 reference.clone(),
@@ -470,6 +477,7 @@ fn shareable_definition(plan: &Arc<LogicalPlan>, nested: bool) -> PlanResult<Opt
                     partitioned
                         || udtf
                         || per_reference_node
+                        || node.is::<JoinHintNode>()
                         || node.is::<RangeNode>()
                         || node.is::<RequiredSortNode>()
                         || node.is::<SortWithinPartitionsNode>()

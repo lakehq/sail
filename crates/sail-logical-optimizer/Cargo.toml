@@ -27,6 +27,7 @@ datafusion-common = { workspace = true }
 datafusion-expr = { workspace = true }
 datafusion-spark = { workspace = true }
 itertools = { workspace = true }
+log = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

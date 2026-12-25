@@ -7662,6 +7662,7 @@ dependencies = [
  "datafusion-spark",
  "insta",
  "itertools 0.16.0",
+ "log",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",

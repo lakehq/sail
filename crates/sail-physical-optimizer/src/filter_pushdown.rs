@@ -7,8 +7,9 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 #[derive(Debug)]
 pub struct PostFilterPushdown;
@@ -33,6 +34,23 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
             // TODO: When upgrading to DataFusion 56, verify whether this issue is fixed before
             // removing the workaround: https://github.com/apache/datafusion/issues/25147
             config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
+        }
+        if plan.exists(|node| {
+            Ok(node.is::<SortMergeJoinExec>()
+                && node.exists(|descendant| {
+                    Ok(descendant
+                        .downcast_ref::<HashJoinExec>()
+                        .is_some_and(|join| {
+                            join.mode == PartitionMode::CollectLeft
+                                && join.right.output_partitioning().partition_count() > 1
+                        }))
+                })?)
+        })? {
+            // DataFusion 56's `SharedBuildAccumulator::store_canceled_partition` ignores
+            // `CollectLeft` partitions dropped early by an ancestor `SortMergeJoinExec`
+            // (for example when a partition of the other join side is empty), leaving
+            // active partitions blocked forever on the pushed dynamic filter.
+            config.optimizer.enable_join_dynamic_filter_pushdown = false;
         }
         let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
         crate::mixed_numeric::specialize(plan, &config)
