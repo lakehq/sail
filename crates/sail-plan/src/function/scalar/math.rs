@@ -11,7 +11,9 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
-use sail_common_datafusion::metadata::{cast_with_type_metadata, coerced_type_field};
+use sail_common_datafusion::metadata::{
+    cast_with_type_metadata, coerced_type_field, widen_mixed_time_arguments,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -830,6 +832,7 @@ fn spark_greatest_or_least(input: ScalarFunctionInput, udf: Arc<ScalarUDF>) -> P
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
+    let arguments = widen_mixed_time_arguments(arguments, schema);
     let is_null_arg = |e: &Expr| {
         matches!(e, Expr::Literal(ScalarValue::Null, _))
             || e.get_type(schema.as_ref()).is_ok_and(|dt| dt.is_null())

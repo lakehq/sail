@@ -87,6 +87,14 @@ fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         ignore_nulls
     });
+    if args
+        .get(1)
+        .is_some_and(|offset| offset.is_volatile() || !offset.column_refs().is_empty())
+    {
+        return Err(PlanError::AnalysisError(
+            "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"nth_value\" due to data type mismatch: the input `offset` should be a foldable expression.".to_string(),
+        ));
+    }
     let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::WindowUDF(spark_nth_value_udwf(ignore_nulls)),

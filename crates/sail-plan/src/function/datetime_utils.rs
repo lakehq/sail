@@ -221,11 +221,16 @@ where
               arguments,
               function_context,
           }| {
-        Ok(f(coerce_timestamp_ntz_values(
+        let arguments = coerce_timestamp_ntz_values(
             arguments,
             function_context.schema,
             &function_context.plan_config.session_timezone,
-        )?))
+        )?;
+        let arguments = sail_common_datafusion::metadata::widen_mixed_time_arguments(
+            arguments,
+            function_context.schema,
+        );
+        Ok(f(arguments))
     }
 }
 
