@@ -35,6 +35,7 @@ use crate::resolver::state::PlanResolverState;
 pub(super) enum StaticPartitionOperation {
     Insert,
     Truncate,
+    ShowPartitions,
 }
 
 fn parse_partition_timestamp(
@@ -373,15 +374,18 @@ impl PlanResolver<'_> {
             )));
         }
         let legacy = self.config.store_assignment_policy == StoreAssignmentPolicy::Legacy;
-        let truncate = matches!(operation, StaticPartitionOperation::Truncate);
+        let use_strict_catalog_casts = matches!(
+            operation,
+            StaticPartitionOperation::Truncate | StaticPartitionOperation::ShowPartitions
+        );
         // Arrow can read a bare number as a time or an invalid decimal exponent as
-        // zero. Use Spark's partition casts for TRUNCATE under every policy.
+        // zero. Use Spark's partition casts for TRUNCATE and SHOW PARTITIONS under every policy.
         // INSERT already uses these casts for boolean and floating-point literals.
         let use_catalog_cast = |ty: &DataType| {
             matches!(
                 ty,
                 DataType::Boolean | DataType::Float32 | DataType::Float64
-            ) || (truncate
+            ) || (use_strict_catalog_casts
                 && (ty.is_signed_integer()
                     || ty.is_decimal()
                     || matches!(
@@ -403,7 +407,7 @@ impl PlanResolver<'_> {
                 DataType::Interval(IntervalUnit::YearMonth)
                 | DataType::Duration(TimeUnit::Microsecond),
                 ScalarValue::Utf8(Some(text)),
-            ) if truncate && text != DEFAULT_PARTITION_NAME => {
+            ) if use_strict_catalog_casts && text != DEFAULT_PARTITION_NAME => {
                 // The declared interval qualifier determines the unit of a bare number.
                 cast_interval_partition_value(&text, field)?
             }

@@ -85,7 +85,7 @@ struct DeltaCheckConstraint {
 }
 
 impl PlanResolver<'_> {
-    pub(super) async fn resolve_show_partitions(
+    pub(super) async fn resolve_delta_show_partitions(
         &self,
         table: spec::ObjectName,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
@@ -2665,7 +2665,7 @@ fn strip_delta_check_constraint_prefix(key: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn is_delta_format(format: &str) -> bool {
+pub(super) fn is_delta_format(format: &str) -> bool {
     format.eq_ignore_ascii_case(DELTA_FORMAT)
 }
 

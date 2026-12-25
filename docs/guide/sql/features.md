@@ -126,7 +126,7 @@ For Iceberg, supported `ALTER TABLE` operations include `RENAME TO`, `ADD/DROP/R
 See the [Delta Lake](../sources/delta/features#core-table-operations) and [Iceberg](../sources/iceberg/features#core-table-operations) feature checklists for details.
 
 Use `DROP TEMPORARY FUNCTION` to remove a function registered in the current session.
-`SHOW PARTITIONS` supports [Delta Lake](../sources/delta/features#maintenance-and-streaming) tables.
+`SHOW PARTITIONS` supports [Delta Lake](../sources/delta/features#maintenance-and-streaming) tables and partitioned catalog file tables (such as AWS Glue and Hive Metastore).
 `TRUNCATE TABLE` (including `TRUNCATE TABLE ... PARTITION`) supports managed file tables, [Delta Lake](../sources/delta/features#dml-operations) tables, and [Iceberg](../sources/iceberg/features#dml-operations) tables with identity partitions.
 
 ### Configuration Management
