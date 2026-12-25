@@ -60,6 +60,22 @@ Feature: Tuple sketch functions
         | 4  | 01030901000ECC93                                   | NULL      | NULL       | NULL      |
         | 5  | NULL                                               | NULL      | NULL       | NULL      |
 
+    Scenario: Nested differences
+      When query
+        """
+        SELECT tuple_sketch_summary_double(tuple_difference_double(
+          tuple_difference_double(
+            tuple_sketch_agg_double(k, v),
+            tuple_sketch_agg_double(k, v) FILTER (WHERE k = 1)
+          ),
+          tuple_sketch_agg_double(k, v) FILTER (WHERE k = 2)
+        )) AS result
+        FROM VALUES (1, 1.0D), (2, 2.0D), (3, 4.0D) AS tab(k, v)
+        """
+      Then query result
+        | result |
+        | 4.0    |
+
     Scenario: tuple_difference_double returns binary
       When query
         """
@@ -149,6 +165,22 @@ Feature: Tuple sketch functions
         | NULL                      | 01030901000ECC93                                   |
         | CAST(NULL AS INT)         | 01030901000ECC93                                   |
 
+    @sail-bug
+    Scenario Outline: Datetime keys are hashed as strings: <key>
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(<key>, 1.0D)) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | key                                | result                                             |
+        | TIMESTAMP'2024-01-01 00:00:00'     | 01030901000ACC93B32A995F1961755D000000000000F03F00 |
+        | TIMESTAMP_NTZ'2024-01-01 00:00:00' | 01030901000ACC93B32A995F1961755D000000000000F03F00 |
+        | TIME'10:00:00'                     | 01030901000ACC93AA937F635D24AB15000000000000F03F00 |
+
     Scenario Outline: Summary value: <summary>
       When query
         """
@@ -168,6 +200,28 @@ Feature: Tuple sketch functions
         | CAST('Infinity' AS DOUBLE) | 01030901000ACC9315F97DCBBD86A105000000000000F07F00 |
         | CAST('NaN' AS DOUBLE)      | 01030901000ACC9315F97DCBBD86A105000000000000F87F00 |
         | NULL                       | 01030901000ECC93                                   |
+
+    @sail-bug
+    Scenario: Malformed summaries are ignored without ANSI mode
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(k, v)) AS result
+        FROM VALUES (1, 'x'), (2, '1.5') AS tab(k, v)
+        """
+      Then query result
+        | result                                             |
+        | 01030901000ACC93C397FC1281709D1E000000000000F83F00 |
+
+    Scenario: Summaries overflow to infinity
+      When query
+        """
+        SELECT tuple_sketch_summary_double(tuple_sketch_agg_double(k, v)) AS result
+        FROM VALUES (1, 1.7E308D), (1, 1.7E308D) AS tab(k, v)
+        """
+      Then query result
+        | result   |
+        | Infinity |
 
     Scenario Outline: NaN summaries with mode <mode>
       When query
@@ -198,6 +252,29 @@ Feature: Tuple sketch functions
       Then query result
         | all_rows | distinct_rows | filtered_rows |
         | 14.0     | 8.0           | 12.0          |
+
+    Scenario: DISTINCT with FILTER, reversed and repeated arguments
+      When query
+        """
+        SELECT
+          tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT k, v) FILTER (WHERE v > 1)) AS filtered,
+          tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT v, k)) AS reversed,
+          tuple_sketch_summary_double(tuple_sketch_agg_double(v, v)) AS repeated
+        FROM VALUES (1, 1), (1, 1), (1, 2), (1, 2) AS tab(k, v)
+        """
+      Then query result
+        | filtered | reversed | repeated |
+        | 2.0      | 2.0      | 6.0      |
+
+    Scenario: DISTINCT treats equal floating-point keys as one
+      When query
+        """
+        SELECT tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT k, 1.0D)) AS result
+        FROM VALUES (0.0D), (-0.0D), (CAST('NaN' AS DOUBLE)), (CAST('NaN' AS DOUBLE)), (NULL) AS tab(k)
+        """
+      Then query result
+        | result |
+        | 2.0    |
 
     Scenario: DISTINCT applies across partitions
       When query
@@ -338,6 +415,17 @@ Feature: Tuple sketch functions
         | 5  | 5000   | 3          | 4973.284181269331  | 0.006434379945654471 | 32.0   |
         | 12 | 5000   | 3          | 4983.635607474974  | 0.8218899459375388   | 4096.0 |
         | 12 | 100000 | 3          | 98045.91060164096  | 0.04177634717109197  | 4096.0 |
+
+    @sail-bug
+    Scenario: The smallest sketch size keeps extra keys in one partition
+      When query
+        """
+        SELECT tuple_sketch_estimate_double(tuple_sketch_agg_double(id, 1.0D, 4)) AS estimate
+        FROM range(0, 17, 1, 1)
+        """
+      Then query result
+        | estimate |
+        | 17.0     |
 
     Scenario Outline: tuple_sketch_agg_double rejects <case>
       When query
