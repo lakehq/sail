@@ -3,16 +3,17 @@
 use std::collections::HashMap;
 
 use arrow::datatypes::Date32Type;
-use chrono::{NaiveTime, Timelike};
 use datafusion_expr::expr::{self, FieldMetadata};
+use sail_common::datetime::parse::{TimeParseError, parse_time_string_with_precision};
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
-use sail_sql_analyzer::parser::{parse_date, parse_time, parse_timestamp};
+use sail_sql_analyzer::parser::{parse_date, parse_timestamp};
 
 use crate::config::DefaultTimestampType;
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -23,25 +24,33 @@ impl PlanResolver<'_> {
         literal: spec::Literal,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let field_metadata = literal
-            .spark_interval_metadata()?
-            .map(|metadata| {
-                let metadata = metadata.to_json()?;
-                Ok::<_, crate::error::PlanError>(FieldMetadata::from(HashMap::from([(
-                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata,
-                )])))
-            })
-            .transpose()?;
+        let mut metadata_entries: Vec<(String, String)> = Vec::new();
+        if let Some(metadata) = literal.spark_interval_metadata()? {
+            metadata_entries.push((
+                spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            ));
+        }
+        if let Some(precision) = literal.spark_time_precision() {
+            metadata_entries.push((
+                SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                precision.to_string(),
+            ));
+        }
+        let field_metadata = (!metadata_entries.is_empty()).then(|| {
+            FieldMetadata::from(metadata_entries.iter().cloned().collect::<HashMap<_, _>>())
+        });
         let literal = self.resolve_literal(literal, state)?;
         let service = self.ctx.extension::<PlanService>()?;
         let name = service
             .plan_formatter()
             .literal_to_string(&literal, &self.config.session_timezone)?;
-        Ok(NamedExpr::new(
-            vec![name],
-            expr::Expr::Literal(literal, field_metadata),
-        ))
+        let named = NamedExpr::new(vec![name], expr::Expr::Literal(literal, field_metadata));
+        Ok(if metadata_entries.is_empty() {
+            named
+        } else {
+            named.with_metadata(metadata_entries)
+        })
     }
 
     pub(super) fn resolve_expression_date(
@@ -108,21 +117,29 @@ impl PlanResolver<'_> {
         value: String,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let time = parse_time(&value)?;
+        let (nanoseconds, frac_digits) =
+            parse_time_string_with_precision(&value).map_err(|err| match err {
+                TimeParseError::InvalidPrecision(_) => PlanError::invalid(format!(
+                    "[INVALID_TIME_LITERAL_PRECISION] The time literal '{value}' has more than 9 \
+                    fractional-second digits. The maximum supported fractional-second precision \
+                    of a time literal is 9 (nanoseconds)."
+                )),
+                TimeParseError::InvalidSyntax => PlanError::invalid(format!(
+                    "[INVALID_TYPED_LITERAL] The value of the typed literal \"TIME\" is invalid: \
+                    '{value}'."
+                )),
+            })?;
 
-        // Convert to NaiveTime which validates hour (0-23), minute/second (0-59)
-        let naive_time: NaiveTime = time.try_into()?;
-
-        // Convert to microseconds since midnight.
-        // The parser accepts up to 9 digits (nanoseconds) for compatibility with Spark SQL syntax,
-        // but Spark stores timestamps with microsecond precision (6 digits).
-        // Nanoseconds beyond microsecond precision are truncated to match Spark behavior.
-        let seconds_from_midnight = naive_time.num_seconds_from_midnight() as i64;
-        let nanoseconds = naive_time.nanosecond() as i64;
-        let microseconds = seconds_from_midnight * 1_000_000 + nanoseconds / 1_000;
-
-        let literal = spec::Literal::Time64Microsecond {
-            microseconds: Some(microseconds),
+        let literal = if frac_digits > 6 {
+            spec::Literal::Time64Nanosecond {
+                nanoseconds: Some(nanoseconds),
+                precision: (frac_digits != 9).then_some(frac_digits),
+            }
+        } else {
+            spec::Literal::Time64Microsecond {
+                microseconds: Some(nanoseconds / 1_000),
+                precision: None,
+            }
         };
         self.resolve_expression_literal(literal, state)
     }

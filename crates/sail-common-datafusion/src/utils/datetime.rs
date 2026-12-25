@@ -39,8 +39,8 @@ pub enum SparkZone {
 impl SparkZone {
     pub fn parse(value: &str) -> Result<Self> {
         let value = value.trim();
-        if value.is_empty() {
-            return exec_err!("invalid empty time zone");
+        if value.is_empty() || value == "ROC" {
+            return exec_err!("invalid time zone: {value}");
         }
         if value == "Z" {
             return Self::fixed(0);
@@ -232,7 +232,10 @@ pub fn arrow_timezone_label(value: &str) -> Cow<'_, str> {
         //  they are labelled with UTC, in which Sail compared them before it used the session tz.
         Ok(SparkZone::Fixed(_)) => Cow::Borrowed("UTC"),
         Ok(SparkZone::Named(_)) => Cow::Borrowed(timezone_alias_to_timezone(value)),
-        Err(_) => Cow::Borrowed(value),
+        Err(_) => match sail_common::datetime::timezone::SparkTimeZone::parse(value) {
+            Ok(tz) => tz.pyarrow_tz_label(value).unwrap_or(Cow::Borrowed("UTC")),
+            Err(_) => Cow::Borrowed(value),
+        },
     }
 }
 

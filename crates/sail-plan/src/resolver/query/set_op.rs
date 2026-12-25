@@ -11,8 +11,8 @@ use datafusion_common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams};
 use datafusion_expr::{
-    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, WindowFrame,
-    WindowFunctionDefinition, cast, expr, lit, when,
+    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, Union,
+    WindowFrame, WindowFunctionDefinition, cast, expr, lit, when,
 };
 use datafusion_functions::core::get_field;
 use sail_common::spec;
@@ -22,7 +22,7 @@ use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_logical_optimizer::type_coercion::TypeCoercion;
+use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
@@ -201,12 +201,25 @@ impl PlanResolver<'_> {
                 for field in left.schema().fields() {
                     state.clear_field_plan_ids(field.name())?;
                 }
+                let inputs = vec![Arc::new(left), Arc::new(right)];
+                let union_plan = match coerce_union_schema(&inputs) {
+                    Ok(schema) => LogicalPlan::Union(Union {
+                        inputs,
+                        schema: Arc::new(schema),
+                    }),
+                    Err(_) => {
+                        let [left, right]: [Arc<LogicalPlan>; 2] = inputs
+                            .try_into()
+                            .map_err(|_| PlanError::internal("expected two union inputs"))?;
+                        LogicalPlanBuilder::new(Arc::unwrap_or_clone(left))
+                            .union(Arc::unwrap_or_clone(right))?
+                            .build()?
+                    }
+                };
                 if is_all {
-                    Ok(LogicalPlanBuilder::new(left).union(right)?.build()?)
+                    Ok(union_plan)
                 } else {
-                    Ok(LogicalPlanBuilder::new(left)
-                        .union_distinct(right)?
-                        .build()?)
+                    Ok(LogicalPlanBuilder::from(union_plan).distinct()?.build()?)
                 }
             }
             SetOpType::Except | SetOpType::Intersect => {

@@ -102,6 +102,67 @@ fn field_run_end_limit(data_type: &adt::DataType, multi_element: bool) -> Option
     }
 }
 
+/// Peels outer `Dictionary` and `RunEndEncoded` wrappers to reach the underlying leaf value type.
+pub fn unwrap_dictionary_and_ree(mut data_type: &adt::DataType) -> &adt::DataType {
+    loop {
+        match data_type {
+            adt::DataType::Dictionary(_, values) => data_type = values.as_ref(),
+            adt::DataType::RunEndEncoded(_, values) => data_type = values.data_type(),
+            _ => return data_type,
+        }
+    }
+}
+
+/// Unwraps outer `Dictionary` and `RunEndEncoded` layers on `field`, merging any inner
+/// `RunEndEncoded` value metadata (outer keys take precedence).
+pub fn unwrap_encoded_field(field: &adt::Field) -> adt::Field {
+    let mut current_dt = field.data_type();
+    let mut metadata = field.metadata().clone();
+    loop {
+        match current_dt {
+            adt::DataType::Dictionary(_, value_type) => current_dt = value_type.as_ref(),
+            adt::DataType::RunEndEncoded(_, values_field) => {
+                for (k, v) in values_field.metadata() {
+                    if !metadata.contains_key(k) {
+                        metadata.insert(k.clone(), v.clone());
+                    }
+                }
+                current_dt = values_field.data_type();
+            }
+            _ => break,
+        }
+    }
+    adt::Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
+}
+
+/// Returns `true` when unpacking `Dictionary` or `RunEndEncoded` can expose inner `NULL` values
+/// even if the outer `Field` is declared non-nullable.
+pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
+    matches!(
+        data_type,
+        adt::DataType::Dictionary(_, _) | adt::DataType::RunEndEncoded(_, _)
+    ) && logical_values_nullable(data_type)
+}
+
+/// Returns `true` when values of `data_type` can logically evaluate to `NULL` even when the outer
+/// `Field` is declared non-nullable.
+pub fn logical_values_nullable(data_type: &adt::DataType) -> bool {
+    match data_type {
+        adt::DataType::Dictionary(_, _) => true,
+        adt::DataType::RunEndEncoded(_, values) => {
+            values.is_nullable()
+                || values.data_type().is_null()
+                || logical_values_nullable(values.data_type())
+        }
+        adt::DataType::Union(fields, _) => fields.iter().any(|(_, field)| {
+            field.is_nullable()
+                || field.data_type().is_null()
+                || logical_values_nullable(field.data_type())
+        }),
+        _ => false,
+    }
+}
+
 /// Returns the data type with the type of the values in place of each
 /// dictionary, at any depth. The fields of a union are returned as they are.
 pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {
@@ -237,7 +298,7 @@ impl DataTypeResolver {
             DataType::Time32 { time_unit } => {
                 Ok(adt::DataType::Time32(Self::resolve_time_unit(time_unit)?))
             }
-            DataType::Time64 { time_unit } => {
+            DataType::Time64 { time_unit, .. } => {
                 Ok(adt::DataType::Time64(Self::resolve_time_unit(time_unit)?))
             }
             DataType::Duration { time_unit } => {
@@ -491,10 +552,16 @@ impl DataTypeResolver {
             }
             x => x,
         };
-        Ok(
-            adt::Field::new(name, self.resolve_data_type(data_type)?, *nullable)
-                .with_metadata(metadata),
-        )
+        let mut resolved = adt::Field::new(name, self.resolve_data_type(data_type)?, *nullable)
+            .with_metadata(metadata);
+        if let spec::DataType::Time64 {
+            precision: Some(precision),
+            ..
+        } = data_type
+        {
+            resolved = crate::metadata::field_with_time_precision(resolved, *precision);
+        }
+        Ok(resolved)
     }
 
     pub fn resolve_fields(&self, fields: &spec::Fields) -> CommonResult<adt::Fields> {

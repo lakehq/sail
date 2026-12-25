@@ -357,7 +357,6 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | Asia/Kolkata |
 
     # The adjacent string literals of Spark's `stringLit` are one string.
-    @sail-bug
     Scenario: SET TIME ZONE accepts a zone written as adjacent string literals
       Given config spark.sql.session.timeZone = UTC
       Given statement
@@ -388,7 +387,6 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | +01:00 |
 
     # `SET TIME ZONE .*?` is the catch-all alternative of the grammar.
-    @sail-bug
     @spark-4
     Scenario Outline: SET TIME ZONE rejects <statement> as an invalid displacement
       Given config spark.sql.session.timeZone = UTC
@@ -440,8 +438,6 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | 'abc' HOUR                     | Can only use numbers in the interval value part                |
 
     # Spark checks the range of every field of a `FROM ... TO ...` string (minute and second below 60, hour below 24 after a day).
-    # The interval literal of Sail adds the overflow to the next field, also in `SELECT INTERVAL '8:61:17' HOUR TO SECOND`.
-    @sail-bug
     Scenario Outline: SET TIME ZONE rejects the field out of range in the interval <value>
       Given config spark.sql.session.timeZone = UTC
       Given statement with error outside range
@@ -988,3 +984,43 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | statement                                   |
         | RESET spark . sql . session . timeZone      |
         | RESET spark.`sql`.session.timeZone          |
+
+    @spark-4
+    Scenario: SET TIME ZONE rejects ROC matching OpenJDK ZoneId
+      Given config spark.sql.session.timeZone = UTC
+      Given statement with error INVALID_CONF_VALUE.TIME_ZONE
+        """
+        SET TIME ZONE 'ROC'
+        """
+      When query
+        """
+        SELECT current_timezone() AS zone
+        """
+      Then query result
+        | zone |
+        | UTC  |
+
+    @spark-4
+    Scenario Outline: SET TIME ZONE accepts SystemV zone <zone>
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT current_timezone() AS zone
+        """
+      Then query result
+        | zone   |
+        | <zone> |
+
+      Examples:
+        | zone            |
+        | SystemV/EST5EDT |
+        | SystemV/AST4ADT |
+        | SystemV/PST8    |

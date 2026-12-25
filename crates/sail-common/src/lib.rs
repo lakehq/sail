@@ -2,6 +2,7 @@
 
 pub mod actor;
 pub mod config;
+pub mod datetime;
 pub mod error;
 pub mod geoarrow;
 pub mod process_memory;

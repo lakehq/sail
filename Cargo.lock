@@ -7226,6 +7226,8 @@ dependencies = [
  "arrow-schema",
  "async-stream",
  "axum",
+ "chrono",
+ "chrono-tz",
  "fastrace",
  "figment",
  "futures",
