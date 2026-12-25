@@ -18,6 +18,7 @@ An HMS catalog can be configured using the following options.
 - `type` (required): The catalog provider. Set this option to `hive_metastore` or `hms`.
 - `name` (required): The catalog name.
 - `uris` (required): The HMS endpoints. Provide a list whose entries use either `host:port` or `thrift://host:port`. An entry can contain a comma-separated list of endpoints.
+- `version` (optional): The Hive Metastore protocol version. Valid values are `auto`, `2` (or `2.x`), `3` (or `3.x`), and `4` (or `4.x`, such as `4.0` or `4.1`). The default is `auto`, which detects the server protocol version on connect.
 - `thrift_transport` (optional): The Thrift transport mode. Valid values are `buffered` and `framed`. The default is `buffered`.
 - `auth` (optional): The HMS authentication mode. Valid values are `none` and `kerberos`. The default is `none`.
 - `kerberos_service_principal` (optional): The HMS service principal. Set this option when `auth = "kerberos"`. Use the form `service/_HOST@REALM`, such as `hive-metastore/_HOST@EXAMPLE.COM`.

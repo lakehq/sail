@@ -22,14 +22,8 @@ use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
     TableStatus, resolve_storage_column_index,
 };
-use sail_common_hms::hms::{
-    EnvironmentContext, GetTableRequest, Table, ThriftHiveMetastoreAlterTableException,
-    ThriftHiveMetastoreClient, ThriftHiveMetastoreCreateDatabaseException,
-    ThriftHiveMetastoreCreateTableException, ThriftHiveMetastoreDropDatabaseException,
-    ThriftHiveMetastoreGetDatabaseException, ThriftHiveMetastoreGetTableException,
-    ThriftHiveMetastoreGetTableReqException,
-};
-use sail_thrift::{Client, ClientError, Connector, MaybeException, ReadHalf, Transport, WriteHalf};
+use sail_common_hms::hms::{EnvironmentContext, Table, ThriftHiveMetastoreClient};
+use sail_thrift::{Client, ClientError, Connector, ReadHalf, Transport, WriteHalf};
 use tokio::sync::Mutex;
 
 use crate::convert::{
@@ -42,10 +36,12 @@ use crate::convert::{
 use crate::data_type::arrow_to_hive_type;
 use crate::managed_table;
 use crate::security::{SaslQop, kerberos_transport};
+use crate::version::{self, HmsProtocolVersion, HmsVersionConfig};
 
 #[derive(Debug, Clone, Default)]
 pub struct HmsCatalogConfig {
     pub uris: Vec<String>,
+    pub version: Option<String>,
     pub thrift_transport: Option<String>,
     pub auth: Option<String>,
     pub kerberos_service_principal: Option<String>,
@@ -56,6 +52,7 @@ pub struct HmsCatalogConfig {
 pub struct HmsCatalogProvider {
     name: String,
     config: HmsCatalogConfig,
+    version_config: HmsVersionConfig,
     min_sasl_qop: SaslQop,
     endpoints: Vec<HmsEndpoint>,
     state: Mutex<HmsClientState>,
@@ -67,9 +64,16 @@ struct HmsEndpoint {
 }
 
 #[derive(Clone)]
+pub(crate) struct HmsSessionClient {
+    pub(crate) client: ThriftHiveMetastoreClient,
+    pub(crate) version: HmsProtocolVersion,
+    pub(crate) default_catalog: Option<String>,
+}
+
+#[derive(Clone)]
 struct HmsClientState {
     active_index: usize,
-    client: Option<ThriftHiveMetastoreClient>,
+    client: Option<HmsSessionClient>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,18 +120,6 @@ struct DropTableRequest {
 }
 
 const HMS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn partition_rpc_result<T, E: std::fmt::Debug>(
-    context: &str,
-    result: Result<MaybeException<T, E>, ClientError>,
-) -> CatalogResult<T> {
-    match result.map_err(|e| HmsCatalogProvider::hms_client_error(context, e))? {
-        MaybeException::Ok(value) => Ok(value),
-        MaybeException::Exception(error) => {
-            Err(CatalogError::External(format!("{context}: {error:?}")))
-        }
-    }
-}
 
 fn build_drop_table_request(purge: bool) -> DropTableRequest {
     let environment_context = purge.then(|| EnvironmentContext {
@@ -481,6 +473,7 @@ fn connect_timeout(config: &HmsCatalogConfig) -> Duration {
 
 impl HmsCatalogProvider {
     pub fn try_new(name: String, config: HmsCatalogConfig) -> CatalogResult<Self> {
+        let version_config = HmsVersionConfig::from_config(config.version.as_deref())?;
         let min_sasl_qop = parse_min_sasl_qop(&config)?;
         let normalized = split_hms_uri_list(&config.uris)?;
         let endpoints = normalized
@@ -491,6 +484,7 @@ impl HmsCatalogProvider {
         Ok(Self {
             name,
             config,
+            version_config,
             min_sasl_qop,
             endpoints,
             state: Mutex::new(HmsClientState {
@@ -520,18 +514,10 @@ impl HmsCatalogProvider {
     /// Converts a Thrift `ClientError` into a `CatalogError`,
     /// preserving transport-level classification for retry logic.
     pub(crate) fn hms_client_error(context: &str, error: ClientError) -> CatalogError {
-        match &error {
-            ClientError::Transport(_) => {
-                CatalogError::External(format!("{context}: transport error: {error}"))
-            }
-            _ => CatalogError::External(format!("{context}: {error}")),
-        }
+        version::hms_client_error(context, error)
     }
 
-    async fn build_client_for_endpoint(
-        &self,
-        index: usize,
-    ) -> CatalogResult<ThriftHiveMetastoreClient> {
+    async fn build_client_for_endpoint(&self, index: usize) -> CatalogResult<HmsSessionClient> {
         let endpoint = self.endpoints.get(index).ok_or_else(|| {
             CatalogError::Internal(format!("HMS endpoint index out of bounds: {index}"))
         })?;
@@ -577,10 +563,19 @@ impl HmsCatalogProvider {
             },
             transport,
         ));
-        Ok(client)
+        let version = match self.version_config {
+            HmsVersionConfig::Pinned(version) => version,
+            HmsVersionConfig::Auto => version::detect_version(&client).await?,
+        };
+        let default_catalog = version::resolve_default_catalog(version, &client).await?;
+        Ok(HmsSessionClient {
+            client,
+            version,
+            default_catalog,
+        })
     }
 
-    pub(crate) async fn current_client(&self) -> CatalogResult<(usize, ThriftHiveMetastoreClient)> {
+    pub(crate) async fn current_client(&self) -> CatalogResult<(usize, HmsSessionClient)> {
         let active_index = {
             let state = self.state.lock().await;
             if let Some(client) = &state.client {
@@ -612,7 +607,7 @@ impl HmsCatalogProvider {
     async fn rotate_client_after_failure(
         &self,
         failed_index: usize,
-    ) -> CatalogResult<(usize, ThriftHiveMetastoreClient)> {
+    ) -> CatalogResult<(usize, HmsSessionClient)> {
         {
             let state = self.state.lock().await;
             if state.active_index != failed_index
@@ -650,24 +645,24 @@ impl HmsCatalogProvider {
 
     pub(crate) async fn with_failover<T, F, Fut>(&self, mut operation: F) -> CatalogResult<T>
     where
-        F: FnMut(ThriftHiveMetastoreClient) -> Fut,
+        F: FnMut(HmsSessionClient) -> Fut,
         Fut: std::future::Future<Output = CatalogResult<T>>,
     {
-        self.with_failover_attempt(|client, _attempt| operation(client))
+        self.with_failover_attempt(|session, _attempt| operation(session))
             .await
     }
 
     async fn with_failover_attempt<T, F, Fut>(&self, mut operation: F) -> CatalogResult<T>
     where
-        F: FnMut(ThriftHiveMetastoreClient, usize) -> Fut,
+        F: FnMut(HmsSessionClient, usize) -> Fut,
         Fut: std::future::Future<Output = CatalogResult<T>>,
     {
         let endpoint_count = self.endpoints.len();
         let mut attempts = 0usize;
 
         loop {
-            let (active_index, client) = self.current_client().await?;
-            match operation(client, attempts).await {
+            let (active_index, session) = self.current_client().await?;
+            match operation(session, attempts).await {
                 Ok(value) => return Ok(value),
                 Err(error) if Self::should_retry(&error) && attempts + 1 < endpoint_count => {
                     attempts += 1;
@@ -675,86 +670,6 @@ impl HmsCatalogProvider {
                 }
                 Err(error) => return Err(error),
             }
-        }
-    }
-
-    pub(crate) async fn get_table_with_client(
-        client: &ThriftHiveMetastoreClient,
-        db_name: &str,
-        table_name: &str,
-        context: &str,
-    ) -> CatalogResult<Table> {
-        // `get_table_req` is available since Hive 2.1 and is the only variant
-        // served by HMS 4.x, which removed the legacy `get_table` method. The
-        // legacy method is kept as a fallback for older metastores.
-        match client
-            .get_table_req(GetTableRequest {
-                db_name: db_name.to_string(),
-                tbl_name: table_name.to_string(),
-                capabilities: None,
-            })
-            .await
-        {
-            Ok(MaybeException::Ok(result)) => Ok(result.table),
-            Ok(MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(_))) => Err(
-                CatalogError::NotFound(CatalogObject::Table, format!("{db_name}.{table_name}")),
-            ),
-            Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                "{context} '{db_name}.{table_name}': {err:?}"
-            ))),
-            Err(err) if err.is_unknown_method() => {
-                match client
-                    .get_table(db_name.to_string(), table_name.to_string())
-                    .await
-                {
-                    Ok(MaybeException::Ok(table)) => Ok(table),
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreGetTableException::O2(_))) => {
-                        Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!("{db_name}.{table_name}"),
-                        ))
-                    }
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "{context} '{db_name}.{table_name}' via legacy get_table: {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error(
-                        &format!("{context} '{db_name}.{table_name}' via legacy get_table"),
-                        err,
-                    )),
-                }
-            }
-            Err(err) => Err(Self::hms_client_error(
-                &format!("{context} '{db_name}.{table_name}'"),
-                err,
-            )),
-        }
-    }
-
-    pub(crate) async fn alter_table_with_client(
-        client: &ThriftHiveMetastoreClient,
-        db_name: &str,
-        table_name: &str,
-        hms_table: Table,
-    ) -> CatalogResult<()> {
-        match client
-            .alter_table(db_name.to_string(), table_name.to_string(), hms_table)
-            .await
-        {
-            Ok(MaybeException::Ok(())) => Ok(()),
-            Ok(MaybeException::Exception(ThriftHiveMetastoreAlterTableException::O1(err))) => {
-                Err(CatalogError::External(format!(
-                    "Failed to alter HMS table '{db_name}.{table_name}': invalid operation: {err:?}"
-                )))
-            }
-            Ok(MaybeException::Exception(ThriftHiveMetastoreAlterTableException::O2(err))) => {
-                Err(CatalogError::External(format!(
-                    "Failed to alter HMS table '{db_name}.{table_name}': metastore error: {err:?}"
-                )))
-            }
-            Err(err) => Err(Self::hms_client_error(
-                &format!("Failed to alter HMS table '{db_name}.{table_name}'"),
-                err,
-            )),
         }
     }
 
@@ -768,30 +683,23 @@ impl HmsCatalogProvider {
         let db_name = validate_namespace(database)?;
         let table_name_owned = table_name.to_string();
 
-        self.with_failover_attempt(|client, attempt| {
+        self.with_failover_attempt(|session, attempt| {
             let table = table.clone();
             let db_name = db_name.clone();
             let table_name = table_name_owned.clone();
             async move {
-                match client.create_table(table).await {
-                    Ok(MaybeException::Ok(())) => Ok(()),
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableException::O1(
-                        _,
-                    ))) if if_not_exists || attempt > 0 => Ok(()),
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableException::O1(
-                        _,
-                    ))) => Err(CatalogError::AlreadyExists(
-                        CatalogObject::Table,
-                        format!("{db_name}.{table_name}"),
-                    )),
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "Failed to create HMS table '{db_name}.{table_name}': {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error(
-                        &format!("Failed to create HMS table '{db_name}.{table_name}'"),
-                        err,
-                    )),
-                }
+                version::create_table(
+                    session.version,
+                    &session.client,
+                    &db_name,
+                    &table_name,
+                    table,
+                    session.default_catalog.as_deref(),
+                    CatalogObject::Table,
+                    if_not_exists,
+                    attempt,
+                )
+                .await
             }
         })
         .await?;
@@ -807,14 +715,16 @@ impl HmsCatalogProvider {
         let db_name = validate_namespace(database)?;
         let table_name = name.to_string();
 
-        self.with_failover(|client| {
+        self.with_failover(|session| {
             let db_name = db_name.clone();
             let table_name = table_name.clone();
             async move {
-                Self::get_table_with_client(
-                    &client,
+                version::get_table(
+                    session.version,
+                    &session.client,
                     &db_name,
                     &table_name,
+                    session.default_catalog.as_deref(),
                     "Failed to fetch HMS table",
                 )
                 .await
@@ -827,38 +737,29 @@ impl HmsCatalogProvider {
         let db_name = validate_namespace(database)?;
         let db_name_owned = db_name.clone();
         let names = self
-            .with_failover(|client| {
+            .with_failover(|session| {
                 let db_name = db_name_owned.clone();
-                async move {
-                    match client.get_all_tables(db_name.clone()).await {
-                        Ok(MaybeException::Ok(names)) => Ok(names),
-                        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                            "Failed to list HMS tables for '{db_name}': {err:?}"
-                        ))),
-                        Err(err) => Err(Self::hms_client_error(
-                            &format!("Failed to list HMS tables for '{db_name}'"),
-                            err,
-                        )),
-                    }
-                }
+                async move { version::list_table_names(&session.client, &db_name).await }
             })
             .await?;
 
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let tbl_names = names.to_vec();
-        self.with_failover(|client| {
+        self.with_failover(|session| {
             let db_name = db_name_owned.clone();
             let tbl_names = tbl_names.clone();
             async move {
-                match client.get_table_objects_by_name(db_name, tbl_names).await {
-                    Ok(MaybeException::Ok(tables)) => Ok(tables),
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "Failed to batch-fetch HMS tables: {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error(
-                        "Failed to batch-fetch HMS tables",
-                        err,
-                    )),
-                }
+                version::get_tables_by_name(
+                    session.version,
+                    &session.client,
+                    &db_name,
+                    tbl_names,
+                    session.default_catalog.as_deref(),
+                )
+                .await
             }
         })
         .await
@@ -1001,26 +902,19 @@ impl CatalogProvider for HmsCatalogProvider {
         let db_name = validate_namespace(database)?;
         let if_not_exists = options.if_not_exists;
         let database = build_database(database, options)?;
-        self.with_failover_attempt(|client, attempt| {
+        self.with_failover_attempt(|session, attempt| {
             let database = database.clone();
             let db_name = db_name.clone();
             async move {
-                match client.create_database(database).await {
-                    Ok(MaybeException::Ok(())) => Ok(()),
-                    Ok(MaybeException::Exception(
-                        ThriftHiveMetastoreCreateDatabaseException::O1(_),
-                    )) if if_not_exists || attempt > 0 => Ok(()),
-                    Ok(MaybeException::Exception(
-                        ThriftHiveMetastoreCreateDatabaseException::O1(_),
-                    )) => Err(CatalogError::AlreadyExists(
-                        CatalogObject::Database,
-                        db_name,
-                    )),
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "Failed to create HMS database: {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error("Failed to create HMS database", err)),
-                }
+                version::create_database(
+                    &session.client,
+                    database,
+                    &db_name,
+                    session.default_catalog.as_deref(),
+                    if_not_exists,
+                    attempt,
+                )
+                .await
             }
         })
         .await?;
@@ -1032,22 +926,16 @@ impl CatalogProvider for HmsCatalogProvider {
     async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
         let db_name = validate_namespace(database)?;
         let database = self
-            .with_failover(|client| {
+            .with_failover(|session| {
                 let db_name = db_name.clone();
                 async move {
-                    match client.get_database(db_name.clone()).await {
-                        Ok(MaybeException::Ok(database)) => Ok(database),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreGetDatabaseException::O1(_),
-                        )) => Err(CatalogError::NotFound(CatalogObject::Database, db_name)),
-                        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                            "Failed to fetch HMS database '{db_name}': {err:?}"
-                        ))),
-                        Err(err) => Err(Self::hms_client_error(
-                            &format!("Failed to fetch HMS database '{db_name}'"),
-                            err,
-                        )),
-                    }
+                    version::get_database(
+                        session.version,
+                        &session.client,
+                        &db_name,
+                        session.default_catalog.as_deref(),
+                    )
+                    .await
                 }
             })
             .await?;
@@ -1063,40 +951,12 @@ impl CatalogProvider for HmsCatalogProvider {
             None => None,
         };
 
-        let databases = match &pattern {
-            Some(pat) => {
-                let pat = pat.clone();
-                self.with_failover(|client| {
-                    let pat = pat.clone();
-                    async move {
-                        match client.get_databases(pat).await {
-                            Ok(MaybeException::Ok(databases)) => Ok(databases),
-                            Ok(MaybeException::Exception(err)) => Err(CatalogError::External(
-                                format!("Failed to list HMS databases: {err:?}"),
-                            )),
-                            Err(err) => {
-                                Err(Self::hms_client_error("Failed to list HMS databases", err))
-                            }
-                        }
-                    }
-                })
-                .await?
-            }
-            None => {
-                self.with_failover(|client| async move {
-                    match client.get_all_databases().await {
-                        Ok(MaybeException::Ok(databases)) => Ok(databases),
-                        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                            "Failed to list HMS databases: {err:?}"
-                        ))),
-                        Err(err) => {
-                            Err(Self::hms_client_error("Failed to list HMS databases", err))
-                        }
-                    }
-                })
-                .await?
-            }
-        };
+        let databases = self
+            .with_failover(|session| {
+                let pattern = pattern.clone();
+                async move { version::list_database_names(&session.client, pattern).await }
+            })
+            .await?;
 
         // HMS has no batch database fetch API (unlike get_table_objects_by_name for tables),
         // so we must call get_database() individually. Fetch concurrently to avoid
@@ -1126,28 +986,20 @@ impl CatalogProvider for HmsCatalogProvider {
             Err(err) => return Err(err),
         }
 
-        self.with_failover_attempt(|client, attempt| {
+        self.with_failover_attempt(|session, attempt| {
             let db_name = db_name.clone();
             async move {
-                match client
-                    .drop_database(db_name.clone(), false, options.cascade)
-                    .await
-                {
-                    Ok(MaybeException::Ok(())) => Ok(()),
-                    Ok(MaybeException::Exception(
-                        ThriftHiveMetastoreDropDatabaseException::O1(_),
-                    )) if options.if_exists || attempt > 0 => Ok(()),
-                    Ok(MaybeException::Exception(
-                        ThriftHiveMetastoreDropDatabaseException::O1(_),
-                    )) => Err(CatalogError::NotFound(CatalogObject::Database, db_name)),
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "Failed to drop HMS database '{db_name}': {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error(
-                        &format!("Failed to drop HMS database '{db_name}'"),
-                        err,
-                    )),
-                }
+                version::drop_database(
+                    session.version,
+                    &session.client,
+                    &db_name,
+                    session.default_catalog.as_deref(),
+                    false,
+                    options.cascade,
+                    options.if_exists,
+                    attempt,
+                )
+                .await
             }
         })
         .await
@@ -1586,15 +1438,17 @@ impl CatalogProvider for HmsCatalogProvider {
             let mut hms_table =
                 build_hms_delta_table(&db_name, &table, columns, comment, properties)?;
 
-            let client = self
-                .with_failover(|client| {
+            let session = self
+                .with_failover(|session| {
                     let db_name = db_name.clone();
                     let table = table.clone();
                     async move {
-                        match Self::get_table_with_client(
-                            &client,
+                        match version::get_table(
+                            session.version,
+                            &session.client,
                             &db_name,
                             &table,
+                            session.default_catalog.as_deref(),
                             "Failed to verify HMS table before replacement",
                         )
                         .await
@@ -1602,7 +1456,7 @@ impl CatalogProvider for HmsCatalogProvider {
                             Ok(_) => Err(CatalogError::Conflict(format!(
                                 "Table '{db_name}.{table}' was concurrently created"
                             ))),
-                            Err(CatalogError::NotFound(_, _)) => Ok(client),
+                            Err(CatalogError::NotFound(_, _)) => Ok(session),
                             Err(err) => Err(err),
                         }
                     }
@@ -1643,27 +1497,28 @@ impl CatalogProvider for HmsCatalogProvider {
                         )
                     })?;
                 }
-                match client.create_table(hms_table).await {
-                    Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
-                    Ok(sail_thrift::MaybeException::Exception(
-                        ThriftHiveMetastoreCreateTableException::O1(_),
-                    )) => Err(CatalogError::Conflict(format!(
-                        "Table '{db_name}.{table}' was concurrently created"
-                    ))),
-                    Ok(sail_thrift::MaybeException::Exception(err)) => {
-                        Err(CatalogError::External(format!(
-                            "Failed to create HMS table '{db_name}.{table}': {err:?}"
-                        )))
-                    }
-                    Err(err) => {
-                        let create_error = Self::hms_client_error(
-                            &format!("Failed to create HMS table '{db_name}.{table}'"),
-                            err,
-                        );
-                        match Self::get_table_with_client(
-                            &client,
+                match version::create_table_once(
+                    session.version,
+                    &session.client,
+                    &db_name,
+                    &table,
+                    hms_table,
+                    session.default_catalog.as_deref(),
+                )
+                .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(
+                        version::CreateTableOnceError::Conflict(error)
+                        | version::CreateTableOnceError::Rejected(error),
+                    ) => Err(error),
+                    Err(version::CreateTableOnceError::Uncertain(create_error)) => {
+                        match version::get_table(
+                            session.version,
+                            &session.client,
                             &db_name,
                             &table,
+                            session.default_catalog.as_deref(),
                             "Failed to verify HMS table after creation error",
                         )
                         .await
@@ -1760,22 +1615,23 @@ impl CatalogProvider for HmsCatalogProvider {
             )?;
             // Execute create_table once without failover retry so AlreadyExists on the initial
             // attempt is definitively a concurrent create and cannot be mistaken for our own commit.
-            let (_, client) = self.current_client().await?;
-            match client.create_table(hms_table).await {
-                Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
-                Ok(sail_thrift::MaybeException::Exception(
-                    ThriftHiveMetastoreCreateTableException::O1(_),
-                )) => Err(CatalogError::Conflict(format!(
-                    "Table '{db_name}.{table}' was concurrently created"
-                ))),
-                Ok(sail_thrift::MaybeException::Exception(err)) => Err(CatalogError::External(
-                    format!("Failed to create HMS table '{db_name}.{table}': {err:?}"),
-                )),
-                Err(err) => {
-                    let create_error = Self::hms_client_error(
-                        &format!("Failed to create HMS table '{db_name}.{table}'"),
-                        err,
-                    );
+            let (_, session) = self.current_client().await?;
+            match version::create_table_once(
+                session.version,
+                &session.client,
+                &db_name,
+                &table,
+                hms_table,
+                session.default_catalog.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(
+                    version::CreateTableOnceError::Conflict(error)
+                    | version::CreateTableOnceError::Rejected(error),
+                ) => Err(error),
+                Err(version::CreateTableOnceError::Uncertain(create_error)) => {
                     match self.fetch_hms_table(&database, &table).await {
                         Ok(existing) => {
                             let current = managed_table::observed_metadata_location(&existing);
@@ -1826,31 +1682,16 @@ impl CatalogProvider for HmsCatalogProvider {
         }
         let database = validate_namespace(database)?;
         let names = self
-            .with_failover(|client| {
+            .with_failover(|session| {
                 let database = database.clone();
                 async move {
-                    let context = "Failed to list HMS partition names";
-                    if partition_values.iter().all(Option::is_none) {
-                        partition_rpc_result(
-                            context,
-                            client
-                                .get_partition_names(database, table.to_string(), -1)
-                                .await,
-                        )
-                    } else {
-                        // HMS uses empty strings as wildcards for unspecified columns.
-                        let values = partition_values
-                            .iter()
-                            .cloned()
-                            .map(Option::unwrap_or_default)
-                            .collect();
-                        partition_rpc_result(
-                            context,
-                            client
-                                .get_partition_names_ps(database, table.to_string(), values, -1)
-                                .await,
-                        )
-                    }
+                    version::get_partition_names(
+                        &session.client,
+                        &database,
+                        table,
+                        partition_values,
+                    )
+                    .await
                 }
             })
             .await?;
@@ -1859,19 +1700,16 @@ impl CatalogProvider for HmsCatalogProvider {
         let mut partitions = Vec::with_capacity(names.len());
         for names in names.chunks(BATCH_SIZE) {
             let batch = self
-                .with_failover(|client| {
+                .with_failover(|session| {
                     let database = database.clone();
                     async move {
-                        partition_rpc_result(
-                            "Failed to fetch HMS partitions by name",
-                            client
-                                .get_partitions_by_names(
-                                    database,
-                                    table.to_string(),
-                                    names.to_vec(),
-                                )
-                                .await,
+                        version::get_partitions_by_names(
+                            &session.client,
+                            &database,
+                            table,
+                            names.to_vec(),
                         )
+                        .await
                     }
                 })
                 .await?;
@@ -1932,9 +1770,9 @@ impl CatalogProvider for HmsCatalogProvider {
         let endpoint_count = self.endpoints.len();
         let mut attempts = 0usize;
         loop {
-            let (active_index, client) = self.current_client().await?;
+            let (active_index, session) = self.current_client().await?;
             let outcome = managed_table::drop_table_with_lock_client(
-                client,
+                session.client,
                 db_name.clone(),
                 table.to_string(),
                 request.delete_data,
@@ -2005,9 +1843,9 @@ impl CatalogProvider for HmsCatalogProvider {
         let endpoint_count = self.endpoints.len();
         let mut attempts = 0usize;
         let (table_id, alter_attempted, result) = loop {
-            let (active_index, client) = self.current_client().await?;
+            let (active_index, session) = self.current_client().await?;
             let outcome = managed_table::rename_table_with_lock_client(
-                client,
+                session,
                 db_name.clone(),
                 table.to_string(),
                 target_db.clone(),
@@ -2065,23 +1903,33 @@ impl CatalogProvider for HmsCatalogProvider {
             .await;
         }
 
-        self.with_failover(|client| {
+        self.with_failover(|session| {
             let db_name = db_name.clone();
             let table_name = table_name.clone();
             let options = options.clone();
             async move {
                 // Fetch the current table, mutate its properties, then call alter_table.
                 // This matches Spark's HMS catalog approach.
-                let mut hms_table = Self::get_table_with_client(
-                    &client,
+                let mut hms_table = version::get_table(
+                    session.version,
+                    &session.client,
                     &db_name,
                     &table_name,
+                    session.default_catalog.as_deref(),
                     "Failed to fetch HMS table for alter",
                 )
                 .await?;
 
                 apply_alter_table_options(&mut hms_table, &db_name, &table_name, options)?;
-                Self::alter_table_with_client(&client, &db_name, &table_name, hms_table).await
+                version::alter_table(
+                    session.version,
+                    &session.client,
+                    &db_name,
+                    &table_name,
+                    hms_table,
+                    session.default_catalog.as_deref(),
+                )
+                .await
             }
         })
         .await
@@ -2114,30 +1962,23 @@ impl CatalogProvider for HmsCatalogProvider {
         let table = build_view(&db_name, view, options)?;
         let view_name = view.to_string();
 
-        self.with_failover_attempt(|client, attempt| {
+        self.with_failover_attempt(|session, attempt| {
             let table = table.clone();
             let db_name = db_name.clone();
             let view = view_name.clone();
             async move {
-                match client.create_table(table).await {
-                    Ok(MaybeException::Ok(())) => Ok(()),
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableException::O1(
-                        _,
-                    ))) if if_not_exists || attempt > 0 => Ok(()),
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableException::O1(
-                        _,
-                    ))) => Err(CatalogError::AlreadyExists(
-                        CatalogObject::View,
-                        format!("{db_name}.{view}"),
-                    )),
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "Failed to create HMS view '{db_name}.{view}': {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error(
-                        &format!("Failed to create HMS view '{db_name}.{view}'"),
-                        err,
-                    )),
-                }
+                version::create_table(
+                    session.version,
+                    &session.client,
+                    &db_name,
+                    &view,
+                    table,
+                    session.default_catalog.as_deref(),
+                    CatalogObject::View,
+                    if_not_exists,
+                    attempt,
+                )
+                .await
             }
         })
         .await?;
@@ -2956,6 +2797,7 @@ mod tests {
         let auth_mode = super::catalog_auth_mode(
             &HmsCatalogConfig {
                 uris: vec!["127.0.0.1:9083".to_string()],
+                version: None,
                 thrift_transport: None,
                 auth: None,
                 kerberos_service_principal: None,
@@ -2994,6 +2836,7 @@ mod tests {
         let error = super::catalog_auth_mode(
             &HmsCatalogConfig {
                 uris: vec!["127.0.0.1:9083".to_string()],
+                version: None,
                 thrift_transport: None,
                 auth: Some("kerberos".to_string()),
                 kerberos_service_principal: None,
@@ -3023,6 +2866,7 @@ mod tests {
         let error = super::catalog_auth_mode(
             &HmsCatalogConfig {
                 uris: vec!["127.0.0.1:9083".to_string()],
+                version: None,
                 thrift_transport: None,
                 auth: Some("kerberos".to_string()),
                 kerberos_service_principal: None,
@@ -3048,6 +2892,7 @@ mod tests {
         let error = super::catalog_auth_mode(
             &HmsCatalogConfig {
                 uris: vec!["127.0.0.1:9083".to_string()],
+                version: None,
                 thrift_transport: None,
                 auth: Some("ldap".to_string()),
                 kerberos_service_principal: None,
@@ -3066,6 +2911,7 @@ mod tests {
     fn test_default_min_sasl_qop_is_auth() {
         let qop_min = super::parse_min_sasl_qop(&HmsCatalogConfig {
             uris: vec!["127.0.0.1:9083".to_string()],
+            version: None,
             thrift_transport: None,
             auth: None,
             kerberos_service_principal: None,
@@ -3081,6 +2927,7 @@ mod tests {
     fn test_invalid_min_sasl_qop_is_rejected() {
         let error = super::parse_min_sasl_qop(&HmsCatalogConfig {
             uris: vec!["127.0.0.1:9083".to_string()],
+            version: None,
             thrift_transport: None,
             auth: None,
             kerberos_service_principal: None,
@@ -3131,6 +2978,7 @@ mod tests {
                 "hms1.internal:9083".to_string(),
                 "hms2.internal:9083".to_string(),
             ],
+            version: None,
             thrift_transport: None,
             auth: Some("kerberos".to_string()),
             kerberos_service_principal: Some("hive-metastore/_HOST@EXAMPLE.COM".to_string()),
@@ -3174,6 +3022,7 @@ mod tests {
     fn test_default_connect_timeout_is_five_seconds() {
         let timeout = super::connect_timeout(&HmsCatalogConfig {
             uris: vec!["127.0.0.1:9083".to_string()],
+            version: None,
             thrift_transport: None,
             auth: None,
             kerberos_service_principal: None,
@@ -3188,6 +3037,7 @@ mod tests {
     fn test_custom_connect_timeout_is_applied() {
         let timeout = super::connect_timeout(&HmsCatalogConfig {
             uris: vec!["127.0.0.1:9083".to_string()],
+            version: None,
             thrift_transport: None,
             auth: None,
             kerberos_service_principal: None,

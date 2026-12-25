@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
+use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
 use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions, TablePublication};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
@@ -16,8 +16,6 @@ use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, EnvironmentContext, HeartbeatRequest, LockComponent,
     LockLevel, LockRequest, LockState, LockType, SerDeInfo, StorageDescriptor, Table,
     ThriftHiveMetastoreCheckLockException, ThriftHiveMetastoreClient,
-    ThriftHiveMetastoreDropTableException,
-    ThriftHiveMetastoreDropTableWithEnvironmentContextException,
     ThriftHiveMetastoreHeartbeatException, ThriftHiveMetastoreLockException,
     ThriftHiveMetastoreUnlockException, UnlockRequest,
 };
@@ -29,9 +27,10 @@ use crate::convert::{
     is_iceberg_table_parameters, is_view_table, table_location,
 };
 use crate::provider::{
-    HmsCatalogProvider, apply_alter_table_options, normalize_location_for_comparison,
-    unpack_replacement_columns,
+    HmsCatalogProvider, HmsSessionClient, apply_alter_table_options,
+    normalize_location_for_comparison, unpack_replacement_columns,
 };
+use crate::version;
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const HMS_LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -79,25 +78,35 @@ pub(crate) async fn alter_table_with_lock(
     table_name: &str,
     options: Vec<AlterTableOptions>,
 ) -> CatalogResult<()> {
-    let (_, client) = provider.current_client().await?;
-    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let (_, session) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&session.client, db_name, table_name).await?;
     // TODO: Distinguish HMS lock/heartbeat/alter failures that make commit
     // state unknown from ordinary conflicts or external errors.
     let result = async {
-        let mut hms_table = HmsCatalogProvider::get_table_with_client(
-            &client,
+        let mut hms_table = version::get_table(
+            session.version,
+            &session.client,
             db_name,
             table_name,
+            session.default_catalog.as_deref(),
             "Failed to fetch HMS table for locked alter",
         )
         .await?;
         for options in options {
             apply_alter_table_options(&mut hms_table, db_name, table_name, options)?;
         }
-        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+        version::alter_table(
+            session.version,
+            &session.client,
+            db_name,
+            table_name,
+            hms_table,
+            session.default_catalog.as_deref(),
+        )
+        .await
     }
     .await;
-    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
+    let unlock_result = release_table_lock(&session.client, db_name, table_name, lock_id).await;
     match (result, unlock_result) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
@@ -130,14 +139,16 @@ pub(crate) async fn replace_table_with_lock(
         location,
         properties,
     } = replacement;
-    let (_, client) = provider.current_client().await?;
-    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let (_, session) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&session.client, db_name, table_name).await?;
     let mut alter_attempted = false;
     let result = async {
-        let mut hms_table = match HmsCatalogProvider::get_table_with_client(
-            &client,
+        let mut hms_table = match version::get_table(
+            session.version,
+            &session.client,
             db_name,
             table_name,
+            session.default_catalog.as_deref(),
             "Failed to fetch HMS table for locked replacement",
         )
         .await
@@ -175,10 +186,18 @@ pub(crate) async fn replace_table_with_lock(
         parameters.insert("EXTERNAL".to_string(), "TRUE".to_string());
         hms_table.parameters = Some(parameters);
         alter_attempted = true;
-        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+        version::alter_table(
+            session.version,
+            &session.client,
+            db_name,
+            table_name,
+            hms_table,
+            session.default_catalog.as_deref(),
+        )
+        .await
     }
     .await;
-    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
+    let _ = release_table_lock(&session.client, db_name, table_name, lock_id).await;
     match result {
         Ok(()) => Ok(()),
         Err(error) if !alter_attempted => Err(error),
@@ -293,14 +312,14 @@ pub(crate) async fn replace_delta_table_with_lock(
     replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
 ) -> CatalogResult<()> {
-    let (client, lock_guard) = provider
-        .with_failover(|client| {
+    let (session, lock_guard) = provider
+        .with_failover(|session| {
             let db_name = replacement.db_name.clone();
             let table_name = replacement.table_name.clone();
             async move {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let cancel_guard = CallerCancelFlag::new(Arc::clone(&cancelled));
-                let client_for_lock = client.clone();
+                let client_for_lock = session.client.clone();
                 let lock_result = tokio::spawn(async move {
                     let lock_id =
                         acquire_table_lock(&client_for_lock, &db_name, &table_name).await?;
@@ -322,12 +341,12 @@ pub(crate) async fn replace_delta_table_with_lock(
                 });
                 cancel_guard.disarm();
                 let lock_guard = lock_result??;
-                Ok((client, lock_guard))
+                Ok((session, lock_guard))
             }
         })
         .await?;
     replace_delta_table_with_acquired_lock(
-        client,
+        session,
         lock_guard,
         replacement,
         publication,
@@ -338,21 +357,25 @@ pub(crate) async fn replace_delta_table_with_lock(
 
 #[cfg(test)]
 async fn replace_delta_table_with_lock_client(
-    client: ThriftHiveMetastoreClient,
+    session: HmsSessionClient,
     replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
     heartbeat_interval: Duration,
 ) -> CatalogResult<()> {
-    let lock_id =
-        acquire_table_lock(&client, &replacement.db_name, &replacement.table_name).await?;
+    let lock_id = acquire_table_lock(
+        &session.client,
+        &replacement.db_name,
+        &replacement.table_name,
+    )
+    .await?;
     let lock_guard = HmsTableLockGuard::new(
-        client.clone(),
+        session.client.clone(),
         replacement.db_name.clone(),
         replacement.table_name.clone(),
         lock_id,
     );
     replace_delta_table_with_acquired_lock(
-        client,
+        session,
         lock_guard,
         replacement,
         publication,
@@ -362,7 +385,7 @@ async fn replace_delta_table_with_lock_client(
 }
 
 async fn replace_delta_table_with_acquired_lock(
-    client: ThriftHiveMetastoreClient,
+    session: HmsSessionClient,
     lock_guard: HmsTableLockGuard,
     replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
@@ -380,7 +403,7 @@ async fn replace_delta_table_with_acquired_lock(
             properties,
         } = replacement;
         let heartbeat = LockHeartbeatGuard::start(
-            client.clone(),
+            session.client.clone(),
             db_name.clone(),
             table_name.clone(),
             lock_id,
@@ -388,10 +411,12 @@ async fn replace_delta_table_with_acquired_lock(
         );
         let mut storage_committed = false;
         let result = async {
-            let mut hms_table = match HmsCatalogProvider::get_table_with_client(
-                &client,
+            let mut hms_table = match version::get_table(
+                session.version,
+                &session.client,
                 &db_name,
                 &table_name,
+                session.default_catalog.as_deref(),
                 "Failed to fetch HMS table for locked Delta replacement",
             )
             .await
@@ -548,12 +573,14 @@ async fn replace_delta_table_with_acquired_lock(
             // mutating HMS metadata so an expired lock or external drop/rename/recreate cannot
             // overwrite a newer catalog entry.
             heartbeat.ensure_active(&db_name, &table_name, lock_id)?;
-            heartbeat_table_lock(&client, &db_name, &table_name, lock_id).await?;
+            heartbeat_table_lock(&session.client, &db_name, &table_name, lock_id).await?;
 
-            let mut current_hms_table = match HmsCatalogProvider::get_table_with_client(
-                &client,
+            let mut current_hms_table = match version::get_table(
+                session.version,
+                &session.client,
                 &db_name,
                 &table_name,
+                session.default_catalog.as_deref(),
                 "Failed to revalidate HMS table before locked Delta replacement",
             )
             .await
@@ -580,11 +607,13 @@ async fn replace_delta_table_with_acquired_lock(
                 final_properties,
             )?;
 
-            HmsCatalogProvider::alter_table_with_client(
-                &client,
+            version::alter_table(
+                session.version,
+                &session.client,
                 &db_name,
                 &table_name,
                 current_hms_table,
+                session.default_catalog.as_deref(),
             )
             .await
         }
@@ -661,66 +690,22 @@ pub(crate) async fn drop_table_with_lock_client(
                 "Cancelled HMS drop for '{db_name}.{table_name}' before execution"
             )))
         } else {
-            let env_result = match environment_context {
+            drop_attempted = true;
+            match environment_context {
                 Some(env) => {
-                    drop_attempted = true;
-                    match client
-                        .drop_table_with_environment_context(
-                            db_name.clone(),
-                            table_name.clone(),
-                            delete_data,
-                            env,
-                        )
-                        .await
-                    {
-                        Ok(MaybeException::Ok(())) => Some(Ok(())),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
-                        )) if if_exists => Some(Ok(())),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
-                        )) => Some(Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!("{db_name}.{table_name}"),
-                        ))),
-                        Ok(MaybeException::Exception(err)) => Some(Err(CatalogError::External(
-                            format!("Failed to drop HMS table '{db_name}.{table_name}': {err:?}"),
-                        ))),
-                        Err(err) if err.is_unknown_method() => None,
-                        Err(err) => Some(Err(HmsCatalogProvider::hms_client_error(
-                            &format!("Failed to drop HMS table '{db_name}.{table_name}'"),
-                            err,
-                        ))),
-                    }
+                    version::drop_table_with_environment_context(
+                        &client,
+                        &db_name,
+                        &table_name,
+                        delete_data,
+                        env,
+                        if_exists,
+                    )
+                    .await
                 }
-                None => None,
-            };
-            match env_result {
-                Some(res) => res,
                 None => {
-                    drop_attempted = true;
-                    match client
-                        .drop_table(db_name.clone(), table_name.clone(), delete_data)
+                    version::drop_table(&client, &db_name, &table_name, delete_data, if_exists)
                         .await
-                    {
-                        Ok(MaybeException::Ok(())) => Ok(()),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableException::O1(_),
-                        )) if if_exists => Ok(()),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableException::O1(_),
-                        )) => Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!("{db_name}.{table_name}"),
-                        )),
-                        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                            "Failed to drop HMS table '{db_name}.{table_name}': {err:?}"
-                        ))),
-                        Err(err) => Err(HmsCatalogProvider::hms_client_error(
-                            &format!("Failed to drop HMS table '{db_name}.{table_name}'"),
-                            err,
-                        )),
-                    }
                 }
             }
         };
@@ -747,7 +732,7 @@ pub(crate) struct HmsRenameOutcome {
 /// Renames an HMS table under an exclusive table lock inside an owned task so caller
 /// cancellation never skips explicit lock release.
 pub(crate) async fn rename_table_with_lock_client(
-    client: ThriftHiveMetastoreClient,
+    session: HmsSessionClient,
     db_name: String,
     table_name: String,
     target_db: String,
@@ -756,7 +741,7 @@ pub(crate) async fn rename_table_with_lock_client(
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_guard = CallerCancelFlag::new(Arc::clone(&cancelled));
     let task = tokio::spawn(async move {
-        let lock_id = match acquire_table_lock(&client, &db_name, &table_name).await {
+        let lock_id = match acquire_table_lock(&session.client, &db_name, &table_name).await {
             Ok(lock_id) => lock_id,
             Err(error) => {
                 return Ok(HmsRenameOutcome {
@@ -774,10 +759,12 @@ pub(crate) async fn rename_table_with_lock_client(
             )))
         } else {
             async {
-                let mut metadata = HmsCatalogProvider::get_table_with_client(
-                    &client,
+                let mut metadata = version::get_table(
+                    session.version,
+                    &session.client,
                     &db_name,
                     &table_name,
+                    session.default_catalog.as_deref(),
                     "Failed to fetch HMS table for rename",
                 )
                 .await?;
@@ -785,17 +772,19 @@ pub(crate) async fn rename_table_with_lock_client(
                 metadata.db_name = Some(target_db);
                 metadata.table_name = Some(destination_table);
                 alter_attempted = true;
-                HmsCatalogProvider::alter_table_with_client(
-                    &client,
+                version::alter_table(
+                    session.version,
+                    &session.client,
                     &db_name,
                     &table_name,
                     metadata,
+                    session.default_catalog.as_deref(),
                 )
                 .await
             }
             .await
         };
-        let _ = release_table_lock(&client, &db_name, &table_name, lock_id).await;
+        let _ = release_table_lock(&session.client, &db_name, &table_name, lock_id).await;
         Ok(HmsRenameOutcome {
             table_id,
             alter_attempted,
@@ -1350,18 +1339,24 @@ mod tests {
         })
     }
 
+    fn mock_session(state: Arc<MockHmsState>) -> HmsSessionClient {
+        HmsSessionClient {
+            client: ThriftHiveMetastoreClient(Client::new(
+                MockHmsConnector { state },
+                Transport::Buffered,
+            )),
+            version: crate::version::HmsProtocolVersion::V3,
+            default_catalog: None,
+        }
+    }
+
     #[tokio::test]
     async fn test_hms_delta_replace_heartbeats_lock_during_slow_publication() {
         let state = mock_state(None);
-        let client = ThriftHiveMetastoreClient(Client::new(
-            MockHmsConnector {
-                state: Arc::clone(&state),
-            },
-            Transport::Buffered,
-        ));
+        let session = mock_session(Arc::clone(&state));
         let publication_state = Arc::clone(&state);
         replace_delta_table_with_lock_client(
-            client,
+            session,
             sample_replacement(),
             Box::pin(async move {
                 // Wait until at least two periodic heartbeats have renewed the lock.
@@ -1388,17 +1383,12 @@ mod tests {
     #[tokio::test]
     async fn test_hms_delta_replace_aborts_alter_and_returns_unknown_on_lock_loss() {
         let state = mock_state(Some(0));
-        let client = ThriftHiveMetastoreClient(Client::new(
-            MockHmsConnector {
-                state: Arc::clone(&state),
-            },
-            Transport::Buffered,
-        ));
+        let session = mock_session(Arc::clone(&state));
         let publication_ran = Arc::new(AtomicBool::new(false));
         let publication_ran_clone = Arc::clone(&publication_ran);
         let publication_state = Arc::clone(&state);
         let err = replace_delta_table_with_lock_client(
-            client,
+            session,
             sample_replacement(),
             Box::pin(async move {
                 publication_ran_clone.store(true, Ordering::SeqCst);
@@ -1433,14 +1423,9 @@ mod tests {
         // Even if publication finishes before any periodic tick fires, the synchronous
         // pre-alter_table heartbeat detects lock expiry and stops alter_table.
         let state = mock_state(Some(0));
-        let client = ThriftHiveMetastoreClient(Client::new(
-            MockHmsConnector {
-                state: Arc::clone(&state),
-            },
-            Transport::Buffered,
-        ));
+        let session = mock_session(Arc::clone(&state));
         let err = replace_delta_table_with_lock_client(
-            client,
+            session,
             sample_replacement(),
             Box::pin(async { Ok(None) }),
             Duration::from_secs(60),
@@ -1461,15 +1446,10 @@ mod tests {
     async fn test_hms_delta_replace_revalidates_identity_before_alter() {
         // Simulate an external drop + recreate changing the HMS table id while publication runs.
         let state = mock_state(None);
-        let client = ThriftHiveMetastoreClient(Client::new(
-            MockHmsConnector {
-                state: Arc::clone(&state),
-            },
-            Transport::Buffered,
-        ));
+        let session = mock_session(Arc::clone(&state));
         let publication_state = Arc::clone(&state);
         let err = replace_delta_table_with_lock_client(
-            client,
+            session,
             sample_replacement(),
             Box::pin(async move {
                 *publication_state.table_id.lock().unwrap() = 8;
@@ -1504,12 +1484,7 @@ mod tests {
             drop_release: None,
             unlock_notify: Some(Arc::clone(&unlock_notify)),
         });
-        let client = ThriftHiveMetastoreClient(Client::new(
-            MockHmsConnector {
-                state: Arc::clone(&state),
-            },
-            Transport::Buffered,
-        ));
+        let session = mock_session(Arc::clone(&state));
         let entered = Arc::new(tokio::sync::Barrier::new(2));
         let release = Arc::new(tokio::sync::Barrier::new(2));
         let caller = {
@@ -1517,7 +1492,7 @@ mod tests {
             let release = Arc::clone(&release);
             tokio::spawn(async move {
                 replace_delta_table_with_lock_client(
-                    client,
+                    session,
                     sample_replacement(),
                     Box::pin(async move {
                         entered.wait().await;
@@ -1600,15 +1575,16 @@ mod tests {
             drop_release: None,
             unlock_notify: Some(Arc::clone(&unlock_notify)),
         });
-        let client = ThriftHiveMetastoreClient(Client::new(
-            MockHmsConnector {
-                state: Arc::clone(&state),
-            },
-            Transport::Buffered,
-        ));
+        let session = mock_session(Arc::clone(&state));
         let caller = tokio::spawn(async move {
-            rename_table_with_lock_client(client, "db".into(), "t".into(), "db".into(), "t2".into())
-                .await
+            rename_table_with_lock_client(
+                session,
+                "db".into(),
+                "t".into(),
+                "db".into(),
+                "t2".into(),
+            )
+            .await
         });
         alter_entered.wait().await;
         caller.abort();
@@ -1711,6 +1687,7 @@ mod tests {
                 format!("thrift://{dead_addr}"),
                 format!("thrift://{live_addr}"),
             ],
+            version: Some("3".into()),
             ..Default::default()
         };
         let db = Namespace::try_from(vec!["db".to_string()]).unwrap();
@@ -1818,6 +1795,7 @@ mod tests {
                 format!("thrift://{flaky_addr}"),
                 format!("thrift://{backup_addr}"),
             ],
+            version: Some("3".into()),
             ..Default::default()
         };
         let db = Namespace::try_from(vec!["db".to_string()]).unwrap();

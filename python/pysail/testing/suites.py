@@ -27,11 +27,12 @@ INTEGRATION_PATHS = (
     "catalog/unity",
     "spark/catalog/glue",
     "spark/catalog/hms",
+    "spark/catalog/hms_versions",
     "spark/catalog/iceberg",
     "spark/catalog/unity",
 )
 INTEGRATION_GROUPS = {
-    "hms": ("catalog/hms", "spark/catalog/hms"),
+    "hms": ("catalog/hms", "spark/catalog/hms", "spark/catalog/hms_versions"),
     "unity": ("catalog/unity", "spark/catalog/unity"),
     "iceberg": ("catalog/iceberg", "spark/catalog/iceberg"),
     "delta": ("spark/delta",),
