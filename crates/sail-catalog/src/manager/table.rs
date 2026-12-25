@@ -1407,10 +1407,35 @@ impl CatalogManager {
         self.get_catalog_table_or_view(reference).await
     }
 
+    /// Resolve using the planner's statement settings without changing the session.
+    pub async fn get_table_or_view_with_case<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+        case_sensitive: bool,
+    ) -> CatalogResult<TableStatus> {
+        if let Some(view) = self
+            .find_ddl_temporary_view(reference, case_sensitive)
+            .await?
+        {
+            return Ok(view);
+        }
+        self.get_catalog_table_or_view_with_case(reference, case_sensitive)
+            .await
+    }
+
     /// A permanent CREATE target and a temporary view may share a name.
     pub(crate) async fn get_catalog_table_or_view<T: AsRef<str>>(
         &self,
         reference: &[T],
+    ) -> CatalogResult<TableStatus> {
+        self.get_catalog_table_or_view_with_case(reference, self.case_sensitive())
+            .await
+    }
+
+    async fn get_catalog_table_or_view_with_case<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+        case_sensitive: bool,
     ) -> CatalogResult<TableStatus> {
         let (provider, database, name) = self.resolve_object(reference)?;
         match provider.get_table(&database, &name).await {
@@ -1424,7 +1449,8 @@ impl CatalogManager {
             Err(CatalogError::NotSupported(_)) => false,
             Err(e) => return Err(e),
         };
-        if self.should_resolve_case_insensitively(provider.as_ref())
+        if !case_sensitive
+            && !provider.case_insensitive_identifiers()
             && let Some(found) = self
                 .find_case_insensitive_object(
                     &provider,

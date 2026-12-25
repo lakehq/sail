@@ -157,7 +157,9 @@ impl SourceResolutionContext<'_> {
         options: Vec<(String, String)>,
     ) -> PlanServiceResult<ExternalSourceDescription> {
         let catalog_manager = self.context.extension::<CatalogManager>()?;
-        let status = catalog_manager.get_table_or_view(&parts).await?;
+        let status = catalog_manager
+            .get_table_or_view_with_case(&parts, self.config.case_sensitive)
+            .await?;
         self.resolve_catalog_table_status(registry, status, options)
             .await
     }

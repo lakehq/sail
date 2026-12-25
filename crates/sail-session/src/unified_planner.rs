@@ -46,7 +46,7 @@ impl UnifiedPlanner {
         context: &SessionContext,
         plan: &spec::Plan,
     ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
-        let configuration = ServicePlanConfig::from_session(context);
+        let configuration = ServicePlanConfig::from_session(context)?;
         build_physical_plan(context, &configuration, self.kernels(), plan).await
     }
 
@@ -55,7 +55,7 @@ impl UnifiedPlanner {
         context: &SessionContext,
         plan: &spec::Plan,
     ) -> PlanServiceResult<SchemaRef> {
-        let configuration = ServicePlanConfig::from_session(context);
+        let configuration = ServicePlanConfig::from_session(context)?;
         analyze_schema(context, &configuration, plan).await
     }
 
@@ -65,7 +65,7 @@ impl UnifiedPlanner {
         plan: &spec::Plan,
         mode: spec::ExplainMode,
     ) -> PlanServiceResult<String> {
-        let configuration = ServicePlanConfig::from_session(context);
+        let configuration = ServicePlanConfig::from_session(context)?;
         explain_plan(context, &configuration, self.kernels(), plan, mode).await
     }
 }

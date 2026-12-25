@@ -8,6 +8,8 @@ from __future__ import annotations
 import pytest
 from pyspark.errors.exceptions.connect import AnalysisException
 
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+
 
 def test_glue_case_insensitive_and_sensitive_resolution(spark, tmp_path):
     db = "glue_cs_db"
@@ -108,3 +110,24 @@ def test_glue_case_insensitive_iceberg_create_and_partitioned_tables(spark, tmp_
         for tbl in ("ice_tbl", "part_ctas", "part_src", "ice_wild", "ice_filt"):
             spark.sql(f"DROP TABLE IF EXISTS {db}.{tbl}")
         spark.sql(f"DROP DATABASE IF EXISTS {db}")
+
+
+def test_unified_planner_respects_catalog_case_sensitivity(spark, tmp_path):
+    # The unified planner can query an existing catalog table but does not support CREATE TABLE.
+    table = "test_db.unified_orders"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet LOCATION '{tmp_path.as_uri()}'")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (42)")
+        with (
+            spark_connect_server(envs={"SAIL_PLANNER": "unified"}) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            reader = sessions.create()
+            reader.conf.set("spark.sql.caseSensitive", "true")
+            assert reader.table(table).collect() == [(42,)]
+            with pytest.raises(AnalysisException, match="TABLE_OR_VIEW_NOT_FOUND"):
+                reader.table(table.upper()).collect()
+            reader.conf.unset("spark.sql.caseSensitive")
+            assert reader.sql(f"SELECT id FROM {table.upper()}").collect() == [(42,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
