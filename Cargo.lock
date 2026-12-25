@@ -7844,6 +7844,7 @@ dependencies = [
  "datafusion-physical-expr-common",
  "futures",
  "half",
+ "sail-common",
  "sail-common-datafusion",
  "sail-function",
  "sail-logical-plan",

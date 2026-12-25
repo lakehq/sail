@@ -2023,14 +2023,59 @@ fn build_physical_cast_with_interval_meta(
                 );
                 return wrap_scalar_udf_call(udf, vec![child], schema);
             }
+            (arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth), to)
+                if to.is_integer() =>
+            {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::datetime::interval::YearMonthIntervalMonths::new(),
+                );
+                let months = wrap_scalar_udf_call(udf, vec![child], schema)?;
+                let is_year_end = source_interval_meta
+                    .as_deref()
+                    .and_then(|v| sail_common::spec::SparkIntervalMetadata::from_json(v).ok())
+                    .is_some_and(|meta| {
+                        matches!(
+                            meta,
+                            sail_common::spec::SparkIntervalMetadata::YearMonth {
+                                end_field: sail_common::spec::YearMonthIntervalField::Year,
+                                ..
+                            }
+                        )
+                    });
+                let value: Arc<dyn PhysicalExpr> = if is_year_end {
+                    Arc::new(BinaryExpr::new(
+                        months,
+                        Operator::Divide,
+                        Arc::new(Literal::new(ScalarValue::Int32(Some(12)))),
+                    ))
+                } else {
+                    months
+                };
+                return if is_try || !ansi_mode {
+                    Ok(Arc::new(TryCastExpr::new(value, target_type)))
+                } else {
+                    let options = CastOptions {
+                        safe: false,
+                        ..CastOptions::default()
+                    };
+                    Ok(Arc::new(CastExpr::new(value, target_type, Some(options))))
+                };
+            }
             (
                 arrow_schema::DataType::Utf8
                 | arrow_schema::DataType::LargeUtf8
                 | arrow_schema::DataType::Utf8View,
                 arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth),
             ) => {
+                let target_meta = target_field
+                    .metadata()
+                    .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    .and_then(|v| sail_common::spec::SparkIntervalMetadata::from_json(v).ok());
                 let udf = datafusion_expr::ScalarUDF::from(
-                    sail_function::scalar::datetime::interval::YearMonthInterval::new(None, is_try),
+                    sail_function::scalar::datetime::interval::YearMonthInterval::new(
+                        target_meta,
+                        is_try,
+                    ),
                 );
                 return wrap_scalar_udf_call(udf, vec![child], schema);
             }
@@ -2040,8 +2085,15 @@ fn build_physical_cast_with_interval_meta(
                 | arrow_schema::DataType::Utf8View,
                 arrow_schema::DataType::Duration(arrow_schema::TimeUnit::Microsecond),
             ) => {
+                let target_meta = target_field
+                    .metadata()
+                    .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    .and_then(|v| sail_common::spec::SparkIntervalMetadata::from_json(v).ok());
                 let udf = datafusion_expr::ScalarUDF::from(
-                    sail_function::scalar::datetime::interval::DayTimeInterval::new(None, is_try),
+                    sail_function::scalar::datetime::interval::DayTimeInterval::new(
+                        target_meta,
+                        is_try,
+                    ),
                 );
                 return wrap_scalar_udf_call(udf, vec![child], schema);
             }

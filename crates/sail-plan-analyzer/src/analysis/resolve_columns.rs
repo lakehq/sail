@@ -3860,7 +3860,12 @@ fn copy_symbol_suffix(qualifier: &[SymbolId], start_next: usize, leaf: SymbolId)
     path
 }
 
-type OuterStructPath = (AttributeId, Vec<(u32, SymbolId)>);
+type OuterStructPath = (AttributeId, OuterStructSteps);
+
+enum OuterStructSteps {
+    StructFields(Vec<(u32, SymbolId)>),
+    ExtractPath(Vec<SymbolId>),
+}
 
 fn try_outer_struct_path_at(
     graph: &mut PlanGraph,
@@ -3880,16 +3885,17 @@ fn try_outer_struct_path_at(
     let Some(root_attr) = outer_schema.find_attribute(root_attr_id) else {
         return Ok(None);
     };
+    let root_type = root_attr.field.data_type;
     let path = copy_symbol_suffix(qualifier, start + 1, leaf);
-    let Some(steps) = resolve_struct_field_steps(
-        graph,
-        root_attr.field.data_type,
-        path.as_slice(),
-        case_sensitive,
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some((root_attr_id, steps)))
+    if let Some(steps) =
+        resolve_struct_field_steps(graph, root_type, path.as_slice(), case_sensitive)
+    {
+        return Ok(Some((root_attr_id, OuterStructSteps::StructFields(steps))));
+    }
+    if is_null_or_map_data_type(graph, root_type) {
+        return Ok(Some((root_attr_id, OuterStructSteps::ExtractPath(path))));
+    }
+    Ok(None)
 }
 
 fn find_outer_struct_path_steps(
@@ -3962,7 +3968,7 @@ impl ExpressionRewriter for OuterStructRefRewriter<'_> {
 fn build_outer_struct_chain(
     graph: &mut PlanGraph,
     root_attr_id: AttributeId,
-    steps: Vec<(u32, SymbolId)>,
+    steps: OuterStructSteps,
     outer_schema: &RelationSchema,
     placeholder_null_type: DataTypeId,
     origin: Origin,
@@ -3979,17 +3985,24 @@ fn build_outer_struct_chain(
         properties: Deferred::pending(),
         origin,
     })?;
-    for (idx, field_name) in steps {
-        current = graph.add_expression(Expression::new(
-            ExpressionKind::GetStructField(GetStructField {
-                expression: current,
-                field_index: idx,
-                field_name,
-            }),
-            origin,
-        ))?;
+    match steps {
+        OuterStructSteps::StructFields(field_steps) => {
+            for (idx, field_name) in field_steps {
+                current = graph.add_expression(Expression::new(
+                    ExpressionKind::GetStructField(GetStructField {
+                        expression: current,
+                        field_index: idx,
+                        field_name,
+                    }),
+                    origin,
+                ))?;
+            }
+            Ok(current)
+        }
+        OuterStructSteps::ExtractPath(path) => {
+            build_extract_value_chain(graph, current, path.as_slice(), origin)
+        }
     }
-    Ok(current)
 }
 
 fn rewrite_outer_struct_expr(

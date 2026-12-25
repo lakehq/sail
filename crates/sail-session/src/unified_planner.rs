@@ -43,6 +43,20 @@ impl UnifiedPlanner {
         Arc::clone(&self.kernels) as Arc<dyn FunctionKernels>
     }
 
+    pub fn kernels_for_config(&self, config: &ServicePlanConfig) -> Arc<dyn FunctionKernels> {
+        if !config.map_key_dedup_policy_last_win
+            && config.legacy_size_of_null
+            && config.json_generator_ignore_null_fields
+        {
+            return self.kernels();
+        }
+        Arc::new(self.kernels.with_session_options(
+            config.map_key_dedup_policy_last_win,
+            config.legacy_size_of_null,
+            config.json_generator_ignore_null_fields,
+        ))
+    }
+
     pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
         sail_plan_service::execute::is_driver_local_command_plan(plan)
     }
@@ -63,7 +77,13 @@ impl UnifiedPlanner {
         configuration: &ServicePlanConfig,
         plan: &spec::Plan,
     ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
-        build_physical_plan(context, configuration, self.kernels(), plan).await
+        build_physical_plan(
+            context,
+            configuration,
+            self.kernels_for_config(configuration),
+            plan,
+        )
+        .await
     }
 
     pub async fn analyze_schema(
@@ -82,7 +102,13 @@ impl UnifiedPlanner {
         configuration: &ServicePlanConfig,
         plan: &spec::Plan,
     ) -> PlanServiceResult<SchemaRef> {
-        analyze_schema(context, configuration, self.kernels(), plan).await
+        analyze_schema(
+            context,
+            configuration,
+            self.kernels_for_config(configuration),
+            plan,
+        )
+        .await
     }
 
     pub async fn explain(
@@ -103,7 +129,14 @@ impl UnifiedPlanner {
         plan: &spec::Plan,
         mode: spec::ExplainMode,
     ) -> PlanServiceResult<String> {
-        explain_plan(context, configuration, self.kernels(), plan, mode).await
+        explain_plan(
+            context,
+            configuration,
+            self.kernels_for_config(configuration),
+            plan,
+            mode,
+        )
+        .await
     }
 }
 

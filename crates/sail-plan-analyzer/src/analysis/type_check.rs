@@ -1367,11 +1367,17 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                         Some(known) => Deferred::Ready(known),
                         None => match expression.field {
                             Deferred::Ready(f) => Deferred::Ready(f),
-                            Deferred::Pending(_) => Deferred::Ready(Field::new(
-                                types.default_name,
-                                types.int64_type,
-                                true,
-                            )),
+                            Deferred::Pending(_) => {
+                                if types.strict {
+                                    Deferred::Ready(Field::new(
+                                        types.default_name,
+                                        types.int64_type,
+                                        true,
+                                    ))
+                                } else {
+                                    Deferred::pending()
+                                }
+                            }
                         },
                     };
                 graph.add_expression(Expression {

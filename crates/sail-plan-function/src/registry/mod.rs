@@ -67,17 +67,23 @@ pub trait ScalarFunctionPrimitive: Send + Sync {
 /// Process-wide immutable registry of versioned function primitives backed by the full Spark
 /// function catalog (`sail-function` + DataFusion + `datafusion-spark`).
 pub struct FunctionPrimitiveRegistry {
-    scalars: HashMap<(String, u32), Arc<dyn ScalarFunctionPrimitive>>,
-    udfs: RwLock<HashMap<String, Arc<ScalarUDF>>>,
-    udafs: RwLock<HashMap<String, Arc<AggregateUDF>>>,
+    scalars: Arc<HashMap<(String, u32), Arc<dyn ScalarFunctionPrimitive>>>,
+    udfs: Arc<RwLock<HashMap<String, Arc<ScalarUDF>>>>,
+    udafs: Arc<RwLock<HashMap<String, Arc<AggregateUDF>>>>,
+    map_key_dedup_policy_last_win: bool,
+    legacy_size_of_null: bool,
+    json_generator_ignore_null_fields: bool,
 }
 
 impl FunctionPrimitiveRegistry {
     pub fn empty() -> Self {
         Self {
-            scalars: HashMap::new(),
-            udfs: RwLock::new(HashMap::new()),
-            udafs: RwLock::new(HashMap::new()),
+            scalars: Arc::new(HashMap::new()),
+            udfs: Arc::new(RwLock::new(HashMap::new())),
+            udafs: Arc::new(RwLock::new(HashMap::new())),
+            map_key_dedup_policy_last_win: false,
+            legacy_size_of_null: true,
+            json_generator_ignore_null_fields: true,
         }
     }
 
@@ -87,17 +93,51 @@ impl FunctionPrimitiveRegistry {
         registry
     }
 
+    pub fn with_session_options(
+        &self,
+        map_key_dedup_policy_last_win: bool,
+        legacy_size_of_null: bool,
+        json_generator_ignore_null_fields: bool,
+    ) -> Self {
+        Self {
+            scalars: Arc::clone(&self.scalars),
+            udfs: Arc::clone(&self.udfs),
+            udafs: Arc::clone(&self.udafs),
+            map_key_dedup_policy_last_win,
+            legacy_size_of_null,
+            json_generator_ignore_null_fields,
+        }
+    }
+
     pub fn register_scalar(
         &mut self,
         name: impl Into<String>,
         version: u32,
         primitive: Arc<dyn ScalarFunctionPrimitive>,
     ) {
-        self.scalars.insert((name.into(), version), primitive);
+        Arc::make_mut(&mut self.scalars).insert((name.into(), version), primitive);
     }
 
     pub fn scalar(&self, name: &str, version: u32) -> Option<&Arc<dyn ScalarFunctionPrimitive>> {
         self.scalars.get(&(name.to_string(), version))
+    }
+
+    fn build_plan_config(&self, ansi_mode: bool, session_timezone: &str) -> PlanConfig {
+        let mut cfg = PlanConfig {
+            ansi_mode,
+            map_key_dedup_policy: if self.map_key_dedup_policy_last_win {
+                crate::catalog::config::MapKeyDedupPolicy::LastWin
+            } else {
+                crate::catalog::config::MapKeyDedupPolicy::Exception
+            },
+            legacy_size_of_null: self.legacy_size_of_null,
+            json_generator_ignore_null_fields: self.json_generator_ignore_null_fields,
+            ..PlanConfig::default()
+        };
+        if !session_timezone.is_empty() {
+            cfg = cfg.with_session_timezone(session_timezone);
+        }
+        cfg
     }
 }
 
@@ -130,7 +170,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             .last()
             .ok_or_else(|| PlanBackendError::Unsupported("empty function name".to_string()))?;
         let canonical = raw_name.to_ascii_lowercase();
-        let plan_config = Arc::new(build_plan_config(input.ansi_mode, &input.session_timezone));
+        let plan_config =
+            Arc::new(self.build_plan_config(input.ansi_mode, &input.session_timezone));
 
         let mut all_fields = input.argument_fields.clone();
         let mut all_constants = input.argument_constants.clone();
@@ -490,10 +531,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             return Ok(ScalarFunctionKernel { expression });
         }
 
-        let plan_config = Arc::new(build_plan_config(
-            context.ansi_mode,
-            &context.session_timezone,
-        ));
+        let plan_config =
+            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone));
         let arg_exprs: Vec<FunctionExpr> = (0..context.argument_fields.len())
             .map(
                 |i| match context.argument_lambdas.get(i).and_then(|l| l.as_ref()) {
@@ -617,10 +656,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             });
         };
         let agg_fn = get_built_in_aggregate_function(agg_name)?;
-        let plan_config = Arc::new(build_plan_config(
-            context.ansi_mode,
-            &context.session_timezone,
-        ));
+        let plan_config =
+            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone));
 
         let mut all_exprs = context.argument_expressions.clone();
         let mut all_fields = context.argument_fields.clone();
@@ -802,10 +839,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             });
         };
         let win_fn = get_built_in_window_function(win_name)?;
-        let plan_config = Arc::new(build_plan_config(
-            context.ansi_mode,
-            &context.session_timezone,
-        ));
+        let plan_config =
+            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone));
 
         let mut all_exprs = context.argument_expressions.clone();
         let mut all_fields = context.argument_fields.clone();
@@ -1133,17 +1168,6 @@ fn extract_window_node(
         }),
         other => Ok(other),
     }
-}
-
-fn build_plan_config(ansi_mode: bool, session_timezone: &str) -> PlanConfig {
-    let mut cfg = PlanConfig {
-        ansi_mode,
-        ..PlanConfig::default()
-    };
-    if !session_timezone.is_empty() {
-        cfg = cfg.with_session_timezone(session_timezone);
-    }
-    cfg
 }
 
 fn is_volatile_spark_function(name: &str) -> bool {

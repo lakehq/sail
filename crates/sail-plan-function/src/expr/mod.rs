@@ -1414,7 +1414,26 @@ impl FunctionExpr {
                                     udf.name()
                                 ))
                             })?;
-                            let bindings: Vec<(String, FieldRef)> = params
+                            let effective_params: Vec<String> = params
+                                .iter()
+                                .map(|name| {
+                                    if !body.uses_lambda_param(name)
+                                        && (ctx.input_schema.index_of(name).is_ok()
+                                            || ctx.lambda_vars.iter().any(|(n, _, _)| n == name))
+                                    {
+                                        let mut fresh = name.clone();
+                                        while ctx.input_schema.index_of(&fresh).is_ok()
+                                            || ctx.lambda_vars.iter().any(|(n, _, _)| n == &fresh)
+                                        {
+                                            fresh.push('_');
+                                        }
+                                        fresh
+                                    } else {
+                                        name.clone()
+                                    }
+                                })
+                                .collect();
+                            let bindings: Vec<(String, FieldRef)> = effective_params
                                 .iter()
                                 .zip(param_fields)
                                 .map(|(name, f)| {
@@ -1432,7 +1451,7 @@ impl FunctionExpr {
                                 base_len,
                                 &bindings,
                             )?;
-                            phys_args.push(physical_lambda(params.clone(), body_phys)?);
+                            phys_args.push(physical_lambda(effective_params, body_phys)?);
                         }
                         _ => {
                             let raw_field = arg.infer_field(&type_ctx)?;

@@ -63,6 +63,7 @@ struct ScopedColumn {
     data_type: Option<DataTypeId>,
     hidden_metadata: bool,
     hidden_using_key: bool,
+    origin: Option<(RelationId, u32)>,
 }
 
 impl ScopedColumn {
@@ -74,6 +75,7 @@ impl ScopedColumn {
             data_type: None,
             hidden_metadata: false,
             hidden_using_key: false,
+            origin: None,
         }
     }
 
@@ -115,6 +117,7 @@ impl ScopeInfo {
                 data_type: Some(field.data_type),
                 hidden_metadata: field_is_hidden_metadata(graph, field),
                 hidden_using_key: false,
+                origin: None,
             });
         }
         Self {
@@ -172,6 +175,7 @@ impl ScopeInfo {
                 data_type: col.data_type,
                 hidden_metadata: col.hidden_metadata,
                 hidden_using_key: col.hidden_using_key,
+                origin: col.origin,
             });
         }
         Self {
@@ -194,6 +198,7 @@ impl ScopeInfo {
                 data_type: col.data_type,
                 hidden_metadata: col.hidden_metadata,
                 hidden_using_key: col.hidden_using_key,
+                origin: col.origin,
             });
         }
         Self {
@@ -202,13 +207,22 @@ impl ScopeInfo {
         }
     }
 
-    fn concat(&self, other: &Self) -> Self {
+    fn concat_for_join(&self, other: &Self, join_rel_id: RelationId) -> Self {
         let mut columns = Vec::with_capacity(self.columns.len() + other.columns.len());
         for col in &self.columns {
             columns.push(col.clone());
         }
-        for col in &other.columns {
-            columns.push(col.clone());
+        let mut i = 0usize;
+        while i < other.columns.len() {
+            let mut col = other.columns[i].clone();
+            if let Some(orig) = col.origin
+                && scope_has_origin(self.columns.as_slice(), orig)
+            {
+                let first_pos = find_first_origin_index(other.columns.as_slice(), orig);
+                col.origin = Some((join_rel_id, first_pos as u32));
+            }
+            columns.push(col);
+            i += 1;
         }
         Self {
             columns,
@@ -236,8 +250,11 @@ impl RelationRewriter for DesugarPlanRelationRewriter {
     ) -> PlanResult<RelationId> {
         let origin = relation.origin;
         let rewritten = self.rewrite_relation(graph, id, relation, mapped)?;
-        let final_rel = self.maybe_strip_root_hidden_columns(graph, id, rewritten, origin)?;
         let index = id.0 as usize;
+        if let Some(Some(scope)) = self.scopes.get_mut(index) {
+            stamp_default_column_origins(scope, id);
+        }
+        let final_rel = self.maybe_strip_root_hidden_columns(graph, id, rewritten, origin)?;
         if index < self.mapped_rels.len() {
             self.mapped_rels[index] = Some(final_rel);
         }
@@ -381,13 +398,14 @@ impl DesugarPlanRelationRewriter {
                 Ok(rewritten)
             }
             RelationKind::Join(join) => {
-                let (rewritten, output_scope) = self.desugar_join(graph, join, mapped, origin)?;
+                let (rewritten, output_scope) =
+                    self.desugar_join(graph, id, join, mapped, origin)?;
                 self.scopes[index] = Some(output_scope);
                 Ok(rewritten)
             }
             RelationKind::LateralJoin(join) => {
                 let (rewritten, output_scope) =
-                    self.desugar_lateral_join(graph, join, mapped, origin)?;
+                    self.desugar_lateral_join(graph, id, join, mapped, origin)?;
                 self.scopes[index] = Some(output_scope);
                 Ok(rewritten)
             }
@@ -618,6 +636,7 @@ impl DesugarPlanRelationRewriter {
     fn desugar_join(
         &self,
         graph: &mut PlanGraph,
+        join_rel_id: RelationId,
         join: Join,
         mapped: &[Option<RelationId>],
         origin: Origin,
@@ -673,7 +692,7 @@ impl DesugarPlanRelationRewriter {
                 _ => {}
             }
         }
-        let combined_scope = left_scope.concat(&right_scope);
+        let combined_scope = left_scope.concat_for_join(&right_scope, join_rel_id);
         let condition = match join.condition {
             Deferred::Pending(JoinCriteriaSyntax::On(expr)) => {
                 let expr = self.desugar_expression(graph, expr, &combined_scope)?;
@@ -700,6 +719,7 @@ impl DesugarPlanRelationRewriter {
         };
         let output_scope = compute_join_scope(
             graph,
+            join_rel_id,
             join.kind,
             &condition,
             &left_scope,
@@ -825,6 +845,7 @@ impl DesugarPlanRelationRewriter {
     fn desugar_lateral_join(
         &self,
         graph: &mut PlanGraph,
+        join_rel_id: RelationId,
         join: LateralJoin,
         mapped: &[Option<RelationId>],
         origin: Origin,
@@ -833,7 +854,7 @@ impl DesugarPlanRelationRewriter {
         let right = require_mapped_relation(mapped, join.right, origin)?;
         let left_scope = require_scope(self.scopes.as_slice(), join.left, origin)?;
         let right_scope = require_scope(self.scopes.as_slice(), join.right, origin)?;
-        let combined = left_scope.concat(&right_scope);
+        let combined = left_scope.concat_for_join(&right_scope, join_rel_id);
         let condition = match join.condition {
             Some(c) => Some(self.desugar_expression(graph, c, &combined)?),
             None => None,
@@ -872,7 +893,13 @@ impl DesugarPlanRelationRewriter {
                 self.case_sensitive,
             )?
         {
-            grouping = collect_non_aggregate_grouping_exprs(graph, aggregates.as_slice());
+            grouping = collect_non_aggregate_grouping_exprs(
+                graph,
+                aggregates.as_slice(),
+                explicit_aliases.as_slice(),
+                &input_scope,
+                self.case_sensitive,
+            );
         } else {
             let expand_opts = GroupingExpandOptions {
                 case_sensitive: self.case_sensitive,
@@ -1214,6 +1241,7 @@ impl DesugarPlanRelationRewriter {
                 data_type: None,
                 hidden_metadata: false,
                 hidden_using_key: false,
+                origin: None,
             });
         }
         let generated = graph.add_relation_detached(Relation::new(
@@ -1593,7 +1621,19 @@ impl DesugarPlanRelationRewriter {
                     Some(metadata) => Some(metadata.clone()),
                     None => hoisted_metadata,
                 };
+                let dotted_leaf = if alias.is_none() {
+                    extract_dotted_unresolved_leaf(graph, expression)
+                } else {
+                    None
+                };
                 let expression = self.desugar_expression(graph, expression, input_scope)?;
+                let alias = match alias {
+                    Some(alias) => Some(alias),
+                    None => match dotted_leaf {
+                        Some(leaf) if is_extract_value_expr(graph, expression) => Some(leaf),
+                        _ => None,
+                    },
+                };
                 let derived_name = match alias {
                     Some(alias) => alias,
                     None => derive_expression_name(graph, expression, position)?,
@@ -1974,6 +2014,7 @@ impl DesugarPlanRelationRewriter {
                         data_type: None,
                         hidden_metadata: false,
                         hidden_using_key: false,
+                        origin: None,
                     });
                 }
                 let rewritten = graph.add_relation_detached(Relation::new(
@@ -2997,6 +3038,12 @@ fn desugar_column_expression(
             unresolved.resolved_index = Some(idx);
             unresolved.qualifier.clear();
         } else if match_count > 1
+            && let Some(idx) =
+                find_same_origin_matching_column_in_scope(graph, scope, &unresolved, case_sensitive)
+        {
+            unresolved.resolved_index = Some(idx);
+            unresolved.qualifier.clear();
+        } else if match_count > 1
             && let Some(rec_start) = recovered_start
             && let Some(idx) = find_unique_matching_column_in_prefix(
                 graph,
@@ -3309,6 +3356,7 @@ fn scope_from_relation_schema(
             data_type: Some(attr.field.data_type),
             hidden_metadata: field_is_hidden_metadata(graph, &attr.field),
             hidden_using_key: false,
+            origin: None,
         });
     }
     ScopeInfo {
@@ -3754,6 +3802,7 @@ fn build_with_columns_renamed_items(
                 data_type: col.data_type,
                 hidden_metadata: false,
                 hidden_using_key: false,
+                origin: None,
             },
             None => col.clone(),
         };
@@ -4391,6 +4440,7 @@ fn build_final_with_column_scope(
 
 fn compute_join_scope(
     graph: &PlanGraph,
+    join_rel_id: RelationId,
     kind: JoinKind,
     condition: &Deferred<JoinCondition, JoinCriteriaSyntax>,
     left: &ScopeInfo,
@@ -4408,7 +4458,7 @@ fn compute_join_scope(
                 let common = find_natural_join_names(graph, left, right, case_sensitive);
                 build_using_join_scope(graph, left, right, common.as_slice(), case_sensitive)
             }
-            _ => left.concat(right),
+            _ => left.concat_for_join(right, join_rel_id),
         },
     }
 }
@@ -6183,8 +6233,34 @@ fn is_inline_udaf_name(name: &str) -> bool {
     bytes_has_prefix(name.as_bytes(), b"__sail_inline_udaf_")
 }
 
+fn is_desugar_call_distinct(call: &FunctionCall) -> bool {
+    if call.is_distinct {
+        return true;
+    }
+    match &call.function {
+        Deferred::Pending(syntax) => syntax.is_distinct,
+        Deferred::Ready(_) => false,
+    }
+}
+
+#[expect(clippy::single_char_add_str)]
+fn build_desugar_call_prefix(fn_name: &str, is_distinct: bool) -> String {
+    if is_distinct {
+        if fn_name.eq_ignore_ascii_case("count") {
+            return String::from("count(DISTINCT ");
+        }
+        let mut out = String::from(fn_name);
+        out.push_str("(DISTINCT ");
+        return out;
+    }
+    let mut out = String::from(fn_name);
+    out.push_str("(");
+    out
+}
+
 #[expect(clippy::single_char_add_str)]
 fn format_desugar_call_name(graph: &PlanGraph, call: &FunctionCall) -> Option<String> {
+    let is_distinct = is_desugar_call_distinct(call);
     let Deferred::Pending(syntax) = &call.function else {
         return None;
     };
@@ -6202,8 +6278,7 @@ fn format_desugar_call_name(graph: &PlanGraph, call: &FunctionCall) -> Option<St
     } else {
         return None;
     };
-    let mut out = String::from(fn_name);
-    out.push_str("(");
+    let mut out = build_desugar_call_prefix(fn_name, is_distinct);
     let ok = append_desugar_call_args(graph, call.arguments.as_slice(), &mut out);
     if !ok {
         return None;
@@ -6455,15 +6530,139 @@ fn is_group_by_all_keyword(
     ))
 }
 
+fn scope_has_column_name(
+    symbols: &sail_plan_core::graph::SymbolTable,
+    input_scope: &ScopeInfo,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    let mut found = false;
+    for col in &input_scope.columns {
+        if symbols.matches(col.name, name, case_sensitive) {
+            found = true;
+        }
+    }
+    found
+}
+
+fn symbol_list_contains(
+    symbols: &sail_plan_core::graph::SymbolTable,
+    list: &[SymbolId],
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    let mut found = false;
+    for &item in list {
+        if symbols.matches(item, name, case_sensitive) {
+            found = true;
+        }
+    }
+    found
+}
+
+fn first_qualifier_or_name(qualifier: &[SymbolId], name: SymbolId) -> SymbolId {
+    if qualifier.is_empty() {
+        name
+    } else {
+        qualifier[0]
+    }
+}
+
+fn unresolved_matches_alias_list(
+    graph: &PlanGraph,
+    expr: &Expression,
+    aliases: &[SymbolId],
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> bool {
+    match &expr.kind {
+        ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) => {
+            if unresolved.is_metadata_column || unresolved.resolved_index.is_some() {
+                false
+            } else {
+                let target_sym =
+                    first_qualifier_or_name(unresolved.qualifier.as_slice(), unresolved.name);
+                !scope_has_column_name(graph.symbols(), input_scope, target_sym, case_sensitive)
+                    && symbol_list_contains(graph.symbols(), aliases, target_sym, case_sensitive)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn expression_references_alias_list(
+    graph: &PlanGraph,
+    root: ExpressionId,
+    aliases: &[SymbolId],
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> bool {
+    if aliases.is_empty() {
+        return false;
+    }
+    let mut stack = vec![root];
+    let mut visits = 0usize;
+    let mut found = false;
+    while !found && visits < 512 {
+        match stack.pop() {
+            Some(id) => {
+                visits += 1;
+                if let Some(expr) = graph.expression(id) {
+                    if unresolved_matches_alias_list(
+                        graph,
+                        expr,
+                        aliases,
+                        input_scope,
+                        case_sensitive,
+                    ) {
+                        found = true;
+                    } else {
+                        expr.push_children(&mut stack);
+                    }
+                }
+            }
+            None => {
+                visits = 512;
+            }
+        }
+    }
+    found
+}
+
+fn push_optional_alias(alias: Option<SymbolId>, out: &mut Vec<SymbolId>) {
+    if let Some(sym) = alias {
+        out.push(sym);
+    }
+}
+
 fn collect_non_aggregate_grouping_exprs(
     graph: &PlanGraph,
     aggregates: &[ExpressionId],
+    explicit_aliases: &[Option<SymbolId>],
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
 ) -> Vec<ExpressionId> {
     let mut out = Vec::new();
-    for &expr in aggregates {
-        if !expression_contains_aggregate(graph, expr) {
+    let mut agg_derived_aliases = Vec::new();
+    let mut i = 0usize;
+    while i < aggregates.len() {
+        let expr = aggregates[i];
+        let is_agg = expression_contains_aggregate(graph, expr)
+            || expression_references_alias_list(
+                graph,
+                expr,
+                agg_derived_aliases.as_slice(),
+                input_scope,
+                case_sensitive,
+            );
+        if is_agg {
+            if i < explicit_aliases.len() {
+                push_optional_alias(explicit_aliases[i], &mut agg_derived_aliases);
+            }
+        } else {
             out.push(expr);
         }
+        i += 1;
     }
     out
 }
@@ -6815,6 +7014,101 @@ fn extract_global_agg_from_select_item(
     }
 }
 
+fn stamp_default_column_origins(scope: &mut ScopeInfo, rel_id: RelationId) {
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        if scope.columns[i].origin.is_none() {
+            scope.columns[i].origin = Some((rel_id, i as u32));
+        }
+        i += 1;
+    }
+}
+
+fn column_origin_matches(origin: Option<(RelationId, u32)>, target: (RelationId, u32)) -> bool {
+    match origin {
+        Some((rel_id, pos)) => rel_id.0 == target.0.0 && pos == target.1,
+        None => false,
+    }
+}
+
+fn scope_has_origin(columns: &[ScopedColumn], target: (RelationId, u32)) -> bool {
+    let mut i = 0usize;
+    let mut found = false;
+    while i < columns.len() && !found {
+        if column_origin_matches(columns[i].origin, target) {
+            found = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn find_first_origin_index(columns: &[ScopedColumn], target: (RelationId, u32)) -> usize {
+    for (i, col) in columns.iter().enumerate() {
+        if column_origin_matches(col.origin, target) {
+            return i;
+        }
+    }
+    0
+}
+
+fn find_same_origin_matching_column_in_scope(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    unresolved: &UnresolvedColumn,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let mut first_idx: Option<usize> = None;
+    let mut expected_origin: Option<(RelationId, u32)> = None;
+    let mut all_same = true;
+    let mut i = 0usize;
+    while i < scope.columns.len() && all_same {
+        let col = &scope.columns[i];
+        if column_matches_target(
+            graph,
+            col,
+            unresolved.qualifier.as_slice(),
+            unresolved.plan_id,
+            case_sensitive,
+        ) && graph
+            .symbols()
+            .matches(col.name, unresolved.name, case_sensitive)
+        {
+            match (expected_origin, col.origin) {
+                (None, Some(orig)) => {
+                    first_idx = Some(i);
+                    expected_origin = Some(orig);
+                }
+                (Some(exp), Some(orig)) if exp == orig => {}
+                _ => {
+                    all_same = false;
+                }
+            }
+        }
+        i += 1;
+    }
+    if all_same { first_idx } else { None }
+}
+
+fn extract_dotted_unresolved_leaf(graph: &PlanGraph, expr_id: ExpressionId) -> Option<SymbolId> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind else {
+        return None;
+    };
+    if u.qualifier.is_empty() {
+        None
+    } else {
+        Some(u.name)
+    }
+}
+
+fn is_extract_value_expr(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    matches!(
+        graph.expression(expr_id),
+        Some(expr) if matches!(expr.kind, ExpressionKind::ExtractValue { .. })
+    )
+}
+
 fn count_matching_columns_in_scope(
     graph: &PlanGraph,
     scope: &ScopeInfo,
@@ -7017,6 +7311,7 @@ fn build_project_output_scope(
                     col.name = out_name;
                     col.qualifier = Vec::new();
                     col.plan_ids = Vec::new();
+                    col.origin = None;
                 }
                 columns.push(col);
             }

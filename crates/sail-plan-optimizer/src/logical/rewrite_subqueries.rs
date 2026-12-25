@@ -12,7 +12,8 @@ use sail_plan_core::graph::{
     GroupingSetExpr, Join, JoinCondition, JoinKeyPair, JoinKind, Limit, MonotonicId, Origin,
     PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema, Repartition,
     SeededRandom, SelectItem, Sort, SortOrderExpr, SparkPartitionId, SubqueryAlias, SymbolId,
-    TypedValue, UnaryOperator, Value, WindowExpression, WindowItem, WindowRelation, WindowSpec,
+    TimeUnit, TimestampZone, TypedValue, UnaryOperator, Value, WindowExpression, WindowItem,
+    WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, combine_conjuncts, require_mapped_relation,
@@ -111,6 +112,19 @@ impl RelationRewriter for RewriteSubqueriesRelationRewriter {
                     origin,
                 )? {
                     return Ok(inlined);
+                }
+                if let Some(limited) = try_handle_lateral_join_top_limit(
+                    graph,
+                    left,
+                    &left_schema,
+                    right,
+                    lateral.kind,
+                    lateral.condition,
+                    self.boolean_type,
+                    self.and_name,
+                    origin,
+                )? {
+                    return Ok(limited);
                 }
                 let (clean_right, corr_filter) =
                     strip_outer_filter(graph, right, self.boolean_type, self.and_name, origin)?;
@@ -1955,18 +1969,113 @@ fn common_in_subquery_scalar_type(
             let p1 = int_decimal_precision(other)?;
             common_decimal_in_type(p1, 0, *p2, *s2)
         }
-        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Utf8)
-        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
-        | (DataType::LargeUtf8, DataType::Utf8View)
-        | (DataType::Utf8View, DataType::LargeUtf8) => Some(DataType::Utf8),
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp { unit, zone })
-        | (DataType::Timestamp { unit, zone }, DataType::Date32 | DataType::Date64) => {
-            Some(DataType::Timestamp {
-                unit: *unit,
-                zone: *zone,
-            })
+        _ => common_in_subquery_string_temporal_type(left, right, ansi_mode),
+    }
+}
+
+fn is_in_string_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn is_in_date_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Date32 | DataType::Date64)
+}
+
+fn common_in_subquery_string_temporal_type(
+    left: &DataType,
+    right: &DataType,
+    ansi_mode: bool,
+) -> Option<DataType> {
+    if is_in_string_type(left) {
+        if is_in_string_type(right) {
+            return Some(DataType::Utf8);
         }
+        return common_in_subquery_string_other_type(right, ansi_mode);
+    }
+    if is_in_string_type(right) {
+        return common_in_subquery_string_other_type(left, ansi_mode);
+    }
+    if is_in_date_type(left) && is_in_date_type(right) {
+        return Some(DataType::Date32);
+    }
+    match left {
+        DataType::Timestamp { unit: u1, zone: z1 } => match right {
+            DataType::Timestamp { unit: u2, zone: z2 } => {
+                let unit = max_in_time_unit(*u1, *u2);
+                let zone = combine_in_timestamp_zones(*z1, *z2);
+                Some(DataType::Timestamp { unit, zone })
+            }
+            DataType::Date32 | DataType::Date64 => {
+                let zone = normalize_in_timestamp_zone(*z1);
+                Some(DataType::Timestamp { unit: *u1, zone })
+            }
+            _ => None,
+        },
+        DataType::Date32 | DataType::Date64 => match right {
+            DataType::Timestamp { unit: u2, zone: z2 } => {
+                let zone = normalize_in_timestamp_zone(*z2);
+                Some(DataType::Timestamp { unit: *u2, zone })
+            }
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+fn normalize_in_timestamp_zone(zone: TimestampZone) -> TimestampZone {
+    if zone == TimestampZone::None {
+        TimestampZone::None
+    } else {
+        TimestampZone::Local
+    }
+}
+
+fn combine_in_timestamp_zones(z1: TimestampZone, z2: TimestampZone) -> TimestampZone {
+    if z1 == TimestampZone::None && z2 == TimestampZone::None {
+        TimestampZone::None
+    } else if z1 == z2 {
+        z1
+    } else {
+        TimestampZone::Local
+    }
+}
+
+fn max_in_time_unit(a: TimeUnit, b: TimeUnit) -> TimeUnit {
+    match (a, b) {
+        (TimeUnit::Nanosecond, _) | (_, TimeUnit::Nanosecond) => TimeUnit::Nanosecond,
+        (TimeUnit::Microsecond, _) | (_, TimeUnit::Microsecond) => TimeUnit::Microsecond,
+        (TimeUnit::Millisecond, _) | (_, TimeUnit::Millisecond) => TimeUnit::Millisecond,
+        (TimeUnit::Second, TimeUnit::Second) => TimeUnit::Second,
+    }
+}
+
+fn common_in_subquery_string_other_type(other: &DataType, ansi_mode: bool) -> Option<DataType> {
+    if !ansi_mode {
+        return Some(DataType::Utf8);
+    }
+    match other {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => Some(DataType::Int64),
+        DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal128 { .. }
+        | DataType::Decimal256 { .. } => Some(DataType::Float64),
+        DataType::Boolean => Some(DataType::Boolean),
+        DataType::Date32 | DataType::Date64 => Some(DataType::Date32),
+        DataType::Timestamp { zone, .. } => Some(DataType::Timestamp {
+            unit: TimeUnit::Microsecond,
+            zone: normalize_in_timestamp_zone(*zone),
+        }),
+        _ => Some(DataType::Utf8),
     }
 }
 
@@ -6805,6 +6914,137 @@ fn try_handle_in_subquery_top_limit(
         origin,
     })?;
     Ok(Some(joined))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn try_handle_lateral_join_top_limit(
+    graph: &mut PlanGraph,
+    left: RelationId,
+    left_schema: &RelationSchema,
+    right: RelationId,
+    join_kind: JoinKind,
+    lateral_condition: Option<ExpressionId>,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<RelationId>> {
+    let top = extract_top_limit_and_sort(graph, right);
+    if !top.has_limit_or_sort {
+        return Ok(None);
+    }
+    let orig_right_schema = graph.require_relation_schema(right, origin)?.clone();
+    match top.fetch {
+        Some(0) => {
+            let false_val = graph.add_value(Value::Boolean(false))?;
+            let false_sym = graph.intern_symbol("false")?;
+            let false_expr = graph.add_expression(Expression {
+                kind: ExpressionKind::Literal(TypedValue {
+                    data_type: boolean_type,
+                    value: Some(false_val),
+                }),
+                field: Deferred::Ready(Field::new(false_sym, boolean_type, false)),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            })?;
+            let empty_right = graph.add_relation_detached(Relation {
+                kind: RelationKind::Filter(Filter {
+                    input: right,
+                    predicate: false_expr,
+                }),
+                schema: Deferred::Ready(orig_right_schema.clone()),
+                origin,
+            })?;
+            let out_schema = build_join_schema(join_kind, left_schema, &orig_right_schema);
+            let joined = graph.add_relation_detached(Relation {
+                kind: RelationKind::Join(Join {
+                    left,
+                    right: empty_right,
+                    kind: join_kind,
+                    condition: Deferred::Ready(JoinCondition {
+                        equi_keys: Vec::new(),
+                        filter: lateral_condition,
+                        null_aware: false,
+                    }),
+                    join_data_type: None,
+                    strategy: Deferred::pending(),
+                }),
+                schema: Deferred::Ready(out_schema),
+                origin,
+            })?;
+            return Ok(Some(joined));
+        }
+        None if top.offset == 0 => return Ok(None),
+        _ => {}
+    }
+    let Some((windowed_sub, equi_keys)) = try_lower_correlated_limit_subquery(
+        graph,
+        top.inner,
+        left_schema,
+        top.sort_order.as_slice(),
+        top.offset,
+        top.fetch,
+        boolean_type,
+        and_name,
+        origin,
+    )?
+    else {
+        return Ok(None);
+    };
+    let win_schema = graph.require_relation_schema(windowed_sub, origin)?.clone();
+    let joined_schema = build_join_schema(join_kind, left_schema, &win_schema);
+    let joined = graph.add_relation_detached(Relation {
+        kind: RelationKind::Join(Join {
+            left,
+            right: windowed_sub,
+            kind: join_kind,
+            condition: Deferred::Ready(JoinCondition {
+                equi_keys,
+                filter: lateral_condition,
+                null_aware: false,
+            }),
+            join_data_type: None,
+            strategy: Deferred::pending(),
+        }),
+        schema: Deferred::Ready(joined_schema),
+        origin,
+    })?;
+    let expected_out = build_join_schema(join_kind, left_schema, &orig_right_schema);
+    let proj_items =
+        build_attribute_passthrough_items(graph, expected_out.attributes.as_slice(), origin)?;
+    let projected = graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project {
+            input: joined,
+            items: proj_items,
+        }),
+        schema: Deferred::Ready(expected_out),
+        origin,
+    })?;
+    Ok(Some(projected))
+}
+
+fn build_attribute_passthrough_items(
+    graph: &mut PlanGraph,
+    attrs: &[Attribute],
+    origin: Origin,
+) -> PlanResult<Vec<SelectItem>> {
+    let mut items = Vec::with_capacity(attrs.len());
+    let mut i = 0usize;
+    while i < attrs.len() {
+        let attr = &attrs[i];
+        let col_expr = graph.add_expression(Expression {
+            kind: ExpressionKind::Column(ColumnReference::Resolved(attr.id)),
+            field: Deferred::Ready(attr.field.clone()),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })?;
+        items.push(SelectItem::Expression {
+            expression: col_expr,
+            alias: Some(attr.field.name),
+            metadata: None,
+        });
+        i += 1;
+    }
+    Ok(items)
 }
 
 #[expect(clippy::too_many_arguments)]
