@@ -5,7 +5,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchemaRef, Result, plan_err};
+use datafusion_common::{DFSchemaRef, JoinType, Result, plan_err};
 use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 
 /// Ordered by Spark's precedence when opposite join inputs request different strategies.
@@ -71,7 +71,10 @@ impl JoinHintNode {
                     plan = hint.input.as_ref().clone();
                     changed = true;
                 }
-                let recurse = if plan.inputs().len() == 1 {
+                // Keep the input Arc of untouched CTE aliases intact.
+                let recurse = if plan.inputs().len() == 1
+                    && (!changed || Self::output_strategy(&plan).is_some())
+                {
                     TreeNodeRecursion::Continue
                 } else {
                     TreeNodeRecursion::Jump
@@ -80,6 +83,66 @@ impl JoinHintNode {
             })?
             .data;
         Ok((plan, Some(strategy)))
+    }
+
+    /// A hint on the outer input of a subquery belongs to its next user join.
+    /// Lift it past a projected predicate's mark join, or past the expression
+    /// that DataFusion will decorrelate into a join. Keep RHS hints in place.
+    pub fn lift_over_subqueries(plan: LogicalPlan) -> Result<LogicalPlan> {
+        if !plan.exists(|node| Ok(Self::from_plan(node).is_some()))?
+            || !plan.exists(Self::needs_lift)?
+        {
+            return Ok(plan);
+        }
+        Ok(plan
+            .transform_down_up(
+                |node| {
+                    // A CTE's first reference is identified by the aliased input Arc.
+                    let recurse = if matches!(node, LogicalPlan::SubqueryAlias(_))
+                        && !node.exists(Self::needs_lift)?
+                    {
+                        TreeNodeRecursion::Jump
+                    } else {
+                        TreeNodeRecursion::Continue
+                    };
+                    Ok(Transformed::new(node, false, recurse))
+                },
+                Self::lift_over_subquery,
+            )?
+            .data)
+    }
+
+    fn needs_lift(node: &LogicalPlan) -> Result<bool> {
+        if let LogicalPlan::Join(join) = node {
+            return Ok(join.join_type == JoinType::LeftMark
+                && JoinHintNode::output_strategy(&join.left).is_some());
+        }
+        Ok(
+            node.apply_subqueries(|_| Ok(TreeNodeRecursion::Stop))? == TreeNodeRecursion::Stop
+                && matches!(node.inputs().as_slice(), [input] if JoinHintNode::output_strategy(input).is_some()),
+        )
+    }
+
+    /// Move an outer strategy past a subquery expression or its generated mark join.
+    pub fn lift_over_subquery(node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        if !Self::needs_lift(&node)? {
+            return Ok(Transformed::no(node));
+        }
+        let mut strategy = None;
+        let node = node
+            .map_children(|child| {
+                if strategy.is_some() {
+                    return Ok(Transformed::no(child));
+                }
+                let (child, hint) = Self::take_from_input(child)?;
+                strategy = hint;
+                Ok(Transformed::yes(child))
+            })?
+            .data;
+        Ok(match strategy {
+            Some(strategy) => Transformed::yes(Self::wrap(node, strategy)),
+            None => Transformed::no(node),
+        })
     }
 
     /// Remove every join hint marker in `plan`, used when cloning an outer input
@@ -98,104 +161,6 @@ impl JoinHintNode {
                 Ok(Transformed::new(node, changed, TreeNodeRecursion::Continue))
             })?
             .data)
-    }
-
-    /// Preserve the identity of untouched CTE definitions: references are recognized by
-    /// their aliased input Arc during resolution.
-    pub fn prepare_scalar_subquery(plan: LogicalPlan) -> Result<LogicalPlan> {
-        if !plan.exists(|p| Ok(Self::from_plan(p).is_some()))? {
-            return Ok(plan);
-        }
-        Ok(plan
-            .transform_down_up(
-                |p| {
-                    let recurse = if p.exists(|node| Ok(node.contains_outer_reference()))? {
-                        TreeNodeRecursion::Continue
-                    } else {
-                        TreeNodeRecursion::Jump
-                    };
-                    Ok(Transformed::new(p, false, recurse))
-                },
-                Self::unblock_correlation,
-            )?
-            .data)
-    }
-
-    /// DataFusion cannot pull a correlated predicate through an extension. Keep the marker
-    /// on the same join input below the correlation when DataFusion builds the join itself.
-    pub fn unblock_correlation(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let Some(hint) = Self::from_plan(&plan) else {
-            return Ok(Transformed::no(plan));
-        };
-        if !hint.input.exists(|p| Ok(p.contains_outer_reference()))? {
-            return Ok(Transformed::no(plan));
-        }
-        /// Place the hint below any unary `Aggregate` prefix so scalar subquery
-        /// decorrelation still sees `Aggregate` directly under a correlated `HAVING`.
-        fn wrap_preserving_aggregate(
-            plan: LogicalPlan,
-            strategy: JoinStrategy,
-        ) -> Result<LogicalPlan> {
-            let mut current = &plan;
-            let mut has_unary_aggregate = false;
-            loop {
-                match current {
-                    LogicalPlan::Aggregate(_) => {
-                        has_unary_aggregate = true;
-                        break;
-                    }
-                    LogicalPlan::Projection(p) => current = &p.input,
-                    LogicalPlan::Filter(f) => current = &f.input,
-                    LogicalPlan::SubqueryAlias(a) => current = &a.input,
-                    _ => break,
-                }
-            }
-            if !has_unary_aggregate {
-                return Ok(JoinHintNode::wrap(plan, strategy));
-            }
-            fn descend(plan: LogicalPlan, strategy: JoinStrategy) -> Result<LogicalPlan> {
-                match plan {
-                    LogicalPlan::Aggregate(_) => Ok(plan
-                        .map_children(|child| {
-                            Ok(Transformed::yes(JoinHintNode::wrap(child, strategy)))
-                        })?
-                        .data),
-                    LogicalPlan::Projection(_)
-                    | LogicalPlan::Filter(_)
-                    | LogicalPlan::SubqueryAlias(_) => Ok(plan
-                        .map_children(|child| Ok(Transformed::yes(descend(child, strategy)?)))?
-                        .data),
-                    other => Ok(JoinHintNode::wrap(other, strategy)),
-                }
-            }
-            descend(plan, strategy)
-        }
-        fn place(input: LogicalPlan, strategy: JoinStrategy) -> Result<LogicalPlan> {
-            // Crossing a branch or a subquery expression would hint a different join.
-            if input.inputs().len() == 1
-                && input.apply_subqueries(|_| Ok(TreeNodeRecursion::Stop))?
-                    != TreeNodeRecursion::Stop
-            {
-                let has_outer = input.contains_outer_reference();
-                return Ok(input
-                    .map_children(|child| {
-                        let plan =
-                            if !has_outer || child.exists(|p| Ok(p.contains_outer_reference()))? {
-                                place(child, strategy)?
-                            } else {
-                                wrap_preserving_aggregate(child, strategy)?
-                            };
-                        Ok(Transformed::yes(plan))
-                    })?
-                    .data);
-            }
-            log::warn!("Cannot apply {strategy:?} to a correlated input across another join");
-            Ok(input)
-        }
-        Ok(Transformed::yes(place(
-            hint.input.as_ref().clone(),
-            hint.strategy,
-        )?))
     }
 }
 

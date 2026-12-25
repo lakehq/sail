@@ -39,6 +39,10 @@ impl OptimizerRule for NormalizeScalarSubqueryDomain {
         let input = match &plan {
             LogicalPlan::Projection(projection) => Arc::clone(&projection.input),
             LogicalPlan::Filter(filter) => Arc::clone(&filter.input),
+            // An embedded predicate sharing a conjunct with an outer reference
+            // can only be crossed once predicate decorrelation emits a mark
+            // join. Lift its left strategy before building any domain joins.
+            LogicalPlan::Join(_) => return JoinHintNode::lift_over_subquery(plan),
             _ => return Ok(Transformed::no(plan)),
         };
         let names = NamePreserver::new(&plan);

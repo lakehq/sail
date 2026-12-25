@@ -17,7 +17,9 @@ use datafusion_expr::{
 };
 use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_logical_optimizer::{exists_by_count, pull_up_correlated_filters_in_predicate_subquery};
+use sail_logical_optimizer::{
+    exists_by_count, prepare_scalar_subquery, pull_up_correlated_filters_in_predicate_subquery,
+};
 use sail_logical_plan::join_hint::JoinHintNode;
 
 use crate::resolver::state::PlanResolverState;
@@ -99,7 +101,7 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
                 }));
             }
             if let Some(filtered) = Self::scalar_aggregate_has_filter(&inner) {
-                let inner = JoinHintNode::prepare_scalar_subquery(Arc::unwrap_or_clone(inner))?;
+                let inner = prepare_scalar_subquery(Arc::unwrap_or_clone(inner))?;
                 if !filtered {
                     // A global aggregate produces exactly one row even when its
                     // correlated input is empty. Let scalar decorrelation preserve
@@ -281,9 +283,10 @@ impl ExistsRewriter<'_> {
                                 );
                             }
                             let input = match strategy {
-                                Some(strategy) => JoinHintNode::prepare_scalar_subquery(
-                                    JoinHintNode::wrap(Arc::unwrap_or_clone(limit.input), strategy),
-                                )?,
+                                Some(strategy) => prepare_scalar_subquery(JoinHintNode::wrap(
+                                    Arc::unwrap_or_clone(limit.input),
+                                    strategy,
+                                ))?,
                                 None => Arc::unwrap_or_clone(limit.input),
                             };
                             return self.count_rows(input, skip);

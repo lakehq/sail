@@ -349,6 +349,8 @@ pub(super) struct PlanResolverState {
     next_lateral_id: usize,
     pub metadata_references: Vec<spec::ObjectName>,
     pub has_metadata_distinct: bool,
+    /// Whether this statement has entered a subquery scope, even after returning to its parent.
+    pub has_subqueries: bool,
     /// Metadata fields already referenced by a resolved child operator.
     pub bound_metadata: HashSet<String>,
     next_origin: usize,
@@ -438,6 +440,7 @@ impl PlanResolverState {
             next_lateral_id: 0,
             metadata_references: vec![],
             has_metadata_distinct: false,
+            has_subqueries: false,
             bound_metadata: HashSet::new(),
             next_origin: 0,
             relation_names: HashMap::new(),
@@ -820,6 +823,7 @@ impl PlanResolverState {
     }
 
     pub fn enter_query_scope(&mut self, schema: DFSchemaRef) -> QueryScope<'_> {
+        self.has_subqueries = true;
         QueryScope::new(self, schema)
     }
 

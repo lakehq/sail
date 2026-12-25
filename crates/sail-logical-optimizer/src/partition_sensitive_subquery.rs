@@ -6,9 +6,9 @@ use std::sync::Arc;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result};
-use datafusion_expr::utils::{conjunction, split_conjunction_owned};
+use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, Filter, LogicalPlan, Projection};
-use sail_logical_plan::join_hint::JoinHintNode;
+use sail_logical_plan::join_hint::{JoinHintNode, JoinStrategy};
 use sail_logical_plan::monotonic_id::MonotonicIdNode;
 use sail_logical_plan::seeded_random::SeededRandomNode;
 use sail_logical_plan::spark_partition_id::SparkPartitionIdNode;
@@ -156,7 +156,7 @@ fn unblock(plan: LogicalPlan, aggregated: bool) -> Result<Transformed<LogicalPla
                 return Ok(Transformed::no(plan));
             }
             if JoinHintNode::from_plan(&plan).is_some() {
-                return JoinHintNode::unblock_correlation(plan);
+                return unblock_correlation(plan, false);
             }
             if let Some(plan) = pull_up(&plan, aggregated)? {
                 return Ok(Transformed::yes(plan));
@@ -231,4 +231,158 @@ fn dissolve(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     Ok(Transformed::yes(LogicalPlan::Projection(
         Projection::try_new(exprs, Arc::clone(input))?,
     )))
+}
+
+/// Preserve the identity of untouched CTE definitions: references are recognized by
+/// their aliased input Arc during resolution.
+pub fn prepare_scalar_subquery(plan: LogicalPlan) -> Result<LogicalPlan> {
+    if !plan.exists(|p| Ok(JoinHintNode::from_plan(p).is_some()))? {
+        return Ok(plan);
+    }
+    Ok(plan
+        .transform_down_up(
+            |p| {
+                let recurse = if p.exists(|node| Ok(node.contains_outer_reference()))? {
+                    TreeNodeRecursion::Continue
+                } else {
+                    TreeNodeRecursion::Jump
+                };
+                Ok(Transformed::new(p, false, recurse))
+            },
+            |plan| unblock_correlation(plan, true),
+        )?
+        .data)
+}
+
+fn has_join_subquery(plan: &LogicalPlan) -> Result<bool> {
+    Ok(plan.apply_expressions(|expr| {
+        expr.apply(|expr| match expr {
+            Expr::ScalarSubquery(sq) if sq.outer_ref_columns.is_empty() => {
+                Ok(TreeNodeRecursion::Continue)
+            }
+            Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_) => Ok(TreeNodeRecursion::Stop),
+            _ => Ok(TreeNodeRecursion::Continue),
+        })
+    })? == TreeNodeRecursion::Stop)
+}
+
+/// An embedded IN or EXISTS becomes a mark join. Top-level predicates can
+/// become semi/anti joins, which cannot be distinguished from user joins.
+fn only_mark_subqueries(plan: &LogicalPlan) -> Result<bool> {
+    let LogicalPlan::Filter(filter) = plan else {
+        return Ok(false);
+    };
+    for conjunct in split_conjunction(&filter.predicate) {
+        let mut root = conjunct;
+        while let Expr::Not(inner) = root {
+            root = inner;
+        }
+        if matches!(root, Expr::InSubquery(_) | Expr::Exists(_))
+            || conjunct.exists(|expr| {
+                Ok(matches!(expr, Expr::SetComparison(_))
+                    || matches!(expr, Expr::ScalarSubquery(sq) if !sq.outer_ref_columns.is_empty()))
+            })?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// DataFusion cannot pull a correlated predicate through an extension. Keep the marker
+/// on the same join input below the correlation when DataFusion builds the join itself.
+fn unblock_correlation(plan: LogicalPlan, defer: bool) -> Result<Transformed<LogicalPlan>> {
+    let Some(hint) = JoinHintNode::from_plan(&plan) else {
+        return Ok(Transformed::no(plan));
+    };
+    if !hint.input.exists(|p| Ok(p.contains_outer_reference()))? {
+        return Ok(Transformed::no(plan));
+    }
+    /// Place the hint below any unary `Aggregate` prefix so scalar subquery
+    /// decorrelation still sees `Aggregate` directly under a correlated `HAVING`.
+    fn wrap_preserving_aggregate(plan: LogicalPlan, strategy: JoinStrategy) -> Result<LogicalPlan> {
+        let mut current = &plan;
+        let mut has_unary_aggregate = false;
+        loop {
+            match current {
+                LogicalPlan::Aggregate(_) => {
+                    has_unary_aggregate = true;
+                    break;
+                }
+                LogicalPlan::Projection(p) => current = &p.input,
+                LogicalPlan::Filter(f) => current = &f.input,
+                LogicalPlan::SubqueryAlias(a) => current = &a.input,
+                _ => break,
+            }
+        }
+        if !has_unary_aggregate {
+            return Ok(JoinHintNode::wrap(plan, strategy));
+        }
+        fn descend(plan: LogicalPlan, strategy: JoinStrategy) -> Result<LogicalPlan> {
+            match plan {
+                LogicalPlan::Aggregate(_) => Ok(plan
+                    .map_children(|child| {
+                        Ok(Transformed::yes(JoinHintNode::wrap(child, strategy)))
+                    })?
+                    .data),
+                LogicalPlan::Projection(_)
+                | LogicalPlan::Filter(_)
+                | LogicalPlan::SubqueryAlias(_) => Ok(plan
+                    .map_children(|child| Ok(Transformed::yes(descend(child, strategy)?)))?
+                    .data),
+                other => Ok(JoinHintNode::wrap(other, strategy)),
+            }
+        }
+        descend(plan, strategy)
+    }
+    fn place(input: LogicalPlan, strategy: JoinStrategy, defer: bool) -> Result<LogicalPlan> {
+        // Uncorrelated scalar subqueries use ScalarSubqueryExec. Only
+        // expressions that become joins can intercept the strategy.
+        if input.inputs().len() == 1 && !has_join_subquery(&input)? {
+            let has_outer = input.contains_outer_reference();
+            return Ok(input
+                .map_children(|child| {
+                    let plan =
+                        if !has_outer || child.exists(|p| Ok(p.contains_outer_reference()))? {
+                            place(child, strategy, defer)?
+                        } else {
+                            wrap_preserving_aggregate(child, strategy)?
+                        };
+                    Ok(Transformed::yes(plan))
+                })?
+                .data);
+        }
+        // A WHERE clause may be split into multiple filters around a
+        // partition-sensitive operator. Keep local filters in order and
+        // move only the correlation above the marker. Leave HAVING intact.
+        if matches!(input, LogicalPlan::Filter(_)) {
+            let mut base = &input;
+            while let LogicalPlan::Filter(filter) = base {
+                base = &filter.input;
+            }
+            if !matches!(base, LogicalPlan::Aggregate(_)) {
+                // Resolution runs before the bottom-up optimizer rule can
+                // move the correlation through a partition-sensitive node.
+                if defer && is_partition_sensitive(base) && is_correlated(base) {
+                    return Ok(JoinHintNode::wrap(input, strategy));
+                }
+                let hinted = JoinHintNode::wrap(input.clone(), strategy);
+                if let Some(outer) = pull_up(&hinted, false)?
+                    && only_mark_subqueries(&outer)?
+                {
+                    return Ok(outer);
+                }
+            }
+        }
+        log::warn!("Cannot apply {strategy:?} to a correlated input across another join");
+        Ok(input)
+    }
+    Ok(Transformed::yes(place(
+        hint.input.as_ref().clone(),
+        hint.strategy,
+        defer,
+    )?))
 }

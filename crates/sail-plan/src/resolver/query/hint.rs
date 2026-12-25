@@ -13,6 +13,7 @@ use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitio
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::{PlanResolverState, SetOpHintBarrier};
+use crate::streaming::rewriter::is_streaming_plan;
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_query_hint(
@@ -70,6 +71,12 @@ impl PlanResolver<'_> {
                     ))),
                 })
                 .collect::<PlanResult<Vec<_>>>()?;
+            if rebalance && is_streaming_plan(&input)? {
+                // Spark validates the columns before disabling adaptive execution for streams.
+                self.resolve_expressions(columns, input.schema(), state)
+                    .await?;
+                return Ok(input);
+            }
             // The range hint sorts each column ascending, like Spark.
             let columns = if range {
                 columns

@@ -582,6 +582,148 @@ def test_join_hint_preserves_fromless_correlated_scalar_subquery(spark, hint_con
     assert struct_field.collect() == [Row(id=0, v=0), Row(id=1, v=1), Row(id=2, v=2)]
 
 
+@pytest.mark.yamlsnapshot(group="plan")
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        (
+            "max(r.id) FROM range(4) r WHERE r.id <= l.id AND r.id IN (SELECT id FROM range(3)) AND r.id > 0",
+            [None, 1, 2, 2, 2],
+        ),
+        (
+            "count(*) FROM range(4) r WHERE r.id = l.id AND EXISTS (SELECT 1 FROM range(3) z WHERE z.id = r.id)",
+            [1, 1, 1, 0, 0],
+        ),
+        (
+            "max(r.id) FROM range(4) r WHERE r.id <= l.id AND (r.id IN (SELECT id FROM range(3)) OR r.id = 3)",
+            [0, 1, 2, 3, 3],
+        ),
+        (
+            "max(r.id) FROM range(4) r WHERE r.id = l.id AND "
+            "(EXISTS (SELECT /*+ SHUFFLE_HASH(s) */ 1 FROM range(2) s WHERE s.id = r.id) OR l.id = 3)",
+            [0, 1, None, 3, None],
+        ),
+        (
+            "count(*) FROM range(4) r WHERE r.id = l.id AND (r.id IN (SELECT id FROM range(2)) OR l.id = 3)",
+            [1, 1, 0, 1, 0],
+        ),
+        (
+            "count(*) FROM range(4) r WHERE r.id = l.id AND r.id > (SELECT min(id) FROM range(3))",
+            [0, 1, 1, 1, 0],
+        ),
+        (
+            "count(*) FROM range(0, 4, 1, 1) r WHERE r.id = l.id AND rand(42) > 0.4 "
+            "AND r.id > (SELECT min(id) FROM range(3))",
+            [0, 1, 1, 0, 0],
+        ),
+        (
+            "count(*) FROM range(0, 4, 1, 1) r WHERE r.id = l.id AND r.id > (SELECT min(id) FROM range(3)) "
+            "AND rand(42) > 0.4",
+            [0, 1, 1, 1, 0],
+        ),
+        (
+            "max(r.id) FROM range(4) r WHERE r.id <= l.id HAVING count(*) > (SELECT min(id) FROM range(3))",
+            [0, 1, 2, 3, 3],
+        ),
+        (
+            "max(r.id) + (SELECT min(id) FROM range(3)) FROM range(4) r WHERE r.id = l.id",
+            [0, 1, 2, 3, None],
+        ),
+    ],
+    ids=[
+        "in",
+        "exists",
+        "in-or",
+        "exists-outer-or",
+        "in-outer-or",
+        "scalar",
+        "seeded",
+        "seeded-last",
+        "having",
+        "projection",
+    ],
+)
+def test_scalar_subquery_hint_with_nested_predicate(spark, hint_config, snapshot, expression, expected):  # noqa: ARG001
+    def query(hint):
+        return spark.sql(f"SELECT l.id, (SELECT /*+ {hint} */ {expression}) AS n FROM range(5) l")  # noqa: S608
+
+    unnamed, named = query("MERGE"), query("MERGE(r)")
+    assert sorted(unnamed.collect()) == sorted(named.collect()) == list(enumerate(expected))
+    if not is_jvm_spark():
+        plan = normalize_plan_text(unnamed._explain_string())  # noqa: SLF001
+        assert plan == snapshot
+        assert normalize_plan_text(named._explain_string()) == plan  # noqa: SLF001
+
+
+@pytest.mark.yamlsnapshot(group="plan")
+def test_exists_hint_with_seeded_and_nested_predicates(spark, hint_config, snapshot):  # noqa: ARG001
+    def query(hint):
+        return spark.sql(f"""
+            SELECT l.id FROM range(5) l WHERE EXISTS (
+                SELECT /*+ {hint} */ 1 FROM range(0, 4, 1, 1) r
+                WHERE r.id = l.id AND rand(42) > 0.4 AND EXISTS (SELECT 1 FROM range(3) s WHERE s.id = r.id)
+            )
+        """)  # noqa: S608
+
+    unnamed, named = query("MERGE"), query("MERGE(r)")
+    assert sorted(unnamed.collect()) == sorted(named.collect()) == [(0,), (1,), (2,)]
+    if not is_jvm_spark():
+        plan = normalize_plan_text(unnamed._explain_string())  # noqa: SLF001
+        assert plan == snapshot
+        assert normalize_plan_text(named._explain_string()) == plan  # noqa: SLF001
+
+
+@pytest.mark.yamlsnapshot(group="plan")
+def test_not_in_hint_with_embedded_membership(spark, hint_config, snapshot):  # noqa: ARG001
+    def query(hint):
+        return spark.sql(f"""
+            SELECT o.id FROM range(5) o WHERE o.id NOT IN (
+                SELECT /*+ {hint} */ r.id FROM range(4) r
+                WHERE r.id = o.id AND (r.id IN (SELECT /*+ BROADCAST */ id FROM range(2)) OR o.id = 3)
+            )
+        """)  # noqa: S608
+
+    unnamed, named = query("MERGE"), query("MERGE(r)")
+    assert sorted(unnamed.collect()) == sorted(named.collect()) == [(2,), (4,)]
+    if not is_jvm_spark():
+        plan = normalize_plan_text(unnamed._explain_string())  # noqa: SLF001
+        assert plan == snapshot
+        assert normalize_plan_text(named._explain_string()) == plan  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("derived", "condition"),
+    [
+        (
+            "a.id FROM t a WHERE EXISTS (SELECT /*+ SHUFFLE_HASH(b) */ 1 FROM range(2) b WHERE a.id = b.id)",
+            "l.id = r.id",
+        ),
+        (
+            "a.id, EXISTS (SELECT /*+ SHUFFLE_HASH(b) */ 1 FROM range(2) b WHERE a.id = b.id) AS k FROM t a",
+            "l.id = r.id AND l.k",
+        ),
+        (
+            "a.id, (SELECT /*+ SHUFFLE_HASH(b) */ max(id) FROM range(2) b WHERE a.id = b.id) AS k FROM t a",
+            "l.k = r.id",
+        ),
+    ],
+    ids=["filter", "mark", "scalar"],
+)
+def test_named_hint_skips_subquery_joins(spark, hint_config, derived, condition):  # noqa: ARG001
+    def query(outer_hint, inner_hint):
+        return spark.sql(f"""
+            WITH t AS (SELECT id FROM range(4))
+            SELECT {outer_hint} l.id, r.id
+            FROM (SELECT {inner_hint} {derived}) l JOIN t r ON {condition}
+        """)  # noqa: S608
+
+    result = query("", "/*+ MERGE(a) */")
+    assert sorted(result.collect()) == [(0, 0), (1, 1)]
+    if not is_jvm_spark():
+        direct = query("/*+ MERGE(l) */", "")
+        assert normalize_plan_text(result._explain_string()) == normalize_plan_text(direct._explain_string())  # noqa: SLF001
+
+
 def test_scalar_subquery_domain_hint_targeting(spark, hint_config):  # noqa: ARG001
     non_equi = spark.sql(
         "SELECT o.id, (SELECT /*+ MERGE */ count(*) FROM range(5) i WHERE i.id < o.id) AS n FROM range(4) o ORDER BY o.id"
