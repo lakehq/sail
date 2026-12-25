@@ -3758,7 +3758,7 @@ data:
                             CoalescePartitionsExec
                               HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_week_seq@0, d_week_seq@1)], projection=[d_week_seq@0, cs_item_sk@1, cs_promo_sk@2, cs_order_number@3, cs_quantity@4, i_item_desc@5, d_date_sk@6]
                                 CoalescePartitionsExec
-                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_ship_date_sk@2, d_date_sk@0)], filter=R6.C1@0 > CAST(CAST(R1.C1@1 AS Int32) + 5 AS Date32), projection=[d_week_seq@1, cs_item_sk@3, cs_promo_sk@4, cs_order_number@5, cs_quantity@6, i_item_desc@7]
+                                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_ship_date_sk@2, d_date_sk@0)], filter=R6.C1@0 > spark_date_add_interval(R1.C1@1, 5), projection=[d_week_seq@1, cs_item_sk@3, cs_promo_sk@4, cs_order_number@5, cs_quantity@6, i_item_desc@7]
                                     CoalescePartitionsExec
                                       HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, cs_item_sk@3)], projection=[d_date@2, d_week_seq@3, cs_ship_date_sk@4, cs_item_sk@5, cs_promo_sk@6, cs_order_number@7, cs_quantity@8, i_item_desc@1]
                                         DataSourceExec: file_groups={1 group: [[<tmp>/item.parquet]]}, projection=[i_item_sk, i_item_desc], file_type=parquet

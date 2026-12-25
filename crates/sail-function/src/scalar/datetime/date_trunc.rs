@@ -312,12 +312,12 @@ fn timestamp_preimage_bounds(
         let lo_us_i128 = ticks_to_utc_micros_i128(lo, unit);
         let hi_us_i128 = ticks_to_utc_micros_i128(hi, unit);
         if hi_us_i128 >= -5_364_662_400_000_000 {
-            let mut cur_us = i64::try_from(lo_us_i128)
-                .unwrap_or(i64::MIN)
-                .saturating_sub(PREIMAGE_SCAN_MARGIN_MICROS);
-            let end_us = i64::try_from(hi_us_i128)
-                .unwrap_or(i64::MAX)
-                .saturating_add(PREIMAGE_SCAN_MARGIN_MICROS);
+            let (Ok(lo_us), Ok(hi_us)) = (i64::try_from(lo_us_i128), i64::try_from(hi_us_i128))
+            else {
+                return None;
+            };
+            let mut cur_us = lo_us.saturating_sub(PREIMAGE_SCAN_MARGIN_MICROS);
+            let end_us = hi_us.saturating_add(PREIMAGE_SCAN_MARGIN_MICROS);
             let mut steps = 0usize;
             while cur_us < end_us {
                 steps += 1;

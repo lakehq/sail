@@ -264,9 +264,9 @@ fn seconds_decimal_type(field: &Field) -> (u8, i8) {
         return (2 + p, p as i8);
     }
     match unwrap_dictionary_and_ree(field.data_type()) {
-        DataType::Timestamp(TimeUnit::Nanosecond, _)
-        | DataType::Duration(TimeUnit::Nanosecond)
-        | DataType::Time64(TimeUnit::Nanosecond) => (11, 9),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) | DataType::Duration(TimeUnit::Nanosecond) => {
+            (11, 9)
+        }
         _ => (8, 6),
     }
 }
@@ -450,7 +450,7 @@ impl DatePart {
                     let mut s = local_span.get();
                     let res = tz
                         .days_to_utc_ticks_with_span(d, TimeUnit::Second, &mut s)
-                        .map_or_else(|| f64::from(d) * (SECONDS_PER_DAY as f64), |sec| sec as f64);
+                        .map_or(f64::from(d) * (SECONDS_PER_DAY as f64), |sec| sec as f64);
                     local_span.set(s);
                     res
                 });
@@ -469,10 +469,7 @@ impl DatePart {
                     let day_secs = i32::try_from(days)
                         .ok()
                         .and_then(|d| tz.days_to_utc_ticks_with_span(d, TimeUnit::Second, &mut s))
-                        .map_or_else(
-                            || (days as f64) * (SECONDS_PER_DAY as f64),
-                            |sec| sec as f64,
-                        );
+                        .map_or((days as f64) * (SECONDS_PER_DAY as f64), |sec| sec as f64);
                     local_span.set(s);
                     day_secs + (rem_ms as f64) / 1_000.0
                 });

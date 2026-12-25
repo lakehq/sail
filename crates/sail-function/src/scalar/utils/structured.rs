@@ -10,15 +10,17 @@ use arrow::array::{
     Time64MicrosecondBuilder, Time64NanosecondBuilder, new_empty_array, new_null_array,
 };
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, Field, FieldRef,
-    Int8Type, Int16Type, Int32Type, Int64Type, IntervalUnit, RunEndIndexType,
-    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type,
+    DecimalType, Field, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, IntervalUnit, RunEndIndexType, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, exec_err, plan_datafusion_err, plan_err,
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, plan_datafusion_err,
+    plan_err,
 };
 use datafusion_expr::ColumnarValue;
 use sail_common::datetime::calendar::{
@@ -31,9 +33,10 @@ use sail_common::datetime::parse::{
 };
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common::spec::{
-    SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME, SparkIntervalMetadata,
+    self, SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME,
+    SparkIntervalMetadata,
 };
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::data_type::{DataTypeResolver, unwrap_dictionary_and_ree};
 use sail_common_datafusion::display::{write_spark_f32, write_spark_f64};
 use sail_common_datafusion::formatter::write_hex_bytes;
 use sail_common_datafusion::metadata::{field_spark_interval_metadata, field_time_precision};
@@ -70,54 +73,144 @@ fn read_prim<T: ArrowPrimitiveType>(array: &dyn Array, index: usize) -> Result<T
         .ok_or_else(|| exec_datafusion_err!("{} index {index} out of bounds", T::DATA_TYPE))
 }
 
-/// Writes common primitive/string/binary `ScalarValue` variants in Spark's plain display form
-/// (shared by `to_csv` and `to_xml`) directly into `out` with zero temporary `String` allocations.
-/// Returns `true` if `scalar` was handled.
-pub(crate) fn write_scalar_primitive_display(scalar: &ScalarValue, out: &mut String) -> bool {
-    match scalar {
-        ScalarValue::Boolean(Some(v)) => {
-            let _ = write!(out, "{v}");
+/// Writes a non-null primitive, `Decimal128`, string (`Utf8` / `LargeUtf8` / `Utf8View`), or
+/// binary (`Binary` / `LargeBinary` / `BinaryView` / `FixedSizeBinary`) cell directly from `array`
+/// at `index` into `out` in Spark's plain display form (shared by `to_csv` and `to_xml`) with zero
+/// intermediate `ScalarValue` or heap clones. Returns `Ok(false)` for unhandled types.
+pub(crate) fn write_primitive_cell_display(
+    array: &dyn Array,
+    index: usize,
+    out: &mut String,
+) -> Result<bool> {
+    match array.data_type() {
+        DataType::Boolean => {
+            let arr = array
+                .as_boolean_opt()
+                .ok_or_else(|| exec_datafusion_err!("expected BooleanArray"))?;
+            if index >= arr.len() {
+                return exec_err!("Boolean index {index} out of bounds");
+            }
+            let _ = write!(out, "{}", arr.value(index));
         }
-        ScalarValue::Int8(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::Int8 => {
+            let _ = write!(out, "{}", read_prim::<Int8Type>(array, index)?);
         }
-        ScalarValue::Int16(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::Int16 => {
+            let _ = write!(out, "{}", read_prim::<Int16Type>(array, index)?);
         }
-        ScalarValue::Int32(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::Int32 => {
+            let _ = write!(out, "{}", read_prim::<Int32Type>(array, index)?);
         }
-        ScalarValue::Int64(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::Int64 => {
+            let _ = write!(out, "{}", read_prim::<Int64Type>(array, index)?);
         }
-        ScalarValue::UInt8(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::UInt8 => {
+            let _ = write!(out, "{}", read_prim::<UInt8Type>(array, index)?);
         }
-        ScalarValue::UInt16(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::UInt16 => {
+            let _ = write!(out, "{}", read_prim::<UInt16Type>(array, index)?);
         }
-        ScalarValue::UInt32(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::UInt32 => {
+            let _ = write!(out, "{}", read_prim::<UInt32Type>(array, index)?);
         }
-        ScalarValue::UInt64(Some(v)) => {
-            let _ = write!(out, "{v}");
+        DataType::UInt64 => {
+            let _ = write!(out, "{}", read_prim::<UInt64Type>(array, index)?);
         }
-        ScalarValue::Float32(Some(v)) => {
-            let _ = write_spark_f32(*v, out);
+        DataType::Float32 => {
+            let _ = write_spark_f32(read_prim::<Float32Type>(array, index)?, out);
         }
-        ScalarValue::Float64(Some(v)) => {
-            let _ = write_spark_f64(*v, out);
+        DataType::Float64 => {
+            let _ = write_spark_f64(read_prim::<Float64Type>(array, index)?, out);
         }
-        ScalarValue::Utf8(Some(v))
-        | ScalarValue::LargeUtf8(Some(v))
-        | ScalarValue::Utf8View(Some(v)) => out.push_str(v),
-        ScalarValue::Binary(Some(v))
-        | ScalarValue::LargeBinary(Some(v))
-        | ScalarValue::BinaryView(Some(v))
-        | ScalarValue::FixedSizeBinary(_, Some(v)) => write_hex_bytes(v, out),
-        _ => return false,
+        DataType::Decimal128(p, scale) => {
+            let raw = read_prim::<Decimal128Type>(array, index)?;
+            out.push_str(&Decimal128Type::format_decimal(raw, *p, *scale));
+        }
+        DataType::Utf8 => {
+            let arr = array
+                .as_string_opt::<i32>()
+                .ok_or_else(|| exec_datafusion_err!("expected StringArray"))?;
+            if index >= arr.len() {
+                return exec_err!("Utf8 index {index} out of bounds");
+            }
+            out.push_str(arr.value(index));
+        }
+        DataType::LargeUtf8 => {
+            let arr = array
+                .as_string_opt::<i64>()
+                .ok_or_else(|| exec_datafusion_err!("expected LargeStringArray"))?;
+            if index >= arr.len() {
+                return exec_err!("LargeUtf8 index {index} out of bounds");
+            }
+            out.push_str(arr.value(index));
+        }
+        DataType::Utf8View => {
+            let arr = array
+                .as_string_view_opt()
+                .ok_or_else(|| exec_datafusion_err!("expected StringViewArray"))?;
+            if index >= arr.len() {
+                return exec_err!("Utf8View index {index} out of bounds");
+            }
+            out.push_str(arr.value(index));
+        }
+        DataType::Binary => {
+            let arr = array
+                .as_binary_opt::<i32>()
+                .ok_or_else(|| exec_datafusion_err!("expected BinaryArray"))?;
+            if index >= arr.len() {
+                return exec_err!("Binary index {index} out of bounds");
+            }
+            write_hex_bytes(arr.value(index), out);
+        }
+        DataType::LargeBinary => {
+            let arr = array
+                .as_binary_opt::<i64>()
+                .ok_or_else(|| exec_datafusion_err!("expected LargeBinaryArray"))?;
+            if index >= arr.len() {
+                return exec_err!("LargeBinary index {index} out of bounds");
+            }
+            write_hex_bytes(arr.value(index), out);
+        }
+        DataType::BinaryView => {
+            let arr = array
+                .as_binary_view_opt()
+                .ok_or_else(|| exec_datafusion_err!("expected BinaryViewArray"))?;
+            if index >= arr.len() {
+                return exec_err!("BinaryView index {index} out of bounds");
+            }
+            write_hex_bytes(arr.value(index), out);
+        }
+        DataType::FixedSizeBinary(_) => {
+            let arr = array
+                .as_fixed_size_binary_opt()
+                .ok_or_else(|| exec_datafusion_err!("expected FixedSizeBinaryArray"))?;
+            if index >= arr.len() {
+                return exec_err!("FixedSizeBinary index {index} out of bounds");
+            }
+            write_hex_bytes(arr.value(index), out);
+        }
+        _ => return Ok(false),
     }
-    true
+    Ok(true)
+}
+
+pub(crate) fn resolve_structured_data_type(
+    dt: &spec::DataType,
+    session_timezone: &str,
+    timestamp_ntz: bool,
+) -> Result<DataType> {
+    let resolver = DataTypeResolver {
+        session_timezone: Arc::from(session_timezone),
+        default_timestamp_ltz: !timestamp_ntz,
+        use_large_var_types: false,
+    };
+    let dt = match dt {
+        spec::DataType::UserDefined { sql_type, .. } => sql_type,
+        dt => dt,
+    };
+    resolver
+        .resolve_data_type(dt)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))
 }
 
 pub(crate) fn string_options_map_type() -> DataType {
@@ -173,12 +266,22 @@ pub(crate) fn short_circuit_first_arg_empty_or_null(
     return_type: &DataType,
     number_rows: usize,
 ) -> Result<Option<ColumnarValue>> {
-    if number_rows == 0 {
-        return Ok(Some(ColumnarValue::Array(new_empty_array(return_type))));
-    }
     let Some(first) = args.first() else {
         return Ok(None);
     };
+    let effective_rows = match first {
+        ColumnarValue::Array(a) => a.len(),
+        ColumnarValue::Scalar(_) => args
+            .iter()
+            .find_map(|arg| match arg {
+                ColumnarValue::Array(a) => Some(a.len()),
+                ColumnarValue::Scalar(_) => None,
+            })
+            .unwrap_or(number_rows),
+    };
+    if effective_rows == 0 && args.iter().any(|a| matches!(a, ColumnarValue::Array(_))) {
+        return Ok(Some(ColumnarValue::Array(new_empty_array(return_type))));
+    }
     let all_null = match first {
         ColumnarValue::Scalar(s) => s.is_null(),
         ColumnarValue::Array(a) => match a.data_type() {
@@ -199,7 +302,7 @@ pub(crate) fn short_circuit_first_arg_empty_or_null(
     } else {
         Ok(Some(ColumnarValue::Array(new_null_array(
             return_type,
-            number_rows,
+            effective_rows,
         ))))
     }
 }

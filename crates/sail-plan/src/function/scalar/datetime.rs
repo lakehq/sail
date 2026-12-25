@@ -748,16 +748,14 @@ fn date_add_days(input: ScalarFunctionInput, fn_name: &str, subtract: bool) -> P
     let (date, days) = input.arguments.two()?;
     let ctx = &input.function_context;
     let date = coerce_date_param(date, ctx, fn_name, 1)?;
-    let date_dt = date.get_type(ctx.schema)?;
-    let date = if unwrap_dictionary_and_ree(&date_dt) == &DataType::Date64 {
-        cast(date, DataType::Date32)
-    } else {
-        date
-    };
     let days = coerce_spark_int(days, ctx, fn_name, 2, IntCoercion::ExpectsInt32)?;
-    let base = cast(date, DataType::Int32);
-    let shifted = if subtract { base - days } else { base + days };
-    Ok(cast(shifted, DataType::Date32))
+    Ok(ScalarUDF::from(DateAddInterval::new(
+        Arc::clone(&ctx.plan_config.session_timezone),
+        subtract,
+        ctx.plan_config.ansi_mode,
+        false,
+    ))
+    .call(vec![date, days]))
 }
 
 fn add_years(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -839,17 +837,10 @@ fn datediff(input: ScalarFunctionInput, fn_name: &str) -> PlanResult<Expr> {
             let ctx = &input.function_context;
             let end_date = coerce_date_param(end_date, ctx, fn_name, 1)?;
             let start_date = coerce_date_param(start_date, ctx, fn_name, 2)?;
-            let to_d32 = |e: Expr| -> PlanResult<Expr> {
-                let dt = e.get_type(ctx.schema)?;
-                if unwrap_dictionary_and_ree(&dt) == &DataType::Date64 {
-                    Ok(cast(e, DataType::Date32))
-                } else {
-                    Ok(e)
-                }
-            };
-            let end_d32 = to_d32(end_date)?;
-            let start_d32 = to_d32(start_date)?;
-            Ok(cast(end_d32, DataType::Int32) - cast(start_d32, DataType::Int32))
+            Ok(ScalarUDF::from(TimestampDiff::new(Arc::clone(
+                &ctx.plan_config.session_timezone,
+            )))
+            .call(vec![end_date, start_date]))
         }
         3 => timestampdiff(input, fn_name),
         n => Err(PlanError::AnalysisError(format!(

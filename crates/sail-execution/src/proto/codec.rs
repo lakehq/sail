@@ -5324,10 +5324,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "json_object_keys" | "json_keys" => {
                 Ok(sail_function::scalar::json::json_object_keys_udf())
             }
-            "spark_schema_of_json" | "schema_of_json" => {
-                Ok(Arc::new(ScalarUDF::from(SchemaOfJson::new())))
-            }
-            "schema_of_csv" => Ok(Arc::new(ScalarUDF::from(SchemaOfCsv::new()))),
             "xpath" => Ok(Arc::new(ScalarUDF::from(Xpath::new()))),
             "spark_base64" | "base64" => Ok(Arc::new(ScalarUDF::from(Base64::new()))),
             "spark_bround" | "bround" => Ok(Arc::new(ScalarUDF::from(BRound::new()))),

@@ -18,7 +18,10 @@ use sail_common_datafusion::variant::{write_spark_variant_json, write_spark_vari
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::datetime::utils::common::unpack_if_encoded;
-use crate::scalar::utils::structured::PinnedTimeZone;
+use crate::scalar::utils::structured::{
+    NullEntryPolicy, PinnedTimeZone, StructuredOptionsMap, StructuredTemporalOptions,
+    coerce_string_options_map, short_circuit_first_arg_empty_or_null,
+};
 use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 /// Converts a variant ColumnarValue to a Utf8View JSON string representation.
@@ -153,6 +156,13 @@ impl ScalarUDFImpl for VariantToJsonUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if !(1..=2).contains(&args.args.len()) {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 2),
+                args.args.len(),
+            ));
+        }
         let field = args
             .arg_fields
             .first()
@@ -161,8 +171,34 @@ impl ScalarUDFImpl for VariantToJsonUdf {
         if !unwrapped.data_type().is_null() {
             try_field_as_variant_array(&unwrapped)?;
         }
+        if let Some(opts_field) = args.arg_fields.get(1) {
+            coerce_string_options_map(opts_field.data_type(), self.name())?;
+        }
+        if let Some(short) = short_circuit_first_arg_empty_or_null(
+            &args.args,
+            args.return_field.data_type(),
+            args.number_rows,
+        )? {
+            return Ok(short);
+        }
 
-        let tz = self.timezone.resolve()?;
+        let tz = match args.args.get(1) {
+            Some(opts_col) => {
+                let opts_map = StructuredOptionsMap::parse_columnar(
+                    opts_col,
+                    NullEntryPolicy::IgnoreNullKeysAllowNullValues,
+                    self.name(),
+                )?;
+                StructuredTemporalOptions::from_options_map(
+                    &self.timezone,
+                    &args.config_options,
+                    &opts_map,
+                    true,
+                )?
+                .timezone
+            }
+            None => self.timezone.resolve()?,
+        };
         let first = args
             .args
             .first()
@@ -171,15 +207,18 @@ impl ScalarUDFImpl for VariantToJsonUdf {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types.is_empty() || arg_types.len() > 2 {
-            return Err(invalid_arg_count_exec_err(
-                "variant_to_json",
+        match arg_types {
+            [first] => Ok(vec![first.clone()]),
+            [first, opts] => Ok(vec![
+                first.clone(),
+                coerce_string_options_map(opts, self.name())?,
+            ]),
+            _ => Err(invalid_arg_count_exec_err(
+                self.name(),
                 (1, 2),
                 arg_types.len(),
-            ));
+            )),
         }
-
-        Ok(arg_types.to_vec())
     }
 }
 

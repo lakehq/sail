@@ -23,7 +23,7 @@ use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
 use crate::scalar::utils::structured::{
     PinnedTimeZone, ResolvedWriteTemporalOptions, StructuredTemporalOptions,
     coerce_string_options_map, interval_metadata_for_field, resolve_encoded_cell,
-    short_circuit_first_arg_empty_or_null, write_scalar_primitive_display, write_temporal_value,
+    short_circuit_first_arg_empty_or_null, write_primitive_cell_display, write_temporal_value,
 };
 
 /// UDF implementation of `to_csv`, similar to Spark's `to_csv` / `StructsToCsv`.
@@ -316,11 +316,11 @@ fn serialize_struct_array_to_csv(
                 row.push_str(&options.sep);
             }
             match resolve_encoded_cell(col.as_ref(), row_idx)? {
-                None => row.push_str(&write_csv_null_field(options)),
+                None => write_csv_null_field(options, &mut row),
                 Some((leaf_arr, leaf_idx)) => {
                     cell_buf.clear();
                     write_leaf_to_csv(leaf_arr, leaf_idx, qualifier, options, &mut cell_buf)?;
-                    row.push_str(&write_csv_field(&cell_buf, options));
+                    write_csv_field(&cell_buf, options, &mut row);
                 }
             }
         }
@@ -338,10 +338,10 @@ fn write_leaf_to_csv(
     options: &mut ToCsvOptions,
     out: &mut String,
 ) -> Result<()> {
-    if write_temporal_value(array, row_idx, &mut options.temporal, out)? {
-        return Ok(());
-    }
-    if write_interval_cell(array, row_idx, qualifier, out)? {
+    if write_temporal_value(array, row_idx, &mut options.temporal, out)?
+        || write_interval_cell(array, row_idx, qualifier, out)?
+        || write_primitive_cell_display(array, row_idx, out)?
+    {
         return Ok(());
     }
     match array.data_type() {
@@ -375,11 +375,7 @@ fn write_leaf_to_csv(
                 .ok_or_else(|| exec_datafusion_err!("Expected StructArray"))?;
             write_struct_to_csv(arr, row_idx, options, out)
         }
-        _ => {
-            let scalar = ScalarValue::try_from_array(array, row_idx)?;
-            write_scalar_display(&scalar, out);
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 
@@ -492,15 +488,6 @@ fn append_nested_null(output: &mut String, options: &ToCsvOptions) {
     }
 }
 
-/// Writes a `ScalarValue` in its plain display form (no type annotations or quotes around strings).
-fn write_scalar_display(scalar: &ScalarValue, out: &mut String) {
-    if !write_scalar_primitive_display(scalar, out)
-        && let ScalarValue::Decimal128(Some(v), p, scale) = scalar
-    {
-        out.push_str(&Decimal128Type::format_decimal(*v, *p, *scale));
-    }
-}
-
 fn parse_char_option(value: Option<&str>, default: char) -> char {
     match value {
         None => default,
@@ -508,26 +495,31 @@ fn parse_char_option(value: Option<&str>, default: char) -> char {
     }
 }
 
-fn write_csv_field(value: &str, options: &ToCsvOptions) -> String {
+fn write_csv_field(value: &str, options: &ToCsvOptions, out: &mut String) {
     let value = trim_csv_field(value, options);
     if value.is_empty() {
-        write_csv_replacement(&options.empty_value, options)
+        write_csv_replacement(&options.empty_value, options, out);
     } else {
-        quote_csv_field(value, options)
+        quote_csv_field(value, options, out);
     }
 }
 
-fn write_csv_null_field(options: &ToCsvOptions) -> String {
-    write_csv_replacement(&options.null_value, options)
+fn write_csv_null_field(options: &ToCsvOptions, out: &mut String) {
+    write_csv_replacement(&options.null_value, options, out);
 }
 
-fn write_csv_replacement(value: &str, options: &ToCsvOptions) -> String {
+fn is_quoted_empty(value: &str, quote: char) -> bool {
+    let mut chars = value.chars();
+    chars.next() == Some(quote) && chars.next() == Some(quote) && chars.next().is_none()
+}
+
+fn write_csv_replacement(value: &str, options: &ToCsvOptions, out: &mut String) {
     let value = trim_csv_field(value, options);
-    let quoted_empty = format!("{}{}", options.quote, options.quote);
-    if value == quoted_empty {
-        return value.to_string();
+    if is_quoted_empty(value, options.quote) {
+        out.push_str(value);
+        return;
     }
-    quote_csv_field(value, options)
+    quote_csv_field(value, options, out);
 }
 
 fn trim_csv_field<'a>(mut value: &'a str, options: &ToCsvOptions) -> &'a str {
@@ -540,7 +532,7 @@ fn trim_csv_field<'a>(mut value: &'a str, options: &ToCsvOptions) -> &'a str {
     value
 }
 
-fn quote_csv_field(value: &str, options: &ToCsvOptions) -> String {
+fn quote_csv_field(value: &str, options: &ToCsvOptions, out: &mut String) {
     let contains_quote = value.contains(options.quote);
     let needs_quoting = options.quote_all
         || value.contains(&options.sep)
@@ -549,18 +541,16 @@ fn quote_csv_field(value: &str, options: &ToCsvOptions) -> String {
         || (options.escape_quotes && contains_quote);
 
     if needs_quoting {
-        let mut output = String::with_capacity(value.len() + 2);
-        output.push(options.quote);
+        out.push(options.quote);
         for ch in value.chars() {
             if ch == options.quote || ch == options.escape {
-                output.push(options.escape);
+                out.push(options.escape);
             }
-            output.push(ch);
+            out.push(ch);
         }
-        output.push(options.quote);
-        output
+        out.push(options.quote);
     } else {
-        value.to_string()
+        out.push_str(value);
     }
 }
 
@@ -612,7 +602,9 @@ mod tests {
 
     fn scalar_to_display_string(scalar: &ScalarValue) -> String {
         let mut out = String::new();
-        write_scalar_display(scalar, &mut out);
+        if !scalar.is_null() {
+            write_primitive_cell_display(&scalar.to_array().unwrap(), 0, &mut out).unwrap();
+        }
         out
     }
 
@@ -1133,15 +1125,27 @@ mod tests {
         Ok(())
     }
 
+    fn csv_field_str(value: &str, options: &ToCsvOptions) -> String {
+        let mut out = String::new();
+        write_csv_field(value, options, &mut out);
+        out
+    }
+
+    fn csv_null_str(options: &ToCsvOptions) -> String {
+        let mut out = String::new();
+        write_csv_null_field(options, &mut out);
+        out
+    }
+
     #[test]
     fn test_to_csv_escape_quotes_false_still_escapes_when_quoted() {
         let options = ToCsvOptions {
             escape_quotes: false,
             ..default_test_options()
         };
-        assert_eq!(write_csv_field("say \"hello\"", &options), "say \"hello\"");
+        assert_eq!(csv_field_str("say \"hello\"", &options), "say \"hello\"");
         assert_eq!(
-            write_csv_field("hello, \"world\"", &options),
+            csv_field_str("hello, \"world\"", &options),
             "\"hello, \\\"world\\\"\""
         );
 
@@ -1151,7 +1155,7 @@ mod tests {
             ..default_test_options()
         };
         assert_eq!(
-            write_csv_field("say \"hello\"", &quote_all_options),
+            csv_field_str("say \"hello\"", &quote_all_options),
             "\"say \\\"hello\\\"\""
         );
     }
@@ -1162,45 +1166,45 @@ mod tests {
             quote_all: true,
             ..default_test_options()
         };
-        assert_eq!(write_csv_null_field(&quote_all_options), "\"\"");
+        assert_eq!(csv_null_str(&quote_all_options), "\"\"");
 
         let comma_null_options = ToCsvOptions {
             null_value: ",".to_string(),
             null_value_set: true,
             ..default_test_options()
         };
-        assert_eq!(write_csv_null_field(&comma_null_options), "\",\"");
+        assert_eq!(csv_null_str(&comma_null_options), "\",\"");
 
         let trimmed_null_options = ToCsvOptions {
             null_value: " , ".to_string(),
             null_value_set: true,
             ..default_test_options()
         };
-        assert_eq!(write_csv_null_field(&trimmed_null_options), "\",\"");
+        assert_eq!(csv_null_str(&trimmed_null_options), "\",\"");
     }
 
     #[test]
     fn test_to_csv_empty_value_uses_writer_quoting() {
-        assert_eq!(write_csv_field("", &default_test_options()), "\"\"");
+        assert_eq!(csv_field_str("", &default_test_options()), "\"\"");
 
         let comma_empty_options = ToCsvOptions {
             empty_value: ",".to_string(),
             ..default_test_options()
         };
-        assert_eq!(write_csv_field("", &comma_empty_options), "\",\"");
+        assert_eq!(csv_field_str("", &comma_empty_options), "\",\"");
 
         let quote_all_empty_options = ToCsvOptions {
             quote_all: true,
             empty_value: "_".to_string(),
             ..default_test_options()
         };
-        assert_eq!(write_csv_field("", &quote_all_empty_options), "\"_\"");
+        assert_eq!(csv_field_str("", &quote_all_empty_options), "\"_\"");
 
         let trimmed_empty_options = ToCsvOptions {
             empty_value: " _ ".to_string(),
             ..default_test_options()
         };
-        assert_eq!(write_csv_field("", &trimmed_empty_options), "_");
+        assert_eq!(csv_field_str("", &trimmed_empty_options), "_");
     }
 
     #[test]
@@ -1209,15 +1213,15 @@ mod tests {
             escape: '#',
             ..default_test_options()
         };
-        assert_eq!(write_csv_field("a#b", &options), "a#b");
-        assert_eq!(write_csv_field("a#b,c", &options), "\"a##b,c\"");
+        assert_eq!(csv_field_str("a#b", &options), "a#b");
+        assert_eq!(csv_field_str("a#b,c", &options), "\"a##b,c\"");
 
         let quote_all_options = ToCsvOptions {
             escape: '#',
             quote_all: true,
             ..default_test_options()
         };
-        assert_eq!(write_csv_field("a#b", &quote_all_options), "\"a##b\"");
+        assert_eq!(csv_field_str("a#b", &quote_all_options), "\"a##b\"");
     }
 
     #[test]

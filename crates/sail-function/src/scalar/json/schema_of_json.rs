@@ -514,27 +514,8 @@ impl TypeMerger for JsonTypeMerger {
     }
 }
 
-#[derive(Debug, Default)]
-enum ModeOptions {
-    #[default]
-    Permissive,
-    FailFast,
-    DropMalformed,
-}
-
-impl ModeOptions {
-    fn from_str(value: &str) -> Self {
-        match value.to_uppercase().as_str() {
-            "FAILFAST" => ModeOptions::FailFast,
-            "DROPMALFORMED" => ModeOptions::DropMalformed,
-            _ => ModeOptions::Permissive,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct SchemaOfJsonOptions {
-    mode: ModeOptions,
     allow_unquoted_field_names: bool,
     allow_single_quotes: bool,
     allow_non_numeric_numbers: bool,
@@ -550,7 +531,6 @@ impl SchemaOfJsonOptions {
     fn default_with_config(timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
         let utc = PinnedTimeZone::new("UTC");
         Ok(SchemaOfJsonOptions {
-            mode: ModeOptions::default(),
             allow_unquoted_field_names: false,
             allow_single_quotes: true,
             allow_non_numeric_numbers: true,
@@ -573,15 +553,8 @@ impl SchemaOfJsonOptions {
             SchemaOfJson::SCHEMA_OF_JSON_NAME,
         )?;
         let mut self_opts = Self::default_with_config(timestamp_ntz, config)?;
-        for (lower_key, (orig_key, value_opt)) in opts_map.entries() {
-            let Some(value) = value_opt.as_deref() else {
-                return plan_err!(
-                    "Unexpected null options key or value in `{}`",
-                    SchemaOfJson::SCHEMA_OF_JSON_NAME
-                );
-            };
+        for (lower_key, (orig_key, _)) in opts_map.entries() {
             match lower_key.as_str() {
-                "mode" => self_opts.mode = ModeOptions::from_str(value),
                 "allowunquotedfieldnames" => {
                     self_opts.allow_unquoted_field_names = opts_map.get_bool(lower_key, false)?;
                 }
