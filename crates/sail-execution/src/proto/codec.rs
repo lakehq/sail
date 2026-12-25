@@ -158,6 +158,7 @@ use sail_delta_lake::spec::{
     Action, ColumnMappingMode, ColumnMetadataKey, DeltaOperation, StructType,
 };
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
+use sail_function::aggregate::approx_top_k::{ApproxTopK, ApproxTopKAccumulate, ApproxTopKCombine};
 use sail_function::aggregate::array_agg::ArrayAgg;
 use sail_function::aggregate::average::Avg;
 use sail_function::aggregate::bit_and_or_xor::{BitwiseOperation, BitwiseOperationType};
@@ -261,6 +262,7 @@ use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::math::utils::partition_random::PartitionSeed;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
+use sail_function::scalar::misc::approx_top_k::ApproxTopKEstimate;
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
 use sail_function::scalar::misc::hmac::Hmac;
 use sail_function::scalar::misc::raise_error::RaiseError;
@@ -5162,6 +5164,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_murmur3_hash" | "hash" => Ok(Arc::new(ScalarUDF::from(Murmur3Hash::new()))),
             "spark_reverse" | "reverse" => Ok(Arc::new(ScalarUDF::from(Reverse::new()))),
             "spark_xxhash64" | "xxhash64" => Ok(Arc::new(ScalarUDF::from(SparkXxhash64::new()))),
+            "approx_top_k_estimate" => Ok(Arc::new(ScalarUDF::from(ApproxTopKEstimate::new()))),
             "hll_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(HllSketchEstimate::new()))),
             "hll_union" => Ok(Arc::new(ScalarUDF::from(HllUnion::new()))),
             "hmac" => Ok(Arc::new(ScalarUDF::from(Hmac::new()))),
@@ -5433,6 +5436,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<TryParseUrl>()
             || node_inner.is::<TrySubtract>()
             || node_inner.is::<TryToBinary>()
+            || node_inner.is::<ApproxTopKEstimate>()
             || node_inner.is::<HllSketchEstimate>()
             || node_inner.is::<HllUnion>()
             || node_inner.is::<Hmac>()
@@ -5775,6 +5779,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 "count_min_sketch" => Ok(Arc::new(AggregateUDF::from(CountMinSketch::new()))),
                 "grouping_id" => Ok(Arc::new(AggregateUDF::from(GroupingId::new()))),
                 "histogram_numeric" => Ok(Arc::new(AggregateUDF::from(HistogramNumeric::new()))),
+                "approx_top_k" => Ok(Arc::new(AggregateUDF::from(ApproxTopK::new()))),
+                "approx_top_k_accumulate" => {
+                    Ok(Arc::new(AggregateUDF::from(ApproxTopKAccumulate::new())))
+                }
+                "approx_top_k_combine" => {
+                    Ok(Arc::new(AggregateUDF::from(ApproxTopKCombine::new())))
+                }
                 "hll_sketch_agg" => Ok(Arc::new(AggregateUDF::from(HllSketchAgg::new()))),
                 "hll_union_agg" => Ok(Arc::new(AggregateUDF::from(HllUnionAgg::new()))),
                 "kurtosis" => Ok(Arc::new(AggregateUDF::from(Kurtosis::new()))),
@@ -5996,6 +6007,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<Mode>()
             || node.inner().is::<Percentile>()
             || node.inner().is::<ApproxPercentileCont>()
+            || node.inner().is::<ApproxTopK>()
+            || node.inner().is::<ApproxTopKAccumulate>()
+            || node.inner().is::<ApproxTopKCombine>()
             || node.inner().is::<Product>()
             || node.inner().is::<Regr>()
             || node.inner().is::<SchemaOfVariantAgg>()

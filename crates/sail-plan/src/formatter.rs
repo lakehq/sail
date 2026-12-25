@@ -510,6 +510,21 @@ impl PlanFormatter for SparkPlanFormatter {
                 let args = argv.join(", ");
                 Ok(format!("{name}({args})"))
             }
+            "approx_top_k" => {
+                let mut arguments = arguments.clone();
+                if arguments.len() == 1 {
+                    arguments.push("5");
+                }
+                Ok(format_function_with_default_argument(
+                    name, arguments, 2, "10000",
+                ))
+            }
+            "approx_top_k_accumulate" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "10000",
+            )),
+            "approx_top_k_estimate" => Ok(format_function_with_default_argument(
+                name, arguments, 1, "5",
+            )),
             "hll_sketch_agg" | "theta_sketch_agg" | "theta_union_agg" => Ok(
                 format_function_with_default_argument(name, arguments, 1, "12"),
             ),

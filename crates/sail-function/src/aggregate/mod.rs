@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod approx_percentile;
+pub mod approx_top_k;
 pub mod array_agg;
 pub mod average;
 pub mod bit_and_or_xor;
