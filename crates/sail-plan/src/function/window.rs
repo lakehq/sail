@@ -10,7 +10,6 @@ use datafusion::functions_aggregate::{
 use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
-use datafusion::functions_window::nth_value::nth_value_udwf;
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
@@ -45,7 +44,9 @@ use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
+use sail_function::window::{
+    spark_first_value_udwf, spark_last_value_udwf, spark_nth_value_udwf, spark_ntile_udwf,
+};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
@@ -86,8 +87,17 @@ fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         ignore_nulls
     });
+    if args
+        .get(1)
+        .is_some_and(|offset| offset.is_volatile() || !offset.column_refs().is_empty())
+    {
+        return Err(PlanError::AnalysisError(
+            "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"nth_value\" due to data type mismatch: the input `offset` should be a foldable expression.".to_string(),
+        ));
+    }
+    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::WindowUDF(nth_value_udwf()),
+        fun: WindowFunctionDefinition::WindowUDF(spark_nth_value_udwf(ignore_nulls)),
         params: WindowFunctionParams {
             args,
             partition_by,

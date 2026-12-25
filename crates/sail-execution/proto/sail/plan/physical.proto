@@ -381,6 +381,8 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    MetadataPreservingUdf metadata_preserving = 47;
+    PreserveTypeMetadataUdf preserve_type_metadata = 48;
   }
 }
 
@@ -420,6 +422,7 @@ message PercentileDiscUdaf {
 
 message ArrayAggUdaf {
   bool is_input_pre_ordered = 1;
+  bool is_reversed = 2;
 }
 
 message FirstValueUdaf {
@@ -667,9 +670,43 @@ message ExtendedWindowUdf {
 
 message StandardUdwf {}
 
+enum MetadataPreservingShape {
+  METADATA_PRESERVING_SHAPE_UNSPECIFIED = 0;
+  METADATA_PRESERVING_SHAPE_DIRECT_ALL = 1;
+  METADATA_PRESERVING_SHAPE_DIRECT_FIRST = 2;
+  METADATA_PRESERVING_SHAPE_LIST_ELEM_EXTRACT = 3;
+  METADATA_PRESERVING_SHAPE_LIST_PRESERVE_FIRST = 4;
+  METADATA_PRESERVING_SHAPE_LIST_APPEND_ELEM = 5;
+  METADATA_PRESERVING_SHAPE_LIST_PREPEND_ELEM = 6;
+  METADATA_PRESERVING_SHAPE_LIST_WRAP_FIRST_ELEM = 7;
+  METADATA_PRESERVING_SHAPE_LIST_MERGE_ALL = 8;
+  METADATA_PRESERVING_SHAPE_FLATTEN_LIST = 9;
+  METADATA_PRESERVING_SHAPE_MAP_KEYS = 10;
+  METADATA_PRESERVING_SHAPE_MAP_VALUES = 11;
+}
+
+message MetadataPreservingUdf {
+  string inner_name = 1;
+  bytes inner_buf = 2;
+  MetadataPreservingShape shape = 3;
+}
+
+message PreserveTypeMetadataUdf {
+  map<string, string> metadata = 1;
+}
+
+enum FirstLastValueMode {
+  FIRST_LAST_VALUE_MODE_UNSPECIFIED = 0;
+  FIRST_LAST_VALUE_MODE_FIRST = 1;
+  FIRST_LAST_VALUE_MODE_LAST = 2;
+  FIRST_LAST_VALUE_MODE_NTH = 3;
+  FIRST_LAST_VALUE_MODE_NTH_REVERSED = 4;
+}
+
 message SparkFirstLastValueUdwf {
   bool first = 1;
   bool ignore_nulls = 2;
+  FirstLastValueMode mode = 3;
 }
 
 // Distinguishes Pandas (202) vs Arrow-native (252) grouped aggregate UDFs
