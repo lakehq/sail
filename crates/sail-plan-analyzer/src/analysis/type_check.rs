@@ -2703,8 +2703,51 @@ fn coerce_map_extraction_key(
     })
 }
 
+enum FieldLookupResult {
+    NotFound,
+    Ambiguous,
+    Found(Field),
+}
+
+enum ListStructFieldResult {
+    NotStructField,
+    MissingField,
+    AmbiguousField,
+    Found(Field),
+}
+
+fn try_resolve_list_struct_field(
+    graph: &mut PlanGraph,
+    item: &Field,
+    extraction: ExpressionId,
+) -> PlanResult<ListStructFieldResult> {
+    let Some(sym) = extract_utf8_literal_symbol(graph, extraction) else {
+        return Ok(ListStructFieldResult::NotStructField);
+    };
+    let Some(DataType::Struct { fields }) = graph.data_type(item.data_type) else {
+        return Ok(ListStructFieldResult::NotStructField);
+    };
+    let case_sensitive = graph.context().semantic.case_sensitive;
+    let member = match find_unique_field_by_symbol(
+        graph.symbols(),
+        fields.as_slice(),
+        sym,
+        case_sensitive,
+    ) {
+        FieldLookupResult::Found(member) => member,
+        FieldLookupResult::NotFound => return Ok(ListStructFieldResult::MissingField),
+        FieldLookupResult::Ambiguous => return Ok(ListStructFieldResult::AmbiguousField),
+    };
+    let item_sym = graph.intern_symbol("item")?;
+    Ok(ListStructFieldResult::Found(Field::new(
+        item_sym,
+        member.data_type,
+        item.nullable || member.nullable,
+    )))
+}
+
 fn resolve_extract_value_field(
-    graph: &PlanGraph,
+    graph: &mut PlanGraph,
     child_dt: &DataType,
     child_nullable: bool,
     extraction: ExpressionId,
@@ -2712,14 +2755,55 @@ fn resolve_extract_value_field(
     origin: Origin,
 ) -> PlanResult<Field> {
     match child_dt {
-        DataType::List { item }
-        | DataType::LargeList { item }
-        | DataType::FixedSizeList { item, .. } => Ok(Field {
-            name: default_name,
-            data_type: item.data_type,
-            nullable: true,
-            metadata: item.metadata.clone(),
-        }),
+        DataType::List { item } => match try_resolve_list_struct_field(graph, item, extraction)? {
+            ListStructFieldResult::Found(elem_field) => {
+                let dt = graph.add_data_type(DataType::List { item: elem_field })?;
+                Ok(Field::new(default_name, dt, child_nullable))
+            }
+            ListStructFieldResult::MissingField => Err(PlanError::UnresolvedColumn { origin }),
+            ListStructFieldResult::AmbiguousField => Err(PlanError::AmbiguousColumn { origin }),
+            ListStructFieldResult::NotStructField => Ok(Field {
+                name: default_name,
+                data_type: item.data_type,
+                nullable: true,
+                metadata: item.metadata.clone(),
+            }),
+        },
+        DataType::LargeList { item } => {
+            match try_resolve_list_struct_field(graph, item, extraction)? {
+                ListStructFieldResult::Found(elem_field) => {
+                    let dt = graph.add_data_type(DataType::LargeList { item: elem_field })?;
+                    Ok(Field::new(default_name, dt, child_nullable))
+                }
+                ListStructFieldResult::MissingField => Err(PlanError::UnresolvedColumn { origin }),
+                ListStructFieldResult::AmbiguousField => Err(PlanError::AmbiguousColumn { origin }),
+                ListStructFieldResult::NotStructField => Ok(Field {
+                    name: default_name,
+                    data_type: item.data_type,
+                    nullable: true,
+                    metadata: item.metadata.clone(),
+                }),
+            }
+        }
+        DataType::FixedSizeList { item, length } => {
+            match try_resolve_list_struct_field(graph, item, extraction)? {
+                ListStructFieldResult::Found(elem_field) => {
+                    let dt = graph.add_data_type(DataType::FixedSizeList {
+                        item: elem_field,
+                        length: *length,
+                    })?;
+                    Ok(Field::new(default_name, dt, child_nullable))
+                }
+                ListStructFieldResult::MissingField => Err(PlanError::UnresolvedColumn { origin }),
+                ListStructFieldResult::AmbiguousField => Err(PlanError::AmbiguousColumn { origin }),
+                ListStructFieldResult::NotStructField => Ok(Field {
+                    name: default_name,
+                    data_type: item.data_type,
+                    nullable: true,
+                    metadata: item.metadata.clone(),
+                }),
+            }
+        }
         DataType::Map { value, .. } => Ok(Field {
             name: default_name,
             data_type: value.data_type,
@@ -2728,13 +2812,15 @@ fn resolve_extract_value_field(
         }),
         DataType::Struct { fields } => {
             let case_sensitive = graph.context().semantic.case_sensitive;
-            let Some(member) = find_struct_member_by_extraction(
+            let member = match find_struct_member_by_extraction(
                 graph,
                 fields.as_slice(),
                 extraction,
                 case_sensitive,
-            ) else {
-                return Err(PlanError::UnresolvedColumn { origin });
+            ) {
+                FieldLookupResult::Found(member) => member,
+                FieldLookupResult::NotFound => return Err(PlanError::UnresolvedColumn { origin }),
+                FieldLookupResult::Ambiguous => return Err(PlanError::AmbiguousColumn { origin }),
             };
             let nullable = child_nullable || member.nullable;
             Ok(Field {
@@ -2768,9 +2854,11 @@ fn find_struct_member_by_extraction(
     fields: &[Field],
     extraction: ExpressionId,
     case_sensitive: bool,
-) -> Option<Field> {
-    let sym = extract_utf8_literal_symbol(graph, extraction)?;
-    find_field_by_symbol(graph.symbols(), fields, sym, case_sensitive)
+) -> FieldLookupResult {
+    let Some(sym) = extract_utf8_literal_symbol(graph, extraction) else {
+        return FieldLookupResult::NotFound;
+    };
+    find_unique_field_by_symbol(graph.symbols(), fields, sym, case_sensitive)
 }
 
 fn extract_utf8_literal_symbol(graph: &PlanGraph, id: ExpressionId) -> Option<SymbolId> {
@@ -2786,18 +2874,29 @@ fn extract_utf8_literal_symbol(graph: &PlanGraph, id: ExpressionId) -> Option<Sy
     }
 }
 
-fn find_field_by_symbol(
+fn find_unique_field_by_symbol(
     symbols: &sail_plan_core::graph::SymbolTable,
     fields: &[Field],
     target: SymbolId,
     case_sensitive: bool,
-) -> Option<Field> {
+) -> FieldLookupResult {
+    let mut matched: Option<Field> = None;
+    let mut count = 0usize;
     for field in fields {
         if symbols.matches(field.name, target, case_sensitive) {
-            return Some(field.clone());
+            count += 1;
+            if count == 1 {
+                matched = Some(field.clone());
+            }
         }
     }
-    None
+    if count > 1 {
+        FieldLookupResult::Ambiguous
+    } else if let Some(field) = matched {
+        FieldLookupResult::Found(field)
+    } else {
+        FieldLookupResult::NotFound
+    }
 }
 
 fn compute_updated_struct_fields(

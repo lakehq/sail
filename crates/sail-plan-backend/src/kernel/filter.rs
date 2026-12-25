@@ -8,6 +8,7 @@ use sail_plan_core::graph::{Filter, PlanGraph};
 
 use crate::error::PlanBackendResult;
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
+use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_expressions;
 use crate::registry::FunctionKernels;
 
@@ -22,6 +23,7 @@ pub fn build_filter_execution_plan(
     let orig_len = input_schema.fields().len();
     let predicate = build_physical_expression(graph, filter.predicate, &input_schema, kernels)?;
     let (input, rewritten) = extract_async_exprs(input, vec![predicate])?;
+    let (input, rewritten) = stage_input_file_metadata(input, rewritten)?;
     let (input, mut rewritten) = stage_seeded_random_expressions(input, rewritten)?;
     let predicate = rewritten.remove(0);
     let filter_exec = FilterExec::try_new(predicate, input)?;

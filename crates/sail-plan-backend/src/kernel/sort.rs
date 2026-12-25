@@ -24,6 +24,7 @@ use sail_plan_core::graph::{Limit, PlanGraph, Sort, SortOrderExpr, Tail};
 
 use crate::error::PlanBackendResult;
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
+use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::registry::FunctionKernels;
 
@@ -64,6 +65,7 @@ pub fn build_sort_execution_plan(
     let raw_exprs: Vec<_> = exprs.iter().map(|e| Arc::clone(&e.expr)).collect();
     let options: Vec<_> = exprs.iter().map(|e| e.options).collect();
     let (input, rewritten) = extract_async_exprs(input, raw_exprs)?;
+    let (input, rewritten) = stage_input_file_metadata(input, rewritten)?;
     let (input, rewritten) = stage_seeded_random_calls(input, rewritten)?;
     let needs_trim = input.schema().fields().len() > orig_len;
     let sort_exprs: Vec<PhysicalSortExpr> = rewritten

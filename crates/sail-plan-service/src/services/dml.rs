@@ -142,49 +142,22 @@ pub(crate) async fn resolve_update(
         None => None,
     };
 
-    let mut resolved_assignments = Vec::with_capacity(assignments.len());
-    for (col_name, value_expr) in assignments {
-        let col_parts: Vec<&str> = col_name.parts().iter().map(AsRef::as_ref).collect();
-        let target_col = match col_parts.as_slice() {
-            [col] => *col,
-            [qual, col]
-                if alias_str.is_some_and(|a| a.eq_ignore_ascii_case(qual))
-                    || table_leaf.is_some_and(|t| t.eq_ignore_ascii_case(qual)) =>
-            {
-                *col
-            }
-            _ => {
-                return Err(PlanServiceError::Unsupported(format!(
-                    "nested struct assignment '{}' in UPDATE is not yet supported",
-                    col_parts.join(".")
-                )));
-            }
-        };
-        let target_field = resolved
-            .schema
-            .fields()
-            .iter()
-            .find(|f| {
-                if config.case_sensitive {
-                    f.name() == target_col
-                } else {
-                    f.name().eq_ignore_ascii_case(target_col)
-                }
-            })
-            .ok_or_else(|| {
-                PlanServiceError::InvalidInput(format!(
-                    "UPDATE target column '{target_col}' not found"
-                ))
-            })?;
-        let effective_expr = if is_default_column_assignment(
-            value_expr,
-            &[resolved.schema.as_ref()],
-            config.case_sensitive,
-        ) {
-            resolve_default_column_spec_expr(target_field.as_ref(), DefaultColumnContext::Update)?
-        } else {
-            value_expr.clone()
-        };
+    let parsed_target_identifier: Vec<String> = table
+        .parts()
+        .iter()
+        .map(|part| part.as_ref().to_string())
+        .collect();
+    let normalized_assignments = normalize_update_assignments(
+        assignments,
+        alias_str,
+        &resolved.target.table_name,
+        &parsed_target_identifier,
+        &resolved.schema,
+        config.case_sensitive,
+    )?;
+
+    let mut resolved_assignments = Vec::with_capacity(normalized_assignments.len());
+    for (target_col, effective_expr) in normalized_assignments {
         let val = resolve_row_level_expr(
             context,
             config,
@@ -196,7 +169,7 @@ pub(crate) async fn resolve_update(
         )
         .await?;
         resolved_assignments.push(UpdateAssignment {
-            column: target_field.name().clone(),
+            column: target_col,
             value: val,
         });
     }
@@ -219,6 +192,201 @@ pub(crate) async fn resolve_update(
         request,
     });
     Ok((output_schema, CommandEffect::DataPublication, builder))
+}
+
+fn rebuild_update_struct_spec(
+    original: spec::Expr,
+    data_type: &arrow_schema::DataType,
+    assignments: &[(Vec<String>, spec::Expr)],
+) -> PlanServiceResult<spec::Expr> {
+    if assignments.is_empty() {
+        return Ok(original);
+    }
+    if let Some((_, value)) = assignments.iter().find(|(path, _)| path.is_empty()) {
+        if matches!(value, spec::Expr::Literal(spec::Literal::Null)) {
+            return Ok(spec::Expr::Cast {
+                expr: Box::new(value.clone()),
+                cast_to_type: arrow_to_spec_type(data_type)?,
+                naming: spec::CastNaming::Cast,
+                is_try: false,
+            });
+        }
+        return Ok(value.clone());
+    }
+    let arrow_schema::DataType::Struct(fields) = data_type else {
+        return Err(PlanServiceError::InvalidInput(
+            "nested UPDATE assignment requires a struct".to_string(),
+        ));
+    };
+    let mut args = Vec::with_capacity(fields.len() * 2);
+    for field in fields.iter() {
+        args.push(spec::Expr::Literal(spec::Literal::Utf8 {
+            value: Some(field.name().clone()),
+        }));
+        let child = spec::Expr::UnresolvedExtractValue {
+            child: Box::new(original.clone()),
+            extraction: Box::new(spec::Expr::Literal(spec::Literal::Utf8 {
+                value: Some(field.name().clone()),
+            })),
+        };
+        let child_assignments: Vec<(Vec<String>, spec::Expr)> = assignments
+            .iter()
+            .filter(|(path, _)| path.first() == Some(field.name()))
+            .map(|(path, value)| (path[1..].to_vec(), value.clone()))
+            .collect();
+        let rebuilt_child =
+            rebuild_update_struct_spec(child, field.data_type(), &child_assignments)?;
+        args.push(rebuilt_child);
+    }
+    Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+        function_name: spec::ObjectName::bare("named_struct"),
+        arguments: args,
+        named_arguments: Vec::new(),
+        is_distinct: false,
+        is_user_defined_function: false,
+        is_internal: None,
+        ignore_nulls: None,
+        filter: None,
+        order_by: None,
+    }))
+}
+
+fn normalize_update_assignments(
+    assignments: &[(spec::ObjectName, spec::Expr)],
+    target_alias: Option<&str>,
+    target_identifier: &[String],
+    parsed_target_identifier: &[String],
+    schema: &Arc<arrow_schema::Schema>,
+    case_sensitive: bool,
+) -> PlanServiceResult<Vec<(String, spec::Expr)>> {
+    let names_equal = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            left.eq_ignore_ascii_case(right)
+        }
+    };
+    let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    type GroupedUpdateAssignment = (String, usize, Vec<(Vec<String>, spec::Expr)>);
+    let mut grouped: Vec<GroupedUpdateAssignment> = Vec::new();
+
+    for (column, value) in assignments {
+        let mut parts: Vec<String> = column
+            .parts()
+            .iter()
+            .map(|part| part.as_ref().to_string())
+            .collect();
+        let has_alias_qualifier =
+            parts.len() > 1 && target_alias.is_some_and(|alias| names_equal(alias, &parts[0]));
+        if has_alias_qualifier {
+            parts.remove(0);
+        } else if let Some(root_position) = parts
+            .iter()
+            .position(|part| field_names.iter().any(|name| names_equal(name, part)))
+            && root_position > 0
+        {
+            let qualifier = &parts[..root_position];
+            let matches_suffix = |ident: &[String]| {
+                qualifier.len() <= ident.len()
+                    && qualifier
+                        .iter()
+                        .zip(&ident[ident.len() - qualifier.len()..])
+                        .all(|(left, right)| names_equal(left, right))
+            };
+            let qualifier_matches_target =
+                matches_suffix(target_identifier) || matches_suffix(parsed_target_identifier);
+            if qualifier_matches_target {
+                parts.drain(..root_position);
+            }
+        }
+        let Some(root_index) = parts
+            .first()
+            .and_then(|root| field_names.iter().position(|name| names_equal(name, root)))
+        else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "Cannot resolve UPDATE target column `{}`",
+                parts.join(".")
+            )));
+        };
+        let root_field = schema.field(root_index);
+        let root_name = root_field.name().clone();
+        let mut canonical_path = vec![root_name.clone()];
+        let mut data_type = root_field.data_type().clone();
+        for requested in &parts[1..] {
+            let arrow_schema::DataType::Struct(fields) = &data_type else {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "Cannot update nested field `{}` because `{}` is not a struct",
+                    parts.join("."),
+                    canonical_path.join(".")
+                )));
+            };
+            let Some(field) = fields
+                .iter()
+                .find(|field| names_equal(field.name(), requested))
+            else {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "Cannot resolve UPDATE target field `{}`",
+                    parts.join(".")
+                )));
+            };
+            canonical_path.push(field.name().clone());
+            data_type = field.data_type().clone();
+        }
+        if paths.iter().any(|existing| existing == &canonical_path) {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "UPDATE assigns column '{}' more than once",
+                canonical_path.join(".")
+            )));
+        }
+        if paths.iter().any(|existing| {
+            canonical_path.starts_with(existing) || existing.starts_with(&canonical_path)
+        }) {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "UPDATE assigns overlapping target path '{}' more than once",
+                canonical_path.join(".")
+            )));
+        }
+        paths.push(canonical_path.clone());
+
+        let effective_value = if canonical_path.len() == 1
+            && is_default_column_assignment(value, &[schema.as_ref()], case_sensitive)
+        {
+            resolve_default_column_spec_expr(root_field, DefaultColumnContext::Update)?
+        } else {
+            value.clone()
+        };
+
+        if let Some((_, _, list)) = grouped.iter_mut().find(|(root, _, _)| root == &root_name) {
+            list.push((canonical_path[1..].to_vec(), effective_value));
+        } else {
+            grouped.push((
+                root_name,
+                root_index,
+                vec![(canonical_path[1..].to_vec(), effective_value)],
+            ));
+        }
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for (column, root_index, col_assignments) in grouped {
+        if col_assignments.len() == 1 && col_assignments[0].0.is_empty() {
+            out.push((column, col_assignments[0].1.clone()));
+        } else {
+            let original = spec::Expr::UnresolvedAttribute {
+                name: spec::ObjectName::bare(column.clone()),
+                plan_id: None,
+                is_metadata_column: false,
+            };
+            let rebuilt = rebuild_update_struct_spec(
+                original,
+                schema.field(root_index).data_type(),
+                &col_assignments,
+            )?;
+            out.push((column, rebuilt));
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) async fn resolve_truncate_lake_table(
@@ -902,10 +1070,26 @@ fn arrow_to_spec_type(dt: &DataType) -> PlanServiceResult<spec::DataType> {
                 spec::TimestampType::WithoutTimeZone
             },
         }),
-        DataType::List(f) | DataType::LargeList(f) => Ok(spec::DataType::List {
-            data_type: Box::new(arrow_to_spec_type(f.data_type())?),
-            nullable: f.is_nullable(),
-        }),
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
+            Ok(spec::DataType::List {
+                data_type: Box::new(arrow_to_spec_type(f.data_type())?),
+                nullable: f.is_nullable(),
+            })
+        }
+        DataType::Map(entries, keys_sorted) => {
+            let DataType::Struct(fields) = entries.data_type() else {
+                return Ok(spec::DataType::Utf8);
+            };
+            if fields.len() != 2 {
+                return Ok(spec::DataType::Utf8);
+            }
+            Ok(spec::DataType::Map {
+                key_type: Box::new(arrow_to_spec_type(fields[0].data_type())?),
+                value_type: Box::new(arrow_to_spec_type(fields[1].data_type())?),
+                value_type_nullable: fields[1].is_nullable(),
+                keys_sorted: *keys_sorted,
+            })
+        }
         DataType::Struct(fields) => Ok(spec::DataType::Struct {
             fields: fields
                 .iter()
@@ -914,7 +1098,11 @@ fn arrow_to_spec_type(dt: &DataType) -> PlanServiceResult<spec::DataType> {
                         name: f.name().clone(),
                         data_type: arrow_to_spec_type(f.data_type())?,
                         nullable: f.is_nullable(),
-                        metadata: Vec::new(),
+                        metadata: f
+                            .metadata()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
                     })
                 })
                 .collect::<PlanServiceResult<Vec<_>>>()?

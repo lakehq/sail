@@ -33,8 +33,8 @@ use sail_plan_analyzer::analysis::{
 use sail_plan_backend::arrow::schema_from_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{
-    FunctionKernels, PinnedScanProvider, PinnedSource, ResourceBindingKey, ResourceRegistry,
-    SnapshotAcquisitionKey, TableProviderScanAdapter,
+    FunctionKernels, LogicalPlanScanAdapter, PinnedScanProvider, PinnedSource, ResourceBindingKey,
+    ResourceRegistry, SnapshotAcquisitionKey, TableProviderScanAdapter,
 };
 use sail_plan_core::graph::{CommandEffect, SourceCapabilities, SymbolTable};
 use sail_plan_engine::runtime::{
@@ -1452,6 +1452,26 @@ impl SourceResolutionContext<'_> {
                     let arrow_schema = adapter.schema();
                     let binding_key = ResourceBindingKey {
                         format: "system".to_string(),
+                        identifier: identifier.clone(),
+                        snapshot_version: None,
+                    };
+                    let pinned = PinnedSource {
+                        binding_key,
+                        provider: adapter,
+                        arrow_schema,
+                        snapshot_version: None,
+                    };
+                    registry.register_source(self.scope_id, pinned.clone());
+                    return Ok(ResolvedSourcePayload::Table(build_external_description(
+                        &pinned,
+                    )?));
+                }
+                if let Some(logical) = plan.as_logical() {
+                    let adapter: Arc<dyn PinnedScanProvider> =
+                        Arc::new(LogicalPlanScanAdapter::new(Arc::clone(logical)));
+                    let arrow_schema = adapter.schema();
+                    let binding_key = ResourceBindingKey {
+                        format: "view".to_string(),
                         identifier: identifier.clone(),
                         snapshot_version: None,
                     };

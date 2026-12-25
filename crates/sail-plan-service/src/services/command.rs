@@ -2920,9 +2920,26 @@ async fn resolve_insert_overwrite_mode(
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     overwrite: bool,
+    replace_condition: Option<&spec::ExprWithSource>,
     partition: &[(spec::Identifier, Option<spec::Expr>)],
     target_schema: &Arc<arrow_schema::Schema>,
 ) -> datafusion_common::Result<SinkMode> {
+    if let Some(cond) = replace_condition {
+        let resolved = crate::services::dml::resolve_row_level_expr(
+            session_ctx,
+            config,
+            kernels,
+            &cond.expr,
+            target_schema,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        return Ok(SinkMode::OverwriteIf {
+            condition: Box::new(ExprWithSource::new(resolved, cond.source.clone())),
+        });
+    }
     if !overwrite {
         return Ok(SinkMode::Append);
     }
@@ -3214,6 +3231,10 @@ async fn prepare_physical_writer(
                         ..
                     }
             );
+            let replace_condition = match &mode {
+                spec::InsertMode::Replace { condition } => Some(condition.as_ref()),
+                _ => None,
+            };
             if let [format_part, path_part] = table_parts.as_slice() {
                 let format = format_part.to_ascii_lowercase();
                 if let Ok(registry) = session_ctx.extension::<DataSourceRegistry>()
@@ -3253,6 +3274,7 @@ async fn prepare_physical_writer(
                         config,
                         kernels,
                         overwrite,
+                        replace_condition,
                         &partition,
                         &target_schema,
                     )
@@ -3403,6 +3425,7 @@ async fn prepare_physical_writer(
                         config,
                         kernels,
                         overwrite,
+                        replace_condition,
                         &partition,
                         &target_schema,
                     )

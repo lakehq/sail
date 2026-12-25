@@ -19,6 +19,7 @@ use sail_plan_core::graph::{
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
+use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::{build_physical_sort_exprs, pin_input_sort};
 use crate::registry::{AggregateFunctionKernelContext, FunctionKernels};
@@ -62,6 +63,7 @@ pub fn build_aggregate_execution_plan(
     let (mut input, group_expr) = {
         let (raw_exprs, names): (Vec<_>, Vec<_>) = group_expr.into_iter().unzip();
         let (new_input, rewritten) = extract_async_exprs(input, raw_exprs)?;
+        let (new_input, rewritten) = stage_input_file_metadata(new_input, rewritten)?;
         let (new_input, rewritten) = stage_seeded_random_calls(new_input, rewritten)?;
         (
             new_input,
@@ -196,6 +198,8 @@ pub fn build_aggregate_execution_plan(
             .collect::<PlanBackendResult<Vec<_>>>()?;
         let (new_input, argument_expressions) = extract_async_exprs(input, argument_expressions)?;
         let (new_input, argument_expressions) =
+            stage_input_file_metadata(new_input, argument_expressions)?;
+        let (new_input, argument_expressions) =
             stage_seeded_random_calls(new_input, argument_expressions)?;
         input = new_input;
         input_schema = input.schema();
@@ -224,6 +228,7 @@ pub fn build_aggregate_execution_plan(
             Some(f) => {
                 let raw_f = build_physical_expression(graph, f, &input_schema, kernels)?;
                 let (new_input, rewritten) = extract_async_exprs(input, vec![raw_f])?;
+                let (new_input, rewritten) = stage_input_file_metadata(new_input, rewritten)?;
                 let (new_input, mut rewritten) = stage_seeded_random_calls(new_input, rewritten)?;
                 input = new_input;
                 input_schema = input.schema();

@@ -8,14 +8,17 @@ use sail_plan_core::graph::{Deferred, PlanGraph, Scan};
 
 use crate::admission::build_binding_key;
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::kernel::expression::build_datafusion_filter_expression;
-use crate::registry::ExecutionLease;
+use crate::kernel::expression::{
+    build_datafusion_expression_for_schema, build_datafusion_filter_expression,
+};
+use crate::registry::{ExecutionLease, FunctionKernels};
 
 /// Builds the physical `ExecutionPlan` for a `Scan` using its pinned `TableProvider` from `lease`.
 pub async fn build_scan_execution_plan(
     graph: &PlanGraph,
     scan: &Scan,
     lease: &ExecutionLease,
+    kernels: &dyn FunctionKernels,
     state: &SessionState,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let Deferred::Ready(source_id) = scan.source else {
@@ -50,13 +53,22 @@ pub async fn build_scan_execution_plan(
         .pushed_filters
         .iter()
         .filter_map(|filter| {
-            build_datafusion_filter_expression(
+            match build_datafusion_expression_for_schema(
                 graph,
                 filter.expression,
-                pinned.arrow_schema.as_ref(),
+                &pinned.arrow_schema,
                 None,
-            )
-            .transpose()
+                kernels,
+            ) {
+                Ok(Some(expr)) => Some(Ok(expr)),
+                _ => build_datafusion_filter_expression(
+                    graph,
+                    filter.expression,
+                    pinned.arrow_schema.as_ref(),
+                    None,
+                )
+                .transpose(),
+            }
         })
         .collect::<PlanBackendResult<Vec<_>>>()?;
 

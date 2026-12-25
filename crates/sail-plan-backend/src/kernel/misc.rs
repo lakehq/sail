@@ -24,6 +24,7 @@ use sail_plan_core::graph::{
 use crate::arrow::require_symbol;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::build_physical_expression;
+use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::pin_input_sort;
 use crate::registry::{ExecutionLease, FunctionKernels};
@@ -179,7 +180,8 @@ pub fn build_generate_execution_plan(
         };
         build_physical_expression(graph, first_arg.expression, &input_schema, kernels)?
     };
-    let (input, mut staged_gen_args) = stage_seeded_random_calls(input, vec![raw_arg])?;
+    let (input, staged_gen_args) = stage_input_file_metadata(input, vec![raw_arg])?;
+    let (input, mut staged_gen_args) = stage_seeded_random_calls(input, staged_gen_args)?;
     let input_schema = input.schema();
     let mut raw_arg = staged_gen_args.remove(0);
 
@@ -476,6 +478,7 @@ pub fn build_repartition_execution_plan(
                 .iter()
                 .map(|&id| build_physical_expression(graph, id, &input_schema, kernels))
                 .collect::<PlanBackendResult<Vec<_>>>()?;
+            let (input, phys_exprs) = stage_input_file_metadata(input, phys_exprs)?;
             let (input, phys_exprs) = stage_seeded_random_calls(input, phys_exprs)?;
             let needs_trim = input.schema().fields().len() > orig_len;
             let mut exec: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(

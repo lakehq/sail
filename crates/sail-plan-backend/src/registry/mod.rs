@@ -7,10 +7,12 @@ use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::prelude::SessionContext;
 use datafusion_common::ScalarValue;
-use datafusion_expr::{TableProviderFilterPushDown, WindowFrame};
+use datafusion_expr::{LogicalPlan, TableProviderFilterPushDown, WindowFrame};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::window::WindowExpr;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use sail_plan_core::graph::{
@@ -80,6 +82,59 @@ impl PinnedScanProvider for TableProviderScanAdapter {
         filters: &[datafusion_expr::Expr],
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
         Ok(self.provider.scan(state, projection, filters, None).await?)
+    }
+}
+
+/// Adapts a DataFusion `LogicalPlan` (such as a procedure-created temporary view) into a
+/// `PinnedScanProvider`.
+pub struct LogicalPlanScanAdapter {
+    plan: Arc<LogicalPlan>,
+}
+
+impl LogicalPlanScanAdapter {
+    pub fn new(plan: Arc<LogicalPlan>) -> Self {
+        Self { plan }
+    }
+}
+
+#[async_trait]
+impl PinnedScanProvider for LogicalPlanScanAdapter {
+    fn schema(&self) -> Arc<arrow_schema::Schema> {
+        Arc::clone(self.plan.schema().inner())
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion_expr::Expr],
+    ) -> PlanBackendResult<Vec<TableProviderFilterPushDown>> {
+        Ok(vec![
+            TableProviderFilterPushDown::Unsupported;
+            filters.len()
+        ])
+    }
+
+    async fn scan(
+        &self,
+        state: &SessionState,
+        projection: Option<&[usize]>,
+        _filters: &[datafusion_expr::Expr],
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        let exec = state.create_physical_plan(self.plan.as_ref()).await?;
+        let Some(indices) = projection else {
+            return Ok(exec);
+        };
+        let schema = exec.schema();
+        let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = indices
+            .iter()
+            .map(|&idx| {
+                let field = schema.field(idx);
+                (
+                    Arc::new(Column::new(field.name(), idx)) as Arc<dyn PhysicalExpr>,
+                    field.name().clone(),
+                )
+            })
+            .collect();
+        Ok(Arc::new(ProjectionExec::try_new(exprs, exec)?))
     }
 }
 

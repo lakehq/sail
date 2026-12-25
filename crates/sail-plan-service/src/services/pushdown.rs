@@ -2,8 +2,10 @@
 
 use datafusion_expr::TableProviderFilterPushDown;
 use sail_plan_backend::error::PlanBackendError;
-use sail_plan_backend::kernel::build_datafusion_filter_expression;
-use sail_plan_backend::registry::{ResourceBindingKey, ResourceRegistry};
+use sail_plan_backend::kernel::{
+    build_datafusion_expression_for_schema, build_datafusion_filter_expression,
+};
+use sail_plan_backend::registry::{FunctionKernels, ResourceBindingKey, ResourceRegistry};
 use sail_plan_core::graph::Deferred;
 use sail_plan_engine::runtime::{ScanReadLookupRequest, ScanReadLookupResponse};
 use sail_plan_optimizer::physical::FilterPushdownStatus;
@@ -13,6 +15,7 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 /// Negotiates filter pushdown (`Exact`, `Inexact`, `Unsupported`) against the pinned `TableProvider`.
 pub fn plan_scan_read_request(
     registry: &ResourceRegistry,
+    kernels: &dyn FunctionKernels,
     request: &ScanReadLookupRequest,
 ) -> PlanServiceResult<ScanReadLookupResponse> {
     let binding_key = ResourceBindingKey {
@@ -55,14 +58,23 @@ pub fn plan_scan_read_request(
         .iter()
         .enumerate()
         .filter_map(|(i, &expression_id)| {
-            build_datafusion_filter_expression(
+            match build_datafusion_expression_for_schema(
                 &request.graph_snapshot,
                 expression_id,
-                pinned.arrow_schema.as_ref(),
+                &pinned.arrow_schema,
                 Some(scan_relation_schema),
-            )
-            .map(|maybe_expression| maybe_expression.map(|expression| (i, expression)))
-            .transpose()
+                kernels,
+            ) {
+                Ok(Some(expression)) => Some(Ok((i, expression))),
+                _ => build_datafusion_filter_expression(
+                    &request.graph_snapshot,
+                    expression_id,
+                    pinned.arrow_schema.as_ref(),
+                    Some(scan_relation_schema),
+                )
+                .map(|maybe_expression| maybe_expression.map(|expression| (i, expression)))
+                .transpose(),
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
 

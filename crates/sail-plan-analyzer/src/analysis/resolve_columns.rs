@@ -2084,7 +2084,11 @@ fn try_resolve_struct_path(
 fn is_null_or_map_data_type(graph: &PlanGraph, dt: DataTypeId) -> bool {
     matches!(
         graph.data_type(dt),
-        Some(DataType::Null) | Some(DataType::Map { .. })
+        Some(DataType::Null)
+            | Some(DataType::Map { .. })
+            | Some(DataType::List { .. })
+            | Some(DataType::LargeList { .. })
+            | Some(DataType::FixedSizeList { .. })
     )
 }
 
@@ -3547,6 +3551,7 @@ fn drain_subquery_relations(
     graph: &PlanGraph,
     rel_stack: &mut Vec<RelationId>,
     expr_stack: &mut Vec<ExpressionId>,
+    visited_rels: &mut Vec<RelationId>,
     rel_visits: &mut usize,
     max_rels: usize,
 ) {
@@ -3555,6 +3560,7 @@ fn drain_subquery_relations(
             return;
         };
         *rel_visits += 1;
+        visited_rels.push(rel_id);
         if let Some(rel) = graph.relation(rel_id) {
             rel.kind.push_inputs(rel_stack);
             rel.kind.push_root_expressions(expr_stack);
@@ -3567,10 +3573,12 @@ fn inspect_subquery_expression(
     expr_id: ExpressionId,
     rel_stack: &mut Vec<RelationId>,
     expr_stack: &mut Vec<ExpressionId>,
-) -> Option<(SymbolId, Origin)> {
+) -> Option<(Vec<SymbolId>, SymbolId, Origin)> {
     let expr = graph.expression(expr_id)?;
     match &expr.kind {
-        ExpressionKind::Column(ColumnReference::Unresolved(u)) => Some((u.name, expr.origin)),
+        ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+            Some((u.qualifier.clone(), u.name, expr.origin))
+        }
         ExpressionKind::ScalarSubquery { subquery }
         | ExpressionKind::Exists { subquery, .. }
         | ExpressionKind::InSubquery { subquery, .. } => {
@@ -3585,6 +3593,394 @@ fn inspect_subquery_expression(
     }
 }
 
+fn copy_symbol_suffix(qualifier: &[SymbolId], start_next: usize, leaf: SymbolId) -> Vec<SymbolId> {
+    let mut path = Vec::with_capacity(qualifier.len() - start_next + 1);
+    let mut j = start_next;
+    while j < qualifier.len() {
+        path.push(qualifier[j]);
+        j += 1;
+    }
+    path.push(leaf);
+    path
+}
+
+type OuterStructPath = (AttributeId, Vec<(u32, SymbolId)>);
+
+fn try_outer_struct_path_at(
+    graph: &mut PlanGraph,
+    qualifier: &[SymbolId],
+    start: usize,
+    leaf: SymbolId,
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<Option<OuterStructPath>> {
+    let root_name = qualifier[start];
+    let Some(root_attr_id) =
+        find_column_optional(graph, outer_schema, root_name, case_sensitive, origin)?
+    else {
+        return Ok(None);
+    };
+    let Some(root_attr) = outer_schema.find_attribute(root_attr_id) else {
+        return Ok(None);
+    };
+    let path = copy_symbol_suffix(qualifier, start + 1, leaf);
+    let Some(steps) = resolve_struct_field_steps(
+        graph,
+        root_attr.field.data_type,
+        path.as_slice(),
+        case_sensitive,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some((root_attr_id, steps)))
+}
+
+fn find_outer_struct_path_steps(
+    graph: &mut PlanGraph,
+    qualifier: &[SymbolId],
+    leaf: SymbolId,
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<Option<OuterStructPath>> {
+    if qualifier.is_empty() {
+        return Ok(None);
+    }
+    let mut start = 0usize;
+    let mut found: Option<OuterStructPath> = None;
+    while start < qualifier.len() && found.is_none() {
+        found = try_outer_struct_path_at(
+            graph,
+            qualifier,
+            start,
+            leaf,
+            outer_schema,
+            case_sensitive,
+            origin,
+        )?;
+        start += 1;
+    }
+    Ok(found)
+}
+
+struct OuterStructRefRewriter<'a> {
+    outer_schema: &'a RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+}
+
+impl ExpressionRewriter for OuterStructRefRewriter<'_> {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        _id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        if let ExpressionKind::Column(ColumnReference::Unresolved(ref u)) = expression.kind
+            && !u.qualifier.is_empty()
+            && let Some((root_attr_id, steps)) = find_outer_struct_path_steps(
+                graph,
+                u.qualifier.as_slice(),
+                u.name,
+                self.outer_schema,
+                self.case_sensitive,
+                origin,
+            )?
+        {
+            return build_outer_struct_chain(
+                graph,
+                root_attr_id,
+                steps,
+                self.outer_schema,
+                self.placeholder_null_type,
+                origin,
+            );
+        }
+        rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
+    }
+}
+
+fn build_outer_struct_chain(
+    graph: &mut PlanGraph,
+    root_attr_id: AttributeId,
+    steps: Vec<(u32, SymbolId)>,
+    outer_schema: &RelationSchema,
+    placeholder_null_type: DataTypeId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let root_field = find_outer_attribute_field(outer_schema, root_attr_id, placeholder_null_type);
+    let mut current = graph.add_expression(Expression {
+        kind: ExpressionKind::OuterReference {
+            attribute: root_attr_id,
+        },
+        field: match root_field {
+            Some(f) => Deferred::Ready(f),
+            None => Deferred::pending(),
+        },
+        properties: Deferred::pending(),
+        origin,
+    })?;
+    for (idx, field_name) in steps {
+        current = graph.add_expression(Expression::new(
+            ExpressionKind::GetStructField(GetStructField {
+                expression: current,
+                field_index: idx,
+                field_name,
+            }),
+            origin,
+        ))?;
+    }
+    Ok(current)
+}
+
+fn rewrite_outer_struct_expr(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<ExpressionId> {
+    let mut rewriter = OuterStructRefRewriter {
+        outer_schema,
+        case_sensitive,
+        placeholder_null_type,
+    };
+    rewrite_expression(graph, expr_id, false, &mut rewriter)
+}
+
+fn rewrite_outer_struct_expr_list(
+    graph: &mut PlanGraph,
+    exprs: &mut [ExpressionId],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < exprs.len() {
+        exprs[i] = rewrite_outer_struct_expr(
+            graph,
+            exprs[i],
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn rewrite_outer_struct_select_items(
+    graph: &mut PlanGraph,
+    items: &mut [SelectItem],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < items.len() {
+        if let SelectItem::Expression { expression, .. } = &mut items[i] {
+            *expression = rewrite_outer_struct_expr(
+                graph,
+                *expression,
+                outer_schema,
+                case_sensitive,
+                placeholder_null_type,
+            )?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn rewrite_outer_struct_join_condition(
+    graph: &mut PlanGraph,
+    cond: &mut JoinCondition,
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < cond.equi_keys.len() {
+        cond.equi_keys[i].left = rewrite_outer_struct_expr(
+            graph,
+            cond.equi_keys[i].left,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+        cond.equi_keys[i].right = rewrite_outer_struct_expr(
+            graph,
+            cond.equi_keys[i].right,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+        i += 1;
+    }
+    if let Some(pred) = cond.filter {
+        cond.filter = Some(rewrite_outer_struct_expr(
+            graph,
+            pred,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?);
+    }
+    Ok(())
+}
+
+fn rewrite_outer_struct_sort_orders(
+    graph: &mut PlanGraph,
+    orders: &mut [SortOrderExpr],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < orders.len() {
+        orders[i].expression = rewrite_outer_struct_expr(
+            graph,
+            orders[i].expression,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn rewrite_outer_struct_window_items(
+    graph: &mut PlanGraph,
+    items: &mut [WindowItem],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < items.len() {
+        items[i].expression = rewrite_outer_struct_expr(
+            graph,
+            items[i].expression,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn rewrite_outer_struct_kind(
+    graph: &mut PlanGraph,
+    kind: &mut RelationKind,
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<bool> {
+    match kind {
+        RelationKind::Filter(f) => {
+            f.predicate = rewrite_outer_struct_expr(
+                graph,
+                f.predicate,
+                outer_schema,
+                case_sensitive,
+                placeholder_null_type,
+            )?;
+            Ok(true)
+        }
+        RelationKind::Project(p) => {
+            rewrite_outer_struct_select_items(
+                graph,
+                p.items.as_mut_slice(),
+                outer_schema,
+                case_sensitive,
+                placeholder_null_type,
+            )?;
+            Ok(true)
+        }
+        RelationKind::Join(j) => {
+            if let Deferred::Ready(cond) = &mut j.condition {
+                rewrite_outer_struct_join_condition(
+                    graph,
+                    cond,
+                    outer_schema,
+                    case_sensitive,
+                    placeholder_null_type,
+                )?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        RelationKind::Aggregate(agg) => {
+            rewrite_outer_struct_expr_list(
+                graph,
+                agg.grouping.as_mut_slice(),
+                outer_schema,
+                case_sensitive,
+                placeholder_null_type,
+            )?;
+            rewrite_outer_struct_expr_list(
+                graph,
+                agg.aggregates.as_mut_slice(),
+                outer_schema,
+                case_sensitive,
+                placeholder_null_type,
+            )?;
+            Ok(true)
+        }
+        RelationKind::Sort(s) => {
+            rewrite_outer_struct_sort_orders(
+                graph,
+                s.order.as_mut_slice(),
+                outer_schema,
+                case_sensitive,
+                placeholder_null_type,
+            )?;
+            Ok(true)
+        }
+        RelationKind::Window(w) => {
+            rewrite_outer_struct_window_items(
+                graph,
+                w.items.as_mut_slice(),
+                outer_schema,
+                case_sensitive,
+                placeholder_null_type,
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn rewrite_outer_struct_in_relation(
+    graph: &mut PlanGraph,
+    rel_id: RelationId,
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    let Some(mut kind) = graph.relation(rel_id).map(|r| r.kind.clone()) else {
+        return Ok(());
+    };
+    let changed = rewrite_outer_struct_kind(
+        graph,
+        &mut kind,
+        outer_schema,
+        case_sensitive,
+        placeholder_null_type,
+    )?;
+    if changed && let Some(rel) = graph.relation_mut(rel_id) {
+        rel.kind = kind;
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
 fn drain_subquery_expressions(
     graph: &mut PlanGraph,
     rel_stack: &mut Vec<RelationId>,
@@ -3594,6 +3990,7 @@ fn drain_subquery_expressions(
     outer_schema: &RelationSchema,
     case_sensitive: bool,
     placeholder_null_type: DataTypeId,
+    has_outer_struct: &mut bool,
 ) -> PlanResult<()> {
     while *expr_visits < max_exprs {
         let Some(expr_id) = expr_stack.pop() else {
@@ -3601,19 +3998,56 @@ fn drain_subquery_expressions(
         };
         *expr_visits += 1;
         let unresolved_opt = inspect_subquery_expression(graph, expr_id, rel_stack, expr_stack);
-        if let Some((col_name, origin)) = unresolved_opt
-            && let Some(attr_id) =
+        if let Some((qualifier, col_name, origin)) = unresolved_opt {
+            let is_struct_path = if qualifier.is_empty() {
+                false
+            } else {
+                find_outer_struct_path_steps(
+                    graph,
+                    qualifier.as_slice(),
+                    col_name,
+                    outer_schema,
+                    case_sensitive,
+                    origin,
+                )?
+                .is_some()
+            };
+            if is_struct_path {
+                *has_outer_struct = true;
+            } else if let Some(attr_id) =
                 find_column_optional(graph, outer_schema, col_name, case_sensitive, origin)?
-        {
-            let field_opt =
-                find_outer_attribute_field(outer_schema, attr_id, placeholder_null_type);
-            if let Some(slot) = graph.expression_mut(expr_id) {
-                slot.kind = ExpressionKind::OuterReference { attribute: attr_id };
-                if let Some(field) = field_opt {
-                    slot.field = Deferred::Ready(field);
+            {
+                let field_opt =
+                    find_outer_attribute_field(outer_schema, attr_id, placeholder_null_type);
+                if let Some(slot) = graph.expression_mut(expr_id) {
+                    slot.kind = ExpressionKind::OuterReference { attribute: attr_id };
+                    if let Some(field) = field_opt {
+                        slot.field = Deferred::Ready(field);
+                    }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn rewrite_outer_struct_in_relations(
+    graph: &mut PlanGraph,
+    visited_rels: &[RelationId],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < visited_rels.len() {
+        rewrite_outer_struct_in_relation(
+            graph,
+            visited_rels[i],
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+        i += 1;
     }
     Ok(())
 }
@@ -3627,10 +4061,12 @@ fn bind_outer_refs_in_relation_tree(
 ) -> PlanResult<()> {
     let mut rel_stack = vec![root_rel];
     let mut expr_stack = Vec::new();
+    let mut visited_rels = Vec::new();
     let max_rels = graph.relations().len() + 1;
     let max_exprs = graph.expressions().len() + 1;
     let mut rel_visits = 0usize;
     let mut expr_visits = 0usize;
+    let mut has_outer_struct = false;
     while (!rel_stack.is_empty() && rel_visits < max_rels)
         || (!expr_stack.is_empty() && expr_visits < max_exprs)
     {
@@ -3638,6 +4074,7 @@ fn bind_outer_refs_in_relation_tree(
             graph,
             &mut rel_stack,
             &mut expr_stack,
+            &mut visited_rels,
             &mut rel_visits,
             max_rels,
         );
@@ -3647,6 +4084,16 @@ fn bind_outer_refs_in_relation_tree(
             &mut expr_stack,
             &mut expr_visits,
             max_exprs,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+            &mut has_outer_struct,
+        )?;
+    }
+    if has_outer_struct {
+        rewrite_outer_struct_in_relations(
+            graph,
+            visited_rels.as_slice(),
             outer_schema,
             case_sensitive,
             placeholder_null_type,

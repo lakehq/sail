@@ -5,6 +5,7 @@ mod distinct;
 mod empty;
 mod expression;
 mod filter;
+mod input_file;
 mod join;
 mod misc;
 mod project;
@@ -19,8 +20,8 @@ pub(crate) use crate::kernel::distinct::{
 };
 pub(crate) use crate::kernel::empty::build_empty_execution_plan;
 pub use crate::kernel::expression::{
-    build_datafusion_expression, build_datafusion_filter_expression, build_physical_cast,
-    build_physical_expression,
+    build_datafusion_expression, build_datafusion_expression_for_schema,
+    build_datafusion_filter_expression, build_physical_cast, build_physical_expression,
 };
 pub(crate) use crate::kernel::filter::build_filter_execution_plan;
 pub(crate) use crate::kernel::join::build_join_execution_plan;

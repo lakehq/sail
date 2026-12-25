@@ -181,7 +181,7 @@ async fn fulfill_requests(
                 ResponsePayload::FunctionBound(bound)
             }
             RequestPayload::PlanScanRead(read_request) => {
-                let planned = plan_scan_read_request(registry, read_request)?;
+                let planned = plan_scan_read_request(registry, kernels.as_ref(), read_request)?;
                 ResponsePayload::ScanReadPlanned(planned)
             }
         };

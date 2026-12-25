@@ -81,8 +81,14 @@ pub async fn build_execution_plan_for_optimization(
 
         let plan: Arc<dyn ExecutionPlan> = match &relation.kind {
             RelationKind::Scan(scan) => {
-                let scan_plan =
-                    build_scan_execution_plan(graph, scan, admitted.lease(), state).await?;
+                let scan_plan = build_scan_execution_plan(
+                    graph,
+                    scan,
+                    admitted.lease(),
+                    admitted.kernels(),
+                    state,
+                )
+                .await?;
                 project_to_schema(scan_plan, expected_schema.as_ref())?
             }
             RelationKind::Filter(filter) => {

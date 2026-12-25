@@ -5,10 +5,10 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    AttributeId, ColumnReference, DataType, DataTypeId, Deferred, Expression, ExpressionId,
-    ExpressionKind, Filter, InputIndex, InputSlot, Origin, PlanGraph, PlanRoot, Project,
-    PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan, ScanRead, SelectItem,
-    SiteId, SnapshotId, SourceId, SymbolId,
+    AttributeId, ColumnReference, CommandKind, DataType, DataTypeId, Deferred, Expression,
+    ExpressionId, ExpressionKind, Filter, InputIndex, InputSlot, Origin, PlanGraph, PlanRoot,
+    Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan, ScanRead,
+    SelectItem, SiteId, SnapshotId, SourceId, SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_conjuncts,
@@ -102,14 +102,7 @@ pub fn collect_scan_read_candidates(graph: &PlanGraph) -> PlanResult<Vec<ScanRea
     let mut parent_count = vec![0u32; relation_count];
     let mut demanded = vec![Vec::new(); relation_count];
 
-    if let PlanRoot::Relation(root_id) = graph.root() {
-        let root_index = root_id.0 as usize;
-        if root_index < demanded.len()
-            && let Some(schema) = graph.relation_schema(root_id)
-        {
-            demanded[root_index] = collect_schema_attribute_ids(schema);
-        }
-    }
+    seed_root_demand(graph, graph.root(), demanded.as_mut_slice());
 
     propagate_demand(
         graph,
@@ -134,6 +127,55 @@ pub fn collect_scan_read_candidates(graph: &PlanGraph) -> PlanResult<Vec<ScanRea
         scan_filter.as_slice(),
         demanded.as_slice(),
     )
+}
+
+fn seed_relation_demand(graph: &PlanGraph, rel_id: RelationId, demanded: &mut [Vec<AttributeId>]) {
+    let idx = rel_id.0 as usize;
+    if idx < demanded.len()
+        && let Some(schema) = graph.relation_schema(rel_id)
+    {
+        demanded[idx] = collect_schema_attribute_ids(schema);
+    }
+}
+
+fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<AttributeId>]) {
+    let mut current = root;
+    let mut hops = 0usize;
+    let mut done = false;
+    while hops < 16 && !done {
+        hops += 1;
+        match current {
+            PlanRoot::Relation(root_id) => {
+                seed_relation_demand(graph, root_id, demanded);
+                done = true;
+            }
+            PlanRoot::Command(command_id) => {
+                if let Some(command) = graph.command(command_id) {
+                    match &command.kind {
+                        CommandKind::Explain { target } => {
+                            current = *target;
+                        }
+                        CommandKind::ShowString { input, .. }
+                        | CommandKind::HtmlString { input, .. } => {
+                            seed_relation_demand(graph, *input, demanded);
+                            done = true;
+                        }
+                        CommandKind::Action { inputs, .. } => {
+                            for &input in inputs {
+                                seed_relation_demand(graph, input, demanded);
+                            }
+                            done = true;
+                        }
+                        CommandKind::Noop => {
+                            done = true;
+                        }
+                    }
+                } else {
+                    done = true;
+                }
+            }
+        }
+    }
 }
 
 struct ImportScanReadsRelationRewriter<'a> {

@@ -35,6 +35,25 @@ pub fn build_physical_expression(
     build_physical_expression_with_map(graph, id, input_schema, None, kernels)
 }
 
+#[derive(Clone, Copy)]
+enum ColumnResolver<'a> {
+    Unary,
+    Multi(&'a MultiInputColumnMap<'a>),
+    Resolved(&'a RelationSchema),
+}
+
+impl<'a> ColumnResolver<'a> {
+    fn effective_schema(
+        self,
+        input_schema: &'a Arc<arrow_schema::Schema>,
+    ) -> &'a Arc<arrow_schema::Schema> {
+        match self {
+            Self::Multi(m) => m.schema,
+            Self::Unary | Self::Resolved(_) => input_schema,
+        }
+    }
+}
+
 /// Builds a DataFusion `PhysicalExpr` supporting both unary (`InputIndex(0)`) and binary join
 /// (`InputIndex(0)` = left, `InputIndex(1)` = right) column references.
 pub fn build_physical_expression_with_map(
@@ -44,14 +63,18 @@ pub fn build_physical_expression_with_map(
     multi_input: Option<&MultiInputColumnMap<'_>>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
-    build_physical_expression_inner(graph, id, input_schema, multi_input, &[], kernels)
+    let resolver = match multi_input {
+        Some(map) => ColumnResolver::Multi(map),
+        None => ColumnResolver::Unary,
+    };
+    build_physical_expression_inner(graph, id, input_schema, resolver, &[], kernels)
 }
 
 fn build_physical_expression_inner(
     graph: &PlanGraph,
     id: ExpressionId,
     input_schema: &Arc<arrow_schema::Schema>,
-    multi_input: Option<&MultiInputColumnMap<'_>>,
+    multi_input: ColumnResolver<'_>,
     lambda_vars: &[(LambdaId, usize, Arc<arrow_schema::Field>)],
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
@@ -66,7 +89,7 @@ fn build_physical_expression_inner(
         ExpressionKind::Column(column) => match column {
             ColumnReference::Bound { slot, .. } => {
                 let (schema, position) = match multi_input {
-                    Some(map) => {
+                    ColumnResolver::Multi(map) => {
                         let pos = if slot.input.0 == 0 {
                             slot.position as usize
                         } else if slot.input.0 == 1 {
@@ -79,7 +102,7 @@ fn build_physical_expression_inner(
                         };
                         (map.schema, pos)
                     }
-                    None => {
+                    ColumnResolver::Unary | ColumnResolver::Resolved(_) => {
                         if slot.input.0 != 0 {
                             return Err(PlanBackendError::Unsupported(format!(
                                 "multi-input slot index {} in unary operator",
@@ -93,6 +116,27 @@ fn build_physical_expression_inner(
                     PlanBackendError::Admission(format!(
                         "bound column position {position} out of bounds for schema with {} fields",
                         schema.fields().len()
+                    ))
+                })?;
+                Ok(Arc::new(Column::new(field.name(), position)))
+            }
+            ColumnReference::Resolved(attribute_id) => {
+                let ColumnResolver::Resolved(relation_schema) = multi_input else {
+                    return Err(PlanBackendError::Admission(
+                        "unbound column reference in physical expression".to_string(),
+                    ));
+                };
+                let Some(position) = relation_schema.find_position(*attribute_id) else {
+                    return Err(PlanBackendError::Admission(format!(
+                        "resolved column attribute {} not found in schema",
+                        attribute_id.0
+                    )));
+                };
+                let position = position as usize;
+                let field = input_schema.fields().get(position).ok_or_else(|| {
+                    PlanBackendError::Admission(format!(
+                        "resolved column position {position} out of bounds for schema with {} fields",
+                        input_schema.fields().len()
                     ))
                 })?;
                 Ok(Arc::new(Column::new(field.name(), position)))
@@ -181,7 +225,7 @@ fn build_physical_expression_inner(
                 lambda_vars,
                 kernels,
             )?;
-            let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let schema = multi_input.effective_schema(input_schema);
             if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract) {
                 let left_dt = left.data_type(schema.as_ref())?;
                 let right_dt = right.data_type(schema.as_ref())?;
@@ -318,7 +362,7 @@ fn build_physical_expression_inner(
                 lambda_vars,
                 kernels,
             )?;
-            let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let schema = multi_input.effective_schema(input_schema);
             let target_type =
                 data_type_to_arrow(graph.symbols(), graph.data_types(), cast.target_type)?;
             let target_name = child
@@ -425,7 +469,7 @@ fn build_physical_expression_inner(
                     )
                 })
                 .collect::<PlanBackendResult<Vec<_>>>()?;
-            let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let schema = multi_input.effective_schema(input_schema);
             Ok(in_list(expr, list, &in_list_expr.negated, schema.as_ref())?)
         }
         ExpressionKind::Like(like) => {
@@ -473,7 +517,7 @@ fn build_physical_expression_inner(
                 return_field,
             )?);
             let udf = datafusion::functions::core::get_field();
-            let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let schema = multi_input.effective_schema(input_schema);
             let child_field = child.return_field(schema.as_ref())?;
             let name_expr: Arc<dyn PhysicalExpr> =
                 Arc::new(Literal::new(ScalarValue::Utf8(Some(field_name))));
@@ -524,7 +568,7 @@ fn build_physical_expression_inner(
                 graph.data_types(),
                 return_field,
             )?);
-            let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let schema = multi_input.effective_schema(input_schema);
             let child_dt = child_phys.data_type(schema.as_ref())?;
             match child_dt {
                 arrow_schema::DataType::Struct(_) => {
@@ -547,6 +591,47 @@ fn build_physical_expression_inner(
                         "spark_map_element",
                         map_elem_udf,
                         vec![child_phys, ext_phys],
+                        return_field,
+                        Arc::new(datafusion::config::ConfigOptions::default()),
+                    )))
+                }
+                arrow_schema::DataType::List(item)
+                | arrow_schema::DataType::LargeList(item)
+                | arrow_schema::DataType::FixedSizeList(item, _)
+                    if matches!(item.data_type(), arrow_schema::DataType::Struct(_))
+                        && matches!(
+                            ext_phys.downcast_ref::<Literal>().map(|l| l.value()),
+                            Some(
+                                ScalarValue::Utf8(Some(_))
+                                    | ScalarValue::LargeUtf8(Some(_))
+                                    | ScalarValue::Utf8View(Some(_))
+                            )
+                        ) =>
+                {
+                    let udf = Arc::new(datafusion_expr::ScalarUDF::from(
+                        sail_function::scalar::r#struct::array_struct_field::ArrayStructField::new(
+                        ),
+                    ));
+                    let field_lit: Arc<dyn PhysicalExpr> =
+                        if let arrow_schema::DataType::Struct(fields) = item.data_type()
+                            && let Some(lit) = ext_phys.downcast_ref::<Literal>()
+                            && let ScalarValue::Utf8(Some(req_name)) = lit.value()
+                            && let Some(matched) = fields.iter().find(|f| {
+                                f.name() == req_name
+                                    || (!graph.context().semantic.case_sensitive
+                                        && f.name().eq_ignore_ascii_case(req_name))
+                            })
+                        {
+                            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                                matched.name().clone(),
+                            ))))
+                        } else {
+                            ext_phys
+                        };
+                    Ok(Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
+                        "array_struct_field",
+                        udf,
+                        vec![child_phys, field_lit],
                         return_field,
                         Arc::new(datafusion::config::ConfigOptions::default()),
                     )))
@@ -602,9 +687,18 @@ fn build_physical_expression_inner(
                 .map(|&s| require_symbol(graph.symbols(), s))
                 .collect::<PlanBackendResult<Vec<_>>>()?;
             let Some(value_expr) = update.value_expr else {
-                return Err(PlanBackendError::Unsupported(
-                    "UpdateFields drop_field physical execution is not yet supported".to_string(),
+                let udf = Arc::new(datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::r#struct::drop_struct_field::DropStructField::new(
+                        field_names,
+                    ),
                 ));
+                return Ok(Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
+                    "drop_struct_field",
+                    udf,
+                    vec![struct_phys],
+                    return_field,
+                    Arc::new(datafusion::config::ConfigOptions::default()),
+                )));
             };
             let value_phys = build_physical_expression_inner(
                 graph,
@@ -713,7 +807,7 @@ fn build_physical_expression_inner(
                 };
                 argument_constants.push(constant);
             }
-            let schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let schema = multi_input.effective_schema(input_schema);
             let session_timezone = graph.context().semantic.session_timezone.clone();
             let context = ScalarFunctionKernelContext {
                 input_schema: Arc::clone(schema),
@@ -736,7 +830,7 @@ fn build_physical_expression_inner(
             Ok(kernel.expression)
         }
         ExpressionKind::Lambda(lambda) => {
-            let base_schema = multi_input.map(|m| m.schema).unwrap_or(input_schema);
+            let base_schema = multi_input.effective_schema(input_schema);
             let base_len = base_schema.fields().len();
             let mut extended_fields: Vec<Arc<arrow_schema::Field>> =
                 base_schema.fields().iter().cloned().collect();
@@ -767,15 +861,23 @@ fn build_physical_expression_inner(
                 extended_fields,
                 base_schema.metadata().clone(),
             ));
-            let next_multi = multi_input.map(|m| MultiInputColumnMap {
-                schema: &extended_schema,
-                left_count: m.left_count,
-            });
+            let next_multi_map = match multi_input {
+                ColumnResolver::Multi(m) => Some(MultiInputColumnMap {
+                    schema: &extended_schema,
+                    left_count: m.left_count,
+                }),
+                ColumnResolver::Unary | ColumnResolver::Resolved(_) => None,
+            };
+            let next_resolver = match (&next_multi_map, multi_input) {
+                (Some(map), _) => ColumnResolver::Multi(map),
+                (None, ColumnResolver::Resolved(rs)) => ColumnResolver::Resolved(rs),
+                _ => ColumnResolver::Unary,
+            };
             build_physical_expression_inner(
                 graph,
                 lambda.body,
                 &extended_schema,
-                next_multi.as_ref(),
+                next_resolver,
                 &next_lambda_vars,
                 kernels,
             )
@@ -1066,7 +1168,22 @@ pub fn build_datafusion_expression(
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Option<datafusion_expr::Expr>> {
-    let physical = build_physical_expression(graph, id, input_schema, kernels)?;
+    build_datafusion_expression_for_schema(graph, id, input_schema, None, kernels)
+}
+
+pub fn build_datafusion_expression_for_schema(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    input_schema: &Arc<arrow_schema::Schema>,
+    relation_schema: Option<&RelationSchema>,
+    kernels: &dyn FunctionKernels,
+) -> PlanBackendResult<Option<datafusion_expr::Expr>> {
+    let resolver = match relation_schema {
+        Some(rs) => ColumnResolver::Resolved(rs),
+        None => ColumnResolver::Unary,
+    };
+    let physical =
+        build_physical_expression_inner(graph, id, input_schema, resolver, &[], kernels)?;
     Ok(physical_expr_to_datafusion_expr(&physical))
 }
 
@@ -1170,6 +1287,30 @@ fn physical_expr_to_datafusion_expr(expr: &Arc<dyn PhysicalExpr>) -> Option<data
             .collect::<Option<Vec<_>>>()?;
         return Some(datafusion_expr::Expr::InList(
             datafusion_expr::expr::InList::new(Box::new(inner), list, in_list_expr.negated()),
+        ));
+    }
+    if let Some(hof) = expr.downcast_ref::<datafusion_physical_expr::HigherOrderFunctionExpr>() {
+        let args = hof
+            .args()
+            .iter()
+            .map(physical_expr_to_datafusion_expr)
+            .collect::<Option<Vec<_>>>()?;
+        return Some(datafusion_expr::Expr::HigherOrderFunction(
+            datafusion_expr::expr::HigherOrderFunction::new(Arc::new(hof.fun().clone()), args),
+        ));
+    }
+    if let Some(lambda) = expr.downcast_ref::<datafusion_physical_expr::expressions::LambdaExpr>() {
+        let body = physical_expr_to_datafusion_expr(lambda.body())?;
+        return Some(datafusion_expr::Expr::Lambda(
+            datafusion_expr::expr::Lambda::new(lambda.params().to_vec(), body),
+        ));
+    }
+    if let Some(var) = expr.downcast_ref::<LambdaVariable>() {
+        return Some(datafusion_expr::Expr::LambdaVariable(
+            datafusion_expr::expr::LambdaVariable::new(
+                var.field().name().clone(),
+                Some(Arc::clone(var.field())),
+            ),
         ));
     }
     None
@@ -1823,14 +1964,14 @@ fn build_physical_cast_with_interval_meta(
                 } else {
                     child
                 };
-                return if is_try {
+                return if is_try || !ansi_mode {
                     Ok(Arc::new(TryCastExpr::new(
                         relabeled,
                         arrow_schema::DataType::Date32,
                     )))
                 } else {
                     let options = CastOptions {
-                        safe: !ansi_mode,
+                        safe: false,
                         ..CastOptions::default()
                     };
                     Ok(Arc::new(CastExpr::new(
@@ -1966,11 +2107,11 @@ fn build_physical_cast_with_interval_meta(
 
         return cast_struct_positionally_physical(child, &target_type, is_try, ansi_mode, schema);
     }
-    if is_try {
+    if is_try || !ansi_mode {
         Ok(Arc::new(TryCastExpr::new(child, target_type)))
     } else {
         let options = CastOptions {
-            safe: !ansi_mode,
+            safe: false,
             ..CastOptions::default()
         };
         Ok(Arc::new(CastExpr::new(child, target_type, Some(options))))
@@ -1995,11 +2136,11 @@ fn cast_struct_positionally_physical(
     };
     let converted: Arc<dyn PhysicalExpr> = if renamed_type == target {
         renamed
-    } else if is_try {
+    } else if is_try || !ansi_mode {
         Arc::new(TryCastExpr::new(renamed, target.clone()))
     } else {
         let options = CastOptions {
-            safe: !ansi_mode,
+            safe: false,
             ..CastOptions::default()
         };
         Arc::new(CastExpr::new(renamed, target.clone(), Some(options)))

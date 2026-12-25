@@ -20,6 +20,7 @@ use sail_plan_core::graph::{
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::build_physical_expression;
+use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::build_physical_sort_exprs;
 use crate::registry::{FunctionKernels, WindowFunctionKernelContext};
@@ -84,7 +85,8 @@ pub fn build_window_execution_plan(
         combined.extend(part_exprs);
         combined.extend(sort_exprs.into_iter().map(|s| s.expr));
         combined.extend(raw_arg_exprs);
-        let (staged_input, mut combined) = stage_seeded_random_calls(current, combined)?;
+        let (staged_input, combined) = stage_input_file_metadata(current, combined)?;
+        let (staged_input, mut combined) = stage_seeded_random_calls(staged_input, combined)?;
         current = staged_input;
         let argument_expressions: Vec<_> = combined.drain(part_len + sort_len..).collect();
         let sort_exprs: Vec<PhysicalSortExpr> = combined
