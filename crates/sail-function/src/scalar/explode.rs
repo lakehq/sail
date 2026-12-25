@@ -66,68 +66,6 @@ impl ScalarUDFImpl for MapExplodeEntry {
     }
 }
 
-#[cfg(test)]
-mod map_entry_tests {
-    use arrow::array::{Array, ArrayRef, Int32Array, StructArray};
-    use arrow::buffer::NullBuffer;
-    use arrow::datatypes::Field;
-    use datafusion_common::ScalarValue;
-
-    use super::*;
-
-    #[test]
-    fn entry_refinement_preserves_fields_and_rejects_nulls() -> Result<()> {
-        let child = Arc::new(
-            Field::new("key", DataType::Int32, false)
-                .with_metadata([("owner".to_string(), "retained".to_string())]),
-        );
-        let fields = vec![child].into();
-        let array = Arc::new(StructArray::new(
-            fields,
-            vec![Arc::new(Int32Array::from(vec![1]))],
-            None,
-        ));
-        let field = Arc::new(
-            Field::new("entry", array.data_type().clone(), true)
-                .with_metadata([("entry".to_string(), "retained".to_string())]),
-        );
-        let udf = MapExplodeEntry::default();
-        let output_field = udf.return_field_from_args(ReturnFieldArgs {
-            arg_fields: &[Arc::clone(&field)],
-            scalar_arguments: &[None],
-        })?;
-        assert_eq!(
-            output_field.as_ref(),
-            &field.as_ref().clone().with_nullable(false)
-        );
-        let null = Arc::new(StructArray::new(
-            array.fields().clone(),
-            array.columns().to_vec(),
-            Some(NullBuffer::new_null(1)),
-        ));
-        for (input, valid) in [
-            (ColumnarValue::Array(Arc::clone(&array) as ArrayRef), true),
-            (ColumnarValue::Scalar(ScalarValue::Struct(array)), true),
-            (ColumnarValue::Array(Arc::clone(&null) as ArrayRef), false),
-            (ColumnarValue::Scalar(ScalarValue::Struct(null)), false),
-        ] {
-            let result = udf.invoke_with_args(ScalarFunctionArgs {
-                args: vec![input.clone()],
-                arg_fields: vec![Arc::clone(&field)],
-                number_rows: 1,
-                return_field: Arc::clone(&output_field),
-                config_options: Default::default(),
-            });
-            if valid {
-                assert_eq!(result?.to_array(1)?.to_data(), input.to_array(1)?.to_data());
-            } else {
-                assert!(result.is_err());
-            }
-        }
-        Ok(())
-    }
-}
-
 pub fn explode_name_to_kind(name: &str) -> Result<ExplodeKind> {
     match name {
         "explode" => Ok(ExplodeKind::Explode),
@@ -224,5 +162,67 @@ impl ScalarUDFImpl for Explode {
             "{} should be rewritten during logical plan analysis",
             self.name()
         )
+    }
+}
+
+#[cfg(test)]
+mod map_entry_tests {
+    use arrow::array::{Array, ArrayRef, Int32Array, StructArray};
+    use arrow::buffer::NullBuffer;
+    use arrow::datatypes::Field;
+    use datafusion_common::ScalarValue;
+
+    use super::*;
+
+    #[test]
+    fn entry_refinement_preserves_fields_and_rejects_nulls() -> Result<()> {
+        let child = Arc::new(
+            Field::new("key", DataType::Int32, false)
+                .with_metadata([("owner".to_string(), "retained".to_string())]),
+        );
+        let fields = vec![child].into();
+        let array = Arc::new(StructArray::new(
+            fields,
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            None,
+        ));
+        let field = Arc::new(
+            Field::new("entry", array.data_type().clone(), true)
+                .with_metadata([("entry".to_string(), "retained".to_string())]),
+        );
+        let udf = MapExplodeEntry::default();
+        let output_field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &[Arc::clone(&field)],
+            scalar_arguments: &[None],
+        })?;
+        assert_eq!(
+            output_field.as_ref(),
+            &field.as_ref().clone().with_nullable(false)
+        );
+        let null = Arc::new(StructArray::new(
+            array.fields().clone(),
+            array.columns().to_vec(),
+            Some(NullBuffer::new_null(1)),
+        ));
+        for (input, valid) in [
+            (ColumnarValue::Array(Arc::clone(&array) as ArrayRef), true),
+            (ColumnarValue::Scalar(ScalarValue::Struct(array)), true),
+            (ColumnarValue::Array(Arc::clone(&null) as ArrayRef), false),
+            (ColumnarValue::Scalar(ScalarValue::Struct(null)), false),
+        ] {
+            let result = udf.invoke_with_args(ScalarFunctionArgs {
+                args: vec![input.clone()],
+                arg_fields: vec![Arc::clone(&field)],
+                number_rows: 1,
+                return_field: Arc::clone(&output_field),
+                config_options: Default::default(),
+            });
+            if valid {
+                assert_eq!(result?.to_array(1)?.to_data(), input.to_array(1)?.to_data());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok(())
     }
 }

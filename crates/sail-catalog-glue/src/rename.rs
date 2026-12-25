@@ -500,7 +500,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used)]
+    #![expect(clippy::unwrap_used, clippy::panic)]
 
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};

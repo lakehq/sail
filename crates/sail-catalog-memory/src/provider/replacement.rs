@@ -589,14 +589,14 @@ mod tests {
         let b = Arc::new(RwLock::new(()));
         let mut cx = Context::from_waker(Waker::noop());
         let held_b = b.clone().write_owned().await;
-        let mut rename = Box::pin(MemoryCatalogProvider::ordered_table_access(vec![
+        let mut rename = std::pin::pin!(MemoryCatalogProvider::ordered_table_access(vec![
             ("a".into(), a.clone()),
             ("b".into(), b.clone()),
         ]));
         assert!(rename.as_mut().poll(&mut cx).is_pending()); // holds a, waits for b
-        let mut publish_a = Box::pin(a.clone().write_owned());
+        let mut publish_a = std::pin::pin!(a.clone().write_owned());
         assert!(publish_a.as_mut().poll(&mut cx).is_pending()); // queues behind rename
-        let mut reverse_rename = Box::pin(MemoryCatalogProvider::ordered_table_access(vec![
+        let mut reverse_rename = std::pin::pin!(MemoryCatalogProvider::ordered_table_access(vec![
             ("b".into(), b.clone()),
             ("a".into(), a.clone()),
             ("a".into(), a.clone()),
@@ -880,7 +880,7 @@ mod tests {
                     let mut cx = Context::from_waker(Waker::noop());
                     assert!(listing.as_mut().poll(&mut cx).is_pending());
                     // A table acquired after the listing starts also waits at the namespace gate.
-                    let mut late_read = Box::pin(provider.get_table(&namespace, "late"));
+                    let mut late_read = std::pin::pin!(provider.get_table(&namespace, "late"));
                     assert!(late_read.as_mut().poll(&mut cx).is_pending());
                 }
                 provider.cleanup_idle_gates();

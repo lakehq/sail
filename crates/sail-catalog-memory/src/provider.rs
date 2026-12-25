@@ -1755,7 +1755,9 @@ mod tests {
         );
         tokio::select! {
             biased;
-            result = &mut alter => panic!("location changed during purge: {result:?}"),
+            result = &mut alter => {
+                return Err(format!("location changed during purge: {result:?}").into());
+            }
             () = std::future::ready(()) => {}
         }
         drop(purge);
