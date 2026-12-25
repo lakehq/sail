@@ -166,6 +166,11 @@ fn is_structural_container(dt: &DataType) -> bool {
     )
 }
 
+fn has_duplicate_field_names(fields: &Fields) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    fields.iter().any(|f| !seen.insert(f.name().as_str()))
+}
+
 /// Returns `true` iff casting `src_field -> dst_field` requires [`SparkCast`] rather than
 /// raw Arrow `CastExpr`.
 pub fn needs_spark_cast(src_field: &Field, dst_field: &Field, is_try: bool) -> bool {
@@ -290,6 +295,8 @@ pub fn needs_spark_cast(src_field: &Field, dst_field: &Field, is_try: bool) -> b
         }
         (DataType::Struct(sf), DataType::Struct(df)) => {
             sf.len() != df.len()
+                || has_duplicate_field_names(sf)
+                || has_duplicate_field_names(df)
                 || sf
                     .iter()
                     .zip(df.iter())
