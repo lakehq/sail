@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+
+Feature: SPARK-60315 3-valued logic ANSI short-circuiting and guarded filter/join pushdown
+  Validates left-to-right fallibility barriers across scans, joins, aggregations,
+  windows, projections, unnest, and extensions, together with Spark 4.4+ SPARK-60315
+  3-valued-logic short-circuiting where only FALSE stops AND and only TRUE stops OR.
+
+  Rule: Left-to-right fallibility barrier prevents unsafe filter and join-key pushdown
+
+    Scenario: INNER JOIN and LEFT JOIN keep fallible WHERE equalities above earlier ON filters
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH
+          l(id, a, s, d) AS (VALUES (1, 10, '100', DATE '2024-01-01'), (2, -10, 'not-an-int', DATE '2024-01-02')),
+          r(id, b, x, s, d, ok, ok2) AS (
+            VALUES
+              (1, 5, 100, '2024-01-01', DATE '2024-01-01', true, false),
+              (2, 5, 200, 'not-a-date', DATE '2024-01-02', false, true)
+          ),
+          m(id, ok) AS (VALUES (1, true), (2, false))
+        SELECT
+          (SELECT count(*) FROM l JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(l.s AS INT) = r.x) AS inner_int_cnt,
+          (SELECT count(*) FROM l JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(r.s AS DATE) = l.d) AS inner_date_cnt,
+          (SELECT count(*) FROM l LEFT JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(r.s AS DATE) = l.d) AS left_date_cnt,
+          (SELECT count(*) FROM l JOIN m ON l.id = m.id AND m.ok JOIN r ON l.id = r.id WHERE CAST(l.s AS INT) = r.x) AS multi_join_cnt,
+          (SELECT count(*) FROM l JOIN r ON l.id = r.id WHERE (r.ok AND CAST(l.s AS INT) = 100) OR (r.ok2 AND l.id = 2)) AS or_join_cnt
+        """
+      Then query result
+        | inner_int_cnt | inner_date_cnt | left_date_cnt | multi_join_cnt | or_join_cnt |
+        | 1             | 1              | 1             | 1              | 2           |
+
+    Scenario: Projection, Aggregate HAVING, Window, Unnest, Extension, Subquery, and simplify_predicates respect fallibility barrier
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH
+          t(id, x, s, arr) AS (
+            VALUES
+              (1, 1, '2', array(1)),
+              (2, 0, 'bad', array(1))
+          ),
+          ok_ids(y) AS (VALUES (1))
+        SELECT
+          (SELECT count(*) FROM t WHERE x > 0 AND x = 1 AND CAST(s AS INT) = 2) AS simp_cnt,
+          (SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM ok_ids WHERE y = t.id) AND x = 1 AND CAST(s AS INT) = 2) AS subq_cnt,
+          (SELECT count(*) FROM (SELECT id, x, s FROM t WHERE x = 1) p WHERE CAST(s AS INT) = 2) AS proj_cnt,
+          (SELECT count(*) FROM (SELECT id, min(x) AS mx, min(s) AS ms FROM t GROUP BY id HAVING min(x) = 1) a WHERE CAST(ms AS INT) = 2) AS agg_cnt,
+          (SELECT count(*) FROM (SELECT id, x, s, row_number() OVER (ORDER BY id) AS rn FROM t) w WHERE rn = 1 AND CAST(s AS INT) = 2) AS win_cnt,
+          (SELECT count(*) FROM t LATERAL VIEW explode(arr) e AS elem WHERE x = 1 AND CAST(s AS INT) = 2) AS unnest_cnt,
+          (SELECT count(*) FROM (SELECT id, x, s, spark_partition_id() AS pid FROM t) ext WHERE pid >= 0 AND x = 1 AND CAST(s AS INT) = 2) AS ext_cnt
+        """
+      Then query result
+        | simp_cnt | subq_cnt | proj_cnt | agg_cnt | win_cnt | unnest_cnt | ext_cnt |
+        | 1        | 1        | 1        | 1       | 1       | 1          | 1       |
+
+    Scenario: TableScan filter barrier prevents fallible cast from overtaking earlier filter on Parquet scan
+      Given variable location for temporary directory fallibility_parquet_scan
+      Given final statement
+        """
+        DROP TABLE IF EXISTS fallibility_parquet_scan
+        """
+      Given config spark.sql.ansi.enabled = true
+      Given statement template
+        """
+        CREATE TABLE fallibility_parquet_scan (x INT, s STRING)
+        USING parquet
+        LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO fallibility_parquet_scan VALUES (1, '2'), (2, 'not-an-int')
+        """
+      When query
+        """
+        SELECT x, CAST(s AS INT) AS v
+        FROM fallibility_parquet_scan
+        WHERE x = 1 AND CAST(s AS INT) = 2
+        """
+      Then query result
+        | x | v |
+        | 1 | 2 |
+
+    Scenario: ANSI TIMESTAMP_LTZ <-> TIMESTAMP_NTZ overflow, OR short-circuit, to_timestamp, and convert_timezone are guarded on filtered-out rows
+      Given config spark.sql.session.timeZone = +05:30
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH t(id, ts1, ts2, ntz1, ntz2, s, tz) AS (
+          VALUES
+            (1, timestamp_micros(0), timestamp_micros(0), TIMESTAMP_NTZ '2024-01-15 10:00:00', TIMESTAMP_NTZ '2024-01-15 10:00:00', '2024-01-15', 'UTC'),
+            (2, timestamp_micros(9223372036854775807L), timestamp_micros(0), TIMESTAMP_NTZ '-290308-12-21 19:59:05.224192', TIMESTAMP_NTZ '2024-01-15 10:00:00', 'not-a-date', 'Not/AZone')
+        )
+        SELECT
+          (SELECT count(*) FROM t WHERE id = 1 AND CAST(ts1 AS TIMESTAMP_NTZ) = CAST(ts2 AS TIMESTAMP_NTZ)) AS ltz_to_ntz_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND CAST(ntz1 AS TIMESTAMP) = CAST(ntz2 AS TIMESTAMP)) AS ntz_to_ltz_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND to_timestamp(s, 'yyyy-MM-dd') IS NOT NULL) AS to_ts_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND convert_timezone(tz, 'UTC', TIMESTAMP_NTZ '2024-01-15 10:00:00') IS NOT NULL) AS ctz_cnt,
+          (SELECT count(*) FROM t WHERE id = 2 OR CAST(s AS DATE) IS NOT NULL) AS or_sc_cnt
+        """
+      Then query result
+        | ltz_to_ntz_cnt | ntz_to_ltz_cnt | to_ts_cnt | ctz_cnt | or_sc_cnt |
+        | 1              | 1              | 1         | 1       | 2         |
+
+    @spark-4.1
+    Scenario: Fallibility barrier guards make_time, time_from_seconds, and TIME interval subtraction on filtered-out rows
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH t(id, h, sec, tm) AS (
+          VALUES
+            (1, 10, 60, TIME '10:00:00'),
+            (2, 25, -1, TIME '00:00:00')
+        )
+        SELECT
+          (SELECT count(*) FROM t WHERE id = 1 AND make_time(h, 0, 0) IS NOT NULL) AS mt_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND time_from_seconds(sec) IS NOT NULL) AS tfs_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND (tm - INTERVAL '1' HOUR) >= TIME '00:00:00') AS tsub_cnt
+        """
+      Then query result
+        | mt_cnt | tfs_cnt | tsub_cnt |
+        | 1      | 1       | 1        |
+
+  Rule: SPARK-60315 3-valued logic evaluates fallible RHS on NULL guards while short-circuiting FALSE (AND) and TRUE (OR)
+
+    @sail-only
+    Scenario: SELECT, WHERE, CASE WHEN, IF, and AGG FILTER short-circuit on FALSE (AND) / TRUE (OR) when NULL rows have valid RHS
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH t(id, g, s, x) AS (
+          VALUES
+            (1, true, '10', 2),
+            (2, false, 'bad_on_false', 0),
+            (3, CAST(NULL AS BOOLEAN), '20', 5),
+            (4, CAST(NULL AS BOOLEAN), '-5', 5)
+        )
+        SELECT
+          id,
+          g AND CAST(s AS INT) > 0 AS val_and,
+          (NOT g) OR CAST(s AS INT) > 0 AS val_or,
+          CASE WHEN g AND CAST(s AS INT) > 0 THEN 1 ELSE 0 END AS case_and,
+          IF(g AND 10 / x > 0, 1, 0) AS if_div
+        FROM t
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | val_and | val_or | case_and | if_div |
+        | 1  | true    | true   | 1        | 1      |
+        | 2  | false   | true   | 0        | 0      |
+        | 3  | NULL    | true   | 0        | 0      |
+        | 4  | false   | NULL   | 0        | 0      |
+      When query
+        """
+        WITH t(id, g, s) AS (
+          VALUES
+            (1, true, '10'),
+            (2, false, 'bad_on_false'),
+            (3, CAST(NULL AS BOOLEAN), '20')
+        )
+        SELECT
+          (SELECT collect_list(id) FROM t WHERE g AND CAST(s AS INT) > 0) AS where_ids,
+          (SELECT sum(id) FILTER (WHERE g AND CAST(s AS INT) > 0) FROM t) AS filt_sum
+        """
+      Then query result
+        | where_ids | filt_sum |
+        | [1]       | 1        |
+
+    @sail-only
+    Scenario Outline: SPARK-60315 raises ANSI error on NULL AND fallible and NULL OR fallible across <context>
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        <sql>
+        """
+      Then query error (?i)(CAST_INVALID_INPUT|cannot cast)
+
+      Examples:
+        | context          | sql                                                                                                                                                                       |
+        | SELECT AND       | SELECT g AND CAST(s AS INT) > 0 FROM VALUES (1, true, '10'), (2, false, 'bad_on_false'), (3, CAST(NULL AS BOOLEAN), 'bad_on_null') AS t(id, g, s)                         |
+        | SELECT OR        | SELECT g OR CAST(s AS INT) > 0 FROM VALUES (false, '10'), (true, 'bad_true'), (CAST(NULL AS BOOLEAN), 'bad_null') AS t(g, s)                                              |
+        | WHERE AND        | SELECT id FROM VALUES (1, true, '10'), (2, false, 'bad_on_false'), (3, CAST(NULL AS BOOLEAN), 'bad_on_null') AS t(id, g, s) WHERE g AND CAST(s AS INT) > 0                |
+        | CASE WHEN AND    | SELECT CASE WHEN g AND CAST(s AS INT) > 0 THEN 1 ELSE 0 END FROM VALUES (1, true, '10'), (2, false, 'bad_on_false'), (3, CAST(NULL AS BOOLEAN), 'bad_on_null') AS t(id, g, s) |
+        | AGG FILTER       | SELECT sum(id) FILTER (WHERE g AND CAST(s AS INT) > 0) FROM VALUES (1, true, '10'), (2, false, 'bad_on_false'), (3, CAST(NULL AS BOOLEAN), 'bad_on_null') AS t(id, g, s)  |
+        | JOIN ON residual | SELECT a.id FROM VALUES (1, true), (2, false), (3, CAST(NULL AS BOOLEAN)) AS a(id, g) LEFT JOIN VALUES (1, '10'), (2, 'bad_on_false'), (3, 'bad_on_null') AS t(id, s) ON a.id = t.id AND a.g AND CAST(t.s AS INT) > 0 |
+
+    @sail-only
+    Scenario: Chained 3-conjunct nullable guards (g1 AND g2 AND fallible) preserve 3VL without exponential plan blowup
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          g1 AND g2 AND CAST(s AS INT) > 0 AS res
+        FROM VALUES
+          (1, CAST(NULL AS BOOLEAN), false, 'bad_when_g2_false'),
+          (2, false, CAST(NULL AS BOOLEAN), 'bad_when_g1_false'),
+          (3, true, true, '42'),
+          (4, CAST(NULL AS BOOLEAN), true, '42'),
+          (5, CAST(NULL AS BOOLEAN), true, '-1')
+        AS t(id, g1, g2, s)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | res   |
+        | 1  | false |
+        | 2  | false |
+        | 3  | true  |
+        | 4  | NULL  |
+        | 5  | false |
+      When query
+        """
+        SELECT g1 AND g2 AND CAST(s AS INT) > 0
+        FROM VALUES
+          (CAST(NULL AS BOOLEAN), false, 'bad_ok'),
+          (CAST(NULL AS BOOLEAN), CAST(NULL AS BOOLEAN), 'bad_on_both_null')
+        AS t(g1, g2, s)
+        """
+      Then query error (?i)(CAST_INVALID_INPUT|cannot cast)

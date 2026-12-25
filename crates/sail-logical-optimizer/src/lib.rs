@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use datafusion::optimizer::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::push_down_filter::PushDownFilter as DataFusionPushDownFilter;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{
@@ -30,6 +32,7 @@ mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
 mod scalar_subquery_domain;
 mod scalar_subquery_keys;
+mod short_circuit;
 mod simplify_expressions;
 mod subquery_aliases;
 pub mod type_coercion;
@@ -109,6 +112,30 @@ impl OptimizerRule for RuleWithCorrelationCasts {
     }
 }
 
+#[derive(Debug, Default)]
+struct ResolveLambdaVariablesWithShortCircuit(ResolveLambdaVariables);
+
+impl OptimizerRule for ResolveLambdaVariablesWithShortCircuit {
+    fn name(&self) -> &str {
+        OptimizerRule::name(&self.0)
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.0.apply_order()
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let ansi_mode =
+            sail_common_datafusion::session::time_zone::session_ansi_mode(&config.options());
+        short_circuit::lower_post_optimizer_value_short_circuits(plan, ansi_mode)?
+            .transform_data(|plan| self.0.rewrite(plan, config))
+    }
+}
+
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let Optimizer { rules } = Optimizer::default();
     // Custom rules are prepended so they run before DataFusion's built-in rules.
@@ -160,6 +187,18 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(RuleWithCorrelationCasts(rule)));
             continue;
         }
+        if rule.name() == ExtractEquijoinPredicate::new().name() {
+            custom.push(Arc::new(
+                short_circuit::ExtractEquijoinPredicateWithShortCircuit::default(),
+            ));
+            continue;
+        }
+        if rule.name() == DataFusionPushDownFilter::new().name() {
+            custom.push(Arc::new(
+                short_circuit::PushDownFilterWithShortCircuit::default(),
+            ));
+            continue;
+        }
         if rule.name() == OptimizeProjections::new().name() {
             custom.push(Arc::new(
                 deduplicate::OptimizeProjectionsWithGroupingKeys::default(),
@@ -181,7 +220,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // `ResolveLambdaVariables` must run after the built-in rules: constant
     // folding can change the type or nullability of higher-order function
     // arguments, and the lambda variable fields must be refreshed to match.
-    custom.push(Arc::new(ResolveLambdaVariables));
+    custom.push(Arc::new(ResolveLambdaVariablesWithShortCircuit::default()));
     custom
 }
 
