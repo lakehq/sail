@@ -325,7 +325,7 @@ impl ProjectedCsvDecoder {
                         self.ends = ends;
                         return Ok(false);
                     }
-                    in_quote = !in_quote;
+                    in_quote.toggle();
                     qm &= qm - 1;
                 }
                 dmask & !inside
@@ -357,7 +357,7 @@ impl ProjectedCsvDecoder {
                         self.ends = ends;
                         return Ok(false);
                     }
-                    in_quote = !in_quote;
+                    in_quote.toggle();
                     qm &= qm - 1;
                 }
                 dmask & !inside

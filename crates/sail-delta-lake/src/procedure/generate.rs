@@ -338,7 +338,7 @@ fn manifest_entry_uri(table_url: &Url, add_path: &str) -> Result<String> {
         {
             // Qualify before parsing: special URL schemes otherwise infer a host from the path.
             let mut qualified = table_url.clone();
-            qualified.set_path(&encode_path(rest.strip_prefix("//").unwrap_or(rest)));
+            qualified.set_path(&encode_path(rest.trim_prefix("//")));
             Ok(qualified)
         } else {
             Url::parse(&encoded)

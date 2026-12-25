@@ -272,7 +272,7 @@ impl From<PartitionLocation> for PbPartitionLocation {
             push_port: i32::from(location.push_port),
             fetch_port: i32::from(location.fetch_port),
             replicate_port: i32::from(location.replicate_port),
-            peer: location.peer.map(|peer| Box::new((*peer).into())),
+            peer: location.peer.map(|peer| Box::map(peer, Into::into)),
             storage_info: None,
             map_id_bitmap: Vec::new(),
         }

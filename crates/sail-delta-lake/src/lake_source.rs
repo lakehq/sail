@@ -4113,7 +4113,7 @@ fn is_catalog_managed_feature_property(key: &str) -> bool {
 // Only explicit declarations are checked. Existing log metadata carries the provenance
 // of the first ICT commit through subsequent writes and table replacements.
 fn validate_user_ict_property(key: &str) -> Result<()> {
-    let key = key.strip_prefix("option.").unwrap_or(key);
+    let key = key.trim_prefix("option.");
     if let Some(canonical) = canonicalize_table_property_key(key)
         && IN_COMMIT_TIMESTAMP_PROPERTIES[1..].contains(&canonical)
     {
