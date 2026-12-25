@@ -602,9 +602,10 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             datafusion::arrow::datatypes::DataType::Struct(_)
         ) {
             let scalars = values.into_iter().map(|value| match value {
-                Some(value) => ScalarConverter::column_value_stat_to_arrow_scalar_value(
+                Some(value) => ScalarConverter::column_value_stat_to_arrow_scalar_value_in_tz(
                     value,
                     field.data_type(),
+                    &self.session_tz,
                 )
                 .ok()
                 .flatten()

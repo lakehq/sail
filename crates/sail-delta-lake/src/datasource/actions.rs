@@ -18,6 +18,7 @@ use crate::schema::PhysicalPartitionColumn;
 use crate::spec::{Add, DeltaError as DeltaTableError, DeltaResult, Remove};
 
 /// Convert an Add action to a PartitionedFile for DataFusion scanning
+#[cfg(test)]
 pub fn partitioned_file_from_action(
     action: &Add,
     location: object_store::path::Path,

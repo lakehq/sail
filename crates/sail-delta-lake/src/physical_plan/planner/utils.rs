@@ -5,12 +5,12 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{
-    Column as LogicalColumn, DFSchema, DataFusionError, Result, ScalarValue, ToDFSchema,
+    Column as LogicalColumn, DataFusionError, Result, ScalarValue, ToDFSchema,
 };
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::{Expr, ScalarUDF};
 use datafusion::physical_expr::expressions::{CastExpr, Column};
-use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
+use datafusion::physical_expr::{LexRequirement, PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -21,9 +21,10 @@ use datafusion_functions_nested::extract::array_element_udf;
 use datafusion_functions_nested::map_extract::map_extract_udf;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
+use sail_common_datafusion::session::time_zone::{session_ansi_mode, session_time_zone};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::spark_cast::{
-    build_store_assignment_timestamp_physical_expr, store_assignment_timestamp_target_type,
+    SparkCast, store_assignment_timestamp_target_type,
 };
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use url::Url;
@@ -358,7 +359,7 @@ pub fn build_standard_write_layers(
 
 pub(super) fn cast_expr_for_union(
     session: &dyn Session,
-    df_schema: &DFSchema,
+    input_schema: &Schema,
     expr: Arc<dyn PhysicalExpr>,
     from_field: &Field,
     to_type: &DataType,
@@ -374,13 +375,22 @@ pub(super) fn cast_expr_for_union(
         true,
         case_sensitive,
     )? {
-        let mut out = build_store_assignment_timestamp_physical_expr(
-            session,
-            df_schema,
-            from_field.name(),
-            from_field,
-            &target_dt,
-        )?;
+        let options = session.config().options();
+        let tz = session_time_zone(options).map(Arc::from);
+        let ansi_mode = session_ansi_mode(options);
+        let target_field = Arc::new(
+            from_field
+                .clone()
+                .with_data_type(target_dt.clone())
+                .with_nullable(from_field.is_nullable()),
+        );
+        let udf = SparkCast::for_cast(from_field, target_field, None, tz, ansi_mode, false);
+        let mut out: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(udf)),
+            vec![expr],
+            input_schema,
+            Arc::clone(options),
+        )?);
         if target_dt != *to_type {
             out = Arc::new(CastExpr::new(out, to_type.clone(), None));
         }
@@ -407,8 +417,6 @@ pub fn align_schemas_for_union(
         ));
     }
 
-    let new_df_schema = new_schema.as_ref().clone().to_dfschema()?;
-    let old_df_schema = old_schema.as_ref().clone().to_dfschema()?;
     let mut new_projections = Vec::with_capacity(new_schema.fields().len());
     let mut old_projections = Vec::with_capacity(new_schema.fields().len());
 
@@ -433,7 +441,7 @@ pub fn align_schemas_for_union(
         let new_col = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
         let new_expr = cast_expr_for_union(
             session,
-            &new_df_schema,
+            new_schema.as_ref(),
             new_col,
             field,
             target_type,
@@ -444,7 +452,7 @@ pub fn align_schemas_for_union(
         let old_col = Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>;
         let old_expr = cast_expr_for_union(
             session,
-            &old_df_schema,
+            old_schema.as_ref(),
             old_col,
             old_field,
             target_type,

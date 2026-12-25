@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, LargeListArray, ListArray, MapArray, StructArray, new_null_array,
+    Array, ArrayRef, GenericListArray, MapArray, OffsetSizeTrait, StructArray, new_null_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::CastOptions;
@@ -284,6 +284,34 @@ pub(crate) fn adapt_array_to_physical_field(
     )
 }
 
+fn compact_null_list_backing<O: OffsetSizeTrait>(
+    arr: &ArrayRef,
+    target_elem: &Field,
+    active: Option<&NullBuffer>,
+) -> Result<Option<ArrayRef>> {
+    let Some(list) = arr.as_any().downcast_ref::<GenericListArray<O>>() else {
+        return Ok(None);
+    };
+    if list.values().data_type() != target_elem.data_type() {
+        return Ok(None);
+    }
+    let eff = NullBuffer::union(active, list.nulls());
+    if !eff.as_ref().is_some_and(|n| n.null_count() > 0) {
+        return Ok(None);
+    }
+    let (cleaned_vals, cleaned_offs) =
+        prepare_list_values_and_offsets(list.offsets(), list.values(), eff.as_ref(), true)?;
+    if cleaned_vals.len() == list.values().len() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(GenericListArray::<O>::try_new(
+        Arc::new(Field::new("item", cleaned_vals.data_type().clone(), true)),
+        cleaned_offs,
+        cleaned_vals,
+        list.nulls().cloned(),
+    )?)))
+}
+
 fn adapt_array_to_physical_field_masked(
     source: &ArrayRef,
     logical_field: &Field,
@@ -376,71 +404,29 @@ fn adapt_array_to_physical_field_masked(
                     )?));
                 }
                 (ArrowDataType::List(_), ArrowDataType::List(target_elem)) => {
-                    if let Some(list) = arr.as_any().downcast_ref::<ListArray>()
-                        && list.values().data_type() == target_elem.data_type()
+                    if let Some(cleaned) =
+                        compact_null_list_backing::<i32>(arr, target_elem, active)?
                     {
-                        let eff = NullBuffer::union(active, list.nulls());
-                        if eff.as_ref().is_some_and(|n| n.null_count() > 0) {
-                            let (cleaned_vals, cleaned_offs) = prepare_list_values_and_offsets(
-                                list.offsets(),
-                                list.values(),
-                                eff.as_ref(),
-                                true,
-                            )?;
-                            if cleaned_vals.len() != list.values().len() {
-                                let cleaned: ArrayRef = Arc::new(ListArray::try_new(
-                                    Arc::new(Field::new(
-                                        "item",
-                                        cleaned_vals.data_type().clone(),
-                                        true,
-                                    )),
-                                    cleaned_offs,
-                                    cleaned_vals,
-                                    list.nulls().cloned(),
-                                )?);
-                                return Ok(Some(adapt_array_to_physical_field_masked(
-                                    &cleaned,
-                                    sf,
-                                    tf,
-                                    spark_timezone,
-                                    active,
-                                )?));
-                            }
-                        }
+                        return Ok(Some(adapt_array_to_physical_field_masked(
+                            &cleaned,
+                            sf,
+                            tf,
+                            spark_timezone,
+                            active,
+                        )?));
                     }
                 }
                 (ArrowDataType::LargeList(_), ArrowDataType::LargeList(target_elem)) => {
-                    if let Some(list) = arr.as_any().downcast_ref::<LargeListArray>()
-                        && list.values().data_type() == target_elem.data_type()
+                    if let Some(cleaned) =
+                        compact_null_list_backing::<i64>(arr, target_elem, active)?
                     {
-                        let eff = NullBuffer::union(active, list.nulls());
-                        if eff.as_ref().is_some_and(|n| n.null_count() > 0) {
-                            let (cleaned_vals, cleaned_offs) = prepare_list_values_and_offsets(
-                                list.offsets(),
-                                list.values(),
-                                eff.as_ref(),
-                                true,
-                            )?;
-                            if cleaned_vals.len() != list.values().len() {
-                                let cleaned: ArrayRef = Arc::new(LargeListArray::try_new(
-                                    Arc::new(Field::new(
-                                        "item",
-                                        cleaned_vals.data_type().clone(),
-                                        true,
-                                    )),
-                                    cleaned_offs,
-                                    cleaned_vals,
-                                    list.nulls().cloned(),
-                                )?);
-                                return Ok(Some(adapt_array_to_physical_field_masked(
-                                    &cleaned,
-                                    sf,
-                                    tf,
-                                    spark_timezone,
-                                    active,
-                                )?));
-                            }
-                        }
+                        return Ok(Some(adapt_array_to_physical_field_masked(
+                            &cleaned,
+                            sf,
+                            tf,
+                            spark_timezone,
+                            active,
+                        )?));
                     }
                 }
                 (ArrowDataType::Map(_, _), ArrowDataType::Map(target_entries, sorted)) => {

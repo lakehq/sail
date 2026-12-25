@@ -21,10 +21,11 @@ use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sail_common::datetime::calendar::{
-    format_iso_date32_infallible, split_ticks_to_civil, write_iso_date,
+    MILLIS_PER_DAY, format_iso_date32_infallible, split_ticks_to_civil, write_iso_date,
 };
 use sail_common::datetime::parse::{
-    TimestampParseOptions, parse_date_string, parse_iso_timestamp_ticks,
+    TimestampParseCache, TimestampParseOptions, parse_date_string, parse_iso_timestamp_ticks,
+    parse_iso_timestamp_ticks_with_cache,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use serde_json::Value;
@@ -276,6 +277,7 @@ impl ScalarConverter {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn column_value_stat_to_arrow_scalar_value(
         column_stat: &ColumnValueStat,
         field_dt: &ArrowDataType,
@@ -328,13 +330,6 @@ impl ScalarConverter {
         }
     }
 
-    pub fn string_values_to_array(
-        values: &[Option<&str>],
-        field_dt: &ArrowDataType,
-    ) -> DataFusionResult<ArrayRef> {
-        Self::string_values_to_array_in_tz(values, field_dt, &SparkTimeZone::UTC)
-    }
-
     pub(crate) fn string_values_to_array_in_tz(
         values: &[Option<&str>],
         field_dt: &ArrowDataType,
@@ -367,7 +362,7 @@ impl ScalarConverter {
                         raw.filter(|s| !s.is_empty())
                             .map(|s| {
                                 parse_date_string(s)
-                                    .and_then(|d| i64::from(d).checked_mul(86_400_000))
+                                    .and_then(|d| i64::from(d).checked_mul(MILLIS_PER_DAY))
                                     .ok_or_else(|| {
                                         DataFusionError::Execution(format!(
                                             "Cannot cast string '{s}' to value of Date64 type"
@@ -380,18 +375,22 @@ impl ScalarConverter {
                 Ok(Arc::new(Date64Array::from(out)))
             }
             ArrowDataType::Timestamp(unit, tz) => {
+                let is_ltz = tz.is_some();
+                let opts = TimestampParseOptions {
+                    allow_tz_for_ntz: true,
+                    allow_just_time: false,
+                    ..Default::default()
+                };
+                let mut cache = TimestampParseCache::default();
                 let out = values
                     .iter()
                     .map(|raw| {
                         raw.filter(|s| !s.is_empty())
                             .map(|s| {
-                                parse_delta_timestamp_ticks_in_tz(
-                                    s,
-                                    *unit,
-                                    tz.is_some(),
-                                    session_tz,
+                                parse_iso_timestamp_ticks_with_cache(
+                                    s, *unit, is_ltz, session_tz, opts, &mut cache,
                                 )
-                                .ok_or_else(|| {
+                                .map_err(|_| {
                                     DataFusionError::Execution(format!(
                                         "Cannot cast string '{s}' to value of {field_dt:?} type"
                                     ))
@@ -524,13 +523,6 @@ impl ScalarConverter {
         }
     }
 
-    pub fn string_to_arrow_scalar_value(
-        value: &str,
-        field_dt: &ArrowDataType,
-    ) -> DataFusionResult<ScalarValue> {
-        Self::string_to_arrow_scalar_value_in_tz(value, field_dt, &SparkTimeZone::UTC)
-    }
-
     pub(crate) fn string_to_arrow_scalar_value_in_tz(
         value: &str,
         field_dt: &ArrowDataType,
@@ -584,7 +576,7 @@ impl ScalarConverter {
             ArrowDataType::Date32 => Ok(ScalarValue::Date32(Some(days))),
             ArrowDataType::Date64 => {
                 let millis = i64::from(days)
-                    .checked_mul(86_400_000)
+                    .checked_mul(MILLIS_PER_DAY)
                     .ok_or_else(invalid)?;
                 Ok(ScalarValue::Date64(Some(millis)))
             }

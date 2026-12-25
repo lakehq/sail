@@ -197,7 +197,6 @@ pub(crate) async fn build_replace_plan(
             .extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
     }
     let align = |schema: SchemaRef, source: bool| -> Result<_> {
-        let df_schema = schema.as_ref().clone().to_dfschema()?;
         let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
         for field in target.fields().iter().chain(&metadata) {
             let is_metadata = metadata.iter().any(|m| m.name() == field.name());
@@ -223,7 +222,7 @@ pub(crate) async fn build_replace_plan(
             let expr = if let Some((index, from)) = matched {
                 cast_expr_for_union(
                     ctx.session(),
-                    &df_schema,
+                    schema.as_ref(),
                     Arc::new(PhysicalColumn::new(from.name(), index)),
                     from,
                     field.data_type(),

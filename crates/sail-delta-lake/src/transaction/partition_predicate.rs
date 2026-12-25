@@ -32,14 +32,7 @@ pub(crate) fn normalize_partition_scalar(value: ScalarValue) -> ScalarValue {
 }
 
 /// Extract a normalized partition key from an `Add` action given `(physical_name, data_type)` pairs.
-pub(crate) fn extract_add_partition_key(
-    add: &Add,
-    partition_fields: &[(String, ArrowDataType)],
-) -> Result<Vec<ScalarValue>> {
-    extract_add_partition_key_in_tz(add, partition_fields, &SparkTimeZone::UTC)
-}
-
-fn extract_add_partition_key_in_tz(
+pub(crate) fn extract_add_partition_key_in_tz(
     add: &Add,
     partition_fields: &[(String, ArrowDataType)],
     session_tz: &SparkTimeZone,

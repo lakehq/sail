@@ -25,8 +25,10 @@ use datafusion::arrow::json::reader::{
     ArrayDecoder, DecoderContext, DecoderFactory, Tape, TapeElement,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use sail_common::datetime::calendar::MILLIS_PER_DAY;
 use sail_common::datetime::parse::{
-    TimestampParseOptions, parse_date_string, parse_iso_timestamp_ticks, parse_timestamp_string,
+    TimestampParseCache, TimestampParseOptions, parse_date_string,
+    parse_iso_timestamp_ticks_with_cache, parse_timestamp_string,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
@@ -969,7 +971,7 @@ impl ArrayDecoder for DeltaStatsDate64Decoder {
                 TapeElement::String(idx) => {
                     let s = tape.get_string(idx);
                     let millis = parse_date_string(s)
-                        .and_then(|d| i64::from(d).checked_mul(86_400_000))
+                        .and_then(|d| i64::from(d).checked_mul(MILLIS_PER_DAY))
                         .ok_or_else(|| {
                             ArrowError::JsonError(format!("failed to parse \"{s}\" as Date64"))
                         })?;
@@ -1002,6 +1004,7 @@ impl<T: ArrowTimestampType + Send> ArrayDecoder for DeltaStatsTimestampDecoder<T
             allow_just_time: false,
             ..Default::default()
         };
+        let mut cache = TimestampParseCache::default();
         let mut local_saw_zoneless = false;
         for &p in pos {
             match tape.get(p) {
@@ -1010,19 +1013,28 @@ impl<T: ArrowTimestampType + Send> ArrayDecoder for DeltaStatsTimestampDecoder<T
                     let s = tape.get_string(idx);
                     if is_ltz
                         && !local_saw_zoneless
+                        && !s
+                            .trim_end_matches(|c: char| c <= ' ' || c == '\x7f')
+                            .ends_with(['Z', 'z'])
                         && parse_timestamp_string(s).is_some_and(|parsed| parsed.timezone.is_none())
                     {
                         local_saw_zoneless = true;
                     }
-                    let ticks =
-                        parse_iso_timestamp_ticks(s, T::UNIT, is_ltz, &self.session_tz, opts)
-                            .map_err(|_| {
-                                ArrowError::JsonError(format!(
-                                    "failed to parse \"{s}\" as Timestamp({:?}, {:?})",
-                                    T::UNIT,
-                                    self.timezone
-                                ))
-                            })?;
+                    let ticks = parse_iso_timestamp_ticks_with_cache(
+                        s,
+                        T::UNIT,
+                        is_ltz,
+                        &self.session_tz,
+                        opts,
+                        &mut cache,
+                    )
+                    .map_err(|_| {
+                        ArrowError::JsonError(format!(
+                            "failed to parse \"{s}\" as Timestamp({:?}, {:?})",
+                            T::UNIT,
+                            self.timezone
+                        ))
+                    })?;
                     builder.append_value(ticks);
                 }
                 _ => {
