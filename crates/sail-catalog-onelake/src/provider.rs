@@ -613,10 +613,7 @@ impl OneLakeCatalogProvider {
             TableReplacement {
                 migration_backup: None,
                 catalog_table,
-                authority: ReplacementAuthority::DeltaCatalogMetadataSync {
-                    expected_version: None,
-                    execution,
-                },
+                authority: ReplacementAuthority::DeltaLogDiscovery { execution },
                 require_existing: options.mode.replace_requires_existing(),
                 existing: existing.is_some(),
                 columns: pack_replacement_columns(options.columns),
@@ -2279,8 +2276,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn delta_replacement_publishes_only_the_log_at_the_resolved_location() {
+    fn delta_replacement_provider() -> (OneLakeCatalogProvider, Arc<RecordingCatalog>) {
         let inner = Arc::new(RecordingCatalog::new(None));
         inner.databases.lock().unwrap().push(DatabaseStatus {
             catalog: "onelake".into(),
@@ -2297,6 +2293,108 @@ mod tests {
             ONE_LAKE_DFS_ENDPOINT.into(),
             inner.clone(),
         );
+        (provider, inner)
+    }
+
+    #[tokio::test]
+    async fn delta_replacement_truncates_before_catalog_discovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+        use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
+        use sail_catalog::provider::CreateTableColumnOptions;
+        use sail_common_datafusion::lakesource::LakeSource;
+        use sail_delta_lake::DeltaLakeSource;
+        use sail_delta_lake::spec::CommitAction;
+
+        let (provider, _) = delta_replacement_provider();
+        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([(
+                "onelake".into(),
+                Arc::new(provider) as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "onelake".into(),
+            default_database: vec!["dbo".into()],
+            global_temporary_database: vec!["global_temp".into()],
+        })?);
+        let mut config = SessionConfig::new();
+        config.set_extension(manager.clone());
+        let session = SessionContext::new_with_config(config);
+        let mut options = delta_options(CreateTableMode::CreateOrReplace, false);
+        options.columns.push(CreateTableColumnOptions {
+            metadata: Default::default(),
+            name: "id".into(),
+            data_type: DataType::Int64,
+            nullable: true,
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+        });
+        let table = ["onelake", "dbo", "orders"];
+        let initial = manager
+            .stage_table_replacement(&table, options.clone())
+            .await?
+            .unwrap()
+            .replacement;
+        let url = Url::parse(&initial.location)?;
+        let store = Arc::new(InMemory::new());
+        session.register_object_store(&url, store.clone());
+        let log = Path::from_url_path(url.path())?.join("_delta_log");
+        let ctx = session.task_ctx();
+        DeltaLakeSource.replace_empty_table(&ctx, initial).await?;
+        // A committed file is visible to Delta while the catalog still returns 404.
+        let add = r#"{"add":{"path":"old.parquet","partitionValues":{},"size":128,"modificationTime":1,"dataChange":true}}"#;
+        store
+            .put(&log.clone().join("00000000000000000001.json"), add.into())
+            .await?;
+        let replacement = manager
+            .stage_table_replacement(&table, options)
+            .await?
+            .unwrap()
+            .replacement;
+        assert!(!replacement.existing);
+        let next = log.join("00000000000000000002.json");
+
+        // A first registration with a metadata-sync catalog must preserve this same log.
+        let mut registration = replacement.clone();
+        registration.authority = ReplacementAuthority::DeltaCatalogMetadataSync {
+            expected_version: None,
+            execution: replacement.authority.execution().unwrap().clone(),
+        };
+        registration.is_external = true;
+        DeltaLakeSource
+            .replace_empty_table(&ctx, registration)
+            .await?;
+        assert!(matches!(
+            store.head(&next).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        DeltaLakeSource
+            .replace_empty_table(&ctx, replacement)
+            .await?;
+        let bytes = store.get(&next).await?.bytes().await?;
+        let actions = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<CommitAction>()
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(actions.iter().any(|action| matches!(action,
+            CommitAction::Remove(remove) if remove.path == "old.parquet" && remove.data_change
+        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, CommitAction::Add(_)))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_replacement_publishes_only_the_log_at_the_resolved_location() {
+        let (provider, inner) = delta_replacement_provider();
         let ns = provider.default_namespace();
         let stage = |options: CreateTableOptions| {
             provider.stage_table_replacement(&ns, "orders", options.into())

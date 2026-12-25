@@ -29,3 +29,6 @@ url = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+datafusion = { workspace = true }
+sail-delta-lake = { path = "../sail-delta-lake" }
+serde_json = { workspace = true }
