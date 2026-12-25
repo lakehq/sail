@@ -675,6 +675,7 @@ message ExtendedWindowUdf {
   oneof UdwfKind {
     StandardUdwf standard = 1;
     SparkFirstLastValueUdwf spark_first_last_value = 2;
+    SparkTemporalRangeUdwf spark_temporal_range = 3;
   }
 }
 
@@ -717,6 +718,25 @@ message SparkFirstLastValueUdwf {
   bool first = 1;
   bool ignore_nulls = 2;
   FirstLastValueMode mode = 3;
+}
+
+enum RangeBoundMode {
+  RANGE_BOUND_MODE_UNBOUNDED = 0;
+  RANGE_BOUND_MODE_CURRENT_ROW = 1;
+  RANGE_BOUND_MODE_EXPR = 2;
+}
+
+message SparkTemporalRangeUdwf {
+  bool inner_is_udwf = 1;
+  string inner_name = 2;
+  bytes inner_definition = 3;
+  bool distinct = 4;
+  RangeBoundMode start_bound = 5;
+  RangeBoundMode end_bound = 6;
+  SortOptions sort_options = 7;
+  uint32 inner_arg_count = 8;
+  bool has_filter = 9;
+  bool ignore_nulls = 10;
 }
 
 // Distinguishes Pandas (202) vs Arrow-native (252) grouped aggregate UDFs
