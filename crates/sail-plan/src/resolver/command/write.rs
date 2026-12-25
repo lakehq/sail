@@ -757,6 +757,31 @@ impl PlanResolver<'_> {
                     )
                     .await?;
                 let info = resolved_info.as_ref().map(|resolved| &resolved.info);
+                // These modes can skip catalog creation while still running the writer.
+                // A permanent view must stop the write before reserving a location.
+                if info.is_none()
+                    && matches!(
+                        mode,
+                        WriteMode::IgnoreIfExists
+                            | WriteMode::Append {
+                                error_if_absent: false
+                            }
+                    )
+                {
+                    let manager = self.ctx.extension::<CatalogManager>()?;
+                    match manager.get_view(table.parts()).await {
+                        Ok(_) if matches!(mode, WriteMode::IgnoreIfExists) => {
+                            return Ok(LogicalPlanBuilder::empty(false).build()?);
+                        }
+                        Ok(_) => {
+                            return Err(PlanError::analysis(
+                                "Saving data into a view is not allowed.",
+                            ));
+                        }
+                        Err(CatalogError::NotFound(_, _) | CatalogError::NotSupported(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 let effective_is_delta = if !write_format.is_empty() {
                     write_format.eq_ignore_ascii_case("delta")
                 } else if let Some(info) = info {

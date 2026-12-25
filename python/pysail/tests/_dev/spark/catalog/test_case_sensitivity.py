@@ -272,6 +272,29 @@ def test_create_if_not_exists_cross_kind_case_insensitive(spark):
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
 
 
+@pytest.mark.parametrize("operation", ["ctas", "ignore", "append"])
+def test_create_if_missing_does_not_write_files_for_a_catalog_view(spark, tmp_path, operation):
+    db = "cs_existing_view"
+    try:
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"CREATE VIEW {db}.items AS SELECT 1 AS id")
+        target = f"{db.upper()}.ITEMS"
+        if operation == "ctas":
+            spark.sql(f"CREATE TABLE IF NOT EXISTS {target} USING parquet AS SELECT 2 AS id")
+        else:
+            writer = spark.sql("SELECT 2 AS id").write.format("parquet").option("path", str(tmp_path / "external"))
+            if operation == "append":
+                with pytest.raises(AnalysisException, match="view"):
+                    writer.mode("append").saveAsTable(target)
+            else:
+                writer.mode("ignore").saveAsTable(target)
+
+        assert spark.table(target).collect() == [(1,)]
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
 def test_create_or_replace_delta_over_view_does_not_truncate_storage(spark, tmp_path):
     db = "cs_delta_view_guard_db"
     ext_loc = str(tmp_path / "ext_delta")
