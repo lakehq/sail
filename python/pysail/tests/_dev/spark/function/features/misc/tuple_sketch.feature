@@ -166,8 +166,7 @@ Feature: Tuple sketch functions
         | NULL                      | 01030901000ECC93                                   |
         | CAST(NULL AS INT)         | 01030901000ECC93                                   |
 
-    @sail-bug
-    Scenario Outline: Datetime keys are hashed as strings: <key>
+    Scenario Outline: Datetime and interval keys are hashed as strings: <key>
       When query
         """
         SELECT hex(tuple_sketch_agg_double(<key>, 1.0D)) AS result
@@ -177,10 +176,41 @@ Feature: Tuple sketch functions
         | <result> |
 
       Examples:
-        | key                                | result                                             |
-        | TIMESTAMP'2024-01-01 00:00:00'     | 01030901000ACC93B32A995F1961755D000000000000F03F00 |
-        | TIMESTAMP_NTZ'2024-01-01 00:00:00' | 01030901000ACC93B32A995F1961755D000000000000F03F00 |
-        | TIME'10:00:00'                     | 01030901000ACC93AA937F635D24AB15000000000000F03F00 |
+        | key                                    | result                                             |
+        | TIMESTAMP'2024-01-01 00:00:00'         | 01030901000ACC93B32A995F1961755D000000000000F03F00 |
+        | TIMESTAMP_NTZ'2024-01-01 00:00:00'     | 01030901000ACC93B32A995F1961755D000000000000F03F00 |
+        | TIMESTAMP_NTZ'2024-01-01 00:00:00.120' | 01030901000ACC93A4BD87A39AA10D34000000000000F03F00 |
+        | TIME'10:00:00'                         | 01030901000ACC93AA937F635D24AB15000000000000F03F00 |
+        | INTERVAL '1' DAY                       | 01030901000ACC93470A1D2541590858000000000000F03F00 |
+        | INTERVAL '1' YEAR                      | 01030901000ACC930359DBE742EE596E000000000000F03F00 |
+        | INTERVAL '1 02:03' DAY TO MINUTE       | 01030901000ACC937173A2144DE65668000000000000F03F00 |
+
+    Scenario: Timestamp keys are hashed in the session time zone
+      Given config spark.sql.session.timeZone = Asia/Tokyo
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(TIMESTAMP'2024-01-01 00:00:00Z', 1.0D)) AS result
+        """
+      Then query result
+        | result                                             |
+        | 01030901000ACC93E5CBED4966C5FB65000000000000F03F00 |
+
+    Scenario: Timestamp keys in a window
+      When query
+        """
+        SELECT id, tuple_sketch_estimate_double(
+          tuple_sketch_agg_double(ts, 1.0D) OVER (ORDER BY id)
+        ) AS estimate
+        FROM VALUES
+          (1, TIMESTAMP'2024-01-01 00:00:00'),
+          (2, TIMESTAMP'2024-01-01 00:00:00'),
+          (3, TIMESTAMP'2024-01-02 00:00:00') AS tab(id, ts)
+        """
+      Then query result ordered
+        | id | estimate |
+        | 1  | 1.0      |
+        | 2  | 1.0      |
+        | 3  | 2.0      |
 
     Scenario Outline: Summary value: <summary>
       When query
@@ -202,7 +232,6 @@ Feature: Tuple sketch functions
         | CAST('NaN' AS DOUBLE)      | 01030901000ACC9315F97DCBBD86A105000000000000F87F00 |
         | NULL                       | 01030901000ECC93                                   |
 
-    @sail-bug
     Scenario: Malformed summaries are ignored without ANSI mode
       Given config spark.sql.ansi.enabled = false
       When query
@@ -213,6 +242,36 @@ Feature: Tuple sketch functions
       Then query result
         | result                                             |
         | 01030901000ACC93C397FC1281709D1E000000000000F83F00 |
+
+    Scenario: Malformed summaries are ignored in a window without ANSI mode
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT k, tuple_sketch_estimate_double(
+          tuple_sketch_agg_double(k, v) OVER (ORDER BY k)
+        ) AS estimate
+        FROM VALUES (1, 'x'), (2, '1.5') AS tab(k, v)
+        """
+      Then query result ordered
+        | k | estimate |
+        | 1 | 0.0      |
+        | 2 | 1.0      |
+
+    Scenario: Malformed summaries excluded by a filter do not fail
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT g, tuple_sketch_estimate_double(
+          tuple_sketch_agg_double(k, v) FILTER (WHERE k > 1)
+        ) AS estimate
+        FROM VALUES ('a', 1, 'x'), ('a', 2, '1.5'), ('b', 3, '2') AS tab(g, k, v)
+        GROUP BY g
+        ORDER BY g
+        """
+      Then query result ordered
+        | g | estimate |
+        | a | 1.0      |
+        | b | 1.0      |
 
     Scenario: Summaries overflow to infinity
       When query
