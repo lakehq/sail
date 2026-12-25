@@ -440,12 +440,15 @@ impl PlanResolver<'_> {
                             | DataType::Timestamp(_, _)
                     )))
         };
-        let value = match (field.data_type(), value) {
+        let (value, parsed_from_string) = match (field.data_type(), value) {
             // A quoted SQL literal is distinct from a catalog's encoded NULL marker.
             (ty, ScalarValue::Utf8(Some(text)))
                 if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
             {
-                cast_catalog_partition_value(text, ty, !legacy, &self.config.session_timezone)?
+                (
+                    cast_catalog_partition_value(text, ty, !legacy, &self.config.session_timezone)?,
+                    true,
+                )
             }
             (
                 DataType::Interval(IntervalUnit::YearMonth)
@@ -453,25 +456,33 @@ impl PlanResolver<'_> {
                 ScalarValue::Utf8(Some(text)),
             ) if truncate && text != DEFAULT_PARTITION_NAME => {
                 // The declared interval qualifier determines the unit of a bare number.
-                cast_interval_partition_value(&text, field)?
+                (cast_interval_partition_value(&text, field)?, true)
             }
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| &self.config.spark_timezone);
                 let canonical_zone = zone.as_ref().map(|_| Arc::from("UTC"));
                 let now_us =
                     effective_query_start_utc_micros(self.query_config_options()?.as_ref(), None);
-                ScalarValue::TimestampMicrosecond(
-                    Some(parse_partition_timestamp(&text, timezone, now_us)?),
-                    canonical_zone,
+                (
+                    ScalarValue::TimestampMicrosecond(
+                        Some(parse_partition_timestamp(&text, timezone, now_us)?),
+                        canonical_zone,
+                    ),
+                    true,
                 )
             }
             (DataType::Date32, ScalarValue::Utf8(Some(text))) => {
                 let date_expr = cast(lit(text), DataType::Date32);
-                self.evaluate_constant_expr(date_expr, &schema)?
+                (self.evaluate_constant_expr(date_expr, &schema)?, true)
             }
-            (_, value) => value,
+            (_, value) => (value, false),
         };
-        let expr = self.cast_to_column(lit(value), field, &schema)?;
+        let expr = if parsed_from_string && !sail_common_datafusion::uuid::contains_uuid(field) {
+            let lit_field = arrow_schema::Field::new("lit", value.data_type(), value.is_null());
+            sail_common_datafusion::metadata::cast_expr_to_field(lit(value), &lit_field, field)
+        } else {
+            self.cast_to_column(lit(value), field, &schema)?
+        };
         self.evaluate_constant_expr(expr, &schema)
     }
 
