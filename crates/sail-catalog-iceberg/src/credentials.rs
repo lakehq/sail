@@ -198,6 +198,39 @@ fn normalize_https_azure_prefix(trimmed: &str) -> Option<String> {
     }
 }
 
+/// OneLake credential prefixes can use either ABFS or HTTPS. Match them in ABFS
+/// form, but keep the actual store URL and object path for routing and refresh.
+struct CredentialTarget<'a> {
+    location: &'a str,
+    route: StorageLocationPrefix,
+    normalized: Option<StorageLocationPrefix>,
+}
+
+impl<'a> CredentialTarget<'a> {
+    fn parse(location: &'a str) -> Option<Self> {
+        let location = location.trim();
+        let route = StorageLocationPrefix::parse_credential_prefix(location).ok()?;
+        let normalized =
+            if route.scheme() == "https" && route.host().is_some_and(is_onelake_storage_host) {
+                let abfs = normalize_https_azure_prefix(location)?;
+                Some(StorageLocationPrefix::parse_credential_prefix(&abfs).ok()?)
+            } else if is_routable_cloud_location(&route) {
+                None
+            } else {
+                return None;
+            };
+        Some(Self {
+            location,
+            route,
+            normalized,
+        })
+    }
+
+    fn prefix(&self) -> &StorageLocationPrefix {
+        self.normalized.as_ref().unwrap_or(&self.route)
+    }
+}
+
 fn parse_iceberg_prefix(raw: &str) -> Option<(Cow<'_, str>, IcebergCredentialPrefix)> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         return None;
@@ -357,33 +390,25 @@ fn is_strict_ancestor(prefix: &StorageLocationPrefix, target: &StorageLocationPr
         && prefix.decoded_segments().len() < target.decoded_segments().len()
 }
 
-/// Rewrites the leading `root_prefix` segments of a strict sub-prefix entry to match
-/// `trimmed_root_location`'s raw spelling when they differ in percent-encoding (e.g.
-/// `my%20table/data` under `my table`, `%3a` vs `%3A`, `=` vs `%3D`), returning
-/// `Some((aligned_location, aligned_prefix))` when rewritten so Iceberg `Path::parse`
-/// produces a prefix matching raw `StoreContext` object paths, or `None` when no
-/// alignment is needed.
+/// Preserve the target URL and raw path spelling when a credential uses an
+/// endpoint alias, HTTPS path-style addressing, or different percent-encoding.
 fn align_subprefix_location(
-    trimmed_root_location: &str,
-    root_prefix: &StorageLocationPrefix,
+    root: &CredentialTarget<'_>,
     entry_prefix: &StorageLocationPrefix,
-) -> Option<(String, StorageLocationPrefix)> {
-    if !is_strict_ancestor(root_prefix, entry_prefix) {
+) -> Option<String> {
+    let root_prefix = root.prefix();
+    if root.normalized.is_some() && root_prefix == entry_prefix {
+        return Some(root.location.to_string());
+    }
+    if !is_strict_ancestor(root_prefix, entry_prefix) || exact_raw_covers(&root.route, entry_prefix)
+    {
         return None;
     }
-    let root_raw = root_prefix.raw_segments();
-    let entry_raw = entry_prefix.raw_segments();
-    if entry_prefix.authority() == root_prefix.authority() && entry_raw.starts_with(root_raw) {
-        return None;
-    }
-    let trailing = entry_raw.get(root_raw.len()..)?;
-    if trailing.is_empty() {
-        return None;
-    }
-    let base = trimmed_root_location.trim_end_matches('/');
-    let aligned_location = format!("{base}/{}", trailing.join("/"));
-    let aligned_prefix = StorageLocationPrefix::parse_credential_prefix(&aligned_location).ok()?;
-    Some((aligned_location, aligned_prefix))
+    let trailing = entry_prefix
+        .raw_segments()
+        .get(root_prefix.raw_segments().len()..)?;
+    let base = root.location.trim_end_matches('/');
+    Some(format!("{base}/{}", trailing.join("/")))
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -848,34 +873,26 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
     table_config: Option<&HashMap<String, String>>,
     storage_credentials: Option<&[crate::r#gen::StorageCredential]>,
 ) -> CatalogResult<Vec<ScopedTableStorageCredentials>> {
-    let trimmed_table_location = table_location.trim();
-    let Ok(table_prefix) = StorageLocationPrefix::parse_credential_prefix(trimmed_table_location)
-    else {
+    let Some(table) = CredentialTarget::parse(table_location) else {
         return Ok(Vec::new());
     };
-    if !is_routable_cloud_location(&table_prefix) {
-        return Ok(Vec::new());
-    }
-
-    let parsed_additional_locations: Vec<(&str, StorageLocationPrefix)> =
-        additional_table_locations
-            .iter()
-            .filter_map(|extra| {
-                let trimmed = extra.trim();
-                let prefix = StorageLocationPrefix::parse_credential_prefix(trimmed).ok()?;
-                is_routable_disjoint_location(&prefix).then_some((trimmed, prefix))
-            })
-            .collect();
-    let out_of_root_extras: Vec<(&str, &StorageLocationPrefix)> = parsed_additional_locations
+    let table_prefix = table.prefix();
+    let parsed_additional_locations: Vec<_> = additional_table_locations
         .iter()
-        .filter(|(_, extra)| !table_prefix.covers(extra))
-        .map(|(raw, extra)| (*raw, extra))
+        .filter_map(|extra| CredentialTarget::parse(extra))
+        .filter(|extra| is_routable_disjoint_location(extra.prefix()))
+        .collect();
+    let out_of_root_extras: Vec<_> = parsed_additional_locations
+        .iter()
+        .filter(|extra| !table.route.covers(&extra.route))
         .collect();
 
-    let mut table_roots: Vec<&StorageLocationPrefix> =
-        Vec::with_capacity(1 + parsed_additional_locations.len());
-    table_roots.push(&table_prefix);
-    table_roots.extend(parsed_additional_locations.iter().map(|(_, p)| p));
+    let mut table_roots = vec![table_prefix];
+    table_roots.extend(
+        parsed_additional_locations
+            .iter()
+            .map(CredentialTarget::prefix),
+    );
 
     let mut best_table_match: Option<(PrefixRank, ExtractedCredential)> = None;
     let mut additional: Vec<(
@@ -896,7 +913,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
         )?;
 
         best_table_match =
-            select_best_covering(&table_prefix, &parsed, catalog_props, table_config, None)?;
+            select_best_covering(table_prefix, &parsed, catalog_props, table_config, None)?;
 
         // Collect remaining non-ancestor routes (sub-prefixes and unrelated disjoint cloud
         // prefixes), enforcing `!is_bucket_root()`, aligning percent-mismatched sub-prefixes
@@ -907,7 +924,7 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
                 continue;
             };
             if entry_loc.is_bucket_root()
-                || location_covers_with_fabric_alias(entry_loc, &table_prefix)
+                || location_covers_with_fabric_alias(entry_loc, table_prefix)
             {
                 continue;
             }
@@ -915,13 +932,13 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             // prefix covering `write.data.path` and sibling tables) must not be installed
             // verbatim; clamp them strictly to the validated `additional_table_locations` below.
             let covers_extra_outside_table_roots =
-                !location_covers_with_fabric_alias(&table_prefix, entry_loc)
+                !location_covers_with_fabric_alias(table_prefix, entry_loc)
                     && !out_of_root_extras
                         .iter()
-                        .any(|(_, extra)| is_strict_ancestor(extra, entry_loc))
+                        .any(|extra| is_strict_ancestor(extra.prefix(), entry_loc))
                     && out_of_root_extras
                         .iter()
-                        .any(|(_, extra)| location_covers_with_fabric_alias(entry_loc, extra));
+                        .any(|extra| location_covers_with_fabric_alias(entry_loc, extra.prefix()));
             if covers_extra_outside_table_roots {
                 continue;
             }
@@ -931,51 +948,51 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
 
             let exact_extra_matches = out_of_root_extras
                 .iter()
-                .any(|(_, extra)| extra.covers(entry_loc) || entry_loc.covers(extra));
+                .any(|extra| extra.prefix().covers(entry_loc) || entry_loc.covers(extra.prefix()));
             let aligned = if exact_extra_matches {
                 out_of_root_extras
                     .iter()
-                    .filter(|(_, extra)| extra.covers(entry_loc))
-                    .find_map(|(raw_extra, extra)| {
-                        align_subprefix_location(raw_extra, extra, entry_loc)
-                    })
+                    .filter(|extra| extra.prefix().covers(entry_loc))
+                    .find_map(|extra| align_subprefix_location(extra, entry_loc))
             } else {
-                align_subprefix_location(trimmed_table_location, &table_prefix, entry_loc).or_else(
-                    || {
-                        out_of_root_extras.iter().find_map(|(raw_extra, extra)| {
-                            align_subprefix_location(raw_extra, extra, entry_loc)
-                        })
-                    },
-                )
+                align_subprefix_location(&table, entry_loc).or_else(|| {
+                    out_of_root_extras
+                        .iter()
+                        .find_map(|extra| align_subprefix_location(extra, entry_loc))
+                })
             };
 
-            let (route_location, dedup_key, rank) =
-                if let Some((aligned_location, aligned_prefix)) = aligned {
-                    let Some(entry_rank) = location_covers_rank(entry_loc, &aligned_prefix) else {
-                        continue;
-                    };
-                    let superseded = parsed.iter().any(|other| {
-                        prefix_covers(&other.prefix, &aligned_prefix)
-                            .is_some_and(|other_rank| other_rank > entry_rank)
-                            && other
-                                .credential_for_target(
-                                    &aligned_prefix,
-                                    catalog_props,
-                                    table_config,
-                                    None,
-                                )
-                                .is_ok_and(|c| c.is_usable())
-                    });
-                    if superseded {
-                        continue;
-                    }
-                    (aligned_location, aligned_prefix, entry_rank)
-                } else {
-                    let Some(entry_rank) = location_covers_rank(entry_loc, entry_loc) else {
-                        continue;
-                    };
-                    (entry.raw_prefix.to_string(), entry_loc.clone(), entry_rank)
+            let (route_location, dedup_key, rank) = if let Some(aligned_location) = aligned {
+                let Some(target) = CredentialTarget::parse(&aligned_location) else {
+                    continue;
                 };
+                let aligned_prefix = target.prefix();
+                let Some(entry_rank) = location_covers_rank(entry_loc, aligned_prefix) else {
+                    continue;
+                };
+                let superseded = parsed.iter().any(|other| {
+                    prefix_covers(&other.prefix, aligned_prefix)
+                        .is_some_and(|other_rank| other_rank > entry_rank)
+                        && other
+                            .credential_for_target(
+                                aligned_prefix,
+                                catalog_props,
+                                table_config,
+                                None,
+                            )
+                            .is_ok_and(|c| c.is_usable())
+                });
+                if superseded {
+                    continue;
+                }
+                let route = target.route;
+                (aligned_location, route, entry_rank)
+            } else {
+                let Some(entry_rank) = location_covers_rank(entry_loc, entry_loc) else {
+                    continue;
+                };
+                (entry.raw_prefix.to_string(), entry_loc.clone(), entry_rank)
+            };
 
             upsert_additional_route(&mut additional, dedup_key, rank, route_location, extracted);
         }
@@ -983,25 +1000,25 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
         // Bind clamped routes for explicit table-owned locations outside `table_location`
         // (e.g. `write.data.path` / `write.metadata.path`) when a covering entry exists
         // and no exact-authority, exact-raw route already covers them.
-        for (trimmed_extra, extra_prefix) in &parsed_additional_locations {
-            if best_table_match.is_some() && exact_raw_covers(&table_prefix, extra_prefix) {
+        for extra in &parsed_additional_locations {
+            if best_table_match.is_some() && exact_raw_covers(&table.route, &extra.route) {
                 continue;
             }
             if additional
                 .iter()
-                .any(|(prefix, _, _, _)| exact_raw_covers(prefix, extra_prefix))
+                .any(|(prefix, _, _, _)| exact_raw_covers(prefix, &extra.route))
             {
                 continue;
             }
             if let Some((_, extracted)) =
-                select_best_covering(extra_prefix, &parsed, catalog_props, table_config, None)?
-                && let Some(rank) = location_covers_rank(extra_prefix, extra_prefix)
+                select_best_covering(extra.prefix(), &parsed, catalog_props, table_config, None)?
+                && let Some(rank) = location_covers_rank(extra.prefix(), extra.prefix())
             {
                 upsert_additional_route(
                     &mut additional,
-                    extra_prefix.clone(),
+                    extra.route.clone(),
                     rank,
-                    (*trimmed_extra).to_string(),
+                    extra.location.to_string(),
                     extracted,
                 );
             }
@@ -1026,15 +1043,14 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
     if let Some((_, extracted)) = best_table_match {
         match extracted {
             ExtractedCredential::Vended(credentials) => {
-                vended_prefixes.push(table_prefix.clone());
+                vended_prefixes.push(table.route.clone());
                 result.push(ScopedTableStorageCredentials::vended(
-                    trimmed_table_location,
+                    table.location,
                     credentials,
                 ));
             }
             ExtractedCredential::RemoteSigning => {
-                remote_signing_routes
-                    .push((table_prefix.clone(), trimmed_table_location.to_string()));
+                remote_signing_routes.push((table.route.clone(), table.location.to_string()));
             }
             ExtractedCredential::None => {}
         }
@@ -1069,32 +1085,32 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
     // vended credentials nor an authoritative remote-signing decision. Never synthesize vended
     // credentials from static `catalog_props` alone.
     if let ExtractedCredential::Vended(credentials) =
-        extract_legacy_table_config_credential(&table_prefix, catalog_props, table_config, None)?
+        extract_legacy_table_config_credential(table_prefix, catalog_props, table_config, None)?
     {
         result.push(ScopedTableStorageCredentials::vended(
-            trimmed_table_location,
+            table.location,
             credentials,
         ));
         let mut legacy_extra_prefixes: Vec<StorageLocationPrefix> = Vec::new();
-        for (trimmed_extra, extra_prefix) in &parsed_additional_locations {
-            if exact_raw_covers(&table_prefix, extra_prefix)
+        for extra in &parsed_additional_locations {
+            if exact_raw_covers(&table.route, &extra.route)
                 || legacy_extra_prefixes
                     .iter()
-                    .any(|prefix| exact_raw_covers(prefix, extra_prefix))
+                    .any(|prefix| exact_raw_covers(prefix, &extra.route))
             {
                 continue;
             }
             if let ExtractedCredential::Vended(extra_creds) =
                 extract_legacy_table_config_credential(
-                    extra_prefix,
+                    extra.prefix(),
                     catalog_props,
                     table_config,
                     None,
                 )?
             {
-                legacy_extra_prefixes.push(extra_prefix.clone());
+                legacy_extra_prefixes.push(extra.route.clone());
                 result.push(ScopedTableStorageCredentials::vended(
-                    *trimmed_extra,
+                    extra.location,
                     extra_creds,
                 ));
             }
@@ -1115,17 +1131,14 @@ pub(crate) fn select_refreshed_storage_credential(
     storage_credentials: &[crate::r#gen::StorageCredential],
     table_config: Option<&HashMap<String, String>>,
 ) -> CatalogResult<RefreshedStorageCredential> {
-    let trimmed_target = target_location.trim();
-    let Ok(target_prefix) = StorageLocationPrefix::parse_credential_prefix(trimmed_target) else {
+    let Some(target) = CredentialTarget::parse(target_location) else {
         return Ok(RefreshedStorageCredential::NotFound);
     };
-    if !is_routable_cloud_location(&target_prefix) {
-        return Ok(RefreshedStorageCredential::NotFound);
-    }
+    let target_prefix = target.prefix();
 
     let parsed = parse_storage_credentials(
         storage_credentials,
-        &[&target_prefix],
+        &[target_prefix],
         false,
         catalog_props,
         table_config,
@@ -1133,7 +1146,7 @@ pub(crate) fn select_refreshed_storage_credential(
     )?;
 
     if let Some((_, extracted)) = select_best_covering(
-        &target_prefix,
+        target_prefix,
         &parsed,
         catalog_props,
         table_config,
@@ -1151,7 +1164,7 @@ pub(crate) fn select_refreshed_storage_credential(
     }
 
     match extract_legacy_table_config_credential(
-        &target_prefix,
+        target_prefix,
         catalog_props,
         table_config,
         s3_defaults,
@@ -1358,6 +1371,105 @@ mod tests {
             }
         );
         assert_eq!(table_creds.expires_at_ms, Some(1_850_000_000_000));
+    }
+
+    #[test]
+    fn onelake_https_targets_preserve_routes_during_selection_and_refresh() {
+        let catalog_props = HashMap::new();
+        let table = "https://onelake.dfs.fabric.microsoft.com/My%20Workspace/lh/Tables/t%3D1";
+        let data = "https://onelake.blob.fabric.microsoft.com/My%20Workspace/lh/Files/data/t";
+        let metadata =
+            "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh/Tables/t%3D1/metadata";
+        let credential = |prefix: &str, token: &str| crate::r#gen::StorageCredential {
+            prefix: prefix.to_string(),
+            config: HashMap::from([(
+                "adls.sas-token.onelake.dfs.fabric.microsoft.com".to_string(),
+                token.to_string(),
+            )]),
+        };
+        let entries = [
+            credential(
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh/Tables",
+                "root",
+            ),
+            credential(
+                "https://onelake.blob.fabric.microsoft.com/My%20Workspace/lh/Tables/t=1/stats",
+                "stats",
+            ),
+            credential(
+                "https://onelake.dfs.fabric.microsoft.com/My%20Workspace/lh/Files",
+                "data",
+            ),
+        ];
+        let routes = extract_table_storage_credentials_with_locations(
+            table,
+            &[data.to_string(), metadata.to_string()],
+            &catalog_props,
+            None,
+            Some(&entries),
+        )
+        .unwrap();
+        let stats = format!("{table}/stats");
+        let expected = [
+            (table, "root"),
+            (&stats, "stats"),
+            (data, "data"),
+            (metadata, "root"),
+        ];
+        assert_eq!(routes.len(), expected.len());
+        for (location, token) in expected {
+            let credentials = TableStorageCredentials {
+                credential: StorageCredential::AzureSas {
+                    token: token.to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::ReadWrite,
+            };
+            assert!(routes.contains(&ScopedTableStorageCredentials::vended(
+                location,
+                credentials.clone()
+            )));
+            assert_eq!(
+                select_refreshed_storage_credential(location, &catalog_props, None, &entries, None)
+                    .unwrap(),
+                RefreshedStorageCredential::Vended(credentials)
+            );
+        }
+        assert_eq!(
+            select_refreshed_storage_credential(
+                "https://onelake.dfs.fabric.microsoft.com/other/lh/Tables/t%3D1",
+                &catalog_props,
+                None,
+                &entries,
+                None,
+            )
+            .unwrap(),
+            RefreshedStorageCredential::NotFound
+        );
+    }
+
+    #[test]
+    fn onelake_https_data_path_under_abfs_table_needs_a_distinct_store_route() {
+        let table = "abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Tables/t";
+        let data = "https://onelake.dfs.fabric.microsoft.com/ws/lh/Tables/t/data";
+        let entry = crate::r#gen::StorageCredential {
+            prefix: table.to_string(),
+            config: HashMap::from([(
+                "adls.sas-token.onelake.dfs.fabric.microsoft.com".to_string(),
+                "sas".to_string(),
+            )]),
+        };
+        let routes = extract_table_storage_credentials_with_locations(
+            table,
+            &[data.to_string()],
+            &HashMap::new(),
+            None,
+            Some(&[entry]),
+        )
+        .unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].location, table);
+        assert_eq!(routes[1].location, data);
     }
 
     #[test]

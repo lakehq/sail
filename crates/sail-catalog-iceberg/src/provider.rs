@@ -2849,11 +2849,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 initial_credentials,
                 TableStorageCredentialsUpdate::NoneIssued
             )
-            && result.storage_credentials.is_none()
+            && result
+                .storage_credentials
+                .as_ref()
+                .is_none_or(Vec::is_empty)
         {
-            // Some Iceberg REST catalogs (e.g. Microsoft Fabric OneLake) omit inline
-            // `storage-credentials` from `POST /tables` responses and serve them only via
-            // `GET /tables/{table}/credentials`. Fetch on demand before the CTAS writer runs.
+            // Some catalogs serve credentials only via GET /tables/{table}/credentials.
+            // Fetch on demand before the CTAS writer runs.
             initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
         }
         let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
@@ -3226,11 +3228,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         .map_err(|e| match e.status() {
             Some(reqwest::StatusCode::NOT_FOUND) => {
                 if let Some(kind) = e.error_type() {
-                    // The rename endpoint also returns 404 for a missing target namespace.
                     if Self::is_namespace_not_found_error(destination_database, kind, e.message()) {
                         return CatalogError::NotFound(
                             CatalogObject::Namespace,
-                            quote_namespace_if_needed(destination_database),
+                            Self::resolve_missing_rename_namespace(
+                                database,
+                                destination_database,
+                                e.message(),
+                            ),
                         );
                     }
                     if let Some(err) = Self::map_not_found_error(database, table, kind, e.message())
@@ -6970,6 +6975,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_table_fetches_missing_credentials_only_before_writing() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        for (write, empty_array) in [(true, false), (true, true), (false, true)] {
+            let ctx =
+                TestContext::new_with_vended_credentials(Some("rest"), HashMap::new(), true).await;
+            let mut response = create_table_response_with_access_session_hints();
+            response["config"] = serde_json::json!({});
+            if empty_array {
+                response["storage-credentials"] = serde_json::json!([]);
+            } else {
+                response
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("storage-credentials");
+            }
+            ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+                .await;
+            let mut options = simple_create_table_options();
+            options.is_write_precondition = write;
+            let (_, update) = ctx
+                .catalog
+                .create_table_with_credentials(&namespace, "table1", options)
+                .await
+                .unwrap();
+            if write {
+                assert!(matches!(
+                    update,
+                    TableStorageCredentialsUpdate::FetchOnDemand
+                ));
+            } else {
+                assert!(matches!(update, TableStorageCredentialsUpdate::NoneIssued));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn create_table_validates_nested_field_ids_before_writing() {
         for is_write_precondition in [false, true] {
             let ctx = TestContext::new(Some("test")).await;
@@ -10393,6 +10434,16 @@ mod tests {
         let src = Namespace::try_from(vec!["db1".to_string()]).unwrap();
         let dst = Namespace::try_from(vec!["db2".to_string()]).unwrap();
         for (kind, message, expected) in [
+            (
+                "NoSuchNamespaceException",
+                "Namespace does not exist: db1",
+                Some((CatalogObject::Namespace, "db1")),
+            ),
+            (
+                "NoSuchNamespaceException",
+                "Namespace does not exist",
+                Some((CatalogObject::Namespace, "db1 or db2")),
+            ),
             (
                 "NoSuchNamespaceException",
                 "Namespace does not exist: db2",
