@@ -8,9 +8,11 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema as ArrowSch
 use datafusion_common::{DataFusionError, Result};
 use sail_common_datafusion::variant::variant_storage_types_equivalent;
 
-use crate::spec::TableMetadata;
 use crate::spec::schema::{Schema as IcebergSchema, SchemaBuilder};
-use crate::spec::types::{ListType, MapType, NestedField, PrimitiveType, StructType, Type};
+use crate::spec::types::{
+    ListType, MapType, NestedField, NestedFieldRef, PrimitiveType, StructType, Type,
+};
+use crate::spec::{FormatVersion, Literal, TableMetadata};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaMode {
@@ -877,6 +879,248 @@ impl SchemaEvolver {
     }
 }
 
+/// Validates that files written under `writer_schema` remain Iceberg-compatible with
+/// `table_meta.current_schema()` at commit time.
+pub(crate) fn validate_writer_schema_compatibility(
+    writer_schema: &IcebergSchema,
+    table_meta: &TableMetadata,
+) -> Result<()> {
+    let current_schema = table_meta.current_schema().ok_or_else(|| {
+        DataFusionError::Plan(
+            "Iceberg commit failed: table metadata is missing current schema".to_string(),
+        )
+    })?;
+    if writer_schema == current_schema {
+        return Ok(());
+    }
+    validate_struct_compatibility(
+        writer_schema.as_struct(),
+        current_schema.as_struct(),
+        current_schema,
+        table_meta.format_version,
+        "",
+    )
+}
+
+fn qualified_field_name(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+fn is_compatible_primitive_evolution(writer: &PrimitiveType, current: &PrimitiveType) -> bool {
+    writer == current
+        || matches!(
+            (writer, current),
+            (PrimitiveType::Int, PrimitiveType::Long)
+                | (PrimitiveType::Float, PrimitiveType::Double)
+        )
+        || matches!(
+            (writer, current),
+            (
+                PrimitiveType::Decimal {
+                    precision: wp,
+                    scale: ws,
+                },
+                PrimitiveType::Decimal {
+                    precision: cp,
+                    scale: cs,
+                },
+            ) if ws == cs && cp >= wp
+        )
+}
+
+fn ensure_field_tree_absent_from_schema(
+    field: &NestedFieldRef,
+    current_root: &IcebergSchema,
+    path: &str,
+) -> Result<()> {
+    if current_root.field_by_id(field.id).is_some() {
+        return Err(DataFusionError::Plan(format!(
+            "Iceberg commit failed: field '{}' (id={}) changed structural position in the current table schema. Reload table metadata and retry.",
+            path, field.id
+        )));
+    }
+    match field.field_type.as_ref() {
+        Type::Struct(struct_type) => {
+            for child in struct_type.fields() {
+                let child_path = qualified_field_name(path, &child.name);
+                ensure_field_tree_absent_from_schema(child, current_root, &child_path)?;
+            }
+        }
+        Type::List(list_type) => {
+            let child_path = qualified_field_name(path, "element");
+            ensure_field_tree_absent_from_schema(
+                &list_type.element_field,
+                current_root,
+                &child_path,
+            )?;
+        }
+        Type::Map(map_type) => {
+            let key_path = qualified_field_name(path, "key");
+            ensure_field_tree_absent_from_schema(&map_type.key_field, current_root, &key_path)?;
+            let value_path = qualified_field_name(path, "value");
+            ensure_field_tree_absent_from_schema(&map_type.value_field, current_root, &value_path)?;
+        }
+        Type::Primitive(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_struct_compatibility(
+    writer_struct: &StructType,
+    current_struct: &StructType,
+    current_root: &IcebergSchema,
+    format_version: FormatVersion,
+    prefix: &str,
+) -> Result<()> {
+    let writer_by_id: HashMap<i32, &NestedFieldRef> = writer_struct
+        .fields()
+        .iter()
+        .map(|field| (field.id, field))
+        .collect();
+    let current_by_id: HashMap<i32, &NestedFieldRef> = current_struct
+        .fields()
+        .iter()
+        .map(|field| (field.id, field))
+        .collect();
+
+    for writer_field in writer_struct.fields() {
+        let path = qualified_field_name(prefix, &writer_field.name);
+        if let Some(current_field) = current_by_id.get(&writer_field.id) {
+            validate_nested_field_compatibility(
+                writer_field,
+                current_field,
+                current_root,
+                format_version,
+                &path,
+            )?;
+        } else {
+            ensure_field_tree_absent_from_schema(writer_field, current_root, &path)?;
+        }
+    }
+
+    for current_field in current_struct.fields() {
+        if writer_by_id.contains_key(&current_field.id) {
+            continue;
+        }
+        let has_valid_initial_default = format_version >= FormatVersion::V3
+            && current_field
+                .initial_default
+                .as_ref()
+                .is_some_and(|value| !matches!(value, Literal::Null));
+        if current_field.required && !has_valid_initial_default {
+            let path = qualified_field_name(prefix, &current_field.name);
+            return Err(DataFusionError::Plan(format!(
+                "Iceberg commit failed: current table schema requires field '{}' (id={}) which is absent from the writer schema. Reload table metadata and retry.",
+                path, current_field.id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_nested_field_compatibility(
+    writer_field: &NestedFieldRef,
+    current_field: &NestedFieldRef,
+    current_root: &IcebergSchema,
+    format_version: FormatVersion,
+    path: &str,
+) -> Result<()> {
+    if !writer_field.required && current_field.required {
+        return Err(DataFusionError::Plan(format!(
+            "Iceberg commit failed: field '{}' (id={}) became required in the current table schema. Reload table metadata and retry.",
+            path, writer_field.id
+        )));
+    }
+    validate_type_compatibility(
+        writer_field.field_type.as_ref(),
+        current_field.field_type.as_ref(),
+        current_root,
+        format_version,
+        path,
+    )
+}
+
+fn validate_type_compatibility(
+    writer_type: &Type,
+    current_type: &Type,
+    current_root: &IcebergSchema,
+    format_version: FormatVersion,
+    path: &str,
+) -> Result<()> {
+    match (writer_type, current_type) {
+        (Type::Primitive(PrimitiveType::Unknown), _) if format_version >= FormatVersion::V3 => {
+            Ok(())
+        }
+        (Type::Primitive(writer_prim), Type::Primitive(current_prim)) => {
+            if is_compatible_primitive_evolution(writer_prim, current_prim) {
+                Ok(())
+            } else {
+                Err(DataFusionError::Plan(format!(
+                    "Iceberg commit failed: incompatible schema change for field '{}' from {} to {}. Reload table metadata and retry.",
+                    path, writer_prim, current_prim
+                )))
+            }
+        }
+        (Type::Struct(writer_struct), Type::Struct(current_struct)) => {
+            validate_struct_compatibility(
+                writer_struct,
+                current_struct,
+                current_root,
+                format_version,
+                path,
+            )
+        }
+        (Type::List(writer_list), Type::List(current_list)) => {
+            if writer_list.element_field.id != current_list.element_field.id {
+                return Err(DataFusionError::Plan(format!(
+                    "Iceberg commit failed: list element field id changed for '{}' from {} to {}. Reload table metadata and retry.",
+                    path, writer_list.element_field.id, current_list.element_field.id
+                )));
+            }
+            let element_path = qualified_field_name(path, "element");
+            validate_nested_field_compatibility(
+                &writer_list.element_field,
+                &current_list.element_field,
+                current_root,
+                format_version,
+                &element_path,
+            )
+        }
+        (Type::Map(writer_map), Type::Map(current_map)) => {
+            // Compare the entire key recursively. Dropping a struct field can collapse
+            // distinct keys even when all remaining field IDs are unchanged.
+            if writer_map.key_field != current_map.key_field {
+                return Err(DataFusionError::Plan(format!(
+                    "Iceberg commit failed: map key changed for '{path}'. Reload table metadata and retry."
+                )));
+            }
+            if writer_map.value_field.id != current_map.value_field.id {
+                return Err(DataFusionError::Plan(format!(
+                    "Iceberg commit failed: map value field id changed for '{}' from {} to {}. Reload table metadata and retry.",
+                    path, writer_map.value_field.id, current_map.value_field.id
+                )));
+            }
+            let value_path = qualified_field_name(path, "value");
+            validate_nested_field_compatibility(
+                &writer_map.value_field,
+                &current_map.value_field,
+                current_root,
+                format_version,
+                &value_path,
+            )
+        }
+        _ => Err(DataFusionError::Plan(format!(
+            "Iceberg commit failed: incompatible schema change for field '{}' from {} to {}. Reload table metadata and retry.",
+            path, writer_type, current_type
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -1299,6 +1543,213 @@ mod tests {
         assert!(
             msg.contains("Partition field"),
             "expected partition validation error, got {msg}"
+        );
+    }
+
+    #[test]
+    fn writer_schema_compatibility_rejects_map_key_changes_but_allows_value_changes() -> Result<()>
+    {
+        use crate::datasource::type_converter::arrow_schema_to_iceberg;
+
+        let map_schema = |key: Vec<Field>, value: Vec<Field>| {
+            Schema::new(vec![Field::new_map(
+                "m",
+                "entries",
+                Field::new_struct("key", key, false),
+                Field::new_struct("value", value, true),
+                false,
+                true,
+            )])
+        };
+        let a = || Field::new("a", DataType::Int32, true);
+        let b = || Field::new("b", DataType::Int32, true);
+        let both = || vec![a(), b()];
+        let input = arrow_schema_to_iceberg(&map_schema(both(), both()))?;
+        let writer = SchemaEvolver::assign_schema_field_ids(&input)?;
+        let metadata = test_table_metadata(writer.clone(), None);
+        let validate_overwrite = |schema: Schema| {
+            let current = SchemaEvolver::evolve(&metadata, &schema, Some(SchemaMode::Overwrite))
+                .expect("overwrite schema");
+            assert_eq!(
+                writer.field_id_by_name("m.key"),
+                current.iceberg_schema.field_id_by_name("m.key")
+            );
+            validate_writer_schema_compatibility(
+                &writer,
+                &test_table_metadata(current.iceberg_schema, None),
+            )
+        };
+
+        validate_overwrite(map_schema(both(), vec![a()]))?;
+        for changed_key in [
+            vec![a()],
+            vec![a(), b(), Field::new("c", DataType::Int32, true)],
+            vec![a(), Field::new("b", DataType::Int64, true)],
+        ] {
+            assert!(matches!(
+                validate_overwrite(map_schema(changed_key, both())),
+                Err(DataFusionError::Plan(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writer_schema_compatibility_allows_compatible_ddl_and_rejects_incompatible_changes() {
+        let writer = IcebergSchema::builder()
+            .with_schema_id(0)
+            .with_fields([
+                Arc::new(NestedField::optional(
+                    1,
+                    "x",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "f",
+                    Type::Primitive(PrimitiveType::Float),
+                )),
+                Arc::new(NestedField::optional(
+                    3,
+                    "d",
+                    Type::Primitive(PrimitiveType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    }),
+                )),
+            ])
+            .build()
+            .expect("writer schema");
+
+        // Rename, optional addition, required->optional loosening, and legal promotions succeed.
+        let compatible = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields([
+                Arc::new(NestedField::optional(
+                    1,
+                    "x_renamed",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "f",
+                    Type::Primitive(PrimitiveType::Double),
+                )),
+                Arc::new(NestedField::optional(
+                    3,
+                    "d",
+                    Type::Primitive(PrimitiveType::Decimal {
+                        precision: 18,
+                        scale: 2,
+                    }),
+                )),
+                Arc::new(NestedField::optional(
+                    4,
+                    "extra",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("compatible schema");
+        assert!(
+            validate_writer_schema_compatibility(&writer, &test_table_metadata(compatible, None))
+                .is_ok()
+        );
+
+        // Incompatible primitive type change on reused field ID (INT -> STRING) fails.
+        let int_to_string = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "x",
+                Type::Primitive(PrimitiveType::String),
+            ))])
+            .build()
+            .expect("string schema");
+        assert!(
+            validate_writer_schema_compatibility(
+                &writer,
+                &test_table_metadata(int_to_string, None)
+            )
+            .is_err()
+        );
+
+        // Incompatible primitive -> struct change on reused field ID fails.
+        let int_to_struct = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "x",
+                Type::Struct(StructType::new(vec![Arc::new(NestedField::required(
+                    10,
+                    "a",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])),
+            ))])
+            .build()
+            .expect("struct schema");
+        assert!(
+            validate_writer_schema_compatibility(
+                &writer,
+                &test_table_metadata(int_to_struct, None)
+            )
+            .is_err()
+        );
+
+        // Optional -> required tightening fails.
+        let tightened = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "x",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()
+            .expect("tightened schema");
+        assert!(
+            validate_writer_schema_compatibility(&writer, &test_table_metadata(tightened, None))
+                .is_err()
+        );
+
+        // Newly added required field without v3 non-null initial-default fails.
+        let new_required = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields([
+                Arc::new(NestedField::optional(
+                    1,
+                    "x",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::required(
+                    4,
+                    "req_new",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+            ])
+            .build()
+            .expect("new required schema");
+        assert!(
+            validate_writer_schema_compatibility(&writer, &test_table_metadata(new_required, None))
+                .is_err()
+        );
+
+        // Relocating an existing field ID into a nested struct fails.
+        let relocated = IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields([Arc::new(NestedField::optional(
+                10,
+                "wrapper",
+                Type::Struct(StructType::new(vec![Arc::new(NestedField::optional(
+                    1,
+                    "x",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])),
+            ))])
+            .build()
+            .expect("relocated schema");
+        assert!(
+            validate_writer_schema_compatibility(&writer, &test_table_metadata(relocated, None))
+                .is_err()
         );
     }
 
