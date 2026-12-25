@@ -222,6 +222,14 @@ pub trait CatalogProvider: Send + Sync {
         ))
     }
 
+    /// Pre-flight check for [`Self::register_iceberg_table`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::UnsupportedCapability(
+            "server-side Iceberg table registration".into(),
+        ))
+    }
+
     /// Register a metadata file on the catalog server and return its current snapshot summary.
     async fn register_iceberg_table(
         &self,
@@ -527,6 +535,15 @@ pub trait CatalogProvider: Send + Sync {
         options: DropTableOptions,
     ) -> CatalogResult<()>;
 
+    /// Pre-flight check for [`Self::rename_table`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "RENAME TABLE for catalog {}",
+            self.get_name()
+        )))
+    }
+
     async fn rename_table(
         &self,
         _database: &Namespace,
@@ -603,6 +620,15 @@ pub trait CatalogProvider: Send + Sync {
         options: DropViewOptions,
     ) -> CatalogResult<()>;
 
+    /// Pre-flight check for [`Self::rename_view`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "RENAME VIEW for catalog {}",
+            self.get_name()
+        )))
+    }
+
     /// Renames a view in the catalog.
     async fn rename_view(
         &self,
@@ -615,6 +641,14 @@ pub trait CatalogProvider: Send + Sync {
             "RENAME VIEW for catalog {}",
             self.get_name()
         )))
+    }
+
+    /// Pre-flight check for [`Self::register_iceberg_view`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::UnsupportedCapability(
+            "server-side Iceberg view registration".into(),
+        ))
     }
 
     /// Register an Iceberg view metadata file on the catalog server and return its status.

@@ -417,6 +417,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_table_supported().await
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -854,6 +858,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.validate_alter_table(format, options)
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_table_supported().await
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,
@@ -1063,6 +1071,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_view_supported().await
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -1097,6 +1109,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         })
         .await
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_view_supported().await
     }
 
     async fn register_iceberg_view(
@@ -1584,6 +1600,18 @@ mod tests {
                 entered.notify_one();
                 release.notified().await;
             }
+            Ok(())
+        }
+
+        async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+            Ok(())
+        }
+
+        async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+            Ok(())
+        }
+
+        async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
             Ok(())
         }
 

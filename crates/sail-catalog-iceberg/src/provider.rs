@@ -2522,6 +2522,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         Ok(())
     }
 
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        Ok(())
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -3169,6 +3173,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 format!("Failed to drop table: {e}"),
             )),
         }
+    }
+
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Ok(())
     }
 
     async fn rename_table(
@@ -3835,6 +3843,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            RENAME_VIEW_ENDPOINT,
+            RENAME_VIEW_ENDPOINT_NO_PREFIX,
+            "rename view",
+        )
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -3963,6 +3981,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
             Self::map_http_status_error(error.status(), message)
         })
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            REGISTER_VIEW_ENDPOINT,
+            REGISTER_VIEW_ENDPOINT_NO_PREFIX,
+            "register view",
+        )
     }
 
     async fn register_iceberg_view(

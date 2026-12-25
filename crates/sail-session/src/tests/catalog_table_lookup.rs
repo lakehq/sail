@@ -281,6 +281,10 @@ impl CatalogProvider for SnapshotCatalogProvider {
         self.inner.drop_table(database, table, options).await
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_table_supported().await
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,

@@ -239,6 +239,8 @@ impl CatalogManager {
         mut target: ResolvedCatalogTableReference,
         destination_is_unqualified: bool,
     ) -> CatalogResult<(ResolvedCatalogTableReference, ResolvedCatalogTableReference)> {
+        provider.check_rename_table_supported().await?;
+        let same_namespace = target.database == source.database;
         let found_source = find_case_insensitive_object_in_provider(
             provider,
             &source.database,
@@ -262,12 +264,11 @@ impl CatalogManager {
             }
             false
         };
-        if destination_is_unqualified {
+        if destination_is_unqualified || same_namespace {
             target.database = source.database.clone();
-        } else if !(source_found && target.database == source.database)
-            && let Some(resolved_target_db) =
-                resolve_existing_database_namespace_in_provider(provider, &target.database, true)
-                    .await?
+        } else if let Some(resolved_target_db) =
+            resolve_existing_database_namespace_in_provider(provider, &target.database, true)
+                .await?
         {
             target.database = resolved_target_db;
         }
@@ -431,6 +432,7 @@ impl CatalogManager {
         metadata_file: &str,
     ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
         let (provider, database, table) = self.resolve_object(table)?;
+        provider.check_register_iceberg_table_supported().await?;
         let (database, table, existing_is_view) = self
             .resolve_existing_object_for_create(&provider, &database, &table)
             .await?;

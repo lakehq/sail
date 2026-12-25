@@ -1309,6 +1309,10 @@ impl CatalogProvider for MemoryCatalogProvider {
         .map_err(|e| CatalogError::External(format!("DROP TABLE PURGE task failed: {e}")))?
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Ok(())
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,
@@ -1516,6 +1520,10 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
         }
+    }
+
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        Ok(())
     }
 
     async fn rename_view(

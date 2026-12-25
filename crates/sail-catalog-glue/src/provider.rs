@@ -2897,6 +2897,10 @@ impl CatalogProvider for GlueCatalogProvider {
         .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Ok(())
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,

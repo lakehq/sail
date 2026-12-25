@@ -253,6 +253,14 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         }
     }
 
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        self.run_read(
+            "check_register_iceberg_table_supported",
+            move |inner| async move { inner.check_register_iceberg_table_supported().await },
+        )
+        .await
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -645,6 +653,13 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.inner.validate_alter_table(format, options)
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.run_read("check_rename_table_supported", move |inner| async move {
+            inner.check_rename_table_supported().await
+        })
+        .await
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,
@@ -756,6 +771,13 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        self.run_read("check_rename_view_supported", move |inner| async move {
+            inner.check_rename_view_supported().await
+        })
+        .await
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -772,6 +794,14 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
                 .rename_view(&database, &view, &destination_database, &destination_view)
                 .await
         })
+        .await
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        self.run_read(
+            "check_register_iceberg_view_supported",
+            move |inner| async move { inner.check_register_iceberg_view_supported().await },
+        )
         .await
     }
 

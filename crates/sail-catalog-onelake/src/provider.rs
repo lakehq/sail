@@ -365,6 +365,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .await
     }
 
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_table_supported().await
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -582,6 +586,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_table(database, table, options).await
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_table_supported().await
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,
@@ -640,6 +648,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_view(database, view, options).await
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_view_supported().await
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -650,6 +662,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .rename_view(database, view, destination_database, destination_view)
             .await
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_view_supported().await
     }
 
     async fn register_iceberg_view(
@@ -686,6 +702,10 @@ mod tests {
     impl CatalogProvider for RecordingCatalog {
         fn get_name(&self) -> &str {
             "recording"
+        }
+
+        async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+            Ok(())
         }
 
         async fn rename_table(

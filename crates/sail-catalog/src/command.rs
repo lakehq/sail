@@ -1223,6 +1223,7 @@ impl CatalogCommand {
                 // stale.
                 let (provider, source, target) =
                     manager.resolve_rename_target(&table, &destination)?;
+                provider.check_rename_table_supported().await?;
                 let resolve_ci = manager.should_resolve_case_insensitively(provider.as_ref());
                 let destination_is_unqualified = destination.len() == 1;
                 let cache_scope = ListingCacheScope::resolve(ctx);
@@ -4410,6 +4411,10 @@ mod tests {
                 unreachable!()
             }
 
+            async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+                Ok(())
+            }
+
             async fn rename_table(
                 &self,
                 database: &crate::provider::Namespace,
@@ -4854,6 +4859,10 @@ mod tests {
                 unreachable!()
             }
 
+            async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+                Ok(())
+            }
+
             async fn rename_table(
                 &self,
                 _database: &crate::provider::Namespace,
@@ -5146,6 +5155,10 @@ mod tests {
                 _options: DropTableOptions,
             ) -> CatalogResult<()> {
                 self.run_ddl().await
+            }
+
+            async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+                Ok(())
             }
 
             async fn rename_table(
@@ -6732,6 +6745,10 @@ mod tests {
                 _options: DropTableOptions,
             ) -> CatalogResult<()> {
                 unreachable!()
+            }
+
+            async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+                Ok(())
             }
 
             async fn rename_table(

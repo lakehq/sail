@@ -7,7 +7,10 @@ use sail_common_datafusion::catalog::{TableKind, TableStatus, ViewResolutionCont
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::CatalogManager;
-use crate::manager::case::{ObjectLookupKind, is_not_found_or_remote_404};
+use crate::manager::case::{
+    ObjectLookupKind, find_case_insensitive_object_in_provider, is_not_found_or_remote_404,
+    resolve_existing_database_namespace_in_provider,
+};
 use crate::provider::{
     CreateTemporaryViewOptions, CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
@@ -455,46 +458,45 @@ impl CatalogManager {
             }
             (provider, database, name, target_database, target_name)
         };
+        provider.check_rename_view_supported().await?;
         if !case_sensitive && !provider.case_insensitive_identifiers() {
-            let found_source = self
-                .find_case_insensitive_object(
-                    &provider,
-                    &database,
-                    &name,
-                    ObjectLookupKind::ViewOnly,
-                )
-                .await?;
+            let same_namespace = target_database == database;
+            let found_source = find_case_insensitive_object_in_provider(
+                &provider,
+                &database,
+                &name,
+                ObjectLookupKind::ViewOnly,
+            )
+            .await?;
             let source_found = if let Some(found) = found_source {
                 database = found.database;
                 name = Arc::from(found.name);
                 true
             } else {
-                if let Some(resolved_src_db) = self
-                    .resolve_existing_database_namespace(&provider, &database)
-                    .await?
+                if let Some(resolved_src_db) =
+                    resolve_existing_database_namespace_in_provider(&provider, &database, true)
+                        .await?
                 {
                     database = resolved_src_db;
                 }
                 false
             };
-            if destination.len() == 1 && provider.is_session_local() {
+            if (destination.len() == 1 && provider.is_session_local()) || same_namespace {
                 target_database = database.clone();
-            } else if !(source_found && target_database == database)
-                && let Some(resolved_target_db) = self
-                    .resolve_existing_database_namespace(&provider, &target_database)
+            } else if let Some(resolved_target_db) =
+                resolve_existing_database_namespace_in_provider(&provider, &target_database, true)
                     .await?
             {
                 target_database = resolved_target_db;
             }
             if source_found
-                && let Some(existing) = self
-                    .find_case_insensitive_object(
-                        &provider,
-                        &target_database,
-                        &target_name,
-                        ObjectLookupKind::TableOrView,
-                    )
-                    .await?
+                && let Some(existing) = find_case_insensitive_object_in_provider(
+                    &provider,
+                    &target_database,
+                    &target_name,
+                    ObjectLookupKind::TableOrView,
+                )
+                .await?
             {
                 return Err(CatalogError::AlreadyExists(
                     if existing.is_view {
@@ -517,6 +519,7 @@ impl CatalogManager {
         metadata_file: &str,
     ) -> CatalogResult<TableStatus> {
         let (provider, database, view) = self.resolve_object(view)?;
+        provider.check_register_iceberg_view_supported().await?;
         let (database, view, existing_is_view) = self
             .resolve_existing_object_for_create(&provider, &database, &view)
             .await?;

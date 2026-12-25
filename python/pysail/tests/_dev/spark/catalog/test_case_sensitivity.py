@@ -426,3 +426,19 @@ def test_create_or_replace_view_rejects_case_insensitive_cycles(spark):
         spark.sql("USE default")
         for db in (db1, db2, db3):
             spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_unsupported_register_view_fails_fast_before_case_insensitive_checks(spark, tmp_path):
+    db = "cs_unsup_reg"
+    try:
+        spark.sql(f"CREATE DATABASE {db}")
+        tbl_loc = str(tmp_path / "existing_tbl")
+        spark.sql(f"CREATE TABLE {db}.existing_tbl (id INT) USING parquet LOCATION '{tbl_loc}'")
+
+        for target in (f"{db}.existing_tbl", f"{db.upper()}.EXISTING_TBL"):
+            with pytest.raises(SparkRuntimeException, match=r"(?i)unsupported catalog capability"):
+                spark.sql(
+                    f"CALL sail.system.register_view(view => '{target}', metadata_file => 'file:///tmp/v.json')"
+                ).collect()
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")

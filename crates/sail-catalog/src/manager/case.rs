@@ -742,6 +742,10 @@ mod tests {
             unreachable!()
         }
 
+        async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+            Ok(())
+        }
+
         async fn rename_table(
             &self,
             database: &Namespace,
