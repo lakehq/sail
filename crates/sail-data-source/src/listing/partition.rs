@@ -19,12 +19,14 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 use object_store::path::Path;
 use regex::Regex;
+use sail_common::datetime::calendar::truncate_nanos;
 use sail_common::datetime::parse::{TimestampParser, parse_date_string, parse_time_nanoseconds};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common::utils::hive_partition::{DEFAULT_PARTITION_NAME, unescape_path_name};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::OptionLayer;
+use sail_common_datafusion::metadata::field_time_precision;
 use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
@@ -1028,6 +1030,7 @@ fn parse_text_partition_value(
         DataType::Time32(_) | DataType::Time64(_) => {
             let nanos = parse_time_nanoseconds(value)
                 .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))?;
+            let nanos = truncate_nanos(nanos, field_time_precision(field).unwrap_or(9));
             ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
         }
         ty if ty.is_string() => ScalarValue::Utf8(Some(decoded.into_owned())).cast_to(ty),
