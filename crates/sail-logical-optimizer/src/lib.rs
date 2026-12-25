@@ -86,16 +86,16 @@ pub fn analyze_view_plan(mut plan: LogicalPlan, config: &ConfigOptions) -> Resul
     Ok(plan)
 }
 
-#[derive(Debug, Default)]
-struct DecorrelateLateralJoinWithCorrelationCasts(DecorrelateLateralJoin);
+#[derive(Debug)]
+struct RuleWithCorrelationCasts(Arc<dyn OptimizerRule + Send + Sync>);
 
-impl OptimizerRule for DecorrelateLateralJoinWithCorrelationCasts {
+impl OptimizerRule for RuleWithCorrelationCasts {
     fn name(&self) -> &str {
         self.0.name()
     }
 
     fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::TopDown)
+        self.0.apply_order()
     }
 
     fn rewrite(
@@ -153,13 +153,11 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 scalar_subquery_domain::NormalizeScalarSubqueryDomain,
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
-            custom.push(rule);
+            custom.push(Arc::new(RuleWithCorrelationCasts(rule)));
             continue;
         }
         if rule.name() == DecorrelateLateralJoin::new().name() {
-            custom.push(Arc::new(
-                DecorrelateLateralJoinWithCorrelationCasts::default(),
-            ));
+            custom.push(Arc::new(RuleWithCorrelationCasts(rule)));
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {

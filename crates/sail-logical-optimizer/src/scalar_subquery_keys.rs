@@ -744,6 +744,50 @@ fn lift_keys(
                 Ok(node.contains_outer_reference() && expressions_exist(node, is_grouping_id)?)
             })?)
     {
+        if !lift.grouping_ids_fit
+            && let Some(grouped) = &always_grouped
+            && !grouped.is_empty()
+        {
+            // When private keys would overflow DataFusion's 64-bit grouping-set mask, convert
+            // correlated `SparkCast(Column(col))` predicates over already-grouped columns into
+            // tagged `Expr::Cast` nodes so native `PullUpCorrelatedExpr` pulls them above the
+            // aggregate, where `lower_post_decorrelation_casts` restores `SparkCast`.
+            return plan.clone().transform_up(|node| match node {
+                LogicalPlan::Filter(mut filter) if filter.predicate.contains_outer() => {
+                    let rewritten = filter.predicate.transform_up(|expr| match expr {
+                        Expr::ScalarFunction(ref sf)
+                            if matches!(sf.args.as_slice(), [Expr::Column(c)] if grouped.contains(c)) =>
+                        {
+                            if let Some(sc) = sf.func.inner().downcast_ref::<SparkCast>()
+                                && !sc.is_try()
+                                && !sc.uses_query_start()
+                                && let [col_expr] = sf.args.as_slice()
+                            {
+                                let deferred_field = Arc::new(
+                                    sc.target_field()
+                                        .as_ref()
+                                        .clone()
+                                        .with_name(crate::type_coercion::DEFERRED_SPARK_CAST_FIELD_NAME),
+                                );
+                                return Ok(Transformed::yes(Expr::Cast(Cast::new_from_field(
+                                    Box::new(col_expr.clone()),
+                                    deferred_field,
+                                ))));
+                            }
+                            Ok(Transformed::no(expr))
+                        }
+                        other => Ok(Transformed::no(other)),
+                    })?;
+                    filter.predicate = rewritten.data;
+                    if rewritten.transformed {
+                        Ok(Transformed::yes(LogicalPlan::Filter(filter)))
+                    } else {
+                        Ok(Transformed::no(LogicalPlan::Filter(filter)))
+                    }
+                }
+                other => Ok(Transformed::no(other)),
+            });
+        }
         return Ok(Transformed::no(plan.clone()));
     }
     let schema = Arc::clone(plan.schema());

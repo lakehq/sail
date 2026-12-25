@@ -20,7 +20,8 @@ use sail_common::spec::{
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     cast_with_type_metadata, coerced_type_field, field_spark_interval_metadata,
-    field_time_precision, widen_mixed_time_arguments,
+    field_time_precision, field_with_time_precision, time_data_type_for_precision,
+    widen_mixed_time_arguments,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
@@ -590,31 +591,17 @@ fn resolve_temporal_add_sub(
                     unwrap_encoded_expr(e, outer, raw)
                 } else if raw.is_string() {
                     let unpacked = unwrap_encoded_expr(e, outer, raw);
-                    let parsed_ns = if is_try || !ansi_mode {
-                        try_cast(unpacked, DataType::Time64(TimeUnit::Nanosecond))
+                    let target_field = Arc::new(field_with_time_precision(
+                        Field::new("cast", time_data_type_for_precision(peer_precision), true),
+                        peer_precision,
+                    ));
+                    if is_try || !ansi_mode {
+                        Expr::TryCast(expr::TryCast::new_from_field(
+                            Box::new(unpacked),
+                            target_field,
+                        ))
                     } else {
-                        cast(unpacked, DataType::Time64(TimeUnit::Nanosecond))
-                    };
-                    if peer_precision == 9 {
-                        parsed_ns
-                    } else if peer_precision >= 7 {
-                        let step = 10_i64.pow(9 - u32::from(peer_precision));
-                        cast(
-                            (cast(parsed_ns, DataType::Int64) / lit(step)) * lit(step),
-                            DataType::Time64(TimeUnit::Nanosecond),
-                        )
-                    } else if peer_precision == 6 {
-                        cast(
-                            cast(parsed_ns, DataType::Int64) / lit(1_000_i64),
-                            DataType::Time64(TimeUnit::Microsecond),
-                        )
-                    } else {
-                        let step_ns = 10_i64.pow(9 - u32::from(peer_precision));
-                        let scale_us = 10_i64.pow(6 - u32::from(peer_precision));
-                        cast(
-                            (cast(parsed_ns, DataType::Int64) / lit(step_ns)) * lit(scale_us),
-                            DataType::Time64(TimeUnit::Microsecond),
-                        )
+                        Expr::Cast(expr::Cast::new_from_field(Box::new(unpacked), target_field))
                     }
                 } else {
                     cast(e, target_dt.clone())

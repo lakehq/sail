@@ -91,7 +91,7 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion, like_coercion, regex_coercion, type_union_coercion,
 };
 use sail_function::scalar::conversion::spark_cast::{
-    SparkCast, needs_spark_cast, spark_cast_preimage,
+    SparkCast, contains_temporal_or_interval_type, needs_spark_cast, spark_cast_preimage,
 };
 use sail_logical_plan::row_level::RowLevelWriteNode;
 
@@ -172,33 +172,6 @@ fn resolve_tz_pair<'a>(
     cache
         .as_ref()
         .ok_or_else(|| internal_datafusion_err!("timezone cache missing"))
-}
-
-fn contains_temporal_or_interval_type(dt: &DataType) -> bool {
-    match dt {
-        DataType::Date32
-        | DataType::Date64
-        | DataType::Time32(_)
-        | DataType::Time64(_)
-        | DataType::Timestamp(_, _)
-        | DataType::Duration(_)
-        | DataType::Interval(_) => true,
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _)
-        | DataType::RunEndEncoded(_, f) => contains_temporal_or_interval_type(f.data_type()),
-        DataType::Dictionary(_, v) => contains_temporal_or_interval_type(v),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|f| contains_temporal_or_interval_type(f.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| contains_temporal_or_interval_type(f.data_type())),
-        _ => false,
-    }
 }
 
 fn unwrap_same_unit_ltz_literal(expr: &Expr) -> Option<&Expr> {
@@ -355,75 +328,86 @@ fn lower_casts_in_expr(
     })
 }
 
+pub(crate) const DEFERRED_SPARK_CAST_FIELD_NAME: &str = "__sail_deferred_spark_cast";
+
+fn is_deferred_corr_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Cast(Cast { expr: inner, field }) => {
+            field.name() == DEFERRED_SPARK_CAST_FIELD_NAME
+                || matches!(
+                    inner.as_ref(),
+                    Expr::Column(c) if c.name.starts_with(OPTIMIZER_CORRELATION_KEY_PREFIX)
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Lowers post-decorrelation deferred correlation-key casts
-/// (`Expr::Cast(__sail_correlation_key_k, target_type)`) synthesized by
-/// `NormalizePredicateSubqueryKeys` / `NormalizeScalarSubqueryKeys` right before
+/// (`Expr::Cast(__sail_correlation_key_k, target_type)` and native-fallback tagged casts)
+/// synthesized by `NormalizePredicateSubqueryKeys` / `NormalizeScalarSubqueryKeys` right before
 /// `ExtractEquijoinPredicate`, while keeping identity `Expr::Cast` pushdown shields intact.
 pub(crate) fn lower_post_decorrelation_casts(
     plan: LogicalPlan,
     config: &ConfigOptions,
 ) -> Result<Transformed<LogicalPlan>> {
-    if matches!(plan, LogicalPlan::Subquery(_)) || plan.contains_outer_reference() {
-        return Ok(Transformed::no(plan));
-    }
-    let is_corr_key_cast = |e: &Expr| match e {
-        Expr::Cast(Cast { expr, .. }) => matches!(
-            expr.as_ref(),
-            Expr::Column(c) if c.name.starts_with(OPTIMIZER_CORRELATION_KEY_PREFIX)
-        ),
-        _ => false,
-    };
-    let mut has_candidate = false;
-    plan.apply_expressions(|expr| {
-        if expr.exists(|e| Ok(is_corr_key_cast(e)))? {
-            has_candidate = true;
-            Ok(TreeNodeRecursion::Stop)
-        } else {
-            Ok(TreeNodeRecursion::Continue)
-        }
-    })?;
-    if !has_candidate {
-        return Ok(Transformed::no(plan));
-    }
-    let schema = plan_expr_schema(&plan)?;
     let mut tz_cache: TzPairCache = None;
     let ansi_mode = session_ansi_mode(config);
-    let names = NamePreserver::new(&plan);
-    let mut rewrite = |expr: Expr| {
-        let saved = names.save(&expr);
-        expr.transform_up(|node| match node {
-            Expr::Cast(Cast { expr: inner, field })
-                if matches!(
-                    inner.as_ref(),
-                    Expr::Column(c) if c.name.starts_with(OPTIMIZER_CORRELATION_KEY_PREFIX)
-                ) =>
-            {
-                lower_cast_node(
-                    inner,
-                    field,
-                    false,
-                    &schema,
-                    config,
-                    &mut tz_cache,
-                    ansi_mode,
-                )
-            }
-            other => Ok(Transformed::no(other)),
-        })
-        .map(|res| res.update_data(|e| saved.restore(e)))
-    };
-    let transformed = plan.map_expressions(|expr| {
-        if matches!(expr, Expr::GroupingSet(_)) {
-            expr.map_children(&mut rewrite)
-        } else {
-            rewrite(expr)
+    plan.transform_up(|node| {
+        if matches!(node, LogicalPlan::Subquery(_)) || node.contains_outer_reference() {
+            return Ok(Transformed::no(node));
         }
-    })?;
-    if transformed.transformed {
-        transformed.map_data(LogicalPlan::recompute_schema)
-    } else {
-        Ok(transformed)
-    }
+        let mut has_candidate = false;
+        node.apply_expressions(|expr| {
+            if expr.exists(|e| Ok(is_deferred_corr_cast(e)))? {
+                has_candidate = true;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        })?;
+        if !has_candidate {
+            return Ok(Transformed::no(node));
+        }
+        let schema = plan_expr_schema(&node)?;
+        let names = NamePreserver::new(&node);
+        let mut rewrite = |expr: Expr| {
+            let saved = names.save(&expr);
+            expr.transform_up(|e| match e {
+                Expr::Cast(Cast { expr: inner, field })
+                    if field.name() == DEFERRED_SPARK_CAST_FIELD_NAME
+                        || matches!(
+                            inner.as_ref(),
+                            Expr::Column(c) if c.name.starts_with(OPTIMIZER_CORRELATION_KEY_PREFIX)
+                        ) =>
+                {
+                    lower_cast_node(
+                        inner,
+                        field,
+                        false,
+                        &schema,
+                        config,
+                        &mut tz_cache,
+                        ansi_mode,
+                    )
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            .map(|res| res.update_data(|e| saved.restore(e)))
+        };
+        let transformed = node.map_expressions(|expr| {
+            if matches!(expr, Expr::GroupingSet(_)) {
+                expr.map_children(&mut rewrite)
+            } else {
+                rewrite(expr)
+            }
+        })?;
+        if transformed.transformed {
+            transformed.map_data(LogicalPlan::recompute_schema)
+        } else {
+            Ok(transformed)
+        }
+    })
 }
 
 /// Coerce each node of `plan` and of its subqueries, from the leaves up.
@@ -1052,34 +1036,37 @@ impl<'a> TypeCoercionRewriter<'a> {
         // handle special cases for
         // * Date +/- int => Date
         // * Date + time => Timestamp
+        // Lower implicit casts inside the operand *before* `coerce_date_time_math_op`
+        // wraps it in raw-Arrow tick casts (`Time -> Int64 -> Duration`).
         let left_expr = if !can_cast_types(left_data_type, &left_type) {
+            let left = self.lower_implicit_casts(left, left_schema)?;
             Self::coerce_date_time_math_op(left, &op, left_data_type, &left_type, &right_type)?
         } else {
-            Self::cast_operand(
+            let left = Self::cast_operand(
                 left,
                 &op,
                 left_field.as_ref(),
                 &right_field,
                 &left_type,
                 left_schema,
-            )?
+            )?;
+            self.lower_implicit_casts(left, left_schema)?
         };
 
         let right_expr = if !can_cast_types(right_data_type, &right_type) {
+            let right = self.lower_implicit_casts(right, right_schema)?;
             Self::coerce_date_time_math_op(right, &op, right_data_type, &right_type, &left_type)?
         } else {
-            Self::cast_operand(
+            let right = Self::cast_operand(
                 right,
                 &op,
                 right_field.as_ref(),
                 &left_field,
                 &right_type,
                 right_schema,
-            )?
+            )?;
+            self.lower_implicit_casts(right, right_schema)?
         };
-
-        let left_expr = self.lower_implicit_casts(left_expr, left_schema)?;
-        let right_expr = self.lower_implicit_casts(right_expr, right_schema)?;
 
         Ok((left_expr, right_expr))
     }
@@ -2977,7 +2964,7 @@ pub fn cast_case_result_value(
 ) -> Result<Expr> {
     let data_type = source_field.data_type();
     if data_type == common_type {
-        Ok(cast_nested_value(value, common_type))
+        Ok(cast_nested_value(value, source_field))
     } else {
         cast_with_coerced_time_precision_from_field(
             value,
@@ -2998,10 +2985,15 @@ fn is_cast_or_cast_udf(expr: &Expr) -> bool {
         )
 }
 
-/// Casts a value of a nested type to the type explicitly, unless it is a cast already.
-pub fn cast_nested_value(value: Expr, data_type: &DataType) -> Expr {
-    if data_type.is_nested() && !is_cast_or_cast_udf(&value) {
-        Expr::Cast(Cast::new(Box::new(value), data_type.clone()))
+/// Casts a value of a nested type to `target_field` explicitly (preserving any logical
+/// type metadata such as Variant or Time precision), unless it is a cast already.
+pub fn cast_nested_value(value: Expr, target_field: &Field) -> Expr {
+    if target_field.data_type().is_nested() && !is_cast_or_cast_udf(&value) {
+        if field_has_type_metadata(target_field) {
+            cast_with_type_metadata(value, target_field)
+        } else {
+            Expr::Cast(Cast::new(Box::new(value), target_field.data_type().clone()))
+        }
     } else {
         value
     }
