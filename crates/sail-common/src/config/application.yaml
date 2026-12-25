@@ -1195,6 +1195,15 @@
     Hash join is generally faster but can require substantially more memory.
   experimental: true
 
+- key: optimizer.enable_spillable_hash_join
+  type: boolean
+  default: "false"
+  description: |
+    Whether to wrap partitioned hash joins in `SpillableHashJoinExec` so that build-side memory
+    exhaustion automatically spills via Grace Hash Join (with external SortMergeJoin fallback on
+    extreme single-key skew) instead of failing with OOM.
+  experimental: true
+
 - key: optimizer.enable_window_topn
   type: boolean
   default: "true"
