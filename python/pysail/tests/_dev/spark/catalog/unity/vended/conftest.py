@@ -28,7 +28,7 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import HttpWaitStrategy, LogMessageWaitStrategy
 
 from pysail.testing._dev.containers.unity import pull_image
-from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
+from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG, DEFAULT_DELTA_API_IMAGE
 from pysail.testing._dev.isolated_server import SailMode, isolated_spark_connect_server
 from pysail.testing.resources import resource
 from pysail.testing.spark.session import spark_session_factory
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from pyspark.sql import SparkSession
 
 _STORE_IMAGE = "pgsty/silo:RELEASE.2026-09-03T13-18-01Z"
-_UNITY_IMAGE = "unitycatalog/unitycatalog:v0.7.0"
+_UNITY_IMAGE = DEFAULT_DELTA_API_IMAGE
 STORE_USER = "storeadmin"
 STORE_PASSWORD = "storepassword"  # noqa: S105
 _BUCKET = "unity"
@@ -72,6 +72,9 @@ class VendedStorage:
     """The object store, the credentials issued for it, and the requests that it received."""
 
     endpoint: str = ""
+    # The S3 endpoint reachable from inside sibling Docker containers (IP literal so AWS SDK v2
+    # uses path-style addressing without changing client-vended credentials).
+    container_endpoint: str = ""
     # The address at which the containers reach the test.
     hook: str = ""
     # The lifetime that Unity Catalog is told for the credentials that are issued from now on.
@@ -508,6 +511,14 @@ def vended_storage() -> Generator[VendedStorage, None, None]:
             host = container.get_container_host_ip()
             host = "127.0.0.1" if host in {"localhost", "::1"} else host
             storage.endpoint = f"http://{host}:{container.get_exposed_port(9000)}"
+            wrapped = container.get_wrapped_container()
+            wrapped.reload()
+            net = wrapped.attrs.get("NetworkSettings", {})
+            silo_ip = net.get("IPAddress") or next(
+                (n.get("IPAddress") for n in net.get("Networks", {}).values() if n.get("IPAddress")),
+                "",
+            )
+            storage.container_endpoint = f"http://{silo_ip}:9000" if silo_ip else storage.endpoint
             storage.client("s3").create_bucket(Bucket=_BUCKET)
             storage.hook = hook
             # The object store reports the request above to the test. Without the report, the
@@ -547,6 +558,7 @@ def vended_unity_url(
         DockerContainer(_UNITY_IMAGE)
         .with_exposed_ports(8080)
         .with_env("AWS_ENDPOINT_URL_STS", vended_storage.hook)
+        .with_env("AWS_ENDPOINT_URL_S3", vended_storage.container_endpoint)
         .with_volume_mapping(str(properties), "/home/unitycatalog/etc/conf/server.properties", "ro")
         .with_kwargs(extra_hosts={_HOST: "host-gateway"})
         .waiting_for(

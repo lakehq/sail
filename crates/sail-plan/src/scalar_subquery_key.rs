@@ -512,7 +512,7 @@ impl NameNormalizer {
             Arc::new(SparkPartitionIdNode::try_new(input(), self.fresh())?)
         } else if let Some(map) = node.downcast_ref::<MapPartitionsNode>() {
             let width = map.udf().output_schema().fields().len();
-            let names = (0..width).map(|_| self.fresh()).collect();
+            let names = Vec::from_fn(width, |_| self.fresh());
             Arc::new(MapPartitionsNode::try_new(
                 input(),
                 names,

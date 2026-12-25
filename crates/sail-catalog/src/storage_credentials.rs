@@ -58,7 +58,7 @@ fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<Stor
                 url.path().to_string()
             };
             let normalized = raw_path.replace('\\', "/");
-            let path_no_leading = normalized.strip_prefix('/').unwrap_or(&normalized);
+            let path_no_leading = normalized.trim_prefix('/');
             let prefix = Path::parse(path_no_leading).ok()?;
             StorageRouteTarget::from_url_and_prefix(&url, prefix).ok()
         }
@@ -772,7 +772,7 @@ pub(crate) fn prepare_database_storage_credentials_eviction<
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::sync::Mutex;
 

@@ -4,7 +4,7 @@
 
 """Real-Docker S3 catalog-managed Delta performance invariants, TableCacheKey, and S3 412 tests.
 
-Runs against real OSS Unity Catalog (`uc-0.7.0` and `uc-0.4.0`), real Silo S3/STS, and a thin
+Runs against real OSS Unity Catalog (`uc-0.8.0` and `uc-0.4.0`), real Silo S3/STS, and a thin
 SigV4-preserving S3 passthrough proxy (`s3_passthrough_proxy`) for exact HTTP HEAD/GET counting
 and deterministic concurrent S3 `If-None-Match: *` -> real HTTP `412 Precondition Failed` races.
 """
@@ -276,8 +276,8 @@ def _delta_load_table(unity_url: str, schema: str, table: str) -> dict[str, Any]
 
 
 def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: VendedStorage, vended_unity_url: str):
-    """Verify exact S3 HTTP HEAD/GET invariants and DeltaTableCache key hit/miss on real uc-0.7.0 + real Silo:
-    - 0 HEAD on staged commit when uc-0.7.0 provides file-size > 0 vs 1 HEAD when file-size == 0
+    """Verify exact S3 HTTP HEAD/GET invariants and DeltaTableCache key hit/miss on real uc-0.8.0 + real Silo:
+    - 0 HEAD on staged commit when uc-0.8.0 provides file-size > 0 vs 1 HEAD when file-size == 0
     - Non-catalog-managed managed table loaded once (GET 000...000.json == 1)
     - INSERT publishes from in-memory log bytes (0 GETs on _staged_commits)
     - TableCacheKey hit on versionAsOf=1 (metadataAsDataRead=true) as latest-table-version advances 1->2,
@@ -323,7 +323,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
         writer.sql(f"CREATE TABLE {db}.t_sized USING DELTA AS SELECT 1 AS id, 'v0' AS val")
         writer.sql(f"INSERT INTO {db}.t_sized VALUES (2, 'v1')")
         sized_prefix = _table_prefix(vended_unity_url, db, "t_sized")
-        # Remove published v1 so Sail MUST read the unbackfilled ratified staged commit from uc-0.7.0.
+        # Remove published v1 so Sail MUST read the unbackfilled ratified staged commit from uc-0.8.0.
         s3_admin.delete_object(Bucket="unity", Key=f"{sized_prefix}/_delta_log/00000000000000000001.json")
 
         reader_sized = sessions.create()
@@ -397,7 +397,7 @@ def test_http_head_get_perf_invariants_and_table_cache_key(vended_storage: Vende
         first_fc1_gets = s3_proxy.count(method="GET", key=f"{cache_prefix}/_delta_log/_staged_commits/{fc1}")
         assert first_fc1_gets >= 2, f"expected >=2 GETs on cold cache, got {first_fc1_gets}"
 
-        # Advance latest-table-version to 2 on real uc-0.7.0 while keeping v1 unbackfilled & identical.
+        # Advance latest-table-version to 2 on real uc-0.8.0 while keeping v1 unbackfilled & identical.
         fc2, sc2, tc2, v2_files = build_staged_commit_files(
             2, rows={"id": [3], "val": ["c2"]}, data_schema=SCHEMA_ID_VAL, in_commit_timestamp=tc1 + 10_000
         )
@@ -541,7 +541,7 @@ def test_legacy_missing_delta_log_concurrent_s3_412_bootstrap(vended_storage: Ve
 
 
 def test_v1_ctas_column_mapping_mismatch_on_concurrent_s3_412(vended_storage: VendedStorage, vended_unity_url: str):
-    """Verify CTAS column-mapping mismatch detection on S3 412 against real uc-0.7.0 + real Silo STS:
+    """Verify CTAS column-mapping mismatch detection on S3 412 against real uc-0.8.0 + real Silo STS:
     when a concurrent writer creates a v0 log with conflicting column-mapping physical names right
     before Sail's conditional v0 PUT, real Silo returns HTTP 412 and Sail rejects the mismatch."""
     db = f"cm412_{uuid.uuid4().hex[:8]}"

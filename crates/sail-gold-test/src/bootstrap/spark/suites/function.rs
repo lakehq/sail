@@ -85,11 +85,7 @@ pub fn build_function_suites(
             let Some(function) = x.data.into_object() else {
                 return;
             };
-            let group = function
-                .group
-                .strip_suffix("_funcs")
-                .unwrap_or(&function.group)
-                .to_string();
+            let group = function.group.trim_suffix("_funcs").to_string();
             let suite: &mut FunctionTestSuite = output.entry(group).or_default();
             function.examples.into_iter().for_each(|mut example| {
                 clean_up_schema(&mut example.schema);

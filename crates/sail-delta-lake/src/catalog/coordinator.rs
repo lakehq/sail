@@ -809,7 +809,7 @@ fn is_ratified_commit(published: &[u8], ratified: &[u8]) -> bool {
 fn commit_lines(commit: &str) -> Vec<&str> {
     commit
         .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .map(|line| line.trim_suffix('\r'))
         .filter(|line| !line.is_empty())
         .collect()
 }
