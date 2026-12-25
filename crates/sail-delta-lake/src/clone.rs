@@ -509,8 +509,7 @@ pub(crate) async fn prepare(
     if let Some(key) = metadata.configuration().keys().find(|key| {
         is_user_forbidden_reserved_delta_property(key)
             || key
-                .strip_prefix("option.")
-                .unwrap_or(key)
+                .trim_prefix("option.")
                 .eq_ignore_ascii_case(CATALOG_TABLE_OPTION)
     }) {
         return plan_err!("Cannot set reserved table property '{key}'");

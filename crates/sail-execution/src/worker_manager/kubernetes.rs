@@ -512,9 +512,7 @@ mod tests {
                             *capture.lock().unwrap() = Some(pod.clone());
                             serde_json::to_value(pod).unwrap()
                         };
-                        Ok::<_, std::convert::Infallible>(Response::new(Body::from(
-                            response.to_string().into_bytes(),
-                        )))
+                        Ok::<_, !>(Response::new(Body::from(response.to_string().into_bytes())))
                     }
                 }),
                 "workload-a",

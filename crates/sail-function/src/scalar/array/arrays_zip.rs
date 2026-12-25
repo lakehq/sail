@@ -205,7 +205,7 @@ fn get_list_params(data_type: &DataType) -> Result<ListParams> {
 }
 
 fn default_field_names(count: usize) -> Vec<String> {
-    (0..count).map(|i| format!("{i}")).collect::<Vec<_>>()
+    Vec::from_fn(count, |i| format!("{i}"))
 }
 
 /// Build the struct child fields for the list result, keeping only logical-type metadata.
@@ -349,7 +349,7 @@ fn arrays_zip_generic<O: OffsetSizeTrait>(
     let mut offsets = Vec::with_capacity(num_rows + 1);
     offsets.push(zero_offset);
     let mut last_offset = zero_offset;
-    let mut take_indices: Vec<Vec<Option<u64>>> = (0..n_args).map(|_| Vec::new()).collect();
+    let mut take_indices: Vec<Vec<Option<u64>>> = Vec::from_fn(n_args, |_| Vec::new());
     let mut row_spans: Vec<(usize, usize)> = Vec::with_capacity(n_args);
 
     for row_idx in 0..num_rows {

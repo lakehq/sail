@@ -965,7 +965,7 @@ fn assign_groups_to_lanes(
         );
     }
     let count = max_concurrent_file_groups.max(1).min(groups.len().max(1));
-    let mut lanes: Vec<Vec<usize>> = (0..count).map(|_| vec![]).collect();
+    let mut lanes: Vec<Vec<usize>> = Vec::from_fn(count, |_| vec![]);
     let mut loads: BinaryHeap<_> = (0..count).map(|index| Reverse((0u64, index))).collect();
     for (group_index, group) in groups.iter().enumerate() {
         if let Some(Reverse((bytes, lane))) = loads.pop() {

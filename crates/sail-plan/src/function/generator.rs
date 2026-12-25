@@ -47,7 +47,7 @@ fn stack(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let num_cols = args.len().div_ceil(n);
     args.resize(num_cols * n, lit(ScalarValue::Null));
 
-    let field_names = (0..num_cols).map(|i| format!("col{i}")).collect::<Vec<_>>();
+    let field_names = Vec::from_fn(num_cols, |i| format!("col{i}"));
 
     let arrays = (0..num_cols)
         .map(|i| args.iter().skip(i).step_by(num_cols).cloned().collect())

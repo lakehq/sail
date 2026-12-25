@@ -28,7 +28,7 @@ const TIME_ZONE_ENV_VAR: &str = "TZ";
 // POSIX rule such as `MSK-3` rather than a zone name is ignored, as the JVM does.
 fn timezone_from_env_var(value: &str) -> Option<&str> {
     // The JVM and the C library both skip a single leading colon in `TZ`.
-    let value = value.strip_prefix(':').unwrap_or(value);
+    let value = value.trim_prefix(':');
     (is_fixed_zero_offset_timezone(value) || Tz::from_str(value).is_ok()).then_some(value)
 }
 
@@ -62,7 +62,7 @@ pub fn is_fixed_zero_offset_timezone(timezone: &str) -> bool {
         timezone,
         "Z" | "UT" | "+00" | "-00" | "+0000" | "-0000" | "+00:00" | "-00:00"
     ) || matches!(
-        timezone.strip_prefix("Etc/").unwrap_or(timezone),
+        timezone.trim_prefix("Etc/"),
         "GMT" | "GMT+0" | "GMT-0" | "GMT0" | "Greenwich" | "UCT" | "UTC" | "Universal" | "Zulu"
     )
 }

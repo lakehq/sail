@@ -2,7 +2,6 @@
 
 //! Backend-independent typed storage access contracts and facades.
 
-use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::ops::Bound;
 
@@ -285,10 +284,10 @@ pub trait StoreWriter:
 
 /// Acquires borrowed readers and writers for an in-process backend.
 pub trait DirectStoreBackend: Send + 'static {
-    type Reader<'a>: StoreReader<Error = Infallible>
+    type Reader<'a>: StoreReader<Error = !>
     where
         Self: 'a;
-    type Writer<'a>: StoreWriter<Error = Infallible>
+    type Writer<'a>: StoreWriter<Error = !>
     where
         Self: 'a;
     fn read(&self) -> Self::Reader<'_>;

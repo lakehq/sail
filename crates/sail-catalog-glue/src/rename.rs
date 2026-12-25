@@ -668,10 +668,7 @@ mod tests {
                                 .then(|| v.trim().to_string())
                         })
                         .unwrap_or_default();
-                    let action = target
-                        .strip_prefix("AWSGlue.")
-                        .unwrap_or(target.as_str())
-                        .to_string();
+                    let action = target.trim_prefix("AWSGlue.").to_string();
                     let body: Value =
                         serde_json::from_slice(&buf[header_end..]).unwrap_or_else(|_| json!({}));
 

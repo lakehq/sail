@@ -12,7 +12,7 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::PlanGraph;
 use sail_plan_core::rule::{After, Applicable, Initial, Intersection, Rule, Satisfies};
 
-use crate::computation::{Computation, Never, Progress};
+use crate::computation::{Computation, Progress};
 use crate::runtime::{PlanningRuntime, ResponseBatch};
 
 /// Opaque analyzed plan produced only after the analysis schedule discharges its contracts.
@@ -187,7 +187,7 @@ where
     R: Applicable<M>,
 {
     type Output = Plan<After<R, M>>;
-    type Suspension = Never;
+    type Suspension = !;
 
     fn start(
         &self,

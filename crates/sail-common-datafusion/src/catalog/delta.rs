@@ -280,7 +280,7 @@ pub fn canonicalize_uc_contract_property_key(bare: &str) -> Option<&'static str>
 }
 
 pub fn uc_managed_required_property_value(key: &str) -> Option<&'static str> {
-    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    let bare = key.trim_prefix("option.").trim();
     let lookup = canonicalize_uc_contract_property_key(bare).unwrap_or(bare);
     UC_MANAGED_DELTA_REQUIRED_PROPERTIES
         .iter()
@@ -288,7 +288,7 @@ pub fn uc_managed_required_property_value(key: &str) -> Option<&'static str> {
 }
 
 pub fn is_user_forbidden_reserved_delta_property(key: &str) -> bool {
-    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    let bare = key.trim_prefix("option.").trim();
     bare.eq_ignore_ascii_case("is_managed_location")
 }
 
