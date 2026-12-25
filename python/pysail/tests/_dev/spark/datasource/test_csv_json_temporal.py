@@ -408,3 +408,24 @@ def test_empty_json_strings_yield_null_with_all_optional_formats(spark, tmp_path
         ]
     finally:
         spark.conf.set("spark.sql.timeType.enabled", old_time_enabled)
+
+
+@pytest.mark.spark(version=">=4.1", reason="Uses Spark 4.1 TIME type")
+def test_hive_partition_time_precision_truncation(spark, tmp_path: Path) -> None:
+    old_time_enabled = spark.conf.get("spark.sql.timeType.enabled", "false")
+    spark.conf.set("spark.sql.timeType.enabled", "true")
+    try:
+        root_dir = tmp_path / "hive_time_p2"
+        part_dir = root_dir / "p=12%3A34%3A56.789"
+        part_dir.mkdir(parents=True, exist_ok=True)
+        (part_dir / "part-0.json").write_text('{"id":1}\n', encoding="utf-8")
+
+        rows = (
+            spark.read.schema("id INT, p TIME(2)")
+            .json(str(root_dir))
+            .selectExpr("id", "CAST(p AS STRING) AS ps")
+            .collect()
+        )
+        assert [tuple(r) for r in rows] == [(1, "12:34:56.78")]
+    finally:
+        spark.conf.set("spark.sql.timeType.enabled", old_time_enabled)

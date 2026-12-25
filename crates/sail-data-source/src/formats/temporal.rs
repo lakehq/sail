@@ -20,7 +20,7 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DataFusionError, Result};
 use sail_common::datetime::calendar::{
     MILLIS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND, civil_from_days,
-    ticks_per_second, write_iso_date, write_iso_time,
+    ticks_per_second, truncate_nanos, write_iso_date, write_iso_time,
 };
 use sail_common::datetime::parse::{
     TimestampParseCache, TimestampParseError, TimestampParseOptions, parse_date_string,
@@ -220,18 +220,6 @@ impl SparkTemporalKind {
             }
             _ => None,
         }
-    }
-}
-
-/// Truncates `nanos` to `precision` fractional digits (`0..=9`) without overflow.
-#[inline]
-fn truncate_nanos(nanos: i64, precision: u8) -> i64 {
-    let p = precision.min(9);
-    if p == 9 {
-        nanos
-    } else {
-        let factor = 10_i64.pow(9 - u32::from(p));
-        nanos - (nanos % factor)
     }
 }
 
