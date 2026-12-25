@@ -1192,6 +1192,7 @@ pub(crate) async fn plan_iceberg_write(
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
     };
     validate_iceberg_lakehouse_storage_access(lakehouse_table.as_ref())?;
+    let explicit_metadata_location = explicit_metadata_location_from_options(&options);
     let metadata_location = metadata_location_from_options(&options);
     let catalog_managed_table = catalog_managed_iceberg_from_options(&options);
     let (clean_options, table_properties) =
@@ -1245,8 +1246,9 @@ pub(crate) async fn plan_iceberg_write(
         .is_some_and(|replacement| replacement.authority.is_metadata_location_cas());
     // A committing write that reads its own table writes on the snapshot that the statement read,
     // so overwrites validate against the read snapshot and schema/partition planning matches the
-    // read. Non-committing existence-check modes (`ErrorIfExists`, `IgnoreIfExists`) never commit
-    // against an existing table, so they inspect the current target directly.
+    // read. Non-committing existence-check modes (`ErrorIfExists`, `IgnoreIfExists`) and staged
+    // table replacements (`CREATE OR REPLACE TABLE`, `saveAsTable(mode="overwrite")`) bypass read
+    // snapshot pins consistently across Path, CAS, and REST authorities.
     let commits_existing_table = matches!(
         mode,
         PhysicalSinkMode::Append
@@ -1254,9 +1256,8 @@ pub(crate) async fn plan_iceberg_write(
             | PhysicalSinkMode::OverwriteIf { .. }
             | PhysicalSinkMode::OverwritePartitions
     );
-    let pinned_table = if commits_existing_table
-        && captured_metadata.is_none()
-        && !is_replacement_cas
+    let resolved_pinned_table = if commits_existing_table
+        && replacement.is_none()
         && planned_metadata_location.is_none()
         && let Some(pins) = snapshot_pins.as_deref()
         && let Ok(pin_metadata_location) = resolve_iceberg_metadata_location(
@@ -1264,8 +1265,28 @@ pub(crate) async fn plan_iceberg_write(
             metadata_location.clone(),
             catalog_managed_table,
         ) {
-        let pin_key = IcebergPinKey::new(&table_url, pin_metadata_location.as_deref())?;
-        pins.get::<IcebergPinKey, Table>(&pin_key)?
+        let explicit_metadata_file = is_explicit_iceberg_metadata_file(
+            lakehouse_table.as_ref(),
+            explicit_metadata_location.as_deref(),
+            pin_metadata_location.as_deref(),
+        );
+        let catalog_table = lakehouse_table
+            .as_ref()
+            .map(|t| (t.catalog_provider_id.0.as_str(), t.catalog_table()));
+        match lookup_iceberg_pin(
+            ctx,
+            pins,
+            &table_url,
+            pin_metadata_location.as_deref(),
+            explicit_metadata_file,
+            lakehouse_table.as_ref(),
+            catalog_table,
+        )
+        .await?
+        {
+            IcebergPinLookup::Hit(table) => Some(table),
+            IcebergPinLookup::Miss { preloaded, .. } => preloaded,
+        }
     } else {
         None
     };
@@ -1273,7 +1294,7 @@ pub(crate) async fn plan_iceberg_write(
     // Authorize storage access through actual reads/writes, not a missing-object HEAD:
     // S3 can return 403 without ListBucket even with valid GetObject/PutObject access.
     // Failed writer/manifest writes stop publication; REST session credentials remain unused.
-    let metadata_path = if let Some(pinned) = &pinned_table {
+    let metadata_path = if let Some(pinned) = &resolved_pinned_table {
         Some(metadata_location_to_object_path_string(
             pinned.metadata_location(),
         )?)
@@ -1322,7 +1343,7 @@ pub(crate) async fn plan_iceberg_write(
         _ => {}
     }
 
-    let table = if let Some(pinned) = pinned_table {
+    let table = if let Some(pinned) = resolved_pinned_table {
         Some(pinned)
     } else if let Some(metadata_path) = &metadata_path {
         let catalog_table = lakehouse_table
@@ -1869,57 +1890,194 @@ pub(crate) async fn load_iceberg_read_table(
         .await
 }
 
+enum IcebergPinLookup {
+    Hit(Arc<Table>),
+    Miss {
+        existing_pin_present: bool,
+        preloaded: Option<Arc<Table>>,
+    },
+}
+
+fn is_explicit_iceberg_metadata_file(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    explicit_option_location: Option<&str>,
+    resolved_metadata_location: Option<&str>,
+) -> bool {
+    resolved_metadata_location.is_some()
+        && (explicit_option_location.is_some()
+            || lakehouse_table.is_some_and(|context| {
+                context.pointer == MetadataPointerAuthority::ReadOnlyVirtual
+            }))
+}
+
+async fn lookup_iceberg_pin(
+    ctx: &dyn Session,
+    pins: &LakeSnapshotPins,
+    table_url: &Url,
+    resolved_metadata_location: Option<&str>,
+    explicit_metadata_file: bool,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    catalog_table: Option<(&str, &[String])>,
+) -> Result<IcebergPinLookup> {
+    if explicit_metadata_file {
+        let Some(metadata_location) = resolved_metadata_location else {
+            return Ok(IcebergPinLookup::Miss {
+                existing_pin_present: false,
+                preloaded: None,
+            });
+        };
+        let pin_key = IcebergPinKey::new(table_url, Some(metadata_location))?;
+        return Ok(match pins.get::<IcebergPinKey, Table>(&pin_key)? {
+            Some(table) => IcebergPinLookup::Hit(table),
+            None => IcebergPinLookup::Miss {
+                existing_pin_present: false,
+                preloaded: None,
+            },
+        });
+    }
+
+    let root_key = IcebergPinKey::new(table_url, None)?;
+    let Some(pinned) = pins.get::<IcebergPinKey, Table>(&root_key)? else {
+        return Ok(IcebergPinLookup::Miss {
+            existing_pin_present: false,
+            preloaded: None,
+        });
+    };
+
+    let Some(target_metadata_location) = resolved_metadata_location else {
+        return Ok(IcebergPinLookup::Hit(pinned));
+    };
+
+    // Fast path: identical canonical metadata file.
+    if IcebergPinKey::new(table_url, Some(pinned.metadata_location()))?
+        == IcebergPinKey::new(table_url, Some(target_metadata_location))?
+    {
+        return Ok(IcebergPinLookup::Hit(pinned));
+    }
+
+    // Fast path: Iceberg REST catalog carries the authoritative table UUID.
+    if let Some(context) = lakehouse_table
+        && context.pointer == MetadataPointerAuthority::IcebergRest
+        && let Some(rest_uuid) = context
+            .table_identity
+            .table_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+    {
+        return if pinned.metadata().table_uuid == Some(rest_uuid) {
+            Ok(IcebergPinLookup::Hit(pinned))
+        } else {
+            Ok(IcebergPinLookup::Miss {
+                existing_pin_present: true,
+                preloaded: None,
+            })
+        };
+    }
+
+    // Verify stable table identity across distinct metadata files for the same canonical root
+    // so unrelated or recreated tables are never aliased across path/catalog access modes.
+    let target = Arc::new(
+        Table::load_with_session_for_table(
+            ctx,
+            table_url.clone(),
+            Some(target_metadata_location.to_string()),
+            catalog_table,
+        )
+        .await?,
+    );
+    let same_table = matches!(
+        (pinned.metadata().table_uuid, target.metadata().table_uuid),
+        (Some(pinned_uuid), Some(target_uuid)) if pinned_uuid == target_uuid
+    );
+    if same_table {
+        Ok(IcebergPinLookup::Hit(pinned))
+    } else {
+        Ok(IcebergPinLookup::Miss {
+            existing_pin_present: true,
+            preloaded: Some(target),
+        })
+    }
+}
+
 async fn load_iceberg_read_table_with_pin_access(
     ctx: &dyn Session,
     mut info: SourceInfo,
     read_purpose: IcebergReadPurpose,
     pin_access: IcebergPinAccess,
 ) -> Result<(Arc<Table>, IcebergReadOptions)> {
-    // Live reads (plain reads and mutable branch reads) of a table in one statement share one
-    // metadata version, while explicit time-travel, tag, ref, and snapshot-id reads stay unpinned
-    // so they neither hijack plain reads nor miss newly created tags/snapshots. A read with an
-    // explicit metadata location pins by the exact store origin and object path that
-    // `Table::load_with_metadata_location` reads.
+    // Live reads (plain path reads, catalog-managed reads, and mutable branch reads) of a table
+    // in one statement share one metadata version under canonical `TableRoot` (verified by
+    // `table_uuid` across distinct metadata files), while explicit time-travel, tag, ref, and
+    // snapshot-id reads stay unpinned. Explicit `metadata_location` option reads remain isolated
+    // per exact store origin and object path.
     let path_read = info.lakehouse_table.is_none();
     let pins = info.snapshot_pins.take();
+    let lakehouse_table = info.lakehouse_table.clone();
     let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
     let pins = pins.filter(|_| !iceberg_options_select_table_version(&read.options));
-    let pin_key = match &pins {
-        Some(_) => Some(IcebergPinKey::new(
-            &read.table_url,
-            read.metadata_location.as_deref(),
-        )?),
-        None => None,
-    };
-    if let (Some(pins), Some(pin_key)) = (&pins, &pin_key)
-        && let Some(table) = pins.get::<IcebergPinKey, Table>(pin_key)?
-    {
-        return Ok((table, read.options));
-    }
     let catalog_table_ref = read
         .catalog_table
         .as_ref()
         .map(|(provider_id, parts)| (provider_id.as_str(), parts.as_slice()));
-    let table = Table::load_with_session_for_table(
-        ctx,
-        read.table_url.clone(),
-        read.metadata_location,
-        catalog_table_ref,
-    )
-    .await;
-    let table = match table {
-        Err(error) if path_read && is_missing_table_metadata(&error) => {
-            let url =
-                datafusion::datasource::listing::ListingTableUrl::try_new(read.table_url, None)?;
-            sail_data_source::ensure_read_path_exists(ctx, &url).await?;
-            return Err(error);
+    let (existing_pin_present, preloaded) = if let Some(pins) = &pins {
+        match lookup_iceberg_pin(
+            ctx,
+            pins,
+            &read.table_url,
+            read.metadata_location.as_deref(),
+            read.explicit_metadata_file,
+            lakehouse_table.as_ref(),
+            catalog_table_ref,
+        )
+        .await?
+        {
+            IcebergPinLookup::Hit(table) => return Ok((table, read.options)),
+            IcebergPinLookup::Miss {
+                existing_pin_present,
+                preloaded,
+            } => (existing_pin_present, preloaded),
         }
-        result => Arc::new(result?),
+    } else {
+        (false, None)
+    };
+    let table = if let Some(preloaded) = preloaded {
+        preloaded
+    } else {
+        let table = Table::load_with_session_for_table(
+            ctx,
+            read.table_url.clone(),
+            read.metadata_location.clone(),
+            catalog_table_ref,
+        )
+        .await;
+        match table {
+            Err(error) if path_read && is_missing_table_metadata(&error) => {
+                let url = datafusion::datasource::listing::ListingTableUrl::try_new(
+                    read.table_url,
+                    None,
+                )?;
+                sail_data_source::ensure_read_path_exists(ctx, &url).await?;
+                return Err(error);
+            }
+            result => Arc::new(result?),
+        }
     };
     if matches!(pin_access, IcebergPinAccess::ReadWrite)
-        && let (Some(pins), Some(pin_key)) = (&pins, pin_key)
+        && !existing_pin_present
+        && let Some(pins) = &pins
     {
+        let pin_key = if read.explicit_metadata_file {
+            IcebergPinKey::new(&read.table_url, read.metadata_location.as_deref())?
+        } else {
+            IcebergPinKey::new(&read.table_url, None)?
+        };
         pins.insert(pin_key, Arc::clone(&table))?;
+        if !read.explicit_metadata_file {
+            let canonical_root = IcebergPinKey::new(table.table_url(), None)?;
+            if pins.get::<IcebergPinKey, Table>(&canonical_root)?.is_none() {
+                pins.insert(canonical_root, Arc::clone(&table))?;
+            }
+        }
     }
     Ok((table, read.options))
 }
@@ -1927,6 +2085,7 @@ async fn load_iceberg_read_table_with_pin_access(
 struct IcebergResolvedRead {
     table_url: Url,
     metadata_location: Option<String>,
+    explicit_metadata_file: bool,
     options: IcebergReadOptions,
     catalog_table: Option<(String, Vec<String>)>,
 }
@@ -1958,6 +2117,7 @@ async fn resolve_iceberg_read(
         }
     }
     let table_url = IcebergLakeSource::parse_table_url(paths).await?;
+    let explicit_metadata_location = explicit_metadata_location_from_options(&options);
     let metadata_location = metadata_location_from_options(&options);
     let catalog_managed_table = catalog_managed_iceberg_from_options(&options);
     let iceberg_options = IcebergReadOptions::resolve(ctx, options)?;
@@ -1966,12 +2126,18 @@ async fn resolve_iceberg_read(
         metadata_location,
         catalog_managed_table,
     )?;
+    let explicit_metadata_file = is_explicit_iceberg_metadata_file(
+        lakehouse_table.as_ref(),
+        explicit_metadata_location.as_deref(),
+        metadata_location.as_deref(),
+    );
     let catalog_table = lakehouse_table
         .as_ref()
         .map(|t| (t.catalog_provider_id.0.clone(), t.catalog_table().to_vec()));
     Ok(IcebergResolvedRead {
         table_url,
         metadata_location,
+        explicit_metadata_file,
         options: iceberg_options,
         catalog_table,
     })
@@ -2218,6 +2384,13 @@ pub fn metadata_location_from_options(options: &[OptionLayer]) -> Option<String>
         OptionLayer::TablePropertyList { items } | OptionLayer::OptionList { items } => {
             metadata_location_from_properties(items)
         }
+        _ => None,
+    })
+}
+
+fn explicit_metadata_location_from_options(options: &[OptionLayer]) -> Option<String> {
+    options.iter().rev().find_map(|layer| match layer {
+        OptionLayer::OptionList { items } => metadata_location_from_properties(items),
         _ => None,
     })
 }

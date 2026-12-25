@@ -935,3 +935,302 @@ async fn test_iceberg_self_reading_scoped_overwrites_pin_read_snapshot() -> Test
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn test_iceberg_self_reading_append_rejects_recreated_uuid_and_deleted_target() -> TestResult
+{
+    // Case 1: Empty table dropped & recreated with a new UUID (both identical schema and
+    // incompatible schema) must be rejected by `TableRequirement::UuidMatch`.
+    for recreated_col_type in ["long", "string"] {
+        let (fixture, store) = try_new_sql_iceberg_table(
+            "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+        )
+        .await?;
+        let log = Arc::clone(&store);
+        fixture.on_request("hook", async move {
+            if let Ok(entries) = log
+                .list(Some(&Path::from("i/metadata")))
+                .try_collect::<Vec<_>>()
+                .await
+            {
+                for entry in entries {
+                    let _ = log.delete(&entry.location).await;
+                }
+            }
+            let recreated = format!(
+                r#"{{"format-version":2,"table-uuid":"11111111-2222-3333-4444-555555555555","location":"{LOCATION}","last-sequence-number":0,"last-updated-ms":2000,"last-column-id":2,"schemas":[{{"type":"struct","schema-id":0,"fields":[{{"id":1,"name":"k","required":false,"type":"{recreated_col_type}"}},{{"id":2,"name":"v","required":false,"type":"long"}}]}}],"current-schema-id":0,"partition-specs":[{{"spec-id":0,"fields":[]}}],"default-spec-id":0,"last-partition-id":999,"sort-orders":[{{"order-id":0,"fields":[]}}],"default-sort-order-id":0,"properties":{{}},"snapshots":[],"snapshot-log":[],"metadata-log":[]}}"#
+            );
+            let _ = log
+                .put(&Path::from("i/metadata/v1.metadata.json"), recreated.into())
+                .await;
+        })?;
+
+        let sql = "INSERT INTO i SELECT k, v FROM i UNION ALL SELECT k, v FROM hook UNION ALL SELECT 2 AS k, 20 AS v";
+        let logical = Box::pin(
+            fixture
+                .resolver()
+                .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+        )
+        .await?
+        .plan;
+        let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+        let err = require_err(
+            Box::pin(collect(physical, fixture.session.state().task_ctx())).await,
+            "append onto recreated table with different UUID must fail",
+        )?;
+        assert!(
+            err.to_string().contains("expected table UUID"),
+            "expected UUID mismatch error for recreated {recreated_col_type} table, got: {err}"
+        );
+    }
+
+    // Case 2: Empty table dropped & deleted during planning before self-reading append must fail
+    // cleanly on UUID validation rather than crashing inside bootstrap.
+    let (fixture, store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+    let log = Arc::clone(&store);
+    fixture.on_request("hook", async move {
+        if let Ok(entries) = log
+            .list(Some(&Path::from("i/metadata")))
+            .try_collect::<Vec<_>>()
+            .await
+        {
+            for entry in entries {
+                let _ = log.delete(&entry.location).await;
+            }
+        }
+    })?;
+    let plan = make_iceberg_path_write_plan(
+        parse_query_plan(
+            "SELECT k, v FROM i UNION ALL SELECT k, v FROM hook UNION ALL SELECT 2 AS k, 20 AS v",
+        )?,
+        spec::SaveMode::Append,
+        vec![],
+    );
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+        .await?
+        .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    let err = require_err(
+        Box::pin(collect(physical, fixture.session.state().task_ctx())).await,
+        "append onto deleted pinned table must fail",
+    )?;
+    assert!(
+        err.to_string().contains("UUID"),
+        "expected UUID requirement error for deleted target, got: {err}"
+    );
+    assert!(
+        !err.to_string().contains("Missing schema for bootstrap"),
+        "deleted target must not fall into bootstrap: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_mixed_path_and_catalog_managed_pins_share_table_root() -> TestResult {
+    // Case 1: Live path read -> concurrent append -> catalog-managed INSERT OVERWRITE.
+    let (fixture, _store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/' TBLPROPERTIES ('table_type'='ICEBERG')",
+    )
+    .await?;
+    run_sql_collect(&fixture.session, "INSERT INTO i VALUES (1, 10)")
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let snap_1 = current_iceberg_snapshot_id(&fixture.session)
+        .await?
+        .ok_or("expected snap_1")?;
+
+    let session = fixture.session.clone();
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    fixture.on_request("hook", async move {
+        let ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO i VALUES (9, 90)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        hook_ok_clone.store(ok, Ordering::SeqCst);
+    })?;
+
+    let sql = "INSERT OVERWRITE i SELECT k, v FROM iceberg.`memory:///i/` UNION ALL SELECT k, v FROM hook";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(
+        iceberg_commit_expected_snapshot_id(&physical)?,
+        Some(Some(snap_1))
+    );
+    assert!(
+        Box::pin(collect(physical, fixture.session.state().task_ctx()))
+            .await
+            .is_err(),
+        "path read -> catalog-managed overwrite must detect concurrent append"
+    );
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(1, 10), (9, 90)]
+    );
+
+    // Case 2: Catalog-managed read -> concurrent append -> path overwrite.
+    let snap_2 = current_iceberg_snapshot_id(&fixture.session)
+        .await?
+        .ok_or("expected snap_2")?;
+    let session = fixture.session.clone();
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    fixture.on_request("hook", async move {
+        let ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO i VALUES (20, 200)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        hook_ok_clone.store(ok, Ordering::SeqCst);
+    })?;
+
+    let plan = make_iceberg_path_write_plan(
+        parse_query_plan("SELECT k, v FROM i UNION ALL SELECT k, v FROM hook")?,
+        spec::SaveMode::Overwrite,
+        vec![],
+    );
+    let logical = Box::pin(fixture.resolver().resolve_named_plan(plan))
+        .await?
+        .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    assert_eq!(
+        iceberg_commit_expected_snapshot_id(&physical)?,
+        Some(Some(snap_2))
+    );
+    assert!(
+        Box::pin(collect(physical, fixture.session.state().task_ctx()))
+            .await
+            .is_err(),
+        "catalog-managed read -> path overwrite must detect concurrent append"
+    );
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(1, 10), (9, 90), (20, 200)]
+    );
+
+    // Case 3: Different table UUID at the same canonical root must NOT alias the read pin.
+    let (fixture3, store3) = try_new_with_iceberg_table().await?;
+    let recreated_meta = format!(
+        r#"{{"format-version":2,"table-uuid":"11111111-2222-3333-4444-555555555555","location":"{LOCATION}","last-sequence-number":0,"last-updated-ms":2000,"last-column-id":2,"schemas":[{{"type":"struct","schema-id":0,"fields":[{{"id":1,"name":"k","required":false,"type":"long"}},{{"id":2,"name":"v","required":false,"type":"long"}}]}}],"current-schema-id":0,"partition-specs":[{{"spec-id":0,"fields":[]}}],"default-spec-id":0,"last-partition-id":999,"sort-orders":[{{"order-id":0,"fields":[]}}],"default-sort-order-id":0,"properties":{{}},"snapshots":[],"snapshot-log":[],"metadata-log":[]}}"#
+    );
+    store3
+        .put(
+            &Path::from("i/metadata_other/v1.metadata.json"),
+            recreated_meta.into(),
+        )
+        .await?;
+    let mut other_options = create_table_options(&["k", "v"]);
+    other_options.format = "iceberg".to_string();
+    other_options.location = Some(LOCATION.to_string());
+    other_options.properties = vec![
+        ("table_type".to_string(), "ICEBERG".to_string()),
+        (
+            "metadata_location".to_string(),
+            "memory:///i/metadata_other/v1.metadata.json".to_string(),
+        ),
+    ];
+    fixture3
+        .session
+        .extension::<CatalogManager>()?
+        .create_table(&["i_other"], other_options)
+        .await?;
+    let plan3 = union_all([
+        select(read_path("iceberg", LOCATION, &[]), &["k"]),
+        select(read_table(&["i_other"], &[]), &["k"]),
+    ])?;
+    // First read sees original 1-column table (UUID 9c12d441...); second read sees distinct
+    // 2-column table (UUID 11111111...) without aliasing the TableRoot pin.
+    assert_eq!(iceberg_columns(&fixture3, plan3).await?, vec![1, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_iceberg_staged_replacement_bypasses_read_pin_on_path_authority() -> TestResult {
+    // Case 1: Target dropped & deleted during planning (`replacement.existing == false`) must
+    // create the replacement table cleanly instead of hitting an existence-mismatch error.
+    let (fixture, store) = try_new_sql_iceberg_table(
+        "CREATE TABLE i (k BIGINT, v BIGINT) USING iceberg LOCATION 'memory:///i/'",
+    )
+    .await?;
+    let session = fixture.session.clone();
+    let log = Arc::clone(&store);
+    fixture.on_request("hook", async move {
+        let _ = tokio::spawn(async move {
+            let _ = run_sql_collect(&session, "DROP TABLE i").await;
+        })
+        .await;
+        if let Ok(entries) = log
+            .list(Some(&Path::from("i/metadata")))
+            .try_collect::<Vec<_>>()
+            .await
+        {
+            for entry in entries {
+                let _ = log.delete(&entry.location).await;
+            }
+        }
+    })?;
+
+    let sql = "CREATE OR REPLACE TABLE i USING iceberg LOCATION 'memory:///i/' AS SELECT k, v FROM i UNION ALL SELECT k, v FROM hook UNION ALL SELECT 2 AS k, 20 AS v";
+    let logical = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql)?)?),
+    )
+    .await?
+    .plan;
+    let physical = Box::pin(fixture.session.state().create_physical_plan(&logical)).await?;
+    Box::pin(collect(physical, fixture.session.state().task_ctx())).await?;
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(2, 20)]
+    );
+
+    // Case 2: Target exists with concurrent append during planning (`replacement.existing == true`)
+    // follows unpinned replacement semantics consistently with CAS and REST authorities.
+    let session = fixture.session.clone();
+    let hook_ok = Arc::new(AtomicBool::new(false));
+    let hook_ok_clone = Arc::clone(&hook_ok);
+    fixture.on_request("hook", async move {
+        let ok = tokio::spawn(async move {
+            run_sql_collect(&session, "INSERT INTO i VALUES (9, 90)")
+                .await
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        hook_ok_clone.store(ok, Ordering::SeqCst);
+    })?;
+
+    let sql2 = "CREATE OR REPLACE TABLE i USING iceberg LOCATION 'memory:///i/' AS SELECT k + 10 AS k, v FROM i UNION ALL SELECT k, v FROM hook";
+    let logical2 = Box::pin(
+        fixture
+            .resolver()
+            .resolve_named_plan(from_ast_statement(parse_one_statement(sql2)?)?),
+    )
+    .await?
+    .plan;
+    assert!(hook_ok.load(Ordering::SeqCst));
+    let physical2 = Box::pin(fixture.session.state().create_physical_plan(&logical2)).await?;
+    Box::pin(collect(physical2, fixture.session.state().task_ctx())).await?;
+    assert_eq!(
+        query_kv_rows(&fixture.session, "SELECT k, v FROM i ORDER BY k").await?,
+        vec![(12, 20)]
+    );
+    Ok(())
+}

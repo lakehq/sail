@@ -253,11 +253,16 @@ pub fn prepare_iceberg_write_context(
         let commit_writer_schema = schema_outcome.changed;
         let commit_writer_partition_spec =
             matches!(schema_mode, Some(SchemaMode::Overwrite)) && partition_spec.is_some();
-        // Match Apache Iceberg's `UpdateRequirements`: only require unchanged schema/field-id
-        // state when this commit itself evolves the table schema. Pure data writes bind columns
-        // by immutable field ID and remain valid across compatible concurrent DDL such as
-        // column renames.
+        // Match Apache Iceberg's `UpdateRequirements`: always assert table UUID for existing
+        // tables, and require unchanged schema/field-id state when this commit itself evolves
+        // the table schema. Non-schema-evolving writes validate writer-schema compatibility
+        // against the current table schema at commit time so compatible concurrent DDL (such
+        // as column renames, optional additions, and valid promotions) succeeds while
+        // incompatible schema replacements are rejected.
         let mut requirements = Vec::new();
+        if let Some(uuid) = table_metadata.table_uuid {
+            requirements.push(TableRequirement::UuidMatch { uuid });
+        }
         if commit_writer_schema {
             requirements.push(TableRequirement::LastAssignedFieldIdMatch {
                 last_assigned_field_id: table_metadata.last_column_id,
