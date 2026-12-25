@@ -1624,6 +1624,94 @@ struct ResolveColumnsExpressionRewriter<'a> {
     allow_deferred_outer: bool,
 }
 
+fn resolve_unqualified_column(
+    graph: &mut PlanGraph,
+    input_schema: &RelationSchema,
+    lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
+    case_sensitive: bool,
+    allow_deferred_outer: bool,
+    unresolved: sail_plan_core::graph::UnresolvedColumn,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    if let Some(attr_id) =
+        find_visible_column_optional(graph, input_schema, unresolved.name, case_sensitive, origin)?
+    {
+        return graph.add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
+            origin,
+        ));
+    }
+    if let Some(laterals) = lateral_aliases
+        && let Some(alias_attr_id) =
+            find_lateral_alias(graph, laterals, unresolved.name, case_sensitive)
+    {
+        return graph.add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Resolved(alias_attr_id)),
+            origin,
+        ));
+    }
+    if let Some(attr_id) =
+        find_column_optional(graph, input_schema, unresolved.name, case_sensitive, origin)?
+    {
+        return graph.add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
+            origin,
+        ));
+    }
+    if let Some(func_expr) = try_resolve_literal_function(graph, unresolved.name, origin)? {
+        return Ok(func_expr);
+    }
+    if allow_deferred_outer {
+        return graph.add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
+            origin,
+        ));
+    }
+    Err(PlanError::UnresolvedColumn { origin })
+}
+
+fn try_resolve_qualified_lateral(
+    graph: &mut PlanGraph,
+    input_schema: &RelationSchema,
+    lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
+    case_sensitive: bool,
+    qualifier: &[SymbolId],
+    name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<ExpressionId>> {
+    let Some(laterals) = lateral_aliases else {
+        return Ok(None);
+    };
+    if qualifier.is_empty() {
+        return Ok(None);
+    }
+    let root_sym = qualifier[0];
+    if schema_has_visible_name(graph, input_schema, root_sym, case_sensitive) {
+        return Ok(None);
+    }
+    let Some(alias_attr_id) = find_lateral_alias(graph, laterals, root_sym, case_sensitive) else {
+        return Ok(None);
+    };
+    let root_expr = graph.add_expression(Expression::new(
+        ExpressionKind::Column(ColumnReference::Resolved(alias_attr_id)),
+        origin,
+    ))?;
+    let path = build_qualified_extract_path(qualifier, name);
+    let extracted = build_extract_value_chain(graph, root_expr, path.as_slice(), origin)?;
+    Ok(Some(extracted))
+}
+
+fn build_qualified_extract_path(qualifier: &[SymbolId], name: SymbolId) -> Vec<SymbolId> {
+    let mut path = Vec::with_capacity(qualifier.len());
+    let mut qi = 1usize;
+    while qi < qualifier.len() {
+        path.push(qualifier[qi]);
+        qi += 1;
+    }
+    path.push(name);
+    path
+}
+
 impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
     fn rewrite(
         &mut self,
@@ -1659,47 +1747,30 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                     }
                     // 1. Try direct unqualified column lookup when qualifier is empty.
                     if unresolved.qualifier.is_empty() {
-                        if let Some(attr_id) = find_column_optional(
+                        return resolve_unqualified_column(
                             graph,
                             self.input_schema,
-                            unresolved.name,
+                            self.lateral_aliases,
                             self.case_sensitive,
+                            self.allow_deferred_outer,
+                            unresolved,
                             origin,
-                        )? {
-                            return graph.add_expression(Expression::new(
-                                ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
-                                origin,
-                            ));
-                        }
-                        // 2. Try lateral column alias in the same Project list.
-                        if let Some(laterals) = self.lateral_aliases
-                            && let Some(alias_attr_id) = find_lateral_alias(
-                                graph,
-                                laterals,
-                                unresolved.name,
-                                self.case_sensitive,
-                            )
-                        {
-                            return graph.add_expression(Expression::new(
-                                ExpressionKind::Column(ColumnReference::Resolved(alias_attr_id)),
-                                origin,
-                            ));
-                        }
-                        // 3. Try Spark literal functions (CURRENT_DATE, CURRENT_TIMESTAMP, etc.).
-                        if let Some(func_expr) =
-                            try_resolve_literal_function(graph, unresolved.name, origin)?
-                        {
-                            return Ok(func_expr);
-                        }
-                        if self.allow_deferred_outer {
-                            return graph.add_expression(Expression::new(
-                                ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
-                                origin,
-                            ));
-                        }
-                        return Err(PlanError::UnresolvedColumn { origin });
+                        );
                     }
-                    // Qualified reference: try struct field navigation first (`col.field.sub`).
+                    // Qualified reference: try lateral alias struct extraction first when no
+                    // visible input column shares the root name.
+                    if let Some(lateral_expr) = try_resolve_qualified_lateral(
+                        graph,
+                        self.input_schema,
+                        self.lateral_aliases,
+                        self.case_sensitive,
+                        unresolved.qualifier.as_slice(),
+                        unresolved.name,
+                        origin,
+                    )? {
+                        return Ok(lateral_expr);
+                    }
+                    // Try struct field navigation first (`col.field.sub`).
                     if let Some(struct_expr) = try_resolve_struct_path(
                         graph,
                         self.input_schema,
@@ -2367,19 +2438,44 @@ fn select_item_references_pending_lateral(
         let Some(expr) = graph.expression(expr_id) else {
             continue;
         };
-        if let ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) = &expr.kind
-            && !unresolved.is_metadata_column
-            && unresolved.qualifier.is_empty()
-            && unresolved.resolved_index.is_none()
-            && !schema_has_name(graph, input_schema, unresolved.name, case_sensitive)
-            && find_lateral_alias(graph, pending_laterals, unresolved.name, case_sensitive)
-                .is_some()
-        {
+        if expr_references_pending_lateral(
+            graph,
+            expr,
+            input_schema,
+            pending_laterals,
+            case_sensitive,
+        ) {
             return true;
         }
         expr.push_children(&mut stack);
     }
     false
+}
+
+fn first_qualifier_or_name(qualifier: &[SymbolId], name: SymbolId) -> SymbolId {
+    if qualifier.is_empty() {
+        name
+    } else {
+        qualifier[0]
+    }
+}
+
+fn expr_references_pending_lateral(
+    graph: &PlanGraph,
+    expr: &Expression,
+    input_schema: &RelationSchema,
+    pending_laterals: &[(SymbolId, AttributeId)],
+    case_sensitive: bool,
+) -> bool {
+    let ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) = &expr.kind else {
+        return false;
+    };
+    if unresolved.is_metadata_column || unresolved.resolved_index.is_some() {
+        return false;
+    }
+    let sym = first_qualifier_or_name(unresolved.qualifier.as_slice(), unresolved.name);
+    !schema_has_visible_name(graph, input_schema, sym, case_sensitive)
+        && find_lateral_alias(graph, pending_laterals, sym, case_sensitive).is_some()
 }
 
 fn find_lateral_alias(
@@ -2757,6 +2853,66 @@ fn resolved_column_attribute(
     };
     let attribute = child_schema.find_attribute(attribute_id)?;
     Some(attribute.clone())
+}
+
+fn is_hidden_metadata_key(graph: &PlanGraph, key: SymbolId) -> bool {
+    match graph.symbols().get(key) {
+        Some(s) => s == "__sail_hidden_metadata",
+        None => false,
+    }
+}
+
+fn is_hidden_metadata_field(graph: &PlanGraph, field: &Field) -> bool {
+    let mut i = 0usize;
+    while i < field.metadata.entries.len() {
+        let key = field.metadata.entries[i].key;
+        if is_hidden_metadata_key(graph, key) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn schema_has_visible_name(
+    graph: &PlanGraph,
+    schema: &RelationSchema,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    for attribute in &schema.attributes {
+        if !is_hidden_metadata_field(graph, &attribute.field)
+            && graph
+                .symbols()
+                .matches(attribute.field.name, name, case_sensitive)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_visible_column_optional(
+    graph: &PlanGraph,
+    schema: &RelationSchema,
+    name: SymbolId,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<Option<AttributeId>> {
+    let mut found = None;
+    for attribute in &schema.attributes {
+        if !is_hidden_metadata_field(graph, &attribute.field)
+            && graph
+                .symbols()
+                .matches(attribute.field.name, name, case_sensitive)
+        {
+            if found.is_some() {
+                return Err(PlanError::AmbiguousColumn { origin });
+            }
+            found = Some(attribute.id);
+        }
+    }
+    Ok(found)
 }
 
 fn find_column_optional(

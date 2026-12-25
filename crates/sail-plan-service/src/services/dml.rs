@@ -1798,7 +1798,7 @@ async fn resolve_merge_source_only_expr(
 }
 
 #[expect(clippy::too_many_arguments)]
-async fn resolve_merge_expr(
+pub(crate) async fn resolve_merge_expr(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,

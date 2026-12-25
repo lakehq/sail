@@ -314,10 +314,16 @@ pub async fn resolve_command_action(
             (schema, CommandEffect::SessionState, builder)
         }
         spec::CommandNode::CreateTable { table, definition } => {
-            let format = table_file_format_string(
+            let raw_format = table_file_format_string(
                 definition.file_format.as_ref(),
                 &config.default_table_file_format,
             );
+            let format = context
+                .extension::<DataSourceRegistry>()
+                .ok()
+                .and_then(|reg| reg.get_data_source(&raw_format).ok())
+                .map(|ds| ds.name().to_string())
+                .unwrap_or(raw_format);
             let mut columns = convert_table_columns(&definition.columns)?;
             let (partition_by, extra_part_cols) =
                 convert_partition_columns(&definition.partition_by)?;
@@ -363,8 +369,8 @@ pub async fn resolve_command_action(
                 });
                 (schema, CommandEffect::DataPublication, builder)
             } else {
-                let location = Some(
-                    resolve_create_or_replace_location(
+                let (resolved_loc, reservation) =
+                    resolve_create_or_replace_location_with_reservation(
                         context,
                         manager.as_ref(),
                         config,
@@ -372,14 +378,13 @@ pub async fn resolve_command_action(
                         definition.location.as_deref(),
                         definition.mode.is_replace(),
                     )
-                    .await?,
-                );
+                    .await?;
                 let is_external = definition.external
                     || spec::has_path_or_location(
                         definition.location.as_deref(),
                         &definition.options,
                     );
-                catalog_builder(
+                catalog_builder_with_reservation(
                     context,
                     CatalogCommand::CreateTable {
                         table: table.clone().into(),
@@ -387,7 +392,7 @@ pub async fn resolve_command_action(
                             columns,
                             comment: definition.comment.clone(),
                             constraints: Vec::new(),
-                            location,
+                            location: Some(resolved_loc),
                             format,
                             partition_by,
                             sort_by: Vec::new(),
@@ -400,6 +405,7 @@ pub async fn resolve_command_action(
                         },
                     },
                     CommandEffect::CatalogMetadata,
+                    reservation,
                 )?
             }
         }
@@ -619,7 +625,7 @@ pub async fn resolve_command_action(
             (schema, CommandEffect::DataPublication, builder)
         }
         spec::CommandNode::InsertInto {
-            input: _,
+            input,
             table,
             mode,
             partition,
@@ -631,6 +637,7 @@ pub async fn resolve_command_action(
                     table: table.clone(),
                     mode: mode.clone(),
                     partition: partition.clone(),
+                    source_alias: extract_source_qualifier(input),
                 },
                 config: config.clone(),
                 context: context.clone(),
@@ -1035,10 +1042,24 @@ fn catalog_builder(
     CommandEffect,
     Arc<dyn PinnedPlanBuilder>,
 )> {
+    catalog_builder_with_reservation(context, command, effect, None)
+}
+
+fn catalog_builder_with_reservation(
+    context: &SessionContext,
+    command: CatalogCommand,
+    effect: CommandEffect,
+    reservation: Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+) -> PlanServiceResult<(
+    Arc<arrow_schema::Schema>,
+    CommandEffect,
+    Arc<dyn PinnedPlanBuilder>,
+)> {
     let schema = command.schema(context)?;
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(StaticCatalogCommandBuilder {
         command,
         schema: Arc::clone(&schema),
+        reservation,
     });
     Ok((schema, effect, builder))
 }
@@ -1046,6 +1067,7 @@ fn catalog_builder(
 struct StaticCatalogCommandBuilder {
     command: CatalogCommand,
     schema: Arc<arrow_schema::Schema>,
+    reservation: Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
 }
 
 #[async_trait]
@@ -1055,10 +1077,18 @@ impl PinnedPlanBuilder for StaticCatalogCommandBuilder {
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
         _state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(CatalogCommandExec::new(
-            self.command.clone(),
-            Arc::clone(&self.schema),
-        )))
+        Ok(Arc::new(
+            CatalogCommandExec::new(self.command.clone(), Arc::clone(&self.schema))
+                .with_reservation(self.reservation.clone()),
+        ))
+    }
+}
+
+fn occupied_table_directory(dir: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => Ok(!meta.is_dir() || std::fs::read_dir(dir)?.next().is_some()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
@@ -1071,8 +1101,31 @@ pub(crate) async fn resolve_create_or_replace_location(
     explicit_location: Option<&str>,
     is_replace: bool,
 ) -> PlanServiceResult<String> {
+    let (loc, _) = resolve_create_or_replace_location_with_reservation(
+        context,
+        manager,
+        config,
+        table,
+        explicit_location,
+        is_replace,
+    )
+    .await?;
+    Ok(loc)
+}
+
+async fn resolve_create_or_replace_location_with_reservation(
+    _context: &SessionContext,
+    manager: &CatalogManager,
+    config: &ServicePlanConfig,
+    table: &spec::ObjectName,
+    explicit_location: Option<&str>,
+    is_replace: bool,
+) -> PlanServiceResult<(
+    String,
+    Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+)> {
     if let Some(loc) = explicit_location {
-        return normalize_table_location_url(loc);
+        return Ok((normalize_table_location_url(loc)?, None));
     }
     if is_replace
         && let Ok(status) = manager.get_table(table.parts()).await
@@ -1081,9 +1134,9 @@ pub(crate) async fn resolve_create_or_replace_location(
             ..
         } = status.kind
     {
-        return Ok(existing_loc);
+        return Ok((existing_loc, None));
     }
-    resolve_default_table_location(context, config, table).await
+    resolve_default_table_location_with_reservation(manager, config, table).await
 }
 
 pub(crate) async fn resolve_default_table_location(
@@ -1091,6 +1144,20 @@ pub(crate) async fn resolve_default_table_location(
     config: &ServicePlanConfig,
     table: &spec::ObjectName,
 ) -> PlanServiceResult<String> {
+    let manager = context.extension::<CatalogManager>()?;
+    let (loc, _) =
+        resolve_default_table_location_with_reservation(manager.as_ref(), config, table).await?;
+    Ok(loc)
+}
+
+async fn resolve_default_table_location_with_reservation(
+    catalog_manager: &CatalogManager,
+    config: &ServicePlanConfig,
+    table: &spec::ObjectName,
+) -> PlanServiceResult<(
+    String,
+    Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+)> {
     let [qualifier @ .., last] = table.parts() else {
         return Err(PlanServiceError::InvalidInput(
             "missing table name".to_string(),
@@ -1112,19 +1179,68 @@ pub(crate) async fn resolve_default_table_location(
             }
         })
         .collect();
-    let catalog_manager = context.extension::<CatalogManager>()?;
     let database = catalog_manager.get_database_by_qualifier(qualifier).await?;
     let base = database
         .location
         .as_deref()
         .unwrap_or(&config.default_warehouse_directory);
-    let location = format!("{}/{}", base.trim_end_matches('/'), name);
-    let location = if database.location.is_none() {
-        format!("{location}-{}", uuid::Uuid::new_v4())
-    } else {
-        location
+    let raw_location = format!("{}/{}", base.trim_end_matches('/'), name);
+    let unique_location = || {
+        let raw = format!("{raw_location}-{}", uuid::Uuid::new_v4());
+        normalize_table_location_url(&raw)
     };
-    normalize_table_location_url(&location)
+    if database.location.is_none() {
+        return Ok((unique_location()?, None));
+    }
+    let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)? else {
+        return Ok((normalize_table_location_url(&raw_location)?, None));
+    };
+    let namespace: sail_catalog::provider::Namespace = database.database.try_into()?;
+    match provider.get_table(&namespace, last.as_ref()).await {
+        Ok(existing) => {
+            let loc = match existing.kind {
+                TableKind::Table {
+                    location: Some(current),
+                    is_external: false,
+                    ..
+                } => current,
+                _ => unique_location()?,
+            };
+            return Ok((loc, None));
+        }
+        Err(sail_catalog::error::CatalogError::NotFound(
+            sail_catalog::error::CatalogObject::Table,
+            _,
+        )) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let normalized_location = normalize_table_location_url(&raw_location)?;
+    let dir = sail_catalog::utils::resolve_local_table_dir(&normalized_location, "CREATE TABLE")?
+        .map(sail_catalog::utils::normalize_local_table_dir);
+    let occupied = match dir.as_deref() {
+        Some(dir) => occupied_table_directory(dir)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
+        None => false,
+    };
+    let empty_dir = dir.as_deref().filter(|_| !occupied);
+    let Some(reservation) = provider
+        .reserve_managed_table_location(
+            &namespace,
+            last.as_ref(),
+            &normalized_location,
+            empty_dir,
+            !occupied,
+        )
+        .await?
+    else {
+        return Ok((unique_location()?, None));
+    };
+    if occupied {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{raw_location}'."
+        )));
+    }
+    Ok((normalized_location, Some(reservation)))
 }
 
 pub(crate) fn normalize_table_location_url(location: &str) -> PlanServiceResult<String> {
@@ -2407,15 +2523,139 @@ impl ExecutionPlan for CreateTableLikeExec {
         let output_schema = Arc::clone(&self.output_schema);
         let stream_schema = Arc::clone(&output_schema);
         let stream = futures::stream::once(async move {
+            use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
+            use sail_common_datafusion::catalog::display::is_user_table_property;
+            use sail_common_datafusion::datasource::is_lakehouse_format;
+
+            if !definition.columns.is_empty() {
+                return Err(DataFusionError::Plan(
+                    "Columns cannot be specified with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
+            if !definition.constraints.is_empty() {
+                return Err(DataFusionError::Plan(
+                    "Constraints cannot be specified with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
+            if !definition.partition_by.is_empty() {
+                return Err(DataFusionError::Plan(
+                    "PARTITIONED BY cannot be specified with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
+            if matches!(
+                definition.mode,
+                spec::CreateTableMode::CreateOrReplace | spec::CreateTableMode::Replace
+            ) {
+                return Err(DataFusionError::Plan(
+                    "OR REPLACE is not allowed with CREATE TABLE ... LIKE".to_string(),
+                ));
+            }
+
             let manager = context.extension::<CatalogManager>()?;
+            let registry = context.extension::<DataSourceRegistry>()?;
             let source_parts: Vec<String> = source.into();
-            let source_status = manager
-                .get_table_or_view(&source_parts)
-                .await
-                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-            let columns: Vec<CreateTableColumnOptions> = source_status
-                .kind
-                .columns()
+            let source_kind = sail_catalog::command::resolve_table_like_source(
+                context.as_ref(),
+                manager.as_ref(),
+                &source_parts,
+                config.case_sensitive,
+            )
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+
+            let format = if let Some(fmt) = definition.file_format.as_ref() {
+                let raw = table_file_format_string(Some(fmt), &config.default_table_file_format);
+                let target_fqn = manager
+                    .resolve_fully_qualified_object_name(table.parts())
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                if let Some(catalog) = target_fqn.first()
+                    && manager
+                        .session_local_catalog_provider(catalog)
+                        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+                        .is_some()
+                {
+                    let ds = registry.get_data_source(&raw)?;
+                    ds.name().to_string()
+                } else {
+                    registry
+                        .get_data_source_if_registered(&raw)?
+                        .map(|ds| ds.name().to_string())
+                        .unwrap_or(raw)
+                }
+            } else if let Some(source_format) = source_kind.format() {
+                registry
+                    .get_data_source_if_registered(source_format)?
+                    .map(|ds| ds.name().to_string())
+                    .unwrap_or_else(|| source_format.to_ascii_lowercase())
+            } else {
+                config.default_table_file_format.to_ascii_lowercase()
+            };
+
+            let mut inherited_properties = Vec::new();
+            let mut comment = definition.comment;
+            let (
+                source_columns,
+                source_constraints,
+                source_partition_by,
+                source_sort_by,
+                source_bucket_by,
+            ) = match source_kind {
+                TableKind::Table {
+                    columns,
+                    constraints,
+                    format: source_format,
+                    partition_by,
+                    sort_by,
+                    bucket_by,
+                    properties: source_properties,
+                    comment: source_comment,
+                    ..
+                } => {
+                    if format.eq_ignore_ascii_case("delta")
+                        && (source_format.eq_ignore_ascii_case("delta")
+                            || !is_lakehouse_format(&source_format))
+                    {
+                        comment = comment.or(source_comment);
+                        inherited_properties = source_properties;
+                        inherited_properties.retain(|(key, _)| {
+                            !key.starts_with("option.")
+                                && !key.starts_with("__sail.")
+                                && !key.eq_ignore_ascii_case("path")
+                                && is_user_table_property(key)
+                                && !is_delta_coordinated_property(key)
+                                && !definition
+                                    .properties
+                                    .iter()
+                                    .any(|(k, _)| k.eq_ignore_ascii_case(key))
+                        });
+                    } else if let Some(target_ds) =
+                        registry.get_data_source_if_registered(&format)?
+                        && let Some(source_ds) =
+                            registry.get_data_source_if_registered(&source_format)?
+                    {
+                        inherited_properties = source_properties;
+                        inherited_properties.retain(|(key, _)| {
+                            sail_data_source::options::is_file_table_option(source_ds.name(), key)
+                                && sail_data_source::options::is_file_table_option(
+                                    target_ds.name(),
+                                    key,
+                                )
+                                && !definition.options.iter().any(|(k, _)| {
+                                    key.strip_prefix("option.")
+                                        .is_some_and(|opt| opt.eq_ignore_ascii_case(k))
+                                })
+                        });
+                    }
+                    (columns, constraints, partition_by, sort_by, bucket_by)
+                }
+                TableKind::View { columns, .. }
+                | TableKind::TemporaryView { columns, .. }
+                | TableKind::GlobalTemporaryView { columns, .. } => {
+                    (columns, Vec::new(), Vec::new(), Vec::new(), None)
+                }
+            };
+
+            let columns: Vec<CreateTableColumnOptions> = source_columns
                 .into_iter()
                 .map(|c| CreateTableColumnOptions {
                     metadata: c.metadata,
@@ -2428,71 +2668,26 @@ impl ExecutionPlan for CreateTableLikeExec {
                     identity: c.identity,
                 })
                 .collect();
-            let (source_format, source_partition_by, source_properties, source_comment) =
-                match &source_status.kind {
-                    TableKind::Table {
-                        format,
-                        partition_by,
-                        properties,
-                        comment,
-                        ..
-                    } => (
-                        Some(format.clone()),
-                        partition_by.clone(),
-                        properties.clone(),
-                        comment.clone(),
-                    ),
-                    _ => (None, Vec::new(), Vec::new(), None),
-                };
-            let format = match definition.file_format.as_ref() {
-                Some(fmt) => table_file_format_string(Some(fmt), &config.default_table_file_format),
-                None => source_format
-                    .unwrap_or_else(|| config.default_table_file_format.clone())
-                    .to_ascii_lowercase(),
-            };
-            let [qualifier @ .., last] = table.parts() else {
-                return Err(DataFusionError::Plan("missing table name".to_string()));
-            };
-            let location = match definition.location.clone() {
-                Some(loc) => Some(
+
+            let is_external = definition.external
+                || spec::has_path_or_location(definition.location.as_deref(), &definition.options);
+            let (resolved_loc, _reservation) = match definition.location.clone() {
+                Some(loc) => (
                     normalize_table_location_url(&loc)
                         .map_err(|e| DataFusionError::Plan(e.to_string()))?,
+                    None,
                 ),
-                None => {
-                    let db = manager
-                        .get_database_by_qualifier(qualifier)
-                        .await
-                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-                    let base = db
-                        .location
-                        .as_deref()
-                        .unwrap_or(&config.default_warehouse_directory);
-                    let base_loc = format!("{}/{}", base.trim_end_matches('/'), last.as_ref());
-                    let raw = if db.location.is_none() {
-                        format!("{base_loc}-{}", uuid::Uuid::new_v4())
-                    } else {
-                        base_loc
-                    };
-                    Some(
-                        normalize_table_location_url(&raw)
-                            .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-                    )
-                }
+                None => resolve_default_table_location_with_reservation(
+                    manager.as_ref(),
+                    &config,
+                    &table,
+                )
+                .await
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?,
             };
-            let mut properties: Vec<(String, String)> = source_properties
-                .into_iter()
-                .filter(|(k, _)| {
-                    !k.eq_ignore_ascii_case("path")
-                        && !definition
-                            .properties
-                            .iter()
-                            .any(|(dk, _)| dk.eq_ignore_ascii_case(k))
-                        && !definition.options.iter().any(|(ok, _)| {
-                            k.strip_prefix("option.")
-                                .is_some_and(|stripped| stripped.eq_ignore_ascii_case(ok))
-                        })
-                })
-                .collect();
+            let location = Some(resolved_loc);
+
+            let mut properties = inherited_properties;
             properties.extend(definition.properties);
             properties.extend(
                 definition
@@ -2500,24 +2695,29 @@ impl ExecutionPlan for CreateTableLikeExec {
                     .into_iter()
                     .map(|(k, v)| (format!("option.{k}"), v)),
             );
-            let is_lakehouse =
-                format.eq_ignore_ascii_case("delta") || format.eq_ignore_ascii_case("iceberg");
+
+            let is_lakehouse = is_lakehouse_format(&format);
+            let (target_sort_by, target_bucket_by) = if is_lakehouse {
+                (Vec::new(), None)
+            } else {
+                (source_sort_by, source_bucket_by)
+            };
             let table_parts: Vec<String> = table.into();
             let cmd = CatalogCommand::CreateTable {
                 table: table_parts,
                 options: CreateTableOptions {
                     columns,
-                    comment: definition.comment.or(source_comment),
-                    constraints: Vec::new(),
+                    comment,
+                    constraints: source_constraints,
                     location: location.clone(),
                     format,
                     partition_by: source_partition_by,
-                    sort_by: Vec::new(),
-                    bucket_by: None,
+                    sort_by: target_sort_by,
+                    bucket_by: target_bucket_by,
                     cluster_by: None,
                     mode: definition.mode,
                     properties,
-                    is_external: definition.external,
+                    is_external,
                     is_write_precondition: false,
                 },
             };
@@ -2568,6 +2768,7 @@ enum WriteAction {
         table: spec::ObjectName,
         mode: spec::InsertMode,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
+        source_alias: Option<String>,
     },
 }
 
@@ -2842,15 +3043,964 @@ impl ExecutionPlan for DeferredWriteExec {
     }
 }
 
+fn extract_source_qualifier(plan: &spec::QueryPlan) -> Option<String> {
+    match &plan.node {
+        spec::QueryNode::WithRelations { root, .. } => extract_source_qualifier(root),
+        spec::QueryNode::SubqueryAlias { alias, .. } => Some(alias.as_ref().to_string()),
+        spec::QueryNode::TableAlias { name, .. } => Some(name.as_ref().to_string()),
+        spec::QueryNode::Read {
+            read_type: spec::ReadType::NamedTable(nt),
+            ..
+        } => nt.name.parts().last().map(|p| p.as_ref().to_string()),
+        spec::QueryNode::Project {
+            input: Some(child), ..
+        }
+        | spec::QueryNode::Filter { input: child, .. }
+        | spec::QueryNode::Sort { input: child, .. }
+        | spec::QueryNode::Limit { input: child, .. }
+        | spec::QueryNode::Drop { input: child, .. }
+        | spec::QueryNode::Deduplicate(spec::Deduplicate { input: child, .. })
+        | spec::QueryNode::Sample(spec::Sample { input: child, .. })
+        | spec::QueryNode::WithColumns { input: child, .. }
+        | spec::QueryNode::WithColumnsRenamed { input: child, .. }
+        | spec::QueryNode::Hint { input: child, .. }
+        | spec::QueryNode::Repartition { input: child, .. }
+        | spec::QueryNode::RepartitionByExpression { input: child, .. } => {
+            extract_source_qualifier(child)
+        }
+        _ => None,
+    }
+}
+
+fn find_option_ci<'a>(options: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
+    options
+        .iter()
+        .rev()
+        .find(|(k, _)| keys.iter().any(|key| k.eq_ignore_ascii_case(key)))
+        .map(|(_, v)| v.as_str())
+}
+
+fn has_replace_matching_options(options: &[(String, String)]) -> bool {
+    find_option_ci(options, &["replaceUsing", "replace_using"]).is_some()
+        || find_option_ci(options, &["replaceOn", "replace_on"]).is_some()
+}
+
+fn parse_replace_using_columns(value: &str) -> datafusion_common::Result<Vec<String>> {
+    let mut columns = Vec::new();
+    for name in value.split(',').map(str::trim) {
+        if name.is_empty() {
+            return Err(DataFusionError::Plan(
+                "[DELTA_ILLEGAL_OPTION.NO_EMPTY_COLUMN_NAMES] replaceUsing requires non-empty column names"
+                    .to_string(),
+            ));
+        }
+        for part in name.split('.') {
+            let digit_identifier_ok = !part.starts_with(|c: char| c.is_ascii_digit())
+                || matches!(
+                    sail_sql_analyzer::parser::parse_expression(part)
+                        .and_then(sail_sql_analyzer::expression::from_ast_expression),
+                    Ok(spec::Expr::UnresolvedAttribute { .. })
+                );
+            if part.is_empty()
+                || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || !digit_identifier_ok
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "[INVALID_IDENTIFIER] Invalid replaceUsing column `{name}`"
+                )));
+            }
+        }
+        if !columns.iter().any(|c| c == name) {
+            columns.push(name.to_string());
+        }
+    }
+    Ok(columns)
+}
+
+fn parse_replace_on_expression(value: &str) -> datafusion_common::Result<spec::Expr> {
+    sail_sql_analyzer::parser::parse_replace_on_expression(value)
+        .and_then(sail_sql_analyzer::expression::from_ast_expression)
+        .map_err(|e| DataFusionError::Plan(format!("invalid replaceOn expression: {value} ({e})")))
+}
+
+fn is_orderable_arrow_field(field: &arrow_schema::Field) -> bool {
+    if sail_common_datafusion::variant::is_variant_storage_field(field) {
+        return false;
+    }
+    is_orderable_arrow_type(field.data_type())
+}
+
+fn is_orderable_arrow_type(data_type: &arrow_schema::DataType) -> bool {
+    match data_type {
+        arrow_schema::DataType::Map(_, _)
+        | arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => false,
+        arrow_schema::DataType::List(field)
+        | arrow_schema::DataType::LargeList(field)
+        | arrow_schema::DataType::FixedSizeList(field, _)
+        | arrow_schema::DataType::ListView(field)
+        | arrow_schema::DataType::LargeListView(field) => is_orderable_arrow_field(field),
+        arrow_schema::DataType::Struct(fields) => {
+            fields.iter().all(|field| is_orderable_arrow_field(field))
+        }
+        arrow_schema::DataType::Dictionary(_, value) => is_orderable_arrow_type(value),
+        _ => true,
+    }
+}
+
+fn replace_on_names_eq(left: &str, right: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        left == right
+    } else {
+        spark_case_insensitive_name_eq(left, right)
+    }
+}
+
+fn validate_nested_field_access(
+    field: &arrow_schema::Field,
+    rest: &[&str],
+    case_sensitive: bool,
+    full_name: &spec::ObjectName,
+) -> datafusion_common::Result<()> {
+    if rest.is_empty() {
+        return Ok(());
+    }
+    match field.data_type() {
+        arrow_schema::DataType::Struct(children) => {
+            let mut matches = children
+                .iter()
+                .filter(|child| replace_on_names_eq(child.name(), rest[0], case_sensitive));
+            let Some(child) = matches.next() else {
+                return Err(DataFusionError::Plan(format!(
+                    "cannot resolve attribute {full_name:?}"
+                )));
+            };
+            if matches.next().is_some() {
+                return Err(DataFusionError::Plan(format!(
+                    "ambiguous attribute: {full_name:?}"
+                )));
+            }
+            validate_nested_field_access(child.as_ref(), &rest[1..], case_sensitive, full_name)
+        }
+        arrow_schema::DataType::List(elem)
+        | arrow_schema::DataType::LargeList(elem)
+        | arrow_schema::DataType::FixedSizeList(elem, _)
+        | arrow_schema::DataType::ListView(elem)
+        | arrow_schema::DataType::LargeListView(elem) => {
+            if matches!(elem.data_type(), arrow_schema::DataType::Struct(_)) {
+                validate_nested_field_access(elem.as_ref(), rest, case_sensitive, full_name)
+            } else {
+                Ok(())
+            }
+        }
+        arrow_schema::DataType::Map(_, _) => Ok(()),
+        _ => Err(DataFusionError::Plan(format!(
+            "cannot resolve attribute {full_name:?}"
+        ))),
+    }
+}
+
+#[derive(Clone)]
+struct ReplaceOnScope<'a> {
+    target_schema: &'a arrow_schema::Schema,
+    raw_input_schema: &'a arrow_schema::Schema,
+    target_alias: Option<&'a str>,
+    source_alias: Option<&'a str>,
+    case_sensitive: bool,
+}
+
+enum SideMatch {
+    Missing,
+    Matched(Vec<String>),
+}
+
+impl ReplaceOnScope<'_> {
+    fn resolve_target(&self, name: &spec::ObjectName) -> datafusion_common::Result<SideMatch> {
+        let parts: Vec<&str> = name.parts().iter().map(|p| p.as_ref()).collect();
+        let mut candidates: Vec<Vec<String>> = Vec::new();
+        if parts.len() >= 2
+            && self
+                .target_alias
+                .is_some_and(|a| replace_on_names_eq(parts[0], a, self.case_sensitive))
+        {
+            let mut matched_fields = self
+                .target_schema
+                .fields()
+                .iter()
+                .filter(|f| replace_on_names_eq(f.name(), parts[1], self.case_sensitive));
+            if let Some(field) = matched_fields.next() {
+                if matched_fields.next().is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "ambiguous attribute: {name:?}"
+                    )));
+                }
+                validate_nested_field_access(
+                    field.as_ref(),
+                    &parts[2..],
+                    self.case_sensitive,
+                    name,
+                )?;
+                let mut out = vec!["__sail_replace_tgt".to_string(), field.name().clone()];
+                out.extend(parts[2..].iter().map(|s| (*s).to_string()));
+                candidates.push(out);
+            }
+        }
+        if !parts.is_empty() {
+            let mut matched_fields = self
+                .target_schema
+                .fields()
+                .iter()
+                .filter(|f| replace_on_names_eq(f.name(), parts[0], self.case_sensitive));
+            if let Some(field) = matched_fields.next() {
+                if matched_fields.next().is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "ambiguous attribute: {name:?}"
+                    )));
+                }
+                validate_nested_field_access(
+                    field.as_ref(),
+                    &parts[1..],
+                    self.case_sensitive,
+                    name,
+                )?;
+                let mut out = vec!["__sail_replace_tgt".to_string(), field.name().clone()];
+                out.extend(parts[1..].iter().map(|s| (*s).to_string()));
+                candidates.push(out);
+            }
+        }
+        match candidates.len() {
+            0 => Ok(SideMatch::Missing),
+            1 => Ok(SideMatch::Matched(candidates.remove(0))),
+            _ => Err(DataFusionError::Plan(format!(
+                "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] ambiguous attribute: {name:?}"
+            ))),
+        }
+    }
+
+    fn resolve_source(&self, name: &spec::ObjectName) -> datafusion_common::Result<SideMatch> {
+        let parts: Vec<&str> = name.parts().iter().map(|p| p.as_ref()).collect();
+        let mut candidates: Vec<Vec<String>> = Vec::new();
+        if parts.len() >= 2
+            && self
+                .source_alias
+                .is_some_and(|a| replace_on_names_eq(parts[0], a, self.case_sensitive))
+        {
+            let mut matched_fields = self
+                .raw_input_schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| replace_on_names_eq(f.name(), parts[1], self.case_sensitive));
+            if let Some((idx, field)) = matched_fields.next() {
+                if matched_fields.next().is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "ambiguous attribute: {name:?}"
+                    )));
+                }
+                validate_nested_field_access(
+                    field.as_ref(),
+                    &parts[2..],
+                    self.case_sensitive,
+                    name,
+                )?;
+                let mut out = vec![
+                    "__sail_replace_src".to_string(),
+                    format!("__sail_replace_src_{idx}"),
+                ];
+                out.extend(parts[2..].iter().map(|s| (*s).to_string()));
+                candidates.push(out);
+            }
+        }
+        if !parts.is_empty() {
+            let mut matched_fields = self
+                .raw_input_schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| replace_on_names_eq(f.name(), parts[0], self.case_sensitive));
+            if let Some((idx, field)) = matched_fields.next() {
+                if matched_fields.next().is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "ambiguous attribute: {name:?}"
+                    )));
+                }
+                validate_nested_field_access(
+                    field.as_ref(),
+                    &parts[1..],
+                    self.case_sensitive,
+                    name,
+                )?;
+                let mut out = vec![
+                    "__sail_replace_src".to_string(),
+                    format!("__sail_replace_src_{idx}"),
+                ];
+                out.extend(parts[1..].iter().map(|s| (*s).to_string()));
+                candidates.push(out);
+            }
+        }
+        match candidates.len() {
+            0 => Ok(SideMatch::Missing),
+            1 => Ok(SideMatch::Matched(candidates.remove(0))),
+            _ => Err(DataFusionError::Plan(format!(
+                "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] ambiguous attribute: {name:?}"
+            ))),
+        }
+    }
+}
+
+fn disambiguate_replace_on_expr(
+    expr: &spec::Expr,
+    scope: &ReplaceOnScope<'_>,
+    lambda_vars: &[String],
+    missing: &mut Option<spec::ObjectName>,
+) -> datafusion_common::Result<spec::Expr> {
+    let rec = |child: &spec::Expr,
+               lvars: &[String],
+               missing: &mut Option<spec::ObjectName>|
+     -> datafusion_common::Result<spec::Expr> {
+        disambiguate_replace_on_expr(child, scope, lvars, missing)
+    };
+    match expr {
+        spec::Expr::UnresolvedStar { .. } | spec::Expr::UnresolvedRegex { .. } => {
+            Err(DataFusionError::Plan(
+                "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid wildcard in REPLACE ON condition"
+                    .to_string(),
+            ))
+        }
+        spec::Expr::InSubquery { .. }
+        | spec::Expr::ScalarSubquery { .. }
+        | spec::Expr::Exists { .. }
+        | spec::Expr::Subquery { .. } => Err(DataFusionError::Plan(
+            "REPLACE ON does not support aggregates, windows or subqueries in its condition"
+                .to_string(),
+        )),
+        spec::Expr::Window { .. } => Err(DataFusionError::Plan(
+            "REPLACE ON does not support aggregates, windows or subqueries in its condition"
+                .to_string(),
+        )),
+        spec::Expr::UnresolvedAttribute {
+            name,
+            plan_id,
+            is_metadata_column,
+        } => {
+            if let Some(first) = name.parts().first()
+                && lambda_vars
+                    .iter()
+                    .any(|v| replace_on_names_eq(v, first.as_ref(), scope.case_sensitive))
+            {
+                return Ok(expr.clone());
+            }
+            match (scope.resolve_target(name)?, scope.resolve_source(name)?) {
+                (SideMatch::Missing, SideMatch::Missing) => {
+                    missing.get_or_insert_with(|| name.clone());
+                    Ok(expr.clone())
+                }
+                (SideMatch::Matched(parts), SideMatch::Missing)
+                | (SideMatch::Missing, SideMatch::Matched(parts)) => {
+                    Ok(spec::Expr::UnresolvedAttribute {
+                        name: spec::ObjectName::from(parts),
+                        plan_id: *plan_id,
+                        is_metadata_column: *is_metadata_column,
+                    })
+                }
+                (SideMatch::Matched(_), SideMatch::Matched(src_parts)) => {
+                    if !lambda_vars.is_empty() {
+                        // Inside lambda expressions, Spark resolves captured attributes against
+                        // the source relation before the outer target.
+                        Ok(spec::Expr::UnresolvedAttribute {
+                            name: spec::ObjectName::from(src_parts),
+                            plan_id: *plan_id,
+                            is_metadata_column: *is_metadata_column,
+                        })
+                    } else {
+                        Err(DataFusionError::Plan(format!(
+                            "[DELTA_INSERT_REPLACE_ON_AMBIGUOUS_COLUMNS_IN_CONDITION] ambiguous attribute: {name:?}"
+                        )))
+                    }
+                }
+            }
+        }
+        spec::Expr::LambdaFunction {
+            function,
+            arguments,
+        } => {
+            let mut next_vars = lambda_vars.to_vec();
+            for arg in arguments {
+                if let Some(last) = arg.name.parts().last() {
+                    next_vars.push(last.as_ref().to_string());
+                }
+            }
+            Ok(spec::Expr::LambdaFunction {
+                function: Box::new(rec(function, &next_vars, missing)?),
+                arguments: arguments.clone(),
+            })
+        }
+        spec::Expr::UnresolvedFunction(func) => {
+            let mut arguments = Vec::with_capacity(func.arguments.len());
+            for arg in &func.arguments {
+                arguments.push(rec(arg, lambda_vars, missing)?);
+            }
+            let mut named_arguments = Vec::with_capacity(func.named_arguments.len());
+            for (k, v) in &func.named_arguments {
+                named_arguments.push((k.clone(), rec(v, lambda_vars, missing)?));
+            }
+            let filter = match &func.filter {
+                Some(f) => Some(Box::new(rec(f, lambda_vars, missing)?)),
+                None => None,
+            };
+            let order_by = match &func.order_by {
+                Some(orders) => {
+                    let mut out = Vec::with_capacity(orders.len());
+                    for o in orders {
+                        out.push(spec::SortOrder {
+                            child: Box::new(rec(&o.child, lambda_vars, missing)?),
+                            direction: o.direction.clone(),
+                            null_ordering: o.null_ordering.clone(),
+                        });
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: func.function_name.clone(),
+                arguments,
+                named_arguments,
+                is_distinct: func.is_distinct,
+                is_user_defined_function: func.is_user_defined_function,
+                is_internal: func.is_internal,
+                ignore_nulls: func.ignore_nulls,
+                filter,
+                order_by,
+            }))
+        }
+        spec::Expr::Alias {
+            expr: inner,
+            name,
+            metadata,
+        } => Ok(spec::Expr::Alias {
+            expr: Box::new(rec(inner, lambda_vars, missing)?),
+            name: name.clone(),
+            metadata: metadata.clone(),
+        }),
+        spec::Expr::Cast {
+            expr: inner,
+            cast_to_type,
+            naming,
+            is_try,
+        } => Ok(spec::Expr::Cast {
+            expr: Box::new(rec(inner, lambda_vars, missing)?),
+            cast_to_type: cast_to_type.clone(),
+            naming: *naming,
+            is_try: *is_try,
+        }),
+        spec::Expr::UnresolvedExtractValue { child, extraction } => {
+            Ok(spec::Expr::UnresolvedExtractValue {
+                child: Box::new(rec(child, lambda_vars, missing)?),
+                extraction: Box::new(rec(extraction, lambda_vars, missing)?),
+            })
+        }
+        spec::Expr::UpdateFields {
+            struct_expression,
+            field_name,
+            value_expression,
+        } => Ok(spec::Expr::UpdateFields {
+            struct_expression: Box::new(rec(struct_expression, lambda_vars, missing)?),
+            field_name: field_name.clone(),
+            value_expression: match value_expression {
+                Some(v) => Some(Box::new(rec(v, lambda_vars, missing)?)),
+                None => None,
+            },
+        }),
+        spec::Expr::CallFunction {
+            function_name,
+            arguments,
+        } => {
+            let mut out = Vec::with_capacity(arguments.len());
+            for arg in arguments {
+                out.push(rec(arg, lambda_vars, missing)?);
+            }
+            Ok(spec::Expr::CallFunction {
+                function_name: function_name.clone(),
+                arguments: out,
+            })
+        }
+        spec::Expr::NamedArgument { key, value } => Ok(spec::Expr::NamedArgument {
+            key: key.clone(),
+            value: Box::new(rec(value, lambda_vars, missing)?),
+        }),
+        spec::Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => {
+            let inner = Box::new(rec(inner, lambda_vars, missing)?);
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                out.push(rec(item, lambda_vars, missing)?);
+            }
+            Ok(spec::Expr::InList {
+                expr: inner,
+                list: out,
+                negated: *negated,
+            })
+        }
+        spec::Expr::IsFalse(inner) => Ok(spec::Expr::IsFalse(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::IsNotFalse(inner) => Ok(spec::Expr::IsNotFalse(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::IsTrue(inner) => Ok(spec::Expr::IsTrue(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::IsNotTrue(inner) => Ok(spec::Expr::IsNotTrue(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::IsNull(inner) => Ok(spec::Expr::IsNull(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::IsNotNull(inner) => Ok(spec::Expr::IsNotNull(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::IsUnknown(inner) => Ok(spec::Expr::IsUnknown(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::IsNotUnknown(inner) => Ok(spec::Expr::IsNotUnknown(Box::new(rec(
+            inner,
+            lambda_vars,
+            missing,
+        )?))),
+        spec::Expr::Between {
+            expr: inner,
+            negated,
+            low,
+            high,
+        } => Ok(spec::Expr::Between {
+            expr: Box::new(rec(inner, lambda_vars, missing)?),
+            negated: *negated,
+            low: Box::new(rec(low, lambda_vars, missing)?),
+            high: Box::new(rec(high, lambda_vars, missing)?),
+        }),
+        spec::Expr::IsDistinctFrom { left, right } => Ok(spec::Expr::IsDistinctFrom {
+            left: Box::new(rec(left, lambda_vars, missing)?),
+            right: Box::new(rec(right, lambda_vars, missing)?),
+        }),
+        spec::Expr::IsNotDistinctFrom { left, right } => Ok(spec::Expr::IsNotDistinctFrom {
+            left: Box::new(rec(left, lambda_vars, missing)?),
+            right: Box::new(rec(right, lambda_vars, missing)?),
+        }),
+        spec::Expr::SimilarTo {
+            expr: inner,
+            pattern,
+            negated,
+            escape_char,
+            case_insensitive,
+        } => Ok(spec::Expr::SimilarTo {
+            expr: Box::new(rec(inner, lambda_vars, missing)?),
+            pattern: Box::new(rec(pattern, lambda_vars, missing)?),
+            negated: *negated,
+            escape_char: *escape_char,
+            case_insensitive: *case_insensitive,
+        }),
+        _ => Ok(expr.clone()),
+    }
+}
+
+struct ResolvedReplaceOn {
+    sink_mode: SinkMode,
+    originals: Vec<(usize, String)>,
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn resolve_replace_on_plan(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    cond: &spec::ExprWithSource,
+    target_alias: Option<&str>,
+    source_alias: Option<&str>,
+    target_schema: &Arc<arrow_schema::Schema>,
+    raw_input_schema: &Arc<arrow_schema::Schema>,
+    by_name: bool,
+) -> datafusion_common::Result<ResolvedReplaceOn> {
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_common::{Column as DfColumn, DFSchema, TableReference};
+    use datafusion_expr::{Expr as DfExpr, ExprSchemable, Operator};
+
+    let scope = ReplaceOnScope {
+        target_schema: target_schema.as_ref(),
+        raw_input_schema: raw_input_schema.as_ref(),
+        target_alias,
+        source_alias,
+        case_sensitive: config.case_sensitive,
+    };
+    let mut missing = None;
+    let disambiguated = disambiguate_replace_on_expr(&cond.expr, &scope, &[], &mut missing)?;
+    if let Some(name) = missing {
+        return Err(DataFusionError::Plan(format!(
+            "[DELTA_INSERT_REPLACE_ON_UNRESOLVED_COLUMNS_IN_CONDITION] cannot resolve attribute {name:?}"
+        )));
+    }
+
+    let mut unique_source_fields: Vec<Arc<arrow_schema::Field>> =
+        Vec::with_capacity(raw_input_schema.fields().len());
+    let mut source_aliases: Vec<(String, String)> =
+        Vec::with_capacity(raw_input_schema.fields().len());
+    let mut source_target_names: Vec<String> = Vec::with_capacity(raw_input_schema.fields().len());
+    let mut originals: Vec<(usize, String)> = Vec::new();
+    for (idx, field) in raw_input_schema.fields().iter().enumerate() {
+        let synthetic = format!("__sail_replace_src_{idx}");
+        unique_source_fields.push(Arc::new(field.as_ref().clone().with_name(&synthetic)));
+        source_aliases.push((synthetic.clone(), synthetic));
+        let assigned = if by_name {
+            target_schema
+                .fields()
+                .iter()
+                .find(|tf| spark_case_insensitive_name_eq(tf.name(), field.name()))
+                .map(|f| f.as_ref())
+        } else {
+            target_schema.fields().get(idx).map(|f| f.as_ref())
+        };
+        if assigned.is_some_and(|tf| tf.data_type() != field.data_type()) {
+            let mut orig_name = format!("__sail_replace_source_{idx}");
+            while raw_input_schema
+                .fields()
+                .iter()
+                .any(|f| spark_case_insensitive_name_eq(f.name(), &orig_name))
+                || target_schema
+                    .fields()
+                    .iter()
+                    .any(|f| spark_case_insensitive_name_eq(f.name(), &orig_name))
+            {
+                orig_name.push('_');
+            }
+            originals.push((idx, orig_name.clone()));
+            source_target_names.push(orig_name);
+        } else {
+            let assigned_name = assigned
+                .map(|tf| tf.name().clone())
+                .unwrap_or_else(|| field.name().clone());
+            source_target_names.push(assigned_name);
+        }
+    }
+    let unique_source_schema = Arc::new(arrow_schema::Schema::new(unique_source_fields));
+    let resolved = crate::services::dml::resolve_merge_expr(
+        session_ctx,
+        config,
+        kernels,
+        &disambiguated,
+        target_schema,
+        &unique_source_schema,
+        &source_aliases,
+        Some("__sail_replace_tgt"),
+        Some("__sail_replace_src"),
+        None,
+    )
+    .await
+    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+
+    #[expect(deprecated)]
+    if resolved.exists(|node| Ok(matches!(node, DfExpr::Wildcard { .. })))? {
+        return Err(DataFusionError::Plan(
+            "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid wildcard in REPLACE ON condition".to_string(),
+        ));
+    }
+    if resolved.is_volatile() {
+        return Err(DataFusionError::Plan(
+            "[INVALID_NON_DETERMINISTIC_EXPRESSIONS] REPLACE ON requires a deterministic condition"
+                .to_string(),
+        ));
+    }
+    if resolved.exists(|node| {
+        Ok(matches!(
+            node,
+            DfExpr::AggregateFunction(_)
+                | DfExpr::WindowFunction(_)
+                | DfExpr::Exists(_)
+                | DfExpr::InSubquery(_)
+                | DfExpr::SetComparison(_)
+                | DfExpr::ScalarSubquery(_)
+        ))
+    })? {
+        return Err(DataFusionError::Plan(
+            "REPLACE ON does not support aggregates, windows or subqueries in its condition"
+                .to_string(),
+        ));
+    }
+
+    let mut combined_fields =
+        Vec::with_capacity(target_schema.fields().len() + unique_source_schema.fields().len());
+    for f in target_schema.fields() {
+        combined_fields.push((None, Arc::clone(f)));
+    }
+    for f in unique_source_schema.fields() {
+        combined_fields.push((None, Arc::clone(f)));
+    }
+    let combined_df_schema =
+        DFSchema::new_with_metadata(combined_fields, std::collections::HashMap::new())?;
+    let mut invalid_ordering = false;
+    let is_cmp_op = |op: Operator| {
+        matches!(
+            op,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+        )
+    };
+    let resolved = resolved
+        .transform_up(|node| {
+            let is_cmp = matches!(&node, DfExpr::BinaryExpr(b) if is_cmp_op(b.op))
+                || matches!(node, DfExpr::InList(_) | DfExpr::Between(_));
+            if !is_cmp {
+                return Ok(Transformed::no(node));
+            }
+            node.map_children(|operand| {
+                if let Ok((_, field)) = operand.to_field(&combined_df_schema)
+                    && !is_orderable_arrow_field(field.as_ref())
+                {
+                    invalid_ordering = true;
+                }
+                Ok(Transformed::no(operand))
+            })
+        })?
+        .data;
+    if invalid_ordering {
+        return Err(DataFusionError::Plan(
+            "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] REPLACE ON cannot compare non-orderable values"
+                .to_string(),
+        ));
+    }
+    if let Ok(dt) = resolved.get_type(&combined_df_schema)
+        && dt != arrow_schema::DataType::Boolean
+    {
+        return Err(DataFusionError::Plan(
+            "[DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN] REPLACE ON requires a boolean condition"
+                .to_string(),
+        ));
+    }
+
+    let rewritten = resolved
+        .transform_up(|node| match node {
+            DfExpr::Column(col) => {
+                if let Some(idx) = source_aliases
+                    .iter()
+                    .position(|(_, alias)| alias == &col.name)
+                {
+                    Ok(Transformed::yes(DfExpr::Column(DfColumn::new(
+                        Some(TableReference::bare("source")),
+                        source_target_names[idx].clone(),
+                    ))))
+                } else {
+                    Ok(Transformed::yes(DfExpr::Column(DfColumn::new(
+                        Some(TableReference::bare("target")),
+                        col.name,
+                    ))))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })?
+        .data;
+
+    let refs = rewritten.column_refs();
+    originals.retain(|(_, name)| {
+        refs.contains(&DfColumn::new(
+            Some(TableReference::bare("source")),
+            name.as_str(),
+        ))
+    });
+
+    Ok(ResolvedReplaceOn {
+        sink_mode: SinkMode::OverwriteOn {
+            condition: Box::new(ExprWithSource::new(rewritten, cond.source.clone())),
+            case_sensitive: config.case_sensitive,
+            predicate_columns: originals.len(),
+        },
+        originals,
+    })
+}
+
+fn capture_replace_using_source_keys(
+    columns: &[String],
+    raw_input_schema: &arrow_schema::Schema,
+    case_sensitive: bool,
+) -> Vec<Arc<arrow_schema::Field>> {
+    let mut keys = Vec::new();
+    for col in columns {
+        if let Some(field) = raw_input_schema.fields().iter().find(|f| {
+            if case_sensitive {
+                f.name() == col
+            } else {
+                spark_case_insensitive_name_eq(f.name(), col)
+            }
+        }) {
+            keys.push(Arc::clone(field));
+        }
+    }
+    keys
+}
+
+fn align_delta_path_input_case_insensitive(
+    input: Arc<dyn ExecutionPlan>,
+    target_columns: &[TableColumnStatus],
+    extra_tail_columns: &[(usize, String)],
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    if target_columns.is_empty() && extra_tail_columns.is_empty() {
+        return Ok(input);
+    }
+    let input_schema = input.schema();
+    let mut changed = !extra_tail_columns.is_empty();
+    let mut exprs = Vec::with_capacity(input_schema.fields().len() + extra_tail_columns.len());
+    for (idx, field) in input_schema.fields().iter().enumerate() {
+        let target_name = target_columns
+            .iter()
+            .find(|tc| spark_case_insensitive_name_eq(&tc.name, field.name()))
+            .map(|tc| tc.name.clone())
+            .unwrap_or_else(|| field.name().clone());
+        if target_name != *field.name() {
+            changed = true;
+        }
+        exprs.push(ProjectionExpr::new(
+            Arc::new(Column::new(field.name(), idx)),
+            target_name,
+        ));
+    }
+    for (raw_idx, orig_name) in extra_tail_columns {
+        let f = input_schema.field(*raw_idx);
+        exprs.push(ProjectionExpr::new(
+            Arc::new(Column::new(f.name(), *raw_idx)),
+            orig_name.clone(),
+        ));
+    }
+    if !changed {
+        return Ok(input);
+    }
+    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
+}
+
+#[expect(clippy::too_many_arguments)]
 async fn resolve_effective_overwrite_mode(
     session_ctx: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     sink_mode: SinkMode,
     target_schema: &Arc<arrow_schema::Schema>,
+    raw_input_schema: &Arc<arrow_schema::Schema>,
+    source_alias: Option<&str>,
+    by_name: bool,
     options: &[(String, String)],
     explicit_condition: Option<&spec::Expr>,
-) -> datafusion_common::Result<SinkMode> {
+) -> datafusion_common::Result<(SinkMode, Vec<(usize, String)>)> {
+    let has_replace_where = find_option_ci(options, &["replaceWhere", "replace_where"]).is_some();
+    let replace_using_opt = find_option_ci(options, &["replaceUsing", "replace_using"]);
+    let replace_on_opt = find_option_ci(options, &["replaceOn", "replace_on"]);
+    let is_overwrite = matches!(sink_mode, SinkMode::Overwrite);
+
+    if replace_using_opt.is_some() || replace_on_opt.is_some() {
+        if has_replace_where
+            || explicit_condition.is_some()
+            || matches!(sink_mode, SinkMode::OverwriteIf { .. })
+        {
+            return Err(DataFusionError::Plan(
+                "[DELTA_OVERWRITE_BY_FILTER_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine overwrite by filter and replaceUsing or replaceOn"
+                    .to_string(),
+            ));
+        }
+        if matches!(sink_mode, SinkMode::OverwritePartitions)
+            || find_option_ci(
+                options,
+                &["partitionOverwriteMode", "partition_overwrite_mode"],
+            )
+            .is_some()
+        {
+            return Err(DataFusionError::Plan(
+                "[DELTA_DYNAMIC_PARTITION_OVERWRITE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine dynamic partition overwrite and replaceUsing or replaceOn"
+                    .to_string(),
+            ));
+        }
+        let overwrite_schema = find_option_ci(options, &["overwriteSchema", "overwrite_schema"])
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if (replace_using_opt.is_some() && replace_on_opt.is_some())
+            || (is_overwrite && overwrite_schema)
+        {
+            return Err(DataFusionError::Plan(
+                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing, replaceOn or overwriteSchema"
+                    .to_string(),
+            ));
+        }
+        if find_option_ci(options, &["dataChange", "data_change"])
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+        {
+            return Err(DataFusionError::Plan(
+                "[DELTA_INCOMPATIBLE_DATAFRAME_OPTIONS] Cannot combine replaceUsing or replaceOn with dataChange=false"
+                    .to_string(),
+            ));
+        }
+        if let Some(raw_cols) = replace_using_opt {
+            let cols = parse_replace_using_columns(raw_cols)?;
+            if is_overwrite {
+                let source_keys = if by_name {
+                    capture_replace_using_source_keys(
+                        &cols,
+                        raw_input_schema.as_ref(),
+                        config.case_sensitive,
+                    )
+                } else {
+                    Vec::new()
+                };
+                return Ok((
+                    SinkMode::OverwriteUsing {
+                        columns: cols,
+                        case_sensitive: config.case_sensitive,
+                        source_keys,
+                    },
+                    Vec::new(),
+                ));
+            }
+        }
+        if let Some(raw_cond) = replace_on_opt {
+            let spec_expr = parse_replace_on_expression(raw_cond)?;
+            if is_overwrite {
+                let cond = spec::ExprWithSource {
+                    expr: spec_expr,
+                    source: Some(raw_cond.to_string()),
+                };
+                let target_alias = find_option_ci(options, &["targetAlias", "target_alias"]);
+                let resolved = resolve_replace_on_plan(
+                    session_ctx,
+                    config,
+                    kernels,
+                    &cond,
+                    target_alias,
+                    source_alias,
+                    target_schema,
+                    raw_input_schema,
+                    by_name,
+                )
+                .await?;
+                return Ok((resolved.sink_mode, resolved.originals));
+            }
+        }
+    }
+
     if let Some(cond_expr) = explicit_condition {
         let resolved = crate::services::dml::resolve_row_level_expr(
             session_ctx,
@@ -2863,41 +4013,42 @@ async fn resolve_effective_overwrite_mode(
         )
         .await
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-        return Ok(SinkMode::OverwriteIf {
-            condition: Box::new(ExprWithSource::new(resolved, None)),
-        });
+        return Ok((
+            SinkMode::OverwriteIf {
+                condition: Box::new(ExprWithSource::new(resolved, None)),
+            },
+            Vec::new(),
+        ));
     }
-    if matches!(sink_mode, SinkMode::Overwrite) {
-        if let Some((_, raw)) = options.iter().rev().find(|(k, _)| {
-            k.eq_ignore_ascii_case("replaceWhere") || k.eq_ignore_ascii_case("replace_where")
-        }) {
+    if is_overwrite {
+        if let Some(raw) = find_option_ci(options, &["replaceWhere", "replace_where"]) {
             let ast = sail_sql_analyzer::parser::parse_expression(raw)
                 .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
             let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
                 .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
+            let target_alias = find_option_ci(options, &["targetAlias", "target_alias"]);
             let resolved = crate::services::dml::resolve_row_level_expr(
                 session_ctx,
                 config,
                 kernels,
                 &spec_expr,
                 target_schema,
-                None,
+                target_alias,
                 None,
             )
             .await
             .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            return Ok(SinkMode::OverwriteIf {
-                condition: Box::new(ExprWithSource::new(resolved, Some(raw.clone()))),
-            });
+            return Ok((
+                SinkMode::OverwriteIf {
+                    condition: Box::new(ExprWithSource::new(resolved, Some(raw.to_string()))),
+                },
+                Vec::new(),
+            ));
         }
-        let dynamic_opt = options
-            .iter()
-            .rev()
-            .find(|(k, _)| {
-                k.eq_ignore_ascii_case("partitionOverwriteMode")
-                    || k.eq_ignore_ascii_case("partition_overwrite_mode")
-            })
-            .map(|(_, v)| v.as_str());
+        let dynamic_opt = find_option_ci(
+            options,
+            &["partitionOverwriteMode", "partition_overwrite_mode"],
+        );
         let is_dynamic = match dynamic_opt {
             Some(v) if v.eq_ignore_ascii_case("dynamic") => true,
             Some(v) if v.eq_ignore_ascii_case("static") => false,
@@ -2909,10 +4060,10 @@ async fn resolve_effective_overwrite_mode(
             None => config.dynamic_partition_overwrite,
         };
         if is_dynamic {
-            return Ok(SinkMode::OverwritePartitions);
+            return Ok((SinkMode::OverwritePartitions, Vec::new()));
         }
     }
-    Ok(sink_mode)
+    Ok((sink_mode, Vec::new()))
 }
 
 async fn resolve_insert_overwrite_mode(
@@ -3220,6 +4371,7 @@ async fn prepare_physical_writer(
             table,
             mode,
             partition,
+            source_alias,
         } => {
             let table_parts: Vec<String> = table.into();
             let overwrite = matches!(
@@ -3240,16 +4392,53 @@ async fn prepare_physical_writer(
                 if let Ok(registry) = session_ctx.extension::<DataSourceRegistry>()
                     && registry.get_data_source(&format).is_ok()
                 {
-                    let (aligned_input, partition_by, table_props, identity_to_track) =
-                        if let Some((target_columns, part_by, props)) = infer_lake_path_metadata(
-                            session_ctx,
-                            &state,
-                            config,
-                            &format,
-                            path_part,
+                    let raw_input_schema = input.schema();
+                    let inferred =
+                        infer_lake_path_metadata(session_ctx, &state, config, &format, path_part)
+                            .await;
+                    let pre_target_schema = inferred
+                        .as_ref()
+                        .filter(|(cols, _, _)| !cols.is_empty())
+                        .map(|(cols, _, _)| {
+                            Arc::new(arrow_schema::Schema::new(
+                                cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                            ))
+                        })
+                        .unwrap_or_else(|| Arc::clone(&raw_input_schema));
+                    let pre_replace_on = if let spec::InsertMode::ReplaceOn {
+                        condition,
+                        target_alias,
+                        by_name,
+                    } = &mode
+                    {
+                        if !format.eq_ignore_ascii_case("delta") {
+                            return Err(DataFusionError::Plan(
+                                "REPLACE ON requires a Delta table".to_string(),
+                            ));
+                        }
+                        Some(
+                            resolve_replace_on_plan(
+                                session_ctx,
+                                config,
+                                Arc::clone(&kernels),
+                                condition.as_ref(),
+                                target_alias.as_ref().map(|a| a.as_ref()),
+                                source_alias.as_deref(),
+                                &pre_target_schema,
+                                &raw_input_schema,
+                                *by_name,
+                            )
+                            .await?,
                         )
-                        .await
-                        {
+                    } else {
+                        None
+                    };
+                    let extra_tail = pre_replace_on
+                        .as_ref()
+                        .map(|r| r.originals.as_slice())
+                        .unwrap_or(&[]);
+                    let (aligned_input, partition_by, table_props, identity_to_track) =
+                        if let Some((target_columns, part_by, props)) = inferred {
                             let (aligned, tracked) = align_input_to_table_columns(
                                 session_ctx,
                                 config,
@@ -3262,6 +4451,7 @@ async fn prepare_physical_writer(
                                 config.case_sensitive,
                                 config.ansi_mode,
                                 &config.session_timezone,
+                                extra_tail,
                             )
                             .await?;
                             (aligned, part_by, props, tracked)
@@ -3269,16 +4459,42 @@ async fn prepare_physical_writer(
                             (input, Vec::new(), Vec::new(), Vec::new())
                         };
                     let target_schema = aligned_input.schema();
-                    let sink_mode = resolve_insert_overwrite_mode(
-                        session_ctx,
-                        config,
-                        kernels,
-                        overwrite,
-                        replace_condition,
-                        &partition,
-                        &target_schema,
-                    )
-                    .await?;
+                    let sink_mode = if let Some(resolved) = pre_replace_on {
+                        resolved.sink_mode
+                    } else if let spec::InsertMode::ReplaceUsing { columns, by_name } = &mode {
+                        if !format.eq_ignore_ascii_case("delta") {
+                            return Err(DataFusionError::Plan(
+                                "REPLACE USING requires a Delta table".to_string(),
+                            ));
+                        }
+                        let col_names: Vec<String> =
+                            columns.iter().map(|c| c.as_ref().to_string()).collect();
+                        let source_keys = if *by_name {
+                            capture_replace_using_source_keys(
+                                &col_names,
+                                raw_input_schema.as_ref(),
+                                config.case_sensitive,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        SinkMode::OverwriteUsing {
+                            columns: col_names,
+                            case_sensitive: config.case_sensitive,
+                            source_keys,
+                        }
+                    } else {
+                        resolve_insert_overwrite_mode(
+                            session_ctx,
+                            config,
+                            kernels,
+                            overwrite,
+                            replace_condition,
+                            &partition,
+                            &target_schema,
+                        )
+                        .await?
+                    };
                     return build_streaming_writer_with_identities(
                         session_ctx,
                         &state,
@@ -3390,6 +4606,46 @@ async fn prepare_physical_writer(
                     partition_by = refreshed_parts;
                 }
             }
+            let raw_input_schema = input.schema();
+            let pre_target_schema = if target_columns.is_empty() {
+                Arc::clone(&raw_input_schema)
+            } else {
+                Arc::new(arrow_schema::Schema::new(
+                    target_columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                ))
+            };
+            let pre_replace_on = if let spec::InsertMode::ReplaceOn {
+                condition,
+                target_alias,
+                by_name,
+            } = &mode
+            {
+                if !format.eq_ignore_ascii_case("delta") {
+                    return Err(DataFusionError::Plan(
+                        "REPLACE ON requires a Delta table".to_string(),
+                    ));
+                }
+                Some(
+                    resolve_replace_on_plan(
+                        session_ctx,
+                        config,
+                        Arc::clone(&kernels),
+                        condition.as_ref(),
+                        target_alias.as_ref().map(|a| a.as_ref()),
+                        source_alias.as_deref(),
+                        &pre_target_schema,
+                        &raw_input_schema,
+                        *by_name,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let extra_tail = pre_replace_on
+                .as_ref()
+                .map(|r| r.originals.as_slice())
+                .unwrap_or(&[]);
             let (aligned_input, identity_to_track) = align_input_to_table_columns(
                 session_ctx,
                 config,
@@ -3402,6 +4658,7 @@ async fn prepare_physical_writer(
                 config.case_sensitive,
                 config.ansi_mode,
                 &config.session_timezone,
+                extra_tail,
             )
             .await?;
             let target_schema = aligned_input.schema();
@@ -3410,7 +4667,34 @@ async fn prepare_physical_writer(
                 .ok()
                 .and_then(|reg| reg.get_data_source(&format).ok())
                 .is_some_and(|ds| ds.supports_registered_partitions());
-            let (sink_mode, overwrite_static_partition) = if is_listing_table {
+            let (sink_mode, overwrite_static_partition) = if let Some(resolved) = pre_replace_on {
+                (resolved.sink_mode, Vec::new())
+            } else if let spec::InsertMode::ReplaceUsing { columns, by_name } = &mode {
+                if !format.eq_ignore_ascii_case("delta") {
+                    return Err(DataFusionError::Plan(
+                        "REPLACE USING requires a Delta table".to_string(),
+                    ));
+                }
+                let col_names: Vec<String> =
+                    columns.iter().map(|c| c.as_ref().to_string()).collect();
+                let source_keys = if *by_name {
+                    capture_replace_using_source_keys(
+                        &col_names,
+                        raw_input_schema.as_ref(),
+                        config.case_sensitive,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (
+                    SinkMode::OverwriteUsing {
+                        columns: col_names,
+                        case_sensitive: config.case_sensitive,
+                        source_keys,
+                    },
+                    Vec::new(),
+                )
+            } else if is_listing_table {
                 resolve_listing_insert_overwrite_mode(
                     config,
                     overwrite,
@@ -3419,19 +4703,17 @@ async fn prepare_physical_writer(
                     &partition_by,
                 )?
             } else {
-                (
-                    resolve_insert_overwrite_mode(
-                        session_ctx,
-                        config,
-                        kernels,
-                        overwrite,
-                        replace_condition,
-                        &partition,
-                        &target_schema,
-                    )
-                    .await?,
-                    Vec::new(),
+                let sm = resolve_insert_overwrite_mode(
+                    session_ctx,
+                    config,
+                    kernels,
+                    overwrite,
+                    replace_condition,
+                    &partition,
+                    &target_schema,
                 )
+                .await?;
+                (sm, Vec::new())
             };
             build_streaming_writer_full(
                 session_ctx,
@@ -3454,6 +4736,7 @@ async fn prepare_physical_writer(
         WriteAction::Write(write) => {
             let partition_by = extract_partition_fields(&write.partitioning_columns);
             let sink_mode = save_mode_to_sink_mode(write.mode.as_ref());
+            let source_alias = extract_source_qualifier(&write.input);
             match &write.save_type {
                 spec::SaveType::Path(p) => {
                     let format = write
@@ -3461,17 +4744,80 @@ async fn prepare_physical_writer(
                         .as_deref()
                         .unwrap_or(&config.default_table_file_format)
                         .to_ascii_lowercase();
-                    let target_schema = input.schema();
-                    let sink_mode = resolve_effective_overwrite_mode(
+                    let raw_input_schema = input.schema();
+                    let has_selective_overwrite = has_replace_matching_options(&write.options)
+                        || find_option_ci(&write.options, &["replaceWhere", "replace_where"])
+                            .is_some();
+                    let inferred_cols =
+                        if format.eq_ignore_ascii_case("delta") && has_selective_overwrite {
+                            infer_lake_path_metadata(session_ctx, &state, config, &format, p)
+                                .await
+                                .map(|(cols, _, _)| cols)
+                        } else {
+                            None
+                        };
+                    if format.eq_ignore_ascii_case("delta")
+                        && matches!(sink_mode, SinkMode::Overwrite)
+                        && find_option_ci(&write.options, &["replaceOn", "replace_on"]).is_some()
+                        && inferred_cols.is_none()
+                    {
+                        return Err(DataFusionError::Plan(
+                            "REPLACE ON requires an existing Delta table".to_string(),
+                        ));
+                    }
+                    let target_schema = inferred_cols
+                        .as_ref()
+                        .filter(|cols| !cols.is_empty())
+                        .map(|cols| {
+                            Arc::new(arrow_schema::Schema::new(
+                                cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                            ))
+                        })
+                        .unwrap_or_else(|| Arc::clone(&raw_input_schema));
+                    let merge_schema =
+                        find_option_ci(&write.options, &["mergeSchema", "merge_schema"])
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                    let overwrite_schema =
+                        find_option_ci(&write.options, &["overwriteSchema", "overwrite_schema"])
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                    let (sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
                         session_ctx,
                         config,
-                        kernels,
+                        Arc::clone(&kernels),
                         sink_mode,
                         &target_schema,
+                        &raw_input_schema,
+                        source_alias.as_deref(),
+                        true,
                         &write.options,
                         None,
                     )
                     .await?;
+                    let input = if let Some(target_columns) = inferred_cols.as_deref()
+                        && matches!(sink_mode, SinkMode::OverwriteOn { .. })
+                        && !overwrite_schema
+                    {
+                        let (aligned, _) = align_delta_save_as_table_input(
+                            session_ctx,
+                            config,
+                            Arc::clone(&kernels),
+                            input,
+                            target_columns,
+                            merge_schema,
+                            true,
+                            &replace_on_originals,
+                        )
+                        .await?;
+                        aligned
+                    } else if let Some(target_columns) = inferred_cols.as_deref() {
+                        align_delta_path_input_case_insensitive(
+                            input,
+                            target_columns,
+                            &replace_on_originals,
+                        )?
+                    } else {
+                        input
+                    };
                     build_streaming_writer(
                         session_ctx,
                         &state,
@@ -3497,17 +4843,53 @@ async fn prepare_physical_writer(
                         {
                             let is_insert =
                                 matches!(save_method, spec::TableSaveMethod::InsertInto);
+                            let raw_input_schema = input.schema();
+                            let inferred = if is_insert
+                                || (format.eq_ignore_ascii_case("delta")
+                                    && (has_replace_matching_options(&write.options)
+                                        || find_option_ci(
+                                            &write.options,
+                                            &["replaceWhere", "replace_where"],
+                                        )
+                                        .is_some()))
+                            {
+                                infer_lake_path_metadata(
+                                    session_ctx,
+                                    &state,
+                                    config,
+                                    &format,
+                                    path_part,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
+                            let pre_target_schema = inferred
+                                .as_ref()
+                                .filter(|(cols, _, _)| !cols.is_empty())
+                                .map(|(cols, _, _)| {
+                                    Arc::new(arrow_schema::Schema::new(
+                                        cols.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                                    ))
+                                })
+                                .unwrap_or_else(|| Arc::clone(&raw_input_schema));
+                            let (sink_mode, replace_on_originals) =
+                                resolve_effective_overwrite_mode(
+                                    session_ctx,
+                                    config,
+                                    Arc::clone(&kernels),
+                                    sink_mode,
+                                    &pre_target_schema,
+                                    &raw_input_schema,
+                                    source_alias.as_deref(),
+                                    !is_insert,
+                                    &write.options,
+                                    None,
+                                )
+                                .await?;
                             let (aligned_input, effective_part_by, table_props, identity_to_track) =
                                 if is_insert
-                                    && let Some((target_columns, part_by, props)) =
-                                        infer_lake_path_metadata(
-                                            session_ctx,
-                                            &state,
-                                            config,
-                                            &format,
-                                            path_part,
-                                        )
-                                        .await
+                                    && let Some((target_columns, part_by, props)) = inferred
                                 {
                                     let (aligned, tracked) = align_input_to_table_columns(
                                         session_ctx,
@@ -3521,6 +4903,7 @@ async fn prepare_physical_writer(
                                         config.case_sensitive,
                                         config.ansi_mode,
                                         &config.session_timezone,
+                                        &replace_on_originals,
                                     )
                                     .await?;
                                     (
@@ -3533,20 +4916,16 @@ async fn prepare_physical_writer(
                                         props,
                                         tracked,
                                     )
+                                } else if let Some((target_columns, _, _)) = inferred {
+                                    let aligned = align_delta_path_input_case_insensitive(
+                                        input,
+                                        &target_columns,
+                                        &replace_on_originals,
+                                    )?;
+                                    (aligned, partition_by, Vec::new(), Vec::new())
                                 } else {
                                     (input, partition_by, Vec::new(), Vec::new())
                                 };
-                            let target_schema = aligned_input.schema();
-                            let sink_mode = resolve_effective_overwrite_mode(
-                                session_ctx,
-                                config,
-                                kernels,
-                                sink_mode,
-                                &target_schema,
-                                &write.options,
-                                None,
-                            )
-                            .await?;
                             return build_streaming_writer_with_identities(
                                 session_ctx,
                                 &state,
@@ -3600,6 +4979,28 @@ async fn prepare_physical_writer(
                                         ));
                                     }
                                 };
+                            let raw_input_schema = input.schema();
+                            let pre_target_schema = if target_columns.is_empty() {
+                                Arc::clone(&raw_input_schema)
+                            } else {
+                                Arc::new(arrow_schema::Schema::new(
+                                    target_columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                                ))
+                            };
+                            let (sink_mode, replace_on_originals) =
+                                resolve_effective_overwrite_mode(
+                                    session_ctx,
+                                    config,
+                                    Arc::clone(&kernels),
+                                    sink_mode,
+                                    &pre_target_schema,
+                                    &raw_input_schema,
+                                    source_alias.as_deref(),
+                                    false,
+                                    &effective_options,
+                                    None,
+                                )
+                                .await?;
                             let (aligned, identity_to_track) = align_input_to_table_columns(
                                 session_ctx,
                                 config,
@@ -3612,17 +5013,7 @@ async fn prepare_physical_writer(
                                 config.case_sensitive,
                                 config.ansi_mode,
                                 &config.session_timezone,
-                            )
-                            .await?;
-                            let target_schema = aligned.schema();
-                            let sink_mode = resolve_effective_overwrite_mode(
-                                session_ctx,
-                                config,
-                                kernels,
-                                sink_mode,
-                                &target_schema,
-                                &effective_options,
-                                None,
+                                &replace_on_originals,
                             )
                             .await?;
                             let lakehouse_table = resolve_write_lakehouse_table(
@@ -3742,37 +5133,48 @@ async fn prepare_physical_writer(
                                         || k.eq_ignore_ascii_case("merge_schema"))
                                         && v.eq_ignore_ascii_case("true")
                                 });
-                                let has_replace_where = write.options.iter().any(|(k, _)| {
-                                    k.eq_ignore_ascii_case("replaceWhere")
-                                        || k.eq_ignore_ascii_case("replace_where")
-                                });
-                                let (aligned_input, identity_to_track) =
-                                    if overwrite_schema && !has_replace_where {
-                                        (input, Vec::new())
+                                let has_replace_where = find_option_ci(
+                                    &write.options,
+                                    &["replaceWhere", "replace_where"],
+                                )
+                                .is_some();
+                                let raw_input_schema = input.schema();
+                                let (effective_sink_mode, replace_on_originals) =
+                                    if overwrite_schema
+                                        && !has_replace_where
+                                        && !has_replace_matching_options(&write.options)
+                                    {
+                                        (SinkMode::Overwrite, Vec::new())
                                     } else {
-                                        align_delta_save_as_table_input(
+                                        resolve_effective_overwrite_mode(
                                             session_ctx,
                                             config,
                                             Arc::clone(&kernels),
-                                            input,
-                                            &live_cols,
-                                            merge_schema,
-                                            has_replace_where,
+                                            SinkMode::Overwrite,
+                                            &target_schema,
+                                            &raw_input_schema,
+                                            source_alias.as_deref(),
+                                            true,
+                                            &write.options,
+                                            None,
                                         )
                                         .await?
                                     };
-                                let effective_sink_mode = if overwrite_schema && !has_replace_where
+                                let (aligned_input, identity_to_track) = if overwrite_schema
+                                    && !has_replace_where
+                                    && !has_replace_matching_options(&write.options)
                                 {
-                                    SinkMode::Overwrite
+                                    (input, Vec::new())
                                 } else {
-                                    resolve_effective_overwrite_mode(
+                                    align_delta_save_as_table_input(
                                         session_ctx,
                                         config,
-                                        kernels,
-                                        SinkMode::Overwrite,
-                                        &target_schema,
-                                        &write.options,
-                                        None,
+                                        Arc::clone(&kernels),
+                                        input,
+                                        &live_cols,
+                                        merge_schema,
+                                        has_replace_where,
+                                        &replace_on_originals,
                                     )
                                     .await?
                                 };
@@ -3809,6 +5211,15 @@ async fn prepare_physical_writer(
                                 }
                                 spec::SaveMode::ErrorIfExists => spec::CreateTableMode::Create,
                             };
+                            if fmt.eq_ignore_ascii_case("delta")
+                                && (existing_table.is_none() || create_mode.is_replace())
+                                && has_replace_matching_options(&write.options)
+                            {
+                                return Err(DataFusionError::Plan(
+                                    "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
+                                        .to_string(),
+                                ));
+                            }
                             let properties =
                                 filter_create_table_properties(&fmt, Vec::new(), &write.options);
                             validate_write_options_before_create(
@@ -3936,12 +5347,15 @@ async fn prepare_physical_writer(
                                 other => other,
                             };
                             let target_schema = input.schema();
-                            let effective_sink_mode = resolve_effective_overwrite_mode(
+                            let (effective_sink_mode, _) = resolve_effective_overwrite_mode(
                                 session_ctx,
                                 config,
                                 kernels,
                                 effective_sink_mode,
                                 &target_schema,
+                                &target_schema,
+                                source_alias.as_deref(),
+                                true,
                                 &write.options,
                                 None,
                             )
@@ -3998,6 +5412,7 @@ async fn prepare_physical_writer(
         WriteAction::WriteTo(write_to) => {
             let table_parts: Vec<String> = write_to.table.clone().into();
             let partition_by = extract_partition_fields(&write_to.partitioning_columns);
+            let source_alias = extract_source_qualifier(&write_to.input);
             if let [format_part, path_part] = table_parts.as_slice() {
                 let format = format_part.to_ascii_lowercase();
                 if let Ok(registry) = session_ctx.extension::<DataSourceRegistry>()
@@ -4015,12 +5430,15 @@ async fn prepare_physical_writer(
                         _ => (SinkMode::Overwrite, None),
                     };
                     let target_schema = input.schema();
-                    let sink_mode = resolve_effective_overwrite_mode(
+                    let (sink_mode, _) = resolve_effective_overwrite_mode(
                         session_ctx,
                         config,
                         kernels,
                         base_sink_mode,
                         &target_schema,
+                        &target_schema,
+                        source_alias.as_deref(),
+                        true,
                         &write_to.options,
                         explicit_cond,
                     )
@@ -4071,6 +5489,14 @@ async fn prepare_physical_writer(
                         .as_deref()
                         .unwrap_or(&config.default_table_file_format)
                         .to_ascii_lowercase();
+                    if fmt.eq_ignore_ascii_case("delta")
+                        && has_replace_matching_options(&write_to.options)
+                    {
+                        return Err(DataFusionError::Plan(
+                            "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Cannot combine create or replace table with replaceUsing or replaceOn"
+                                .to_string(),
+                        ));
+                    }
                     let properties = filter_create_table_properties(
                         &fmt,
                         write_to.table_properties.clone(),
@@ -4248,6 +5674,37 @@ async fn prepare_physical_writer(
                                 ));
                             }
                         };
+                    let raw_input_schema = input.schema();
+                    let pre_target_schema = if target_columns.is_empty() {
+                        Arc::clone(&raw_input_schema)
+                    } else {
+                        Arc::new(arrow_schema::Schema::new(
+                            target_columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
+                        ))
+                    };
+                    let (base_sink_mode, explicit_cond) = match &write_to.mode {
+                        spec::WriteToMode::Append => (SinkMode::Append, None),
+                        spec::WriteToMode::OverwritePartitions => {
+                            (SinkMode::OverwritePartitions, None)
+                        }
+                        spec::WriteToMode::Overwrite { condition } => {
+                            (SinkMode::Overwrite, Some(condition.as_ref()))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let (sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
+                        session_ctx,
+                        config,
+                        Arc::clone(&kernels),
+                        base_sink_mode,
+                        &pre_target_schema,
+                        &raw_input_schema,
+                        source_alias.as_deref(),
+                        true,
+                        &effective_options,
+                        explicit_cond,
+                    )
+                    .await?;
                     let (aligned, identity_to_track) = match align_input_to_table_columns(
                         session_ctx,
                         config,
@@ -4260,6 +5717,7 @@ async fn prepare_physical_writer(
                         config.case_sensitive,
                         config.ansi_mode,
                         &config.session_timezone,
+                        &replace_on_originals,
                     )
                     .await
                     {
@@ -4277,31 +5735,11 @@ async fn prepare_physical_writer(
                                 config.case_sensitive,
                                 config.ansi_mode,
                                 &config.session_timezone,
+                                &replace_on_originals,
                             )
                             .await?
                         }
                     };
-                    let target_schema = aligned.schema();
-                    let (base_sink_mode, explicit_cond) = match &write_to.mode {
-                        spec::WriteToMode::Append => (SinkMode::Append, None),
-                        spec::WriteToMode::OverwritePartitions => {
-                            (SinkMode::OverwritePartitions, None)
-                        }
-                        spec::WriteToMode::Overwrite { condition } => {
-                            (SinkMode::Overwrite, Some(condition.as_ref()))
-                        }
-                        _ => unreachable!(),
-                    };
-                    let sink_mode = resolve_effective_overwrite_mode(
-                        session_ctx,
-                        config,
-                        kernels,
-                        base_sink_mode,
-                        &target_schema,
-                        &effective_options,
-                        explicit_cond,
-                    )
-                    .await?;
                     let lakehouse_table = resolve_write_lakehouse_table(
                         session_ctx,
                         manager.as_ref(),
@@ -4906,6 +6344,7 @@ async fn align_input_to_table_columns(
     case_sensitive: bool,
     ansi_mode: bool,
     session_timezone: &str,
+    extra_tail_columns: &[(usize, String)],
 ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
         return Ok((input, Vec::new()));
@@ -4992,7 +6431,9 @@ async fn align_input_to_table_columns(
             Ok(())
         };
     match mode {
-        spec::InsertMode::InsertByPosition { .. } => {
+        spec::InsertMode::InsertByPosition { .. }
+        | spec::InsertMode::ReplaceUsing { by_name: false, .. }
+        | spec::InsertMode::ReplaceOn { by_name: false, .. } => {
             let non_static_indices: Vec<usize> = (0..target_columns.len())
                 .filter(|idx| !static_partitions.contains_key(idx))
                 .collect();
@@ -5079,7 +6520,15 @@ async fn align_input_to_table_columns(
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
             }
         }
-        spec::InsertMode::InsertByName { .. } => {
+        spec::InsertMode::InsertByName { .. }
+        | spec::InsertMode::ReplaceUsing { by_name: true, .. }
+        | spec::InsertMode::ReplaceOn { by_name: true, .. } => {
+            let allow_nullable_omission = format.eq_ignore_ascii_case("delta")
+                && matches!(
+                    mode,
+                    spec::InsertMode::ReplaceUsing { by_name: true, .. }
+                        | spec::InsertMode::ReplaceOn { by_name: true, .. }
+                );
             for (target_idx, target) in target_columns.iter().enumerate() {
                 if static_partitions.contains_key(&target_idx) {
                     continue;
@@ -5088,7 +6537,9 @@ async fn align_input_to_table_columns(
                     .iter()
                     .enumerate()
                     .find(|(_, f)| names_equal(f.name(), &target.name));
-                if matched.is_none() && is_column_omittable(target) {
+                if matched.is_none()
+                    && (is_column_omittable(target) || (allow_nullable_omission && target.nullable))
+                {
                     schedule_identity_gen(target_idx, target);
                 }
             }
@@ -5123,7 +6574,9 @@ async fn align_input_to_table_columns(
                         }
                         casted
                     }
-                    None if is_column_omittable(target) => {
+                    None if is_column_omittable(target)
+                        || (allow_nullable_omission && target.nullable) =>
+                    {
                         if let Some((gen_idx, gen_name)) =
                             identity_gen_slot_by_target.get(&target_idx)
                         {
@@ -5219,9 +6672,7 @@ async fn align_input_to_table_columns(
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
             }
         }
-        spec::InsertMode::Replace { .. }
-        | spec::InsertMode::ReplaceUsing { .. }
-        | spec::InsertMode::ReplaceOn { .. } => {
+        spec::InsertMode::Replace { .. } => {
             if input_fields.len() == target_columns.len() {
                 for (idx, target) in target_columns.iter().enumerate() {
                     let src_field = &input_fields[idx];
@@ -5257,8 +6708,18 @@ async fn align_input_to_table_columns(
             )?,
         )
     };
-    let target_fields: Vec<Arc<arrow_schema::Field>> =
+    let mut target_fields: Vec<Arc<arrow_schema::Field>> =
         target_columns.iter().map(|c| Arc::new(c.field())).collect();
+    for (raw_idx, orig_name) in extra_tail_columns {
+        let src_field = &input_fields[*raw_idx];
+        exprs.push(ProjectionExpr::new(
+            Arc::new(Column::new(src_field.name(), *raw_idx)),
+            orig_name.clone(),
+        ));
+        target_fields.push(Arc::new(
+            src_field.as_ref().clone().with_name(orig_name.clone()),
+        ));
+    }
     let target_meta_schema = arrow_schema::Schema::new(target_fields);
     let projected: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new_with_schema_metadata(
         exprs,
@@ -5452,19 +6913,15 @@ async fn align_delta_save_as_table_input(
     target_columns: &[TableColumnStatus],
     merge_schema: bool,
     has_replace_where: bool,
+    extra_tail_columns: &[(usize, String)],
 ) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
         return Ok((input, Vec::new()));
     }
     let input_schema = input.schema();
     let input_fields = input_schema.fields();
-    let names_equal = |left: &str, right: &str| {
-        if config.case_sensitive {
-            left == right
-        } else {
-            spark_case_insensitive_name_eq(left, right)
-        }
-    };
+    // Delta assigns columns by name case-insensitively even in case-sensitive sessions.
+    let names_equal = |left: &str, right: &str| spark_case_insensitive_name_eq(left, right);
     let mut matched_input_indices = std::collections::HashSet::new();
     let mut matched_slot_by_target: Vec<Option<usize>> = vec![None; target_columns.len()];
     for (target_idx, target) in target_columns.iter().enumerate() {
@@ -5583,6 +7040,14 @@ async fn align_delta_save_as_table_input(
             f.name().clone(),
         ));
         out_fields.push(Arc::clone(f));
+    }
+    for (raw_idx, orig_name) in extra_tail_columns {
+        let f = &input_fields[*raw_idx];
+        exprs.push(ProjectionExpr::new(
+            Arc::new(Column::new(f.name(), *raw_idx)),
+            orig_name.clone(),
+        ));
+        out_fields.push(Arc::new(f.as_ref().clone().with_name(orig_name.clone())));
     }
 
     let proj_input: Arc<dyn ExecutionPlan> = if identity_gen_cols.is_empty() {

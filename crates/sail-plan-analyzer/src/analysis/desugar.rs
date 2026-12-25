@@ -42,10 +42,12 @@ pub struct DesugarPlan;
 impl DesugarPlan {
     fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
         let rel_count = graph.relations().len();
+        let root_rels = collect_plan_root_relations(&graph);
         let mut rewriter = DesugarPlanRelationRewriter {
             case_sensitive: graph.context().semantic.case_sensitive,
             group_by_aliases: graph.context().semantic.group_by_aliases,
             group_by_ordinal: graph.context().semantic.group_by_ordinal,
+            root_rels,
             scopes: vec![None; rel_count],
             mapped_rels: vec![None; rel_count],
         };
@@ -60,6 +62,7 @@ struct ScopedColumn {
     plan_ids: Vec<i64>,
     data_type: Option<DataTypeId>,
     hidden_metadata: bool,
+    hidden_using_key: bool,
 }
 
 impl ScopedColumn {
@@ -70,7 +73,12 @@ impl ScopedColumn {
             plan_ids: Vec::new(),
             data_type: None,
             hidden_metadata: false,
+            hidden_using_key: false,
         }
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.hidden_metadata || self.hidden_using_key
     }
 
     fn has_plan_id(&self, pid: i64) -> bool {
@@ -106,6 +114,7 @@ impl ScopeInfo {
                 plan_ids: Vec::new(),
                 data_type: Some(field.data_type),
                 hidden_metadata: field_is_hidden_metadata(graph, field),
+                hidden_using_key: false,
             });
         }
         Self {
@@ -151,12 +160,18 @@ impl ScopeInfo {
     fn with_qualifier(&self, qualifier: Vec<SymbolId>) -> Self {
         let mut columns = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
+            let next_qualifier = if col.hidden_using_key {
+                col.qualifier.clone()
+            } else {
+                qualifier.clone()
+            };
             columns.push(ScopedColumn {
                 name: col.name,
-                qualifier: qualifier.clone(),
+                qualifier: next_qualifier,
                 plan_ids: col.plan_ids.clone(),
                 data_type: col.data_type,
                 hidden_metadata: col.hidden_metadata,
+                hidden_using_key: col.hidden_using_key,
             });
         }
         Self {
@@ -169,7 +184,7 @@ impl ScopeInfo {
         let mut columns = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
             let mut plan_ids = col.plan_ids.clone();
-            if !col.has_plan_id(plan_id) {
+            if !col.hidden_using_key && !col.has_plan_id(plan_id) {
                 plan_ids.push(plan_id);
             }
             columns.push(ScopedColumn {
@@ -178,6 +193,7 @@ impl ScopeInfo {
                 plan_ids,
                 data_type: col.data_type,
                 hidden_metadata: col.hidden_metadata,
+                hidden_using_key: col.hidden_using_key,
             });
         }
         Self {
@@ -205,6 +221,7 @@ struct DesugarPlanRelationRewriter {
     case_sensitive: bool,
     group_by_aliases: bool,
     group_by_ordinal: bool,
+    root_rels: Vec<RelationId>,
     scopes: Vec<Option<ScopeInfo>>,
     mapped_rels: Vec<Option<RelationId>>,
 }
@@ -217,12 +234,39 @@ impl RelationRewriter for DesugarPlanRelationRewriter {
         relation: Relation,
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
+        let origin = relation.origin;
         let rewritten = self.rewrite_relation(graph, id, relation, mapped)?;
+        let final_rel = self.maybe_strip_root_hidden_columns(graph, id, rewritten, origin)?;
         let index = id.0 as usize;
         if index < self.mapped_rels.len() {
-            self.mapped_rels[index] = Some(rewritten);
+            self.mapped_rels[index] = Some(final_rel);
         }
-        Ok(rewritten)
+        Ok(final_rel)
+    }
+}
+
+impl DesugarPlanRelationRewriter {
+    fn maybe_strip_root_hidden_columns(
+        &mut self,
+        graph: &mut PlanGraph,
+        orig_id: RelationId,
+        rewritten: RelationId,
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        if !contains_relation_id(self.root_rels.as_slice(), orig_id) {
+            return Ok(rewritten);
+        }
+        let index = orig_id.0 as usize;
+        let Some(scope) = self.scopes.get(index).and_then(|s| s.clone()) else {
+            return Ok(rewritten);
+        };
+        if !scope_has_hidden_columns(&scope) {
+            return Ok(rewritten);
+        }
+        let (stripped, visible_scope) =
+            strip_hidden_columns_from_relation(graph, rewritten, scope, origin)?;
+        self.scopes[index] = Some(visible_scope);
+        Ok(stripped)
     }
 }
 
@@ -548,10 +592,11 @@ impl DesugarPlanRelationRewriter {
         if alias.columns.is_empty() {
             Ok((mapped_input, input_scope.with_qualifier(qualifier)))
         } else {
-            if alias.columns.len() != input_scope.columns.len() {
+            let visible_count = count_visible_columns(input_scope.columns.as_slice());
+            if alias.columns.len() != visible_count {
                 return Err(PlanError::InvalidProjection { origin });
             }
-            let items = build_rename_projection_items(
+            let items = build_visible_rename_projection_items(
                 graph,
                 input_scope.columns.as_slice(),
                 alias.columns.as_slice(),
@@ -564,8 +609,7 @@ impl DesugarPlanRelationRewriter {
                 }),
                 origin,
             ))?;
-            let renamed_scope = input_scope
-                .renamed_preserving_types(alias.columns.as_slice())
+            let renamed_scope = renamed_visible_scope(&input_scope, alias.columns.as_slice())
                 .with_qualifier(qualifier);
             Ok((rewritten, renamed_scope))
         }
@@ -582,6 +626,53 @@ impl DesugarPlanRelationRewriter {
         let right = require_mapped_relation(mapped, join.right, origin)?;
         let left_scope = require_scope(self.scopes.as_slice(), join.left, origin)?;
         let right_scope = require_scope(self.scopes.as_slice(), join.right, origin)?;
+        if !matches!(
+            join.kind,
+            JoinKind::LeftSemi
+                | JoinKind::LeftAnti
+                | JoinKind::RightSemi
+                | JoinKind::RightAnti
+                | JoinKind::LeftMark
+                | JoinKind::RightMark
+        ) {
+            match &join.condition {
+                Deferred::Pending(JoinCriteriaSyntax::Using(names)) => {
+                    return self.desugar_using_join(
+                        graph,
+                        left,
+                        right,
+                        join.kind,
+                        names.as_slice(),
+                        &left_scope,
+                        &right_scope,
+                        join.join_data_type,
+                        join.strategy,
+                        origin,
+                    );
+                }
+                Deferred::Pending(JoinCriteriaSyntax::Natural) => {
+                    let common = find_natural_join_names(
+                        graph,
+                        &left_scope,
+                        &right_scope,
+                        self.case_sensitive,
+                    );
+                    return self.desugar_using_join(
+                        graph,
+                        left,
+                        right,
+                        join.kind,
+                        common.as_slice(),
+                        &left_scope,
+                        &right_scope,
+                        join.join_data_type,
+                        join.strategy,
+                        origin,
+                    );
+                }
+                _ => {}
+            }
+        }
         let combined_scope = left_scope.concat(&right_scope);
         let condition = match join.condition {
             Deferred::Pending(JoinCriteriaSyntax::On(expr)) => {
@@ -627,6 +718,108 @@ impl DesugarPlanRelationRewriter {
             origin,
         ))?;
         Ok((rewritten, output_scope))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn desugar_using_join(
+        &self,
+        graph: &mut PlanGraph,
+        left: RelationId,
+        right: RelationId,
+        kind: JoinKind,
+        using_names: &[SymbolId],
+        left_scope: &ScopeInfo,
+        right_scope: &ScopeInfo,
+        join_data_type: Option<sail_plan_core::graph::JoinDataType>,
+        strategy: Deferred<sail_plan_core::graph::JoinStrategy>,
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        let dedup_names = dedup_symbol_list(graph, using_names, self.case_sensitive);
+        let (left_key_indices, right_key_indices) = resolve_using_key_indices(
+            graph,
+            dedup_names.as_slice(),
+            left_scope,
+            right_scope,
+            self.case_sensitive,
+            origin,
+        )?;
+        let equi_keys = build_using_equi_keys(
+            graph,
+            left_key_indices.as_slice(),
+            right_key_indices.as_slice(),
+            left_scope,
+            right_scope,
+            origin,
+        )?;
+        let join_id = graph.add_relation_detached(Relation::new(
+            RelationKind::Join(Join {
+                left,
+                right,
+                kind,
+                condition: Deferred::Ready(JoinCondition {
+                    equi_keys,
+                    filter: None,
+                    null_aware: false,
+                }),
+                join_data_type,
+                strategy,
+            }),
+            origin,
+        ))?;
+        let coalesce_sym = graph.intern_symbol("coalesce")?;
+        let left_len = left_scope.columns.len();
+        let mut proj_items = Vec::new();
+        let mut out_cols = Vec::new();
+        append_using_merged_key_items(
+            graph,
+            kind,
+            coalesce_sym,
+            dedup_names.as_slice(),
+            left_key_indices.as_slice(),
+            right_key_indices.as_slice(),
+            left_scope,
+            right_scope,
+            left_len,
+            origin,
+            &mut proj_items,
+            &mut out_cols,
+        )?;
+        append_using_side_items(
+            graph,
+            left_scope.columns.as_slice(),
+            0,
+            dedup_names.as_slice(),
+            left_key_indices.as_slice(),
+            self.case_sensitive,
+            origin,
+            &mut proj_items,
+            &mut out_cols,
+        )?;
+        append_using_side_items(
+            graph,
+            right_scope.columns.as_slice(),
+            left_len,
+            dedup_names.as_slice(),
+            right_key_indices.as_slice(),
+            self.case_sensitive,
+            origin,
+            &mut proj_items,
+            &mut out_cols,
+        )?;
+        let proj_id = graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: join_id,
+                items: proj_items,
+            }),
+            origin,
+        ))?;
+        Ok((
+            proj_id,
+            ScopeInfo {
+                columns: out_cols,
+                transparent_parent: None,
+            },
+        ))
     }
 
     fn desugar_lateral_join(
@@ -710,16 +903,23 @@ impl DesugarPlanRelationRewriter {
         let flat_grouping =
             flatten_desugar_grouping(graph, grouping.as_slice(), self.case_sensitive);
         let has_grouping_alias = has_any_grouping_alias(grouping_aliases.as_slice());
+        let has_grouping_sets = has_any_grouping_set_expr(graph, grouping.as_slice());
 
         if agg.with_grouping_expressions
             && agg.having.is_none()
             && !has_grouping_alias
             && all_bare_aggregate_calls(graph, aggregates.as_slice())
         {
-            let mut output_names = Vec::new();
-            collect_derived_names(graph, flat_grouping.as_slice(), &mut output_names)?;
-            output_names.extend_from_slice(agg_names.as_slice());
-            let agg_scope = ScopeInfo::from_names(output_names.as_slice());
+            let mut grouping_names = Vec::new();
+            collect_derived_names(graph, flat_grouping.as_slice(), &mut grouping_names)?;
+            let agg_scope = build_aggregate_output_scope(
+                graph,
+                flat_grouping.as_slice(),
+                grouping_names.as_slice(),
+                agg_names.as_slice(),
+                &input_scope,
+                !has_grouping_sets,
+            );
             let agg_id = graph.add_relation_detached(Relation::new(
                 RelationKind::Aggregate(Aggregate {
                     input,
@@ -832,6 +1032,16 @@ impl DesugarPlanRelationRewriter {
             self.case_sensitive,
             origin,
         )?;
+        let out_scope = build_mixed_aggregate_output_scope(
+            graph,
+            agg.with_grouping_expressions,
+            flat_grouping.as_slice(),
+            grouping_aliases.as_slice(),
+            proj_items.as_slice(),
+            output_names.as_slice(),
+            &input_scope,
+            !has_grouping_sets,
+        );
         let project = graph.add_relation_detached(Relation::new(
             RelationKind::Project(Project {
                 input: windowed,
@@ -839,7 +1049,7 @@ impl DesugarPlanRelationRewriter {
             }),
             origin,
         ))?;
-        Ok((project, ScopeInfo::from_names(output_names.as_slice())))
+        Ok((project, out_scope))
     }
 
     fn desugar_window_relation(
@@ -905,7 +1115,19 @@ impl DesugarPlanRelationRewriter {
         let is_on = distinct.on_exprs.is_some();
         let on_exprs = match distinct.on_exprs {
             Some(exprs) => Some(self.desugar_expr_list(graph, exprs.as_slice(), &input_scope)?),
-            None => None,
+            None => {
+                if scope_has_hidden_columns(&input_scope)
+                    && count_visible_columns(input_scope.columns.as_slice()) > 0
+                {
+                    Some(build_visible_indexed_column_expr_list(
+                        graph,
+                        input_scope.columns.as_slice(),
+                        origin,
+                    )?)
+                } else {
+                    None
+                }
+            }
         };
         let rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::Distinct(Distinct { input, on_exprs }),
@@ -931,6 +1153,10 @@ impl DesugarPlanRelationRewriter {
         let right = require_mapped_relation(mapped, op.right, origin)?;
         let left_scope = require_scope(self.scopes.as_slice(), op.left, origin)?;
         let right_scope = require_scope(self.scopes.as_slice(), op.right, origin)?;
+        let (left, left_scope) =
+            strip_hidden_columns_from_relation(graph, left, left_scope, origin)?;
+        let (right, right_scope) =
+            strip_hidden_columns_from_relation(graph, right, right_scope, origin)?;
         let mut output_scope = if op.by_name && op.allow_missing_columns {
             merge_set_op_scope(graph, &left_scope, &right_scope, self.case_sensitive)
         } else {
@@ -975,6 +1201,7 @@ impl DesugarPlanRelationRewriter {
                 plan_ids: Vec::new(),
                 data_type: None,
                 hidden_metadata: false,
+                hidden_using_key: false,
             });
         }
         let generated = graph.add_relation_detached(Relation::new(
@@ -1177,28 +1404,21 @@ impl DesugarPlanRelationRewriter {
         let mut desugared = Vec::new();
         let mut item_multi_aliases: Vec<Option<Vec<SymbolId>>> = Vec::new();
         let mut output_names = Vec::new();
+        let has_hidden_meta = scope_has_hidden_metadata(input_scope);
+        let mut prior_aliases: Vec<SymbolId> = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let multi_alias = extract_item_multi_alias(graph, item);
-            let before = desugared.len();
-            self.desugar_select_item(
+            self.desugar_project_item_step(
                 graph,
                 item,
                 input_scope,
                 i,
+                has_hidden_meta,
                 origin,
+                &mut prior_aliases,
                 &mut desugared,
+                &mut item_multi_aliases,
                 &mut output_names,
             )?;
-            let added = desugared.len() - before;
-            let mut k = 0;
-            while k < added {
-                if k == 0 {
-                    item_multi_aliases.push(multi_alias.clone());
-                } else {
-                    item_multi_aliases.push(None);
-                }
-                k += 1;
-            }
         }
 
         let orig_input = input;
@@ -1256,6 +1476,49 @@ impl DesugarPlanRelationRewriter {
             origin,
         ))?;
         Ok((rewritten, out_scope, has_global_agg))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn desugar_project_item_step(
+        &self,
+        graph: &mut PlanGraph,
+        item: &SelectItem,
+        input_scope: &ScopeInfo,
+        position: usize,
+        has_hidden_meta: bool,
+        origin: Origin,
+        prior_aliases: &mut Vec<SymbolId>,
+        desugared: &mut Vec<SelectItem>,
+        item_multi_aliases: &mut Vec<Option<Vec<SymbolId>>>,
+        output_names: &mut Vec<SymbolId>,
+    ) -> PlanResult<()> {
+        let multi_alias = extract_item_multi_alias(graph, item);
+        let before = desugared.len();
+        let item_scope = if has_hidden_meta && !prior_aliases.is_empty() {
+            shadow_hidden_metadata_by_aliases(
+                graph,
+                input_scope,
+                prior_aliases.as_slice(),
+                self.case_sensitive,
+            )
+        } else {
+            input_scope.clone()
+        };
+        self.desugar_select_item(
+            graph,
+            item,
+            &item_scope,
+            position,
+            origin,
+            desugared,
+            output_names,
+        )?;
+        if has_hidden_meta && let Some(explicit_alias) = extract_item_explicit_alias(graph, item) {
+            prior_aliases.push(explicit_alias);
+        }
+        let added = desugared.len() - before;
+        push_item_multi_aliases(item_multi_aliases, multi_alias, added);
+        Ok(())
     }
 
     fn desugar_select_item(
@@ -1700,6 +1963,7 @@ impl DesugarPlanRelationRewriter {
                         plan_ids: Vec::new(),
                         data_type: None,
                         hidden_metadata: false,
+                        hidden_using_key: false,
                     });
                 }
                 let rewritten = graph.add_relation_detached(Relation::new(
@@ -2294,8 +2558,9 @@ impl DesugarPlanRelationRewriter {
         };
         let mut out_aggs = Vec::new();
         let mut out_agg_aliases = Vec::new();
-        let mut out_names = Vec::new();
-        collect_derived_names(graph, grouping.as_slice(), &mut out_names)?;
+        let mut grouping_names = Vec::new();
+        collect_derived_names(graph, grouping.as_slice(), &mut grouping_names)?;
+        let mut agg_out_names = Vec::new();
         self.build_pivot_aggregates(
             graph,
             pivot.values.as_slice(),
@@ -2305,8 +2570,16 @@ impl DesugarPlanRelationRewriter {
             origin,
             &mut out_aggs,
             &mut out_agg_aliases,
-            &mut out_names,
+            &mut agg_out_names,
         )?;
+        let pivot_scope = build_aggregate_output_scope(
+            graph,
+            grouping.as_slice(),
+            grouping_names.as_slice(),
+            agg_out_names.as_slice(),
+            &input_scope,
+            true,
+        );
         let rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::Aggregate(Aggregate {
                 input: mapped_input,
@@ -2319,7 +2592,7 @@ impl DesugarPlanRelationRewriter {
             }),
             origin,
         ))?;
-        Ok((rewritten, ScopeInfo::from_names(out_names.as_slice())))
+        Ok((rewritten, pivot_scope))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2741,9 +3014,21 @@ fn desugar_column_expression(
                 scope,
                 unresolved.qualifier.as_slice(),
                 case_sensitive,
-            ) && !scope_has_multiple_qualifiers(graph, scope, case_sensitive)
+            ) && !scope_has_column_with_name(
+                graph,
+                scope,
+                unresolved.qualifier[0],
+                case_sensitive,
+            ) && scope_has_column_with_name(graph, scope, unresolved.name, case_sensitive)
+                && !scope_has_dotted_column_name(
+                    graph,
+                    scope,
+                    unresolved.qualifier.as_slice(),
+                    unresolved.name,
+                    case_sensitive,
+                )
             {
-                unresolved.qualifier.clear();
+                return Err(PlanError::UnresolvedColumn { origin });
             }
         }
     }
@@ -3013,6 +3298,7 @@ fn scope_from_relation_schema(
             plan_ids: Vec::new(),
             data_type: Some(attr.field.data_type),
             hidden_metadata: field_is_hidden_metadata(graph, &attr.field),
+            hidden_using_key: false,
         });
     }
     ScopeInfo {
@@ -3116,6 +3402,9 @@ fn column_matches_target(
     plan_id: Option<i64>,
     case_sensitive: bool,
 ) -> bool {
+    if col.hidden_using_key && qualifier.is_empty() && plan_id.is_none() {
+        return false;
+    }
     if let Some(pid) = plan_id
         && !col.has_plan_id(pid)
     {
@@ -3158,35 +3447,6 @@ fn scope_has_matching_qualifier(
     for col in &scope.columns {
         if qualifier_matches_suffix(graph, col.qualifier.as_slice(), qualifier, case_sensitive) {
             return true;
-        }
-    }
-    false
-}
-
-fn scope_has_multiple_qualifiers(
-    graph: &PlanGraph,
-    scope: &ScopeInfo,
-    case_sensitive: bool,
-) -> bool {
-    let mut first: Option<&[SymbolId]> = None;
-    for col in &scope.columns {
-        if col.qualifier.is_empty() {
-            continue;
-        }
-        match first {
-            None => first = Some(col.qualifier.as_slice()),
-            Some(prev) => {
-                if prev.len() != col.qualifier.len()
-                    || !qualifier_matches_suffix(
-                        graph,
-                        prev,
-                        col.qualifier.as_slice(),
-                        case_sensitive,
-                    )
-                {
-                    return true;
-                }
-            }
         }
     }
     false
@@ -3411,12 +3671,13 @@ fn expand_regex_columns(
     items: &mut Vec<SelectItem>,
     output_names: &mut Vec<SymbolId>,
 ) -> PlanResult<()> {
-    for col in columns {
+    for (idx, col) in columns.iter().enumerate() {
         expand_single_regex_column(
             graph,
             pattern_text,
             plan_id,
             col,
+            idx,
             case_sensitive,
             origin,
             items,
@@ -3426,16 +3687,21 @@ fn expand_regex_columns(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 fn expand_single_regex_column(
     graph: &mut PlanGraph,
     pattern_text: &str,
     plan_id: Option<i64>,
     col: &ScopedColumn,
+    col_idx: usize,
     case_sensitive: bool,
     origin: Origin,
     items: &mut Vec<SelectItem>,
     output_names: &mut Vec<SymbolId>,
 ) -> PlanResult<()> {
+    if col.is_hidden() {
+        return Ok(());
+    }
     if let Some(pid) = plan_id
         && !col.has_plan_id(pid)
     {
@@ -3443,7 +3709,7 @@ fn expand_single_regex_column(
     }
     let col_text = graph.require_symbol(col.name, origin)?;
     if simple_regex_matches(col_text, pattern_text, case_sensitive) {
-        let col_expr = make_unresolved_col(graph, col.name, origin)?;
+        let col_expr = make_indexed_unresolved_col(graph, col.name, col_idx, origin)?;
         items.push(SelectItem::Expression {
             expression: col_expr,
             alias: None,
@@ -3464,15 +3730,20 @@ fn build_with_columns_renamed_items(
     let mut items = Vec::with_capacity(columns.len());
     let mut out_cols = Vec::with_capacity(columns.len());
     for (i, col) in columns.iter().enumerate() {
-        let new_name = find_symbol_rename(graph, col.name, renames, case_sensitive);
+        let new_name = if col.is_hidden() {
+            None
+        } else {
+            find_symbol_rename(graph, col.name, renames, case_sensitive)
+        };
         let expr = make_indexed_unresolved_col(graph, col.name, i, origin)?;
         let out_col = match new_name {
             Some(renamed) => ScopedColumn {
                 name: renamed,
                 qualifier: Vec::new(),
-                plan_ids: col.plan_ids.clone(),
+                plan_ids: Vec::new(),
                 data_type: col.data_type,
                 hidden_metadata: false,
+                hidden_using_key: false,
             },
             None => col.clone(),
         };
@@ -3496,7 +3767,7 @@ fn build_drop_items(
     let mut items = Vec::new();
     let mut out_cols = Vec::new();
     for (i, col) in columns.iter().enumerate() {
-        if !contains_symbol(graph, drop_names, col.name, case_sensitive) {
+        if col.is_hidden() || !contains_symbol(graph, drop_names, col.name, case_sensitive) {
             let expr = make_indexed_unresolved_col(graph, col.name, i, origin)?;
             items.push(SelectItem::Expression {
                 expression: expr,
@@ -3523,7 +3794,7 @@ fn push_with_column_item(
     next_cols: &mut Vec<ScopedColumn>,
     replaced: &mut bool,
 ) -> PlanResult<()> {
-    if graph.symbols().matches(col.name, col_name, case_sensitive) {
+    if !col.is_hidden() && graph.symbols().matches(col.name, col_name, case_sensitive) {
         if !*replaced {
             items.push(SelectItem::Expression {
                 expression: desugared,
@@ -4140,11 +4411,26 @@ fn find_natural_join_names(
 ) -> Vec<SymbolId> {
     let mut common = Vec::new();
     for lcol in &left.columns {
-        if scope_contains_name(graph, right, lcol.name, case_sensitive) {
+        if !lcol.is_hidden() && scope_contains_visible_name(graph, right, lcol.name, case_sensitive)
+        {
             common.push(lcol.name);
         }
     }
     common
+}
+
+fn scope_contains_visible_name(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    for col in &scope.columns {
+        if !col.is_hidden() && graph.symbols().matches(col.name, name, case_sensitive) {
+            return true;
+        }
+    }
+    false
 }
 
 fn scope_contains_name(
@@ -6541,6 +6827,7 @@ fn build_project_output_scope(
         match preserved {
             Some(mut col) => {
                 col.hidden_metadata = false;
+                col.hidden_using_key = false;
                 if col.data_type.is_none() {
                     col.data_type = expr_data_type;
                 }
@@ -9575,5 +9862,781 @@ fn resolve_generator_col_names(
             Some(a) => Ok(vec![a]),
             None => infer_generator_output_names(graph, rewritten, input_scope, case_sensitive),
         },
+    }
+}
+
+fn scope_has_hidden_columns(scope: &ScopeInfo) -> bool {
+    for col in &scope.columns {
+        if col.is_hidden() {
+            return true;
+        }
+    }
+    false
+}
+
+fn scope_has_hidden_metadata(scope: &ScopeInfo) -> bool {
+    for col in &scope.columns {
+        if col.hidden_metadata {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_visible_columns(columns: &[ScopedColumn]) -> usize {
+    let mut count = 0usize;
+    for col in columns {
+        if !col.is_hidden() {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn build_visible_indexed_column_expr_list(
+    graph: &mut PlanGraph,
+    columns: &[ScopedColumn],
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut out = Vec::new();
+    for (i, col) in columns.iter().enumerate() {
+        if !col.is_hidden() {
+            out.push(make_indexed_unresolved_col(graph, col.name, i, origin)?);
+        }
+    }
+    Ok(out)
+}
+
+fn build_visible_rename_projection_items(
+    graph: &mut PlanGraph,
+    old_columns: &[ScopedColumn],
+    new_names: &[SymbolId],
+    origin: Origin,
+) -> PlanResult<Vec<SelectItem>> {
+    let mut items = Vec::with_capacity(new_names.len());
+    let mut next_name = 0usize;
+    for (i, col) in old_columns.iter().enumerate() {
+        if !col.is_hidden() && next_name < new_names.len() {
+            let expr = make_indexed_unresolved_col(graph, col.name, i, origin)?;
+            items.push(SelectItem::Expression {
+                expression: expr,
+                alias: Some(new_names[next_name]),
+                metadata: None,
+            });
+            next_name += 1;
+        }
+    }
+    Ok(items)
+}
+
+fn renamed_visible_scope(input_scope: &ScopeInfo, new_names: &[SymbolId]) -> ScopeInfo {
+    let mut columns = Vec::with_capacity(new_names.len());
+    let mut next_name = 0usize;
+    for col in &input_scope.columns {
+        if !col.is_hidden() && next_name < new_names.len() {
+            let mut out = ScopedColumn::plain(new_names[next_name]);
+            out.data_type = col.data_type;
+            columns.push(out);
+            next_name += 1;
+        }
+    }
+    ScopeInfo {
+        columns,
+        transparent_parent: None,
+    }
+}
+
+fn build_visible_projection_items(
+    graph: &mut PlanGraph,
+    columns: &[ScopedColumn],
+    origin: Origin,
+) -> PlanResult<Vec<SelectItem>> {
+    let mut items = Vec::new();
+    for (i, col) in columns.iter().enumerate() {
+        if !col.is_hidden() {
+            let expr = make_indexed_unresolved_col(graph, col.name, i, origin)?;
+            items.push(SelectItem::Expression {
+                expression: expr,
+                alias: None,
+                metadata: None,
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn filter_visible_scope(scope: ScopeInfo) -> ScopeInfo {
+    let mut columns = Vec::new();
+    for col in scope.columns {
+        if !col.is_hidden() {
+            columns.push(col);
+        }
+    }
+    ScopeInfo {
+        columns,
+        transparent_parent: None,
+    }
+}
+
+fn strip_hidden_columns_from_relation(
+    graph: &mut PlanGraph,
+    rel: RelationId,
+    scope: ScopeInfo,
+    origin: Origin,
+) -> PlanResult<(RelationId, ScopeInfo)> {
+    if !scope_has_hidden_columns(&scope) {
+        return Ok((rel, scope));
+    }
+    let items = build_visible_projection_items(graph, scope.columns.as_slice(), origin)?;
+    let projected = graph.add_relation_detached(Relation::new(
+        RelationKind::Project(Project { input: rel, items }),
+        origin,
+    ))?;
+    Ok((projected, filter_visible_scope(scope)))
+}
+
+fn contains_relation_id(list: &[RelationId], target: RelationId) -> bool {
+    for &id in list {
+        if id == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_plan_root_relations(graph: &PlanGraph) -> Vec<RelationId> {
+    match graph.root() {
+        sail_plan_core::graph::PlanRoot::Relation(rel) => vec![rel],
+        sail_plan_core::graph::PlanRoot::Command(cmd_id) => match graph.command(cmd_id) {
+            Some(cmd) => match &cmd.kind {
+                sail_plan_core::graph::CommandKind::ShowString { input, .. }
+                | sail_plan_core::graph::CommandKind::HtmlString { input, .. } => vec![*input],
+                sail_plan_core::graph::CommandKind::Action { inputs, .. } => inputs.clone(),
+                sail_plan_core::graph::CommandKind::Explain {
+                    target: sail_plan_core::graph::PlanRoot::Relation(rel),
+                } => vec![*rel],
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        },
+    }
+}
+
+fn shadow_hidden_metadata_by_aliases(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    aliases: &[SymbolId],
+    case_sensitive: bool,
+) -> ScopeInfo {
+    let mut columns = Vec::with_capacity(scope.columns.len());
+    for col in &scope.columns {
+        if col.hidden_metadata && contains_symbol(graph, aliases, col.name, case_sensitive) {
+            let mut shadowed = col.clone();
+            // Keep slot count aligned with the input schema while preventing name matches.
+            shadowed.hidden_using_key = true;
+            shadowed.qualifier = Vec::new();
+            shadowed.plan_ids = Vec::new();
+            columns.push(shadowed);
+        } else {
+            columns.push(col.clone());
+        }
+    }
+    ScopeInfo {
+        columns,
+        transparent_parent: scope.transparent_parent,
+    }
+}
+
+fn extract_item_explicit_alias(graph: &PlanGraph, item: &SelectItem) -> Option<SymbolId> {
+    let SelectItem::Expression {
+        expression, alias, ..
+    } = item
+    else {
+        return None;
+    };
+    if let Some(a) = alias {
+        return Some(*a);
+    }
+    let expr = graph.expression(*expression)?;
+    match &expr.kind {
+        ExpressionKind::Alias(a) => Some(a.name),
+        _ => None,
+    }
+}
+
+fn scope_has_column_with_name(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    for col in &scope.columns {
+        if graph.symbols().matches(col.name, name, case_sensitive) {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_item_multi_aliases(
+    item_multi_aliases: &mut Vec<Option<Vec<SymbolId>>>,
+    multi_alias: Option<Vec<SymbolId>>,
+    added: usize,
+) {
+    let mut k = 0usize;
+    while k < added {
+        if k == 0 {
+            item_multi_aliases.push(multi_alias.clone());
+        } else {
+            item_multi_aliases.push(None);
+        }
+        k += 1;
+    }
+}
+
+fn build_dotted_column_name(
+    graph: &PlanGraph,
+    qualifier: &[SymbolId],
+    name: SymbolId,
+) -> Option<String> {
+    let ns = graph.symbols().get(name)?;
+    let mut dotted = String::new();
+    let mut ok = true;
+    for &q in qualifier {
+        match graph.symbols().get(q) {
+            Some(qs) => {
+                dotted.push_str(qs);
+                #[expect(clippy::single_char_add_str)]
+                dotted.push_str(".");
+            }
+            None => {
+                ok = false;
+            }
+        }
+    }
+    if !ok {
+        return None;
+    }
+    dotted.push_str(ns);
+    Some(dotted)
+}
+
+fn scope_contains_str_name(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    target: &str,
+    case_sensitive: bool,
+) -> bool {
+    for col in &scope.columns {
+        if let Some(cs) = graph.symbols().get(col.name) {
+            let matched = if case_sensitive {
+                cs == target
+            } else {
+                cs.eq_ignore_ascii_case(target)
+            };
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scope_has_dotted_column_name(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    qualifier: &[SymbolId],
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    match build_dotted_column_name(graph, qualifier, name) {
+        Some(dotted) => scope_contains_str_name(graph, scope, dotted.as_str(), case_sensitive),
+        None => false,
+    }
+}
+
+fn dedup_symbol_list(graph: &PlanGraph, names: &[SymbolId], case_sensitive: bool) -> Vec<SymbolId> {
+    let mut out = Vec::new();
+    for &n in names {
+        if !contains_symbol(graph, out.as_slice(), n, case_sensitive) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn scoped_columns_same_origin(
+    graph: &PlanGraph,
+    a: &ScopedColumn,
+    b: &ScopedColumn,
+    case_sensitive: bool,
+) -> bool {
+    if a.qualifier.len() != b.qualifier.len() {
+        return false;
+    }
+    if !a.qualifier.is_empty()
+        && !qualifier_matches_suffix(
+            graph,
+            a.qualifier.as_slice(),
+            b.qualifier.as_slice(),
+            case_sensitive,
+        )
+    {
+        return false;
+    }
+    if a.plan_ids.len() != b.plan_ids.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.plan_ids.len() {
+        if a.plan_ids[i] != b.plan_ids[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn find_first_visible_using_key_index(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        let col = &scope.columns[i];
+        if !col.is_hidden() && graph.symbols().matches(col.name, name, case_sensitive) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_conflicting_using_key_in_scope(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    name: SymbolId,
+    first_idx: usize,
+    case_sensitive: bool,
+) -> bool {
+    let first_col = &scope.columns[first_idx];
+    let mut i = first_idx + 1;
+    while i < scope.columns.len() {
+        let col = &scope.columns[i];
+        if !col.is_hidden()
+            && graph.symbols().matches(col.name, name, case_sensitive)
+            && !scoped_columns_same_origin(graph, first_col, col, case_sensitive)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_using_key_index_in_scope(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    name: SymbolId,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<usize> {
+    let Some(first_idx) = find_first_visible_using_key_index(graph, scope, name, case_sensitive)
+    else {
+        return Err(PlanError::UnresolvedColumn { origin });
+    };
+    if has_conflicting_using_key_in_scope(graph, scope, name, first_idx, case_sensitive) {
+        return Err(PlanError::AmbiguousColumn { origin });
+    }
+    Ok(first_idx)
+}
+
+fn resolve_using_key_indices(
+    graph: &PlanGraph,
+    using_names: &[SymbolId],
+    left_scope: &ScopeInfo,
+    right_scope: &ScopeInfo,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<(Vec<usize>, Vec<usize>)> {
+    let mut left_indices = Vec::with_capacity(using_names.len());
+    let mut right_indices = Vec::with_capacity(using_names.len());
+    for &name in using_names {
+        let l_idx = find_using_key_index_in_scope(graph, left_scope, name, case_sensitive, origin)?;
+        let r_idx =
+            find_using_key_index_in_scope(graph, right_scope, name, case_sensitive, origin)?;
+        left_indices.push(l_idx);
+        right_indices.push(r_idx);
+    }
+    Ok((left_indices, right_indices))
+}
+
+fn build_using_equi_keys(
+    graph: &mut PlanGraph,
+    left_key_indices: &[usize],
+    right_key_indices: &[usize],
+    left_scope: &ScopeInfo,
+    right_scope: &ScopeInfo,
+    origin: Origin,
+) -> PlanResult<Vec<JoinKeyPair>> {
+    let mut equi_keys = Vec::with_capacity(left_key_indices.len());
+    let mut i = 0usize;
+    while i < left_key_indices.len() {
+        let l_idx = left_key_indices[i];
+        let r_idx = right_key_indices[i];
+        let l_expr =
+            make_indexed_unresolved_col(graph, left_scope.columns[l_idx].name, l_idx, origin)?;
+        let r_expr =
+            make_indexed_unresolved_col(graph, right_scope.columns[r_idx].name, r_idx, origin)?;
+        equi_keys.push(JoinKeyPair {
+            left: l_expr,
+            right: r_expr,
+            null_safe: false,
+        });
+        i += 1;
+    }
+    Ok(equi_keys)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_single_using_merged_key(
+    graph: &mut PlanGraph,
+    kind: JoinKind,
+    coalesce_sym: SymbolId,
+    name: SymbolId,
+    l_idx: usize,
+    r_idx: usize,
+    left_col: &ScopedColumn,
+    right_col: &ScopedColumn,
+    left_len: usize,
+    origin: Origin,
+) -> PlanResult<(SelectItem, ScopedColumn)> {
+    match kind {
+        JoinKind::RightOuter => {
+            let expr =
+                make_indexed_unresolved_col(graph, right_col.name, left_len + r_idx, origin)?;
+            let mut col = ScopedColumn::plain(right_col.name);
+            col.data_type = right_col.data_type;
+            Ok((
+                SelectItem::Expression {
+                    expression: expr,
+                    alias: Some(right_col.name),
+                    metadata: None,
+                },
+                col,
+            ))
+        }
+        JoinKind::FullOuter => {
+            let l_expr = make_indexed_unresolved_col(graph, left_col.name, l_idx, origin)?;
+            let r_expr =
+                make_indexed_unresolved_col(graph, right_col.name, left_len + r_idx, origin)?;
+            let site = graph.allocate_site_id()?;
+            let coal = graph.add_expression(Expression::new(
+                ExpressionKind::FunctionCall(FunctionCall {
+                    site,
+                    function: Deferred::Pending(FunctionSyntax::simple(vec![coalesce_sym], false)),
+                    arguments: vec![
+                        CallArgument {
+                            name: None,
+                            expression: l_expr,
+                        },
+                        CallArgument {
+                            name: None,
+                            expression: r_expr,
+                        },
+                    ],
+                    is_distinct: false,
+                    ignore_nulls: None,
+                    filter: None,
+                    order_by: Vec::new(),
+                }),
+                origin,
+            ))?;
+            let mut col = ScopedColumn::plain(name);
+            col.data_type = left_col.data_type;
+            Ok((
+                SelectItem::Expression {
+                    expression: coal,
+                    alias: Some(name),
+                    metadata: None,
+                },
+                col,
+            ))
+        }
+        _ => {
+            let expr = make_indexed_unresolved_col(graph, left_col.name, l_idx, origin)?;
+            let mut col = ScopedColumn::plain(left_col.name);
+            col.data_type = left_col.data_type;
+            Ok((
+                SelectItem::Expression {
+                    expression: expr,
+                    alias: Some(left_col.name),
+                    metadata: None,
+                },
+                col,
+            ))
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn append_using_merged_key_items(
+    graph: &mut PlanGraph,
+    kind: JoinKind,
+    coalesce_sym: SymbolId,
+    using_names: &[SymbolId],
+    left_key_indices: &[usize],
+    right_key_indices: &[usize],
+    left_scope: &ScopeInfo,
+    right_scope: &ScopeInfo,
+    left_len: usize,
+    origin: Origin,
+    proj_items: &mut Vec<SelectItem>,
+    out_cols: &mut Vec<ScopedColumn>,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < using_names.len() {
+        let l_idx = left_key_indices[i];
+        let r_idx = right_key_indices[i];
+        let (item, col) = build_single_using_merged_key(
+            graph,
+            kind,
+            coalesce_sym,
+            using_names[i],
+            l_idx,
+            r_idx,
+            &left_scope.columns[l_idx],
+            &right_scope.columns[r_idx],
+            left_len,
+            origin,
+        )?;
+        proj_items.push(item);
+        out_cols.push(col);
+        i += 1;
+    }
+    Ok(())
+}
+
+fn contains_usize(slice: &[usize], target: usize) -> bool {
+    for &v in slice {
+        if v == target {
+            return true;
+        }
+    }
+    false
+}
+
+#[expect(clippy::too_many_arguments)]
+fn append_single_using_side_item(
+    graph: &mut PlanGraph,
+    col: &ScopedColumn,
+    col_index: usize,
+    index_offset: usize,
+    using_names: &[SymbolId],
+    key_indices: &[usize],
+    case_sensitive: bool,
+    origin: Origin,
+    proj_items: &mut Vec<SelectItem>,
+    out_cols: &mut Vec<ScopedColumn>,
+) -> PlanResult<()> {
+    let is_primary_key = contains_usize(key_indices, col_index);
+    let is_duplicate_key = !is_primary_key
+        && !col.is_hidden()
+        && contains_symbol(graph, using_names, col.name, case_sensitive);
+    if is_duplicate_key {
+        return Ok(());
+    }
+    let expr = make_indexed_unresolved_col(graph, col.name, index_offset + col_index, origin)?;
+    proj_items.push(SelectItem::Expression {
+        expression: expr,
+        alias: None,
+        metadata: None,
+    });
+    let mut next_col = col.clone();
+    if is_primary_key {
+        next_col.hidden_using_key = true;
+    }
+    out_cols.push(next_col);
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn append_using_side_items(
+    graph: &mut PlanGraph,
+    side_cols: &[ScopedColumn],
+    index_offset: usize,
+    using_names: &[SymbolId],
+    key_indices: &[usize],
+    case_sensitive: bool,
+    origin: Origin,
+    proj_items: &mut Vec<SelectItem>,
+    out_cols: &mut Vec<ScopedColumn>,
+) -> PlanResult<()> {
+    for (i, col) in side_cols.iter().enumerate() {
+        append_single_using_side_item(
+            graph,
+            col,
+            i,
+            index_offset,
+            using_names,
+            key_indices,
+            case_sensitive,
+            origin,
+            proj_items,
+            out_cols,
+        )?;
+    }
+    Ok(())
+}
+
+fn has_any_grouping_set_expr(graph: &PlanGraph, grouping: &[ExpressionId]) -> bool {
+    for &id in grouping {
+        if let Some(expr) = graph.expression(id)
+            && matches!(expr.kind, ExpressionKind::GroupingSet(_))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_grouping_scoped_column(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    out_name: SymbolId,
+    input_scope: &ScopeInfo,
+    preserve_plan_ids: bool,
+) -> ScopedColumn {
+    if let Some(mut col) = extract_passthrough_scoped_column(graph, expr_id, input_scope) {
+        col.hidden_metadata = false;
+        col.hidden_using_key = false;
+        if !preserve_plan_ids {
+            col.plan_ids = Vec::new();
+        }
+        col
+    } else {
+        ScopedColumn::plain(out_name)
+    }
+}
+
+fn build_aggregate_output_scope(
+    graph: &PlanGraph,
+    flat_grouping: &[ExpressionId],
+    grouping_names: &[SymbolId],
+    agg_names: &[SymbolId],
+    input_scope: &ScopeInfo,
+    preserve_plan_ids: bool,
+) -> ScopeInfo {
+    let mut columns = Vec::with_capacity(grouping_names.len() + agg_names.len());
+    let mut i = 0usize;
+    while i < grouping_names.len() {
+        let col = if i < flat_grouping.len() {
+            build_grouping_scoped_column(
+                graph,
+                flat_grouping[i],
+                grouping_names[i],
+                input_scope,
+                preserve_plan_ids,
+            )
+        } else {
+            ScopedColumn::plain(grouping_names[i])
+        };
+        columns.push(col);
+        i += 1;
+    }
+    for &name in agg_names {
+        columns.push(ScopedColumn::plain(name));
+    }
+    ScopeInfo {
+        columns,
+        transparent_parent: None,
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn resolve_mixed_aggregate_output_column(
+    graph: &PlanGraph,
+    index: usize,
+    with_grouping_expressions: bool,
+    flat_grouping: &[ExpressionId],
+    grouping_aliases: &[Option<SymbolId>],
+    proj_items: &[SelectItem],
+    out_name: SymbolId,
+    input_scope: &ScopeInfo,
+    preserve_plan_ids: bool,
+) -> ScopedColumn {
+    if with_grouping_expressions && index < flat_grouping.len() {
+        let has_alias = index < grouping_aliases.len() && grouping_aliases[index].is_some();
+        if has_alias {
+            return ScopedColumn::plain(out_name);
+        }
+        return build_grouping_scoped_column(
+            graph,
+            flat_grouping[index],
+            out_name,
+            input_scope,
+            preserve_plan_ids,
+        );
+    }
+    if index >= proj_items.len() {
+        return ScopedColumn::plain(out_name);
+    }
+    let SelectItem::Expression {
+        expression,
+        alias: None,
+        ..
+    } = &proj_items[index]
+    else {
+        return ScopedColumn::plain(out_name);
+    };
+    let Some(e) = graph.expression(*expression) else {
+        return ScopedColumn::plain(out_name);
+    };
+    if let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &e.kind
+        && let Some(g_idx) = u.resolved_index
+        && g_idx < flat_grouping.len()
+    {
+        return build_grouping_scoped_column(
+            graph,
+            flat_grouping[g_idx],
+            out_name,
+            input_scope,
+            preserve_plan_ids,
+        );
+    }
+    ScopedColumn::plain(out_name)
+}
+
+fn build_mixed_aggregate_output_scope(
+    graph: &PlanGraph,
+    with_grouping_expressions: bool,
+    flat_grouping: &[ExpressionId],
+    grouping_aliases: &[Option<SymbolId>],
+    proj_items: &[SelectItem],
+    output_names: &[SymbolId],
+    input_scope: &ScopeInfo,
+    preserve_plan_ids: bool,
+) -> ScopeInfo {
+    let mut columns = Vec::with_capacity(output_names.len());
+    let mut i = 0usize;
+    while i < output_names.len() {
+        columns.push(resolve_mixed_aggregate_output_column(
+            graph,
+            i,
+            with_grouping_expressions,
+            flat_grouping,
+            grouping_aliases,
+            proj_items,
+            output_names[i],
+            input_scope,
+            preserve_plan_ids,
+        ));
+        i += 1;
+    }
+    ScopeInfo {
+        columns,
+        transparent_parent: None,
     }
 }

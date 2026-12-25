@@ -6,6 +6,8 @@ use std::sync::Arc;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::job::JobService;
 use sail_plan_backend::arrow::require_symbol;
 use sail_plan_backend::datafusion::{
     build_execution_plan_for_optimization, finalize_execution_plan_output,
@@ -52,6 +54,14 @@ pub async fn explain_plan(
             let _ = write!(output, "{}", format_graph_tree(compiled.admitted.graph()));
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
+            if let Ok(service) = context.extension::<JobService>() {
+                let distributed = match service.runner().explain(Arc::clone(&execution_plan)) {
+                    Ok(plan) => plan,
+                    Err(err) => format!("Distributed plan error: {err}"),
+                };
+                let _ = writeln!(output, "\n== Distributed Plan ==");
+                let _ = write!(output, "{distributed}");
+            }
         }
         spec::ExplainMode::Extended
         | spec::ExplainMode::Cost
