@@ -19,7 +19,7 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{AggFunctionInput, FunctionContextInput, ScalarFunctionInput};
-use crate::function::signature::bind_built_in_arguments;
+use crate::function::signature::{bind_built_in_arguments, has_constant_arguments};
 use crate::function::{
     get_built_in_aggregate_function, get_built_in_function, is_higher_order_function,
 };
@@ -130,6 +130,15 @@ impl PlanResolver<'_> {
         } else {
             self.resolve_expressions_and_names(arguments, schema, state)
                 .await?
+        };
+
+        let arguments = if has_constant_arguments(&canonical_function_name) {
+            arguments
+                .into_iter()
+                .map(|argument| state.bind_query_parameters(argument))
+                .collect::<datafusion_common::Result<Vec<_>>>()?
+        } else {
+            arguments
         };
 
         let has_lambda_argument = arguments.iter().any(|x| matches!(x, expr::Expr::Lambda(_)));

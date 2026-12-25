@@ -3,6 +3,8 @@
 import pytest
 from pyspark.sql import Row
 
+from pysail.testing.spark.utils.common import pyspark_version
+
 
 def test_recursive_expression_entry_points(spark):
     expression = """
@@ -81,6 +83,26 @@ def test_sql_timestamp_string_parameters(spark):
 )
 def test_round_of_string_parameter(spark, query, args):
     assert spark.sql(query, args=args).collect() == [(1.3,)]
+
+
+@pytest.mark.skipif(pyspark_version() < (4, 2), reason="tuple sketches require Spark 4.2")
+@pytest.mark.parametrize(
+    "call",
+    [
+        "tuple_sketch_summary_double(X'01030901000ECC93', {mode})",
+        "tuple_sketch_agg_double(id, 1.0D, 12, {mode}) OVER (ORDER BY id)",
+        "tuple_sketch_estimate_double(tuple_sketch_agg_double(id, 1.0D, 12, {mode}))",
+    ],
+    ids=["scalar", "window", "aggregate"],
+)
+def test_constant_argument_parameter_is_validated_without_rows(spark, call):
+    group = "GROUP BY id" if "estimate" in call else ""
+    query = f"SELECT {call} FROM range(1) WHERE id > 5 {group}"  # noqa: S608
+    assert spark.sql(query.format(mode=":mode"), args={"mode": "max"}).collect() == []
+    with pytest.raises(Exception, match="TUPLE_INVALID_SKETCH_MODE"):
+        spark.sql(query.format(mode=":mode"), args={"mode": "avg"}).collect()
+    with pytest.raises(Exception, match="TUPLE_INVALID_SKETCH_MODE"):
+        spark.sql(query.format(mode="?"), args=["avg"]).collect()
 
 
 def test_keyword_as_explicit_column_alias(spark):

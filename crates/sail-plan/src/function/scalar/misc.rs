@@ -154,14 +154,13 @@ fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 /// Like Spark, this validates the constant mode even if there are no input rows.
 fn tuple_sketch_summary_double(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    if let Some(mode) = input.arguments.get(1)
-        && let Some(mode) = evaluate_constant_argument(
+    if let Some(mode) = input.arguments.get(1) {
+        let mode = evaluate_constant_argument(
             mode,
             "mode",
             "tuple_sketch_summary_double",
             input.function_context.schema,
-        )?
-    {
+        )?;
         TupleSketchSummaryDouble::parse_mode(&mode)?;
     }
     Ok(ScalarUDF::from(TupleSketchSummaryDouble::new()).call(input.arguments))

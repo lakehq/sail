@@ -585,6 +585,45 @@ Feature: Tuple sketch functions
         | a missing summary              | k                   | (REQUIRED_PARAMETER_NOT_FOUND\|requires 2 to 4 arguments) |
         | too many arguments             | k, v, 12, 'sum', 1  | (WRONG_NUM_ARGS\|requires 2 to 4 arguments)               |
 
+    Scenario Outline: tuple_sketch_agg_double casts lgNomEntries <size> without ANSI mode
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          tuple_sketch_estimate_double(tuple_sketch_agg_double(id, 1.0D, <size>))
+          = tuple_sketch_estimate_double(tuple_sketch_agg_double(id, 1.0D, 5)) AS result
+        FROM range(0, 1000, 1, 1)
+        """
+      Then query result
+        | result |
+        | true   |
+
+      Examples:
+        | size         |
+        | 4294967301   |
+        | 4294967301BD |
+        | 5.9D         |
+        | '5.9'        |
+        | ' 5 '        |
+
+    Scenario Outline: tuple_sketch_agg_double rejects lgNomEntries <size> with ANSI mode <ansi>
+      Given config spark.sql.ansi.enabled = <ansi>
+      When query
+        """
+        SELECT tuple_sketch_agg_double(id, 1.0D, <size>) FROM range(1)
+        """
+      Then query error <error>
+
+      Examples:
+        | size                  | ansi  | error                                |
+        | 'x'                   | false | UNEXPECTED_NULL                      |
+        | '4294967301'          | false | UNEXPECTED_NULL                      |
+        | 1e10D                 | false | SKETCH_INVALID_LG_NOM_ENTRIES        |
+        | CAST('NaN' AS DOUBLE) | false | SKETCH_INVALID_LG_NOM_ENTRIES        |
+        | true                  | false | UNEXPECTED_INPUT_TYPE                |
+        | 4294967301            | true  | (CAST_OVERFLOW\|[Cc]an't cast)       |
+        | '5.9'                 | true  | (CAST_INVALID_INPUT\|[Cc]annot cast) |
+
   Rule: tuple_sketch_estimate_double, tuple_sketch_theta_double and tuple_sketch_summary_double read sketches
 
     Scenario Outline: Read: <case>

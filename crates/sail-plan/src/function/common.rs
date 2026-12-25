@@ -565,17 +565,16 @@ pub(crate) fn is_foldable(expr: &expr::Expr) -> datafusion_common::Result<bool> 
 
 /// Evaluates a function argument that Spark requires to be a constant during analysis.
 ///
-/// Returns `None` for an argument with a parameter marker, since its value is bound after the
-/// function is resolved. The function must validate such an argument during execution.
+/// The function must be listed in [`has_constant_arguments`], so that the values of query
+/// parameters are known here.
+///
+/// [`has_constant_arguments`]: crate::function::signature::has_constant_arguments
 pub(crate) fn evaluate_constant_argument(
     argument: &expr::Expr,
     argument_name: &str,
     function_name: &str,
     schema: &DFSchemaRef,
-) -> PlanResult<Option<ScalarValue>> {
-    if argument.exists(|node| Ok(matches!(node, expr::Expr::Placeholder(_))))? {
-        return Ok(None);
-    }
+) -> PlanResult<ScalarValue> {
     if !is_foldable(argument)? {
         return Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] The {argument_name} of `{function_name}` must be a constant"
@@ -585,7 +584,7 @@ pub(crate) fn evaluate_constant_argument(
         .with_schema(Arc::clone(schema))
         .build();
     let argument = ExprSimplifier::new(context).coerce(argument.clone(), schema)?;
-    Ok(Some(LiteralEvaluator::new().evaluate(&argument)?))
+    Ok(LiteralEvaluator::new().evaluate(&argument)?)
 }
 
 // TODO: Match Catalyst constant folding and NullPropagation before extracting opaque

@@ -109,6 +109,15 @@ fn get_parameters(canonical_function_name: &str) -> Option<Vec<Parameter>> {
     Some(parameters)
 }
 
+/// Whether the function evaluates constant arguments when it is resolved, which needs the values of
+/// query parameters.
+pub(crate) fn has_constant_arguments(canonical_function_name: &str) -> bool {
+    matches!(
+        canonical_function_name,
+        "tuple_sketch_agg_double" | "tuple_sketch_summary_double"
+    )
+}
+
 fn is_built_in(canonical_function_name: &str) -> bool {
     get_built_in_function(canonical_function_name).is_ok()
         || get_built_in_aggregate_function(canonical_function_name).is_ok()

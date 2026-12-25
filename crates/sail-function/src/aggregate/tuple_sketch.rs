@@ -23,6 +23,7 @@ use datasketches::tuple::{TupleSketch, TupleSketchBuilder, TupleUnion, TupleUnio
 
 use super::utils::get_scalar_value;
 use crate::error::invalid_arg_count_exec_err;
+use crate::scalar::conversion::cast_string_to_int32::cast_spark_legacy_constant_to_int32;
 use crate::utils::theta_sketch::{DEFAULT_LG_NOM_ENTRIES, MAX_LG_NOM_ENTRIES, MIN_LG_NOM_ENTRIES};
 use crate::utils::tuple_sketch::{
     DoubleSummaryPolicy, MAX_THETA, SummaryMode, deserialize_double_sketch, nominal_theta,
@@ -227,13 +228,19 @@ fn resolve_lg_nom_entries(args: &AccumulatorArgs) -> Result<u8> {
     if args.exprs.len() < 3 {
         return Ok(DEFAULT_LG_NOM_ENTRIES as u8);
     }
-    parse_lg_nom_entries(&resolve_constant(args, 2, "lgNomEntries")?)
+    // The planner has already cast the value.
+    parse_lg_nom_entries(&resolve_constant(args, 2, "lgNomEntries")?, true)
 }
 
 /// Parses the constant `lgNomEntries` argument, which can have any type that Spark casts to INT.
-pub fn parse_lg_nom_entries(value: &ScalarValue) -> Result<u8> {
+pub fn parse_lg_nom_entries(value: &ScalarValue, ansi_mode: bool) -> Result<u8> {
     let target = coerce_number_type(&value.data_type(), DataType::Int32, "third")?;
-    match value.cast_to(&target)? {
+    let value = if ansi_mode {
+        value.cast_to(&target)?
+    } else {
+        cast_spark_legacy_constant_to_int32(value)?
+    };
+    match value {
         ScalarValue::Int32(Some(value))
             if (MIN_LG_NOM_ENTRIES..=MAX_LG_NOM_ENTRIES).contains(&value) =>
         {
