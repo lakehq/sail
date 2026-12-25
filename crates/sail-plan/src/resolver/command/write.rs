@@ -440,6 +440,34 @@ impl PlanResolver<'_> {
         builder: WritePlanBuilder,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        // V2 writeTo rejects all temporary views. V1 insertInto can write to data source views.
+        if matches!(column_match, WriteColumnMatch::ByName) {
+            if let Some(view) = self
+                .ctx
+                .extension::<CatalogManager>()?
+                .find_temporary_view(table.parts())
+                .await?
+            {
+                return Err(PlanError::analysis(format!(
+                    "[VIEW_WRITE_NOT_ALLOWED] Cannot write into view `{}`, please write into a table instead.",
+                    view.name
+                )));
+            }
+        } else if let Some((source, columns)) = self
+            .resolve_temporary_view_insert_target(&table, false)
+            .await?
+        {
+            return self
+                .resolve_insert_into_temporary_view(
+                    input,
+                    source,
+                    columns,
+                    mode,
+                    column_match,
+                    state,
+                )
+                .await;
+        }
         if (mode.is_replace_matching() || Self::is_delta_layout_write(&builder.options))
             && let Some(path) = self
                 .ctx

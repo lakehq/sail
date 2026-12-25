@@ -6,7 +6,6 @@ use std::sync::Arc;
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
-use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
 use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
@@ -517,19 +516,15 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Resolves the data source backing an `INSERT` target when the target is a
-    /// (global) temporary view created with `USING`. Returns `None` when the
-    /// target is not such a view, so the caller falls back to the table path.
-    async fn resolve_temporary_view_insert_target(
+    /// Temporary views shadow catalog tables even when the view is not writable.
+    pub(super) async fn resolve_temporary_view_insert_target(
         &self,
         table: &spec::ObjectName,
         has_partition_clause: bool,
     ) -> PlanResult<Option<(TemporaryViewSource, Vec<TableColumnStatus>)>> {
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let status = match manager.find_temporary_view(table.parts()).await {
-            Ok(Some(status)) => status,
-            Ok(None) | Err(CatalogError::NotFound(_, _)) => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(status) = manager.find_temporary_view(table.parts()).await? else {
+            return Ok(None);
         };
         match status.kind {
             TableKind::TemporaryView {
@@ -543,7 +538,13 @@ impl PlanResolver<'_> {
                         "PARTITION for writes to temporary views",
                     ));
                 }
-                Ok(source.map(|source| (source, columns)))
+                let source = source.ok_or_else(|| {
+                    PlanError::analysis(format!(
+                        "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'INSERT' expects a table but `{}` is a view.",
+                        status.name
+                    ))
+                })?;
+                Ok(Some((source, columns)))
             }
             _ => Ok(None),
         }
@@ -553,7 +554,7 @@ impl PlanResolver<'_> {
     /// The input columns are first conformed to the view schema (so the written
     /// files carry the view's column names and types), then written to the data
     /// source location carried in the view options.
-    async fn resolve_insert_into_temporary_view(
+    pub(super) async fn resolve_insert_into_temporary_view(
         &self,
         input: LogicalPlan,
         source: TemporaryViewSource,

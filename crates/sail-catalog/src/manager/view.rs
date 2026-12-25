@@ -404,23 +404,20 @@ impl CatalogManager {
         Ok(parts)
     }
 
-    pub async fn rename_view(
+    pub(crate) fn try_rename_temporary_view(
         &self,
         view: &[String],
         destination: &[String],
         case_sensitive: bool,
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<bool> {
         if let [name] = view {
             let target = match destination {
                 [target] => Some(target.as_str()),
                 _ => None,
             };
-            if self
+            return self
                 .temporary_views
-                .try_rename_view(name, target, case_sensitive)?
-            {
-                return Ok(());
-            }
+                .try_rename_view(name, target, case_sensitive);
         } else if let [namespace @ .., name] = view
             && self.is_global_temp_namespace(namespace)?
         {
@@ -432,12 +429,24 @@ impl CatalogManager {
                 _ => None,
             };
             if GLOBAL_TEMPORARY_VIEW_MANAGER.try_rename_view(name, target, case_sensitive)? {
-                return Ok(());
+                return Ok(true);
             }
             return Err(CatalogError::NotFound(
                 crate::error::CatalogObject::View,
                 name.clone(),
             ));
+        }
+        Ok(false)
+    }
+
+    pub async fn rename_view(
+        &self,
+        view: &[String],
+        destination: &[String],
+        case_sensitive: bool,
+    ) -> CatalogResult<()> {
+        if self.try_rename_temporary_view(view, destination, case_sensitive)? {
+            return Ok(());
         }
         let (provider, mut database, mut name, mut target_database, target_name) = {
             let state = self.state()?;

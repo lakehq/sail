@@ -1213,6 +1213,19 @@ impl CatalogCommand {
                 destination,
                 if_exists,
             } => {
+                // Spark allows ALTER TABLE RENAME on temporary views as well as ALTER VIEW.
+                match manager.try_rename_temporary_view(
+                    &table,
+                    &destination,
+                    manager.case_sensitive(),
+                ) {
+                    Ok(true) => return Ok(display.bools().to_record_batch(vec![true])?),
+                    Ok(false) => {}
+                    Err(CatalogError::NotFound(_, _)) if if_exists => {
+                        return Ok(display.bools().to_record_batch(vec![true])?);
+                    }
+                    Err(e) => return Err(e),
+                }
                 // Gate pre/post-rename lookups on an active listing cache so default
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
                 // Some catalogs (e.g. HMS for managed tables) physically move the table directory
@@ -1489,6 +1502,12 @@ impl CatalogCommand {
                     )));
                 }
 
+                if table_status.kind.is_temporary() {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'ALTER TABLE' expects a table but `{}` is a view.",
+                        table.join(".")
+                    )));
+                }
                 manager.validate_alter_table(&table, table_status.kind.format(), &options)?;
                 let (location, format) = match &table_status.kind {
                     sail_common_datafusion::catalog::TableKind::Table {

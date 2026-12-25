@@ -1731,13 +1731,17 @@ async fn test_writes_to_missing_tables_and_views_are_rejected() -> TestResult {
             "analysis error: [TABLE_OR_VIEW_NOT_FOUND] The table or view `{name}` cannot be found"
         )
     };
+    let temp_insert = "analysis error: [EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'INSERT' expects a table but `temp` is a view.";
     let errors = vec![
         ("INSERT INTO missing VALUES (1, 2)", insert("missing")),
         ("INSERT INTO missing SELECT * FROM t", insert("missing")),
         ("INSERT INTO tv VALUES (1, 2)", insert("tv")),
         ("INSERT INTO tv SELECT * FROM tv", insert("tv")),
-        ("INSERT INTO temp VALUES (1, 2)", insert("temp")),
-        ("INSERT INTO temp SELECT * FROM default.t", insert("temp")),
+        ("INSERT INTO temp VALUES (1, 2)", temp_insert.to_string()),
+        (
+            "INSERT INTO temp SELECT * FROM default.t",
+            temp_insert.to_string(),
+        ),
         (
             "DELETE FROM missing WHERE k = 1",
             format!("{NOT_FOUND}: missing"),

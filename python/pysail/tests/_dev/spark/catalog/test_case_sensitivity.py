@@ -476,3 +476,69 @@ def test_table_and_view_mutations_respect_exact_spelling(spark, tmp_path, statem
         assert spark.sql(f"SELECT * FROM {db}.foo").collect() == [(2,)]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+@pytest.mark.parametrize("operation", ["insert", "insertInto", "writeTo", "add_column", "rename"])
+def test_temporary_view_shadows_table_for_mutations(spark, tmp_path, operation):
+    def mutate():
+        if operation == "insert":
+            spark.sql("INSERT OVERWRITE SHADOW SELECT 30 AS id")
+        elif operation == "insertInto":
+            spark.sql("SELECT 30 AS id").write.insertInto("SHADOW")
+        elif operation == "writeTo":
+            spark.sql("SELECT 30 AS id").writeTo("SHADOW").append()
+        else:
+            spark.sql("ALTER TABLE SHADOW ADD COLUMNS (extra INT)")
+
+    db = "cs_shadow_db"
+    try:
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"USE {db}")
+        spark.sql("CREATE TABLE shadow USING parquet AS SELECT 10 AS id")
+        spark.sql("CREATE TEMP VIEW SHADOW AS SELECT 20 AS id")
+
+        if operation == "rename":
+            spark.sql("ALTER TABLE ShAdOw RENAME TO moved")
+            assert spark.table("moved").collect() == [(20,)]
+            assert not spark.catalog.tableExists(f"{db}.moved")
+            assert spark.table("shadow").collect() == [(10,)]
+        else:
+            error = "VIEW_WRITE_NOT_ALLOWED" if operation == "writeTo" else "EXPECT_TABLE_NOT_VIEW"
+            with pytest.raises(AnalysisException, match=error):
+                mutate()
+            assert spark.table("shadow").collect() == [(20,)]
+
+        assert spark.table(f"{db}.shadow").collect() == [(10,)]
+        spark.sql(f"INSERT INTO {db}.SHADOW VALUES (40)")
+        assert spark.table(f"{db}.shadow").orderBy("id").collect() == [(10,), (40,)]
+    finally:
+        spark.sql("USE default")
+        spark.sql("DROP VIEW IF EXISTS SHADOW")
+        spark.sql("DROP VIEW IF EXISTS moved")
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_insert_into_data_source_view_does_not_write_shadowed_table(spark, tmp_path):
+    db = "cs_using_db"
+    location = escape_sql_string_literal(str(tmp_path / "view"))
+    try:
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{escape_sql_string_literal(str(tmp_path / 'db'))}'")
+        spark.sql(f"USE {db}")
+        spark.sql("CREATE TABLE shadow USING parquet AS SELECT 10 AS id")
+        spark.sql(f"INSERT OVERWRITE DIRECTORY '{location}' USING parquet SELECT 20 AS id")
+        spark.sql(f"CREATE TEMP VIEW SHADOW USING parquet OPTIONS (path '{location}')")
+
+        df = spark.sql("SELECT 30 AS id")
+        df.write.insertInto("ShAdOw")
+        with pytest.raises(AnalysisException, match="VIEW_WRITE_NOT_ALLOWED"):
+            df.writeTo("ShAdOw").append()
+        assert spark.table("shadow").orderBy("id").collect() == [(20,), (30,)]
+        assert spark.table(f"{db}.shadow").collect() == [(10,)]
+
+        # saveAsTable names a permanent table even when a temporary view shadows it.
+        df.write.mode("append").saveAsTable("ShAdOw")
+        assert spark.table(f"{db}.shadow").orderBy("id").collect() == [(10,), (30,)]
+    finally:
+        spark.sql("USE default")
+        spark.sql("DROP VIEW IF EXISTS SHADOW")
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
