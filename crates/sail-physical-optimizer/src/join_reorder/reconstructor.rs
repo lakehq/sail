@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use datafusion::arrow::compute::SortOptions;
 use datafusion::common::{JoinSide, NullEquality};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{JoinType, Operator};
@@ -13,12 +14,12 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
 };
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use log::warn;
 
-use crate::join_reorder::builder::{ColumnMap, ColumnMapEntry};
+use crate::join_reorder::builder::{ColumnMap, ColumnMapEntry, EquiJoinKind};
 use crate::join_reorder::dp_plan::{DPPlan, PlanType};
 use crate::join_reorder::find_physical_index;
 use crate::join_reorder::graph::{QueryGraph, StableColumn};
@@ -42,6 +43,8 @@ pub struct PlanReconstructor<'a> {
     /// When present, the reconstructor will add projections to keep join inputs/outputs narrow
     /// before `JoinSelection` runs, which can significantly impact physical operator choices.
     required_output_cols: HashMap<JoinSet, HashSet<(usize, usize)>>,
+    /// Which equi-join operator to reconstruct (`SortMergeJoinExec` or `HashJoinExec`).
+    join_kind: EquiJoinKind,
 }
 
 /// Represents a filter that couldn't be applied yet due to missing table dependencies
@@ -61,7 +64,13 @@ impl<'a> PlanReconstructor<'a> {
             plan_cache: HashMap::new(),
             pending_filters: Vec::new(),
             required_output_cols: HashMap::new(),
+            join_kind: EquiJoinKind::Hash,
         }
+    }
+
+    pub fn with_join_kind(mut self, join_kind: EquiJoinKind) -> Self {
+        self.join_kind = join_kind;
+        self
     }
 
     /// Prepare a per-JoinSet "required output columns" map for the selected join tree rooted at
@@ -619,18 +628,36 @@ impl<'a> PlanReconstructor<'a> {
             return Ok((join_plan, join_output_map));
         }
 
-        // Otherwise, create HashJoinExec
-        let join_plan = Arc::new(HashJoinExec::try_new(
-            left_plan,
-            right_plan,
-            on_conditions,
-            join_filter,         // Use JoinEdge.filter for non-equi conditions
-            &join_type,          // Use determined join type
-            projection.clone(),  // projection
-            PartitionMode::Auto, // partition_mode
-            null_equality,
-            false, // null_aware
-        )?);
+        // Otherwise, create the configured equi-join operator.
+        let join_plan: Arc<dyn ExecutionPlan> = match self.join_kind {
+            EquiJoinKind::SortMerge => {
+                let sort_options = vec![SortOptions::default(); on_conditions.len()];
+                let mut smj = SortMergeJoinExec::try_new(
+                    left_plan,
+                    right_plan,
+                    on_conditions,
+                    join_filter,
+                    join_type,
+                    sort_options,
+                    null_equality,
+                )?;
+                if let Some(proj) = projection.clone() {
+                    smj = smj.with_projection(Some(proj))?;
+                }
+                Arc::new(smj)
+            }
+            EquiJoinKind::Hash => Arc::new(HashJoinExec::try_new(
+                left_plan,
+                right_plan,
+                on_conditions,
+                join_filter,         // Use JoinEdge.filter for non-equi conditions
+                &join_type,          // Use determined join type
+                projection.clone(),  // projection
+                PartitionMode::Auto, // partition_mode
+                null_equality,
+                false, // null_aware
+            )?),
+        };
 
         if let Some(projection) = projection {
             join_output_map = projection
