@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import boto3
 import pytest
 from pyspark.errors.exceptions.connect import AnalysisException
 
@@ -160,3 +161,26 @@ def test_glue_view_preserves_dependency_in_case_sensitive_catalog(moto_endpoint)
             assert spark.table("mem.default.source").collect() == [(22,)]
         finally:
             spark.sql("DROP DATABASE IF EXISTS glue.cs_bindings CASCADE")
+
+
+def test_glue_name_lookup_is_independent_of_other_view_definitions(spark, moto_endpoint, tmp_path):
+    db = "glue_name_lookup"
+    client = boto3.client("glue", region_name="us-east-1", endpoint_url=moto_endpoint)
+    spark.sql(f"CREATE DATABASE {db}")
+    try:
+        client.create_table(
+            DatabaseName=db,
+            TableInput={
+                "Name": "external_view",
+                "TableType": "VIRTUAL_VIEW",
+                "ViewExpandedText": "SELECT 11 AS id",
+                "StorageDescriptor": {"Columns": [{"Name": "id", "Type": "int"}]},
+            },
+        )
+        spark.sql(f"CREATE TABLE {db}.orders USING parquet LOCATION '{tmp_path.as_uri()}' AS SELECT 42 AS id")
+        spark.sql(f"CREATE VIEW {db}.recent AS SELECT * FROM {db.upper()}.ORDERS")
+        assert spark.table(f"{db}.RECENT").collect() == [(42,)]
+        with pytest.raises(AnalysisException, match="View has no definition"):
+            spark.table(f"{db}.EXTERNAL_VIEW").collect()
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")

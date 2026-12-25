@@ -13,7 +13,7 @@ use super::{
     AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
     CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
     DropTableOptions, DropViewOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
-    UnregisteredIcebergTable,
+    TableAndViewNames, UnregisteredIcebergTable,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -609,6 +609,17 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         let database = database.clone();
         self.run_read("list_tables", move |inner| async move {
             inner.list_tables(&database).await
+        })
+        .await
+    }
+
+    async fn list_table_and_view_names(
+        &self,
+        database: &Namespace,
+    ) -> CatalogResult<Option<TableAndViewNames>> {
+        let database = database.clone();
+        self.run_read("list_table_and_view_names", move |inner| async move {
+            inner.list_table_and_view_names(&database).await
         })
         .await
     }

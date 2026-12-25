@@ -26,7 +26,7 @@ use crate::provider::{
     AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
     CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
     DropTableOptions, DropViewOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
-    UnregisteredIcebergTable,
+    TableAndViewNames, UnregisteredIcebergTable,
 };
 
 // Group possible case aliases for invalidation, but always check the exact canonical
@@ -807,6 +807,13 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         } else {
             self.inner.list_tables(database).await
         }
+    }
+
+    async fn list_table_and_view_names(
+        &self,
+        database: &Namespace,
+    ) -> CatalogResult<Option<TableAndViewNames>> {
+        self.inner.list_table_and_view_names(database).await
     }
 
     async fn list_tables_for_case_insensitive_lookup(

@@ -54,6 +54,13 @@ pub struct UnregisteredIcebergTable {
     pub current_snapshot_id: Option<i64>,
 }
 
+/// Names from a catalog that can enumerate both kinds without loading their definitions.
+#[derive(Default)]
+pub struct TableAndViewNames {
+    pub tables: Vec<String>,
+    pub views: Vec<String>,
+}
+
 /// A trait that defines the interface for a catalog.
 /// A catalog contains *databases*, where each database has a multi-level name
 /// that represents a *namespace*.
@@ -512,6 +519,15 @@ pub trait CatalogProvider: Send + Sync {
 
     /// Lists all tables in a database in the catalog.
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>>;
+
+    /// Return both kinds together when the provider supports a name-only listing.
+    /// Otherwise the manager uses the separate table and view listings.
+    async fn list_table_and_view_names(
+        &self,
+        _database: &Namespace,
+    ) -> CatalogResult<Option<TableAndViewNames>> {
+        Ok(None)
+    }
 
     /// Lists tables in `database` when resolving a single target `table` name case-insensitively.
     ///

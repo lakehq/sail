@@ -237,15 +237,34 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
     // Tables and views share a namespace. Before accepting a non-exact match of
     // the requested kind, check whether the other kind shadows it or makes it ambiguous.
     let view_first = kind == ObjectLookupKind::ViewOnly;
+    let mut other_names = None;
     for is_view in [view_first, !view_first] {
         let candidates = loop {
-            let result = if is_view {
-                provider.list_views(&resolved_db).await
-            } else {
-                provider
-                    .list_tables_for_case_insensitive_lookup(&resolved_db, name)
-                    .await
-            };
+            let result = async {
+                if let Some(names) = other_names.take() {
+                    return Ok(names);
+                }
+                if is_view == view_first
+                    && let Some(names) = provider.list_table_and_view_names(&resolved_db).await?
+                {
+                    let (first, other) = if view_first {
+                        (names.views, names.tables)
+                    } else {
+                        (names.tables, names.views)
+                    };
+                    other_names = Some(other);
+                    return Ok(first);
+                }
+                let statuses = if is_view {
+                    provider.list_views(&resolved_db).await?
+                } else {
+                    provider
+                        .list_tables_for_case_insensitive_lookup(&resolved_db, name)
+                        .await?
+                };
+                Ok(statuses.into_iter().map(|status| status.name).collect())
+            }
+            .await;
             match result {
                 Ok(list) => break list,
                 Err(
@@ -272,9 +291,9 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
                 Err(e) => return Err(e),
             }
         };
-        for status in candidates {
-            if spark_case_insensitive_name_eq(&status.name, name) {
-                matches.push((status.name, is_view));
+        for candidate in candidates {
+            if spark_case_insensitive_name_eq(&candidate, name) {
+                matches.push((candidate, is_view));
             }
         }
         if kind != ObjectLookupKind::TableOrView
