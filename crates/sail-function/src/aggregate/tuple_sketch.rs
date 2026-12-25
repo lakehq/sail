@@ -534,6 +534,11 @@ impl Accumulator for TupleSketchSlidingAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
+        // The replay is quadratic for frames such as `1 FOLLOWING AND UNBOUNDED FOLLOWING`, as in
+        // Spark. Reading the rows in reverse or merging cached sketches would be faster, but gives
+        // different estimates than Spark, since a sketch above its nominal size depends on the
+        // order of the rows and on merging.
+        // https://github.com/apache/spark/blob/v4.1.0/sql/core/src/main/scala/org/apache/spark/sql/execution/window/WindowFunctionFrame.scala#L636-L638
         if self.is_stale {
             self.accumulator.reset_sketch();
             for rows in &self.rows {
