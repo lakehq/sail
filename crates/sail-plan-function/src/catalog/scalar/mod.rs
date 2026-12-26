@@ -12,7 +12,7 @@ pub(crate) mod datetime;
 mod geo;
 mod hash;
 mod jev;
-mod json;
+pub(super) mod json;
 mod lambda;
 mod map;
 mod math;

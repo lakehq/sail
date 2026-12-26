@@ -639,8 +639,10 @@ fn replace_matching_cast(
             }
             let names = dst.iter().map(|f| f.name().clone()).collect();
             let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(fields);
+            let tightened =
+                ScalarUDF::from(StructRename::new(to.clone())).call(vec![rebuilt, lit(true)]);
             when(value.is_null(), lit(ScalarValue::try_new_null(to)?))
-                .otherwise(cast(rebuilt, to.clone()))?
+                .otherwise(cast(tightened, to.clone()))?
         }
         (
             DataType::List(s) | DataType::LargeList(s),

@@ -40,13 +40,15 @@ type DesugaredAggregateList = (Vec<ExpressionId>, Vec<Option<SymbolId>>, Vec<Sym
 pub struct DesugarPlan;
 
 impl DesugarPlan {
-    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
         let rel_count = graph.relations().len();
         let root_rels = collect_plan_root_relations(&graph);
+        let outer_index_sentinel = graph.intern_symbol("__sail_outer_index")?;
         let mut rewriter = DesugarPlanRelationRewriter {
             case_sensitive: graph.context().semantic.case_sensitive,
             group_by_aliases: graph.context().semantic.group_by_aliases,
             group_by_ordinal: graph.context().semantic.group_by_ordinal,
+            outer_index_sentinel,
             root_rels,
             scopes: vec![None; rel_count],
             mapped_rels: vec![None; rel_count],
@@ -235,6 +237,7 @@ struct DesugarPlanRelationRewriter {
     case_sensitive: bool,
     group_by_aliases: bool,
     group_by_ordinal: bool,
+    outer_index_sentinel: SymbolId,
     root_rels: Vec<RelationId>,
     scopes: Vec<Option<ScopeInfo>>,
     mapped_rels: Vec<Option<RelationId>>,
@@ -302,10 +305,12 @@ impl DesugarPlanRelationRewriter {
                 let Deferred::Ready(source_id) = scan.source else {
                     return Err(PlanError::UnresolvedSource { origin });
                 };
-                let source = graph.require_source(source_id, origin)?;
-                let qualifier = vec![source.key.identifier];
-                let scope =
-                    ScopeInfo::from_fields(graph, source.schema.fields.as_slice(), qualifier);
+                let (identifier, fields) = {
+                    let source = graph.require_source(source_id, origin)?;
+                    (source.key.identifier, source.schema.fields.clone())
+                };
+                let qualifier = split_scan_qualifier(graph, identifier, origin)?;
+                let scope = ScopeInfo::from_fields(graph, fields.as_slice(), qualifier);
                 self.scopes[index] = Some(scope);
                 Ok(id)
             }
@@ -2078,7 +2083,7 @@ impl DesugarPlanRelationRewriter {
                     RelationKind::Generate(Generate {
                         input: gen_input,
                         generator: gen_expr,
-                        outer,
+                        outer: outer || is_outer_generator_call(graph, gen_expr),
                         qualifier,
                         column_names: col_names.clone(),
                     }),
@@ -3107,6 +3112,7 @@ impl DesugarPlanRelationRewriter {
             mapped_rels: self.mapped_rels.as_slice(),
             case_sensitive: self.case_sensitive,
             recovered_start,
+            outer_index_sentinel: self.outer_index_sentinel,
         };
         rewrite_expression(graph, root, true, &mut rewriter)
     }
@@ -3117,6 +3123,7 @@ struct DesugarPlanExpressionRewriter<'a> {
     mapped_rels: &'a [Option<RelationId>],
     case_sensitive: bool,
     recovered_start: Option<usize>,
+    outer_index_sentinel: SymbolId,
 }
 
 fn desugar_column_expression(
@@ -3369,6 +3376,14 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
             }
             ExpressionKind::ScalarSubquery { subquery } => {
                 let subquery = remap_desugar_subquery(self.mapped_rels, subquery);
+                tag_immediate_outer_columns_in_subquery(
+                    graph,
+                    subquery,
+                    self.scope,
+                    self.recovered_start,
+                    self.outer_index_sentinel,
+                    self.case_sensitive,
+                );
                 graph.add_expression(Expression::new(
                     ExpressionKind::ScalarSubquery { subquery },
                     origin,
@@ -3376,6 +3391,14 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
             }
             ExpressionKind::Exists { subquery, negated } => {
                 let subquery = remap_desugar_subquery(self.mapped_rels, subquery);
+                tag_immediate_outer_columns_in_subquery(
+                    graph,
+                    subquery,
+                    self.scope,
+                    self.recovered_start,
+                    self.outer_index_sentinel,
+                    self.case_sensitive,
+                );
                 graph.add_expression(Expression::new(
                     ExpressionKind::Exists { subquery, negated },
                     origin,
@@ -3388,6 +3411,14 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
             } => {
                 let lhs = require_mapped_expression(mapped, lhs, origin)?;
                 let subquery = remap_desugar_subquery(self.mapped_rels, subquery);
+                tag_immediate_outer_columns_in_subquery(
+                    graph,
+                    subquery,
+                    self.scope,
+                    self.recovered_start,
+                    self.outer_index_sentinel,
+                    self.case_sensitive,
+                );
                 graph.add_expression(Expression::new(
                     ExpressionKind::InSubquery {
                         expression: lhs,
@@ -4937,6 +4968,7 @@ fn is_generator_function_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("inline")
         || name.eq_ignore_ascii_case("inline_outer")
         || name.eq_ignore_ascii_case("stack")
+        || name.eq_ignore_ascii_case("json_tuple")
         || name.eq_ignore_ascii_case("variant_explode")
         || name.eq_ignore_ascii_case("variant_explode_outer")
         || name.eq_ignore_ascii_case("window")
@@ -4966,9 +4998,40 @@ fn generator_column_kind(graph: &PlanGraph, id: ExpressionId) -> u8 {
         2
     } else if name.eq_ignore_ascii_case("window") {
         3
+    } else if name.eq_ignore_ascii_case("json_tuple") {
+        4
     } else {
         0
     }
+}
+
+fn json_tuple_field_count(graph: &PlanGraph, id: ExpressionId) -> usize {
+    let Some(expr) = graph.expression(id) else {
+        return 1;
+    };
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return 1;
+    };
+    if call.arguments.len() > 1 {
+        call.arguments.len() - 1
+    } else {
+        1
+    }
+}
+
+fn intern_json_tuple_column_names(
+    graph: &mut PlanGraph,
+    count: usize,
+) -> PlanResult<Vec<SymbolId>> {
+    let mut names = Vec::with_capacity(count);
+    let mut i = 0usize;
+    while i < count {
+        let mut s = alloc::string::String::from("c");
+        push_usize_decimal(&mut s, i);
+        names.push(graph.intern_symbol(s.as_str())?);
+        i += 1;
+    }
+    Ok(names)
 }
 
 fn default_generator_column_names(
@@ -4990,6 +5053,10 @@ fn default_generator_column_names(
         3 => {
             let w = graph.intern_symbol("window")?;
             Ok(vec![w])
+        }
+        4 => {
+            let count = json_tuple_field_count(graph, id);
+            intern_json_tuple_column_names(graph, count)
         }
         _ => {
             let col = graph.intern_symbol("col")?;
@@ -8989,7 +9056,7 @@ fn desugar_temporal_literal(
     let target_dt = match kind {
         TemporalLiteralKind::Date => DataType::Date32,
         TemporalLiteralKind::Time => DataType::Time64 {
-            unit: TimeUnit::Nanosecond,
+            unit: TimeUnit::Microsecond,
         },
         TemporalLiteralKind::TimestampNtz => DataType::Timestamp {
             unit: TimeUnit::Microsecond,
@@ -9237,6 +9304,149 @@ fn split_identifier_parts(text: &str) -> Vec<String> {
         parts.push(current);
     }
     parts
+}
+
+fn scan_identifier_has_path_chars(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' || bytes[i] == b':' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_scan_qualifier(
+    graph: &mut PlanGraph,
+    identifier: SymbolId,
+    origin: Origin,
+) -> PlanResult<Vec<SymbolId>> {
+    let text = String::from(graph.require_symbol(identifier, origin)?);
+    if scan_identifier_has_path_chars(text.as_str()) {
+        return Ok(vec![identifier]);
+    }
+    let parts = split_identifier_parts(text.as_str());
+    if parts.len() <= 1 {
+        return Ok(vec![identifier]);
+    }
+    intern_identifier_parts(graph, parts.as_slice())
+}
+
+fn is_outer_index_sentinel_qualifier(qualifier: &[SymbolId], sentinel: SymbolId) -> bool {
+    qualifier.len() == 1 && qualifier[0] == sentinel
+}
+
+fn inspect_immediate_subquery_expr(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    expr_stack: &mut Vec<ExpressionId>,
+    sentinel: SymbolId,
+) -> Option<UnresolvedColumn> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+            if u.resolved_index.is_none()
+                && (!u.qualifier.is_empty() || u.plan_id.is_some())
+                && !is_outer_index_sentinel_qualifier(u.qualifier.as_slice(), sentinel)
+            {
+                Some(u.clone())
+            } else {
+                None
+            }
+        }
+        ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => None,
+        ExpressionKind::InSubquery { expression, .. } => {
+            expr_stack.push(*expression);
+            None
+        }
+        _ => {
+            expr.push_children(expr_stack);
+            None
+        }
+    }
+}
+
+fn collect_immediate_subquery_exprs(graph: &PlanGraph, subquery: RelationId) -> Vec<ExpressionId> {
+    let mut rel_stack = vec![subquery];
+    let mut expr_stack = Vec::new();
+    let max_rels = graph.relations().len() + 1;
+    let mut visits = 0usize;
+    while visits < max_rels {
+        let Some(rel_id) = rel_stack.pop() else {
+            break;
+        };
+        visits += 1;
+        if let Some(rel) = graph.relation(rel_id) {
+            rel.kind.push_inputs(&mut rel_stack);
+            rel.kind.push_root_expressions(&mut expr_stack);
+        }
+    }
+    expr_stack
+}
+
+fn tag_single_immediate_outer_column(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    expr_stack: &mut Vec<ExpressionId>,
+    outer_scope: &ScopeInfo,
+    visible_len: usize,
+    sentinel: SymbolId,
+    case_sensitive: bool,
+) {
+    let Some(u) = inspect_immediate_subquery_expr(graph, expr_id, expr_stack, sentinel) else {
+        return;
+    };
+    let Some(outer_idx) =
+        find_unique_matching_column_in_prefix(graph, outer_scope, visible_len, &u, case_sensitive)
+    else {
+        return;
+    };
+    if let Some(slot) = graph.expression_mut(expr_id) {
+        slot.kind = ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+            qualifier: vec![sentinel],
+            name: u.name,
+            plan_id: Some(outer_idx as i64),
+            is_metadata_column: u.is_metadata_column,
+            resolved_index: None,
+        }));
+    }
+}
+
+fn tag_immediate_outer_columns_in_subquery(
+    graph: &mut PlanGraph,
+    subquery: RelationId,
+    outer_scope: &ScopeInfo,
+    recovered_start: Option<usize>,
+    sentinel: SymbolId,
+    case_sensitive: bool,
+) {
+    let visible_len = match recovered_start {
+        Some(n) => n,
+        None => outer_scope.columns.len(),
+    };
+    if visible_len == 0 {
+        return;
+    }
+    let mut expr_stack = collect_immediate_subquery_exprs(graph, subquery);
+    let max_exprs = graph.expressions().len() + 1;
+    let mut visits = 0usize;
+    while visits < max_exprs {
+        let Some(expr_id) = expr_stack.pop() else {
+            break;
+        };
+        visits += 1;
+        tag_single_immediate_outer_column(
+            graph,
+            expr_id,
+            &mut expr_stack,
+            outer_scope,
+            visible_len,
+            sentinel,
+            case_sensitive,
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

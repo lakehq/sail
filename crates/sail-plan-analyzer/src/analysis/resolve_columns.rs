@@ -1777,6 +1777,16 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                             origin,
                         ));
                     }
+                    // Defer outer-indexed references tagged during desugaring until outer binding.
+                    if is_outer_index_sentinel(graph, unresolved.qualifier.as_slice()) {
+                        if self.allow_deferred_outer {
+                            return graph.add_expression(Expression::new(
+                                ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
+                                origin,
+                            ));
+                        }
+                        return Err(PlanError::UnresolvedColumn { origin });
+                    }
                     // If a bound `plan_id` reference failed to match in desugaring (e.g. across an
                     // explicit alias boundary), do not silently bind to an unrelated column by name.
                     if unresolved.plan_id.is_some() && unresolved.qualifier.is_empty() {
@@ -3827,16 +3837,26 @@ fn drain_subquery_relations(
     }
 }
 
+fn is_outer_index_sentinel(graph: &PlanGraph, qualifier: &[SymbolId]) -> bool {
+    if qualifier.len() != 1 {
+        return false;
+    }
+    match graph.symbols().get(qualifier[0]) {
+        Some(s) => s == "__sail_outer_index",
+        None => false,
+    }
+}
+
 fn inspect_subquery_expression(
     graph: &PlanGraph,
     expr_id: ExpressionId,
     rel_stack: &mut Vec<RelationId>,
     expr_stack: &mut Vec<ExpressionId>,
-) -> Option<(Vec<SymbolId>, SymbolId, Origin)> {
+) -> Option<(Vec<SymbolId>, SymbolId, Option<i64>, Origin)> {
     let expr = graph.expression(expr_id)?;
     match &expr.kind {
         ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
-            Some((u.qualifier.clone(), u.name, expr.origin))
+            Some((u.qualifier.clone(), u.name, u.plan_id, expr.origin))
         }
         ExpressionKind::ScalarSubquery { subquery }
         | ExpressionKind::Exists { subquery, .. }
@@ -4290,7 +4310,31 @@ fn drain_subquery_expressions(
         };
         *expr_visits += 1;
         let unresolved_opt = inspect_subquery_expression(graph, expr_id, rel_stack, expr_stack);
-        if let Some((qualifier, col_name, origin)) = unresolved_opt {
+        if let Some((qualifier, col_name, plan_id, origin)) = unresolved_opt {
+            if is_outer_index_sentinel(graph, qualifier.as_slice())
+                && let Some(idx_i64) = plan_id
+                && idx_i64 >= 0
+            {
+                let idx = idx_i64 as usize;
+                if idx < outer_schema.attributes.len()
+                    && graph.symbols().matches(
+                        outer_schema.attributes[idx].field.name,
+                        col_name,
+                        case_sensitive,
+                    )
+                {
+                    let attr_id = outer_schema.attributes[idx].id;
+                    let field_opt =
+                        find_outer_attribute_field(outer_schema, attr_id, placeholder_null_type);
+                    if let Some(slot) = graph.expression_mut(expr_id) {
+                        slot.kind = ExpressionKind::OuterReference { attribute: attr_id };
+                        if let Some(field) = field_opt {
+                            slot.field = Deferred::Ready(field);
+                        }
+                    }
+                    continue;
+                }
+            }
             let is_struct_path = if qualifier.is_empty() {
                 false
             } else {

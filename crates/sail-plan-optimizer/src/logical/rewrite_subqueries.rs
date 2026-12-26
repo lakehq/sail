@@ -421,6 +421,13 @@ impl RewriteSubqueriesRelationRewriter {
             }
             return wrap_false_filter(graph, left, &left_schema, self.boolean_type, origin);
         }
+        if is_guaranteed_single_row_aggregate(graph, stripped_sub) {
+            let keep = (exists_offset == 0) != negated;
+            if keep {
+                return Ok(left);
+            }
+            return wrap_false_filter(graph, left, &left_schema, self.boolean_type, origin);
+        }
         let (clean_sub, corr_filter) = strip_outer_filter(
             graph,
             stripped_sub,
@@ -553,7 +560,7 @@ impl RewriteSubqueriesRelationRewriter {
             origin,
         )?;
         let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-        let (mut equi_keys, residual_filter) = split_join_equi_keys(
+        let (mut equi_keys, mut residual_filter) = split_join_equi_keys(
             graph,
             corr_filter,
             &left_schema,
@@ -563,9 +570,24 @@ impl RewriteSubqueriesRelationRewriter {
             origin,
         )?;
         let in_keys = build_in_subquery_key_pairs(graph, lhs_expr, &orig_sub_schema, origin)?;
-        for pair in in_keys {
-            equi_keys.push(pair);
-        }
+        let use_multi_key_null_aware_filter = negated && in_keys.len() > 1;
+        let null_aware = if use_multi_key_null_aware_filter {
+            residual_filter = conjoin_pair_exprs(
+                graph,
+                residual_filter,
+                in_keys.as_slice(),
+                true,
+                self.boolean_type,
+                self.and_name,
+                origin,
+            )?;
+            false
+        } else {
+            for pair in in_keys {
+                equi_keys.push(pair);
+            }
+            negated
+        };
         let kind = if negated {
             JoinKind::LeftAnti
         } else {
@@ -579,7 +601,7 @@ impl RewriteSubqueriesRelationRewriter {
                 condition: Deferred::Ready(JoinCondition {
                     equi_keys,
                     filter: residual_filter,
-                    null_aware: negated,
+                    null_aware,
                 }),
                 join_data_type: None,
                 strategy: Deferred::pending(),
@@ -935,10 +957,24 @@ impl ScalarSubqueryExtractor<'_> {
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
         let left_schema = graph.require_relation_schema(self.current, origin)?.clone();
-        let (stripped_sub, _, zero_limit) =
+        let (stripped_sub, exists_offset, zero_limit) =
             strip_exists_top_limit_and_sort(graph, subquery, origin)?;
         if zero_limit {
             let val = graph.add_value(Value::Boolean(negated))?;
+            let name = graph.intern_symbol("exists")?;
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::Literal(TypedValue {
+                    data_type: self.boolean_type,
+                    value: Some(val),
+                }),
+                field: Deferred::Ready(Field::new(name, self.boolean_type, nullable)),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            });
+        }
+        if is_guaranteed_single_row_aggregate(graph, stripped_sub) {
+            let result_val = (exists_offset == 0) != negated;
+            let val = graph.add_value(Value::Boolean(result_val))?;
             let name = graph.intern_symbol("exists")?;
             return graph.add_expression(Expression {
                 kind: ExpressionKind::Literal(TypedValue {
@@ -958,7 +994,7 @@ impl ScalarSubqueryExtractor<'_> {
             origin,
         )?;
         let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-        let (mut equi_keys, residual_filter) = split_join_equi_keys(
+        let (mut equi_keys, mut residual_filter) = split_join_equi_keys(
             graph,
             corr_filter,
             &left_schema,
@@ -967,14 +1003,39 @@ impl ScalarSubqueryExtractor<'_> {
             self.and_name,
             origin,
         )?;
-        let (dedup_sub, dedup_schema) = if residual_filter.is_none() {
+        let is_uncorrelated = equi_keys.is_empty() && residual_filter.is_none();
+        if exists_offset > 0 && !is_uncorrelated {
+            let (next_rel, flag_expr) = lower_value_exists_with_offset(
+                graph,
+                self.current,
+                &left_schema,
+                clean_sub,
+                &sub_schema,
+                equi_keys,
+                residual_filter,
+                exists_offset,
+                negated,
+                nullable,
+                self.boolean_type,
+                origin,
+            )?;
+            self.current = next_rel;
+            return Ok(flag_expr);
+        }
+        let use_mark_join = residual_filter.is_some();
+        let (dedup_sub, dedup_schema) = if !use_mark_join {
             if equi_keys.is_empty() {
+                let resolved_skip = if exists_offset > 0 {
+                    Some(exists_offset)
+                } else {
+                    None
+                };
                 let lim = graph.add_relation_detached(Relation {
                     kind: RelationKind::Limit(Limit {
                         input: clean_sub,
                         skip: None,
                         fetch: None,
-                        resolved_skip: None,
+                        resolved_skip,
                         resolved_fetch: Some(1),
                     }),
                     schema: Deferred::Ready(sub_schema),
@@ -989,6 +1050,18 @@ impl ScalarSubqueryExtractor<'_> {
                 (proj_sub, proj_schema)
             }
         } else {
+            if !equi_keys.is_empty() {
+                residual_filter = conjoin_pair_exprs(
+                    graph,
+                    residual_filter,
+                    equi_keys.as_slice(),
+                    false,
+                    self.boolean_type,
+                    self.and_name,
+                    origin,
+                )?;
+                equi_keys = Vec::new();
+            }
             (clean_sub, sub_schema)
         };
         let (marked_sub, mark_attr) = build_exists_marker_relation(
@@ -1008,7 +1081,7 @@ impl ScalarSubqueryExtractor<'_> {
                 condition: Deferred::Ready(JoinCondition {
                     equi_keys,
                     filter: residual_filter,
-                    null_aware: false,
+                    null_aware: use_mark_join,
                 }),
                 join_data_type: None,
                 strategy: Deferred::pending(),
@@ -1041,7 +1114,7 @@ impl ScalarSubqueryExtractor<'_> {
         let (clean_sub, corr_filter) =
             strip_outer_filter(graph, subquery, self.boolean_type, self.and_name, origin)?;
         let sub_schema = graph.require_relation_schema(clean_sub, origin)?.clone();
-        let (mut equi_keys, residual_filter) = split_join_equi_keys(
+        let (mut equi_keys, mut residual_filter) = split_join_equi_keys(
             graph,
             corr_filter,
             &left_schema,
@@ -1051,8 +1124,33 @@ impl ScalarSubqueryExtractor<'_> {
             origin,
         )?;
         let in_keys = build_in_subquery_key_pairs(graph, lhs, &orig_sub_schema, origin)?;
-        for pair in in_keys {
-            equi_keys.push(pair);
+        let use_multi_key_null_aware_filter = negated && in_keys.len() > 1;
+        if use_multi_key_null_aware_filter {
+            if !equi_keys.is_empty() {
+                residual_filter = conjoin_pair_exprs(
+                    graph,
+                    residual_filter,
+                    equi_keys.as_slice(),
+                    false,
+                    self.boolean_type,
+                    self.and_name,
+                    origin,
+                )?;
+                equi_keys = Vec::new();
+            }
+            residual_filter = conjoin_pair_exprs(
+                graph,
+                residual_filter,
+                in_keys.as_slice(),
+                true,
+                self.boolean_type,
+                self.and_name,
+                origin,
+            )?;
+        } else {
+            for pair in in_keys {
+                equi_keys.push(pair);
+            }
         }
         let (dedup_sub, dedup_schema) = if residual_filter.is_none() {
             let (proj_sub, proj_schema, new_keys) =
@@ -3482,6 +3580,343 @@ fn strip_exists_top_limit_and_sort(
         }
     }
     Ok((cur, offset, zero_limit))
+}
+
+fn is_guaranteed_single_row_aggregate(graph: &PlanGraph, rel_id: RelationId) -> bool {
+    let mut cur = rel_id;
+    let mut depth = 0usize;
+    let mut done = false;
+    let mut result = false;
+    while depth < 6 && !done {
+        depth += 1;
+        match graph.relation(cur) {
+            Some(rel) => match &rel.kind {
+                RelationKind::Aggregate(agg) => {
+                    result = agg.grouping.is_empty() && agg.having.is_none();
+                    done = true;
+                }
+                RelationKind::Project(proj) => {
+                    cur = proj.input;
+                }
+                RelationKind::SubqueryAlias(alias) => {
+                    cur = alias.input;
+                }
+                _ => {
+                    done = true;
+                }
+            },
+            None => {
+                done = true;
+            }
+        }
+    }
+    result
+}
+
+fn build_join_pair_predicate(
+    graph: &mut PlanGraph,
+    pair: JoinKeyPair,
+    null_aware: bool,
+    boolean_type: DataTypeId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let eq_op = if pair.null_safe {
+        BinaryOperator::IsNotDistinctFrom
+    } else {
+        BinaryOperator::Equal
+    };
+    let eq_name = graph.intern_symbol("eq")?;
+    let eq_expr = graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: eq_op,
+            left: pair.left,
+            right: pair.right,
+        },
+        field: Deferred::Ready(Field::new(eq_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    if !null_aware || pair.null_safe {
+        return Ok(eq_expr);
+    }
+    let null_name = graph.intern_symbol("is_null")?;
+    let l_null = graph.add_expression(Expression {
+        kind: ExpressionKind::Unary {
+            operator: UnaryOperator::IsNull,
+            expression: pair.left,
+        },
+        field: Deferred::Ready(Field::new(null_name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let r_null = graph.add_expression(Expression {
+        kind: ExpressionKind::Unary {
+            operator: UnaryOperator::IsNull,
+            expression: pair.right,
+        },
+        field: Deferred::Ready(Field::new(null_name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let or_name = graph.intern_symbol("or")?;
+    let or_l = graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::Or,
+            left: eq_expr,
+            right: l_null,
+        },
+        field: Deferred::Ready(Field::new(or_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::Or,
+            left: or_l,
+            right: r_null,
+        },
+        field: Deferred::Ready(Field::new(or_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
+}
+
+fn conjoin_pair_exprs(
+    graph: &mut PlanGraph,
+    mut acc: Option<ExpressionId>,
+    pairs: &[JoinKeyPair],
+    null_aware: bool,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<ExpressionId>> {
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let pred = build_join_pair_predicate(graph, pairs[i], null_aware, boolean_type, origin)?;
+        acc = match acc {
+            Some(prev) => Some(graph.add_expression(Expression {
+                kind: ExpressionKind::Binary {
+                    operator: BinaryOperator::And,
+                    left: prev,
+                    right: pred,
+                },
+                field: Deferred::Ready(Field::new(and_name, boolean_type, true)),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            })?),
+            None => Some(pred),
+        };
+        i += 1;
+    }
+    Ok(acc)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn lower_value_exists_with_offset(
+    graph: &mut PlanGraph,
+    left: RelationId,
+    left_schema: &RelationSchema,
+    clean_sub: RelationId,
+    sub_schema: &RelationSchema,
+    equi_keys: Vec<JoinKeyPair>,
+    residual_filter: Option<ExpressionId>,
+    offset: u64,
+    negated: bool,
+    nullable: bool,
+    boolean_type: DataTypeId,
+    origin: Origin,
+) -> PlanResult<(RelationId, ExpressionId)> {
+    let int64_type = graph.add_data_type(DataType::Int64)?;
+    let rid_name = graph.intern_symbol("__sail_exists_rid")?;
+    let rid_attr_id = graph.allocate_attribute_id()?;
+    let rid_attr = Attribute {
+        id: rid_attr_id,
+        field: Field::new(rid_name, int64_type, false),
+    };
+    let mut left_with_rid_attrs = left_schema.attributes.clone();
+    left_with_rid_attrs.push(rid_attr);
+    let left_with_rid_schema = RelationSchema::new(left_with_rid_attrs);
+    let left_with_rid = graph.add_relation_detached(Relation {
+        kind: RelationKind::MonotonicId(MonotonicId {
+            input: left,
+            column_name: rid_name,
+        }),
+        schema: Deferred::Ready(left_with_rid_schema.clone()),
+        origin,
+    })?;
+
+    let hit_name = graph.intern_symbol("__sail_exists_hit")?;
+    let hit_attr_id = graph.allocate_attribute_id()?;
+    let hit_attr = Attribute {
+        id: hit_attr_id,
+        field: Field::new(hit_name, boolean_type, false),
+    };
+    let true_val = graph.add_value(Value::Boolean(true))?;
+    let true_lit = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: boolean_type,
+            value: Some(true_val),
+        }),
+        field: Deferred::Ready(Field::new(hit_name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let mut sub_proj_items = Vec::with_capacity(sub_schema.attributes.len() + 1);
+    let mut sub_proj_attrs = Vec::with_capacity(sub_schema.attributes.len() + 1);
+    append_passthrough_select_items(
+        graph,
+        sub_schema.attributes.as_slice(),
+        origin,
+        &mut sub_proj_items,
+        &mut sub_proj_attrs,
+    )?;
+    sub_proj_items.push(SelectItem::Expression {
+        expression: true_lit,
+        alias: Some(hit_name),
+        metadata: None,
+    });
+    sub_proj_attrs.push(hit_attr.clone());
+    let sub_with_hit_schema = RelationSchema::new(sub_proj_attrs);
+    let sub_with_hit = graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project {
+            input: clean_sub,
+            items: sub_proj_items,
+        }),
+        schema: Deferred::Ready(sub_with_hit_schema.clone()),
+        origin,
+    })?;
+
+    let join_schema = build_join_schema(
+        JoinKind::LeftOuter,
+        &left_with_rid_schema,
+        &sub_with_hit_schema,
+    );
+    let joined = graph.add_relation_detached(Relation {
+        kind: RelationKind::Join(Join {
+            left: left_with_rid,
+            right: sub_with_hit,
+            kind: JoinKind::LeftOuter,
+            condition: Deferred::Ready(JoinCondition {
+                equi_keys,
+                filter: residual_filter,
+                null_aware: false,
+            }),
+            join_data_type: None,
+            strategy: Deferred::pending(),
+        }),
+        schema: Deferred::Ready(join_schema),
+        origin,
+    })?;
+
+    let mut grouping = Vec::with_capacity(left_with_rid_schema.attributes.len());
+    let mut agg_attrs = Vec::with_capacity(left_with_rid_schema.attributes.len() + 1);
+    append_grouping_col_exprs(
+        graph,
+        left_with_rid_schema.attributes.as_slice(),
+        origin,
+        &mut grouping,
+        &mut agg_attrs,
+    )?;
+
+    let count_name = graph.intern_symbol("count")?;
+    let count_prim = graph.intern_symbol("spark.agg.count")?;
+    let count_fn_id = graph.resources_mut().add_function(FunctionDefinition {
+        key: FunctionKey {
+            name: count_name,
+            version: 2,
+        },
+        primitive: FunctionPrimitiveKey {
+            name: count_prim,
+            version: 1,
+        },
+        kind: FunctionKind::Aggregate,
+        options: FunctionOptions::pure_total(),
+    })?;
+    let hit_col = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(hit_attr.id)),
+        field: Deferred::Ready(Field::new(hit_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let cnt_name = graph.intern_symbol("__sail_exists_cnt")?;
+    let cnt_site = graph.allocate_site_id()?;
+    let count_call = graph.add_expression(Expression {
+        kind: ExpressionKind::FunctionCall(FunctionCall {
+            site: cnt_site,
+            function: Deferred::Ready(count_fn_id),
+            arguments: vec![CallArgument {
+                name: None,
+                expression: hit_col,
+            }],
+            is_distinct: false,
+            ignore_nulls: None,
+            filter: None,
+            order_by: Vec::new(),
+        }),
+        field: Deferred::Ready(Field::new(cnt_name, int64_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let cnt_attr_id = graph.allocate_attribute_id()?;
+    let cnt_attr = Attribute {
+        id: cnt_attr_id,
+        field: Field::new(cnt_name, int64_type, false),
+    };
+    agg_attrs.push(cnt_attr.clone());
+    let agg_schema = RelationSchema::new(agg_attrs);
+    let agg_rel = graph.add_relation_detached(Relation {
+        kind: RelationKind::Aggregate(Aggregate {
+            input: joined,
+            grouping,
+            aggregates: vec![count_call],
+            aggregate_aliases: vec![Some(cnt_name)],
+            having: None,
+            with_grouping_expressions: true,
+            mode: AggregateMode::Single,
+        }),
+        schema: Deferred::Ready(agg_schema),
+        origin,
+    })?;
+
+    let cnt_col = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(cnt_attr.id)),
+        field: Deferred::Ready(cnt_attr.field),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let offset_i64 = if offset > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        offset as i64
+    };
+    let off_val = graph.add_value(Value::Int64(offset_i64))?;
+    let off_name = graph.intern_symbol("__sail_exists_offset")?;
+    let off_lit = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: int64_type,
+            value: Some(off_val),
+        }),
+        field: Deferred::Ready(Field::new(off_name, int64_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let cmp_op = if negated {
+        BinaryOperator::LessThanOrEqual
+    } else {
+        BinaryOperator::GreaterThan
+    };
+    let flag_name = graph.intern_symbol("exists")?;
+    let flag_expr = graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: cmp_op,
+            left: cnt_col,
+            right: off_lit,
+        },
+        field: Deferred::Ready(Field::new(flag_name, boolean_type, nullable)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    Ok((agg_rel, flag_expr))
 }
 
 #[expect(clippy::too_many_arguments)]

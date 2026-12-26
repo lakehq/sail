@@ -220,8 +220,10 @@ pub fn build_generate_execution_plan(
         }
         sail_plan_core::graph::Deferred::Pending(_) => "explode".to_string(),
     };
-    let is_inline_wrapped =
-        gen_name == "variant_explode" || gen_name == "variant_explode_outer" || gen_name == "stack";
+    let is_inline_wrapped = gen_name == "variant_explode"
+        || gen_name == "variant_explode_outer"
+        || gen_name == "stack"
+        || gen_name == "json_tuple";
     let is_wrapped_explode = gen_name == "window";
     let kind = if gen_name == "posexplode" || gen_name == "posexplode_outer" {
         GenerateKind::PosExplode

@@ -6291,46 +6291,23 @@ fn quote_delta_identifier(name: &str) -> String {
 
 fn collect_field_delta_constraints(
     field: &arrow_schema::Field,
-    ancestors: &[(&str, bool)],
+    ancestors: &[&str],
     out: &mut Vec<DeltaCheckConstraint>,
 ) -> PlanServiceResult<()> {
     let mut path = Vec::with_capacity(ancestors.len() + 1);
     path.extend_from_slice(ancestors);
-    path.push((field.name().as_str(), field.is_nullable()));
-    let display_path = path
-        .iter()
-        .map(|(segment, _)| *segment)
-        .collect::<Vec<_>>()
-        .join(".");
+    path.push(field.name().as_str());
+    let display_path = path.join(".");
     let quoted_sql_path = path
         .iter()
-        .map(|(segment, _)| quote_delta_identifier(segment))
+        .map(|segment| quote_delta_identifier(segment))
         .collect::<Vec<_>>()
         .join(".");
 
     if !field.is_nullable() {
-        let mut null_guards = Vec::new();
-        for idx in 0..ancestors.len() {
-            if ancestors[idx].1 {
-                let prefix = ancestors[..=idx]
-                    .iter()
-                    .map(|(segment, _)| quote_delta_identifier(segment))
-                    .collect::<Vec<_>>()
-                    .join(".");
-                null_guards.push(format!("{prefix} IS NULL"));
-            }
-        }
-        let expression = if null_guards.is_empty() {
-            format!("{quoted_sql_path} IS NOT NULL")
-        } else {
-            format!(
-                "({}) OR {quoted_sql_path} IS NOT NULL",
-                null_guards.join(" OR ")
-            )
-        };
         out.push(DeltaCheckConstraint {
             name: format!("{display_path} not null"),
-            expression,
+            expression: format!("{quoted_sql_path} IS NOT NULL"),
             violation: DeltaConstraintViolation::NotNull {
                 column: display_path.clone(),
             },

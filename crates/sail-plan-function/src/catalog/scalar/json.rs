@@ -115,7 +115,7 @@ fn from_json(
     Ok(call_udf(ScalarUDF::from(FromJson::new(tz)), arguments))
 }
 
-fn json_tuple(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+pub(crate) fn json_tuple(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ScalarFunctionInput {
         arguments,
         function_context,

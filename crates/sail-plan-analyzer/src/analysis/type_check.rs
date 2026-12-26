@@ -2294,12 +2294,21 @@ impl TypeCheckRelationRewriter {
             if self.strict {
                 return Err(PlanError::UnresolvedFunction { origin });
             }
+            let remapped_fn = match call.function {
+                Deferred::Pending(mut syntax) => {
+                    syntax.filter = remap_mapped_opt_expr(syntax.filter, mapped, origin)?;
+                    syntax.order_by =
+                        remap_mapped_sort_orders(syntax.order_by.as_slice(), mapped, origin)?;
+                    Deferred::Pending(syntax)
+                }
+                other => other,
+            };
             let remapped_args =
                 remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
             return graph.add_expression(Expression {
                 kind: ExpressionKind::FunctionCall(FunctionCall {
                     site: call.site,
-                    function: call.function,
+                    function: remapped_fn,
                     arguments: remapped_args,
                     is_distinct: call.is_distinct,
                     ignore_nulls: call.ignore_nulls,
@@ -3447,6 +3456,7 @@ fn classify_generator_name(name: &str) -> u8 {
     } else if name.eq_ignore_ascii_case("variant_explode")
         || name.eq_ignore_ascii_case("variant_explode_outer")
         || name.eq_ignore_ascii_case("stack")
+        || name.eq_ignore_ascii_case("json_tuple")
     {
         3
     } else {

@@ -91,6 +91,7 @@ pub(super) fn list_built_in_generator_functions() -> Vec<(&'static str, ScalarFu
             "posexplode_outer",
             F::udf(Explode::new(ExplodeKind::PosExplodeOuter)),
         ),
+        ("json_tuple", F::custom(super::scalar::json::json_tuple)),
         ("stack", F::custom(stack)),
         ("variant_explode", F::custom(variant_explode)),
         ("variant_explode_outer", F::custom(variant_explode)),
