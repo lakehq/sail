@@ -6167,6 +6167,14 @@ async fn prepare_physical_writer(
                                     target_columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
                                 ))
                             };
+                            let insert_overwrite_options: Vec<(String, String)> = effective_options
+                                .iter()
+                                .filter(|(k, _)| {
+                                    !k.eq_ignore_ascii_case("replaceWhere")
+                                        && !k.eq_ignore_ascii_case("replace_where")
+                                })
+                                .cloned()
+                                .collect();
                             let (sink_mode, replace_on_originals) =
                                 resolve_effective_overwrite_mode(
                                     session_ctx,
@@ -6177,7 +6185,7 @@ async fn prepare_physical_writer(
                                     &raw_input_schema,
                                     source_alias.as_deref(),
                                     false,
-                                    &effective_options,
+                                    &insert_overwrite_options,
                                     None,
                                 )
                                 .await?;
@@ -6209,7 +6217,7 @@ async fn prepare_physical_writer(
                                 &path,
                                 &sink_mode,
                                 &table_props,
-                                &effective_options,
+                                &insert_overwrite_options,
                                 &table_parts_cols,
                                 lakehouse_table.clone(),
                             )
@@ -6223,7 +6231,7 @@ async fn prepare_physical_writer(
                                 path,
                                 sink_mode,
                                 table_props,
-                                effective_options,
+                                insert_overwrite_options,
                                 table_parts_cols,
                                 lakehouse_table,
                                 true,
@@ -6553,20 +6561,6 @@ async fn prepare_physical_writer(
                                 SinkMode::ErrorIfExists => SinkMode::Append,
                                 other => other,
                             };
-                            let target_schema = input.schema();
-                            let (effective_sink_mode, _) = resolve_effective_overwrite_mode(
-                                session_ctx,
-                                config,
-                                Arc::clone(&kernels),
-                                effective_sink_mode,
-                                &target_schema,
-                                &target_schema,
-                                source_alias.as_deref(),
-                                true,
-                                &write.options,
-                                None,
-                            )
-                            .await?;
                             let input = if matches!(write.mode, Some(spec::SaveMode::Append))
                                 && out_fmt.eq_ignore_ascii_case("iceberg")
                                 && let Some(existing_status) = existing_table.as_ref()
@@ -6622,6 +6616,14 @@ async fn prepare_physical_writer(
                             } else {
                                 input
                             };
+                            let save_options: Vec<(String, String)> = write
+                                .options
+                                .into_iter()
+                                .filter(|(k, _)| {
+                                    !k.eq_ignore_ascii_case("replaceWhere")
+                                        && !k.eq_ignore_ascii_case("replace_where")
+                                })
+                                .collect();
                             let input = enforce_delta_write_constraints(
                                 session_ctx,
                                 &state,
@@ -6632,7 +6634,7 @@ async fn prepare_physical_writer(
                                 &out_path,
                                 &effective_sink_mode,
                                 &out_props,
-                                &write.options,
+                                &save_options,
                                 &out_parts,
                                 lakehouse_table.clone(),
                             )
@@ -6646,7 +6648,7 @@ async fn prepare_physical_writer(
                                 out_path,
                                 effective_sink_mode,
                                 out_props,
-                                write.options,
+                                save_options,
                                 out_parts,
                                 lakehouse_table,
                                 false,

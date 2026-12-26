@@ -1624,12 +1624,32 @@ pub fn coerce_scalar_udf_fields(
     }
 }
 
+fn restore_unchanged_field_metadata(
+    raw_fields: &[FieldRef],
+    coerced: Vec<FieldRef>,
+) -> Vec<FieldRef> {
+    raw_fields
+        .iter()
+        .zip(coerced)
+        .map(|(raw, out)| {
+            if out.data_type() == raw.data_type()
+                && out.metadata().is_empty()
+                && !raw.metadata().is_empty()
+            {
+                Arc::new(out.as_ref().clone().with_metadata(raw.metadata().clone()))
+            } else {
+                out
+            }
+        })
+        .collect()
+}
+
 pub fn coerce_aggregate_udf_fields(
     udf: &AggregateUDF,
     raw_fields: &[FieldRef],
 ) -> PlanResult<Vec<FieldRef>> {
     match fields_with_udf(raw_fields, udf) {
-        Ok(coerced) => Ok(coerced),
+        Ok(coerced) => Ok(restore_unchanged_field_metadata(raw_fields, coerced)),
         Err(_) => Ok(raw_fields.to_vec()),
     }
 }
@@ -1639,7 +1659,7 @@ pub fn coerce_window_udf_fields(
     raw_fields: &[FieldRef],
 ) -> PlanResult<Vec<FieldRef>> {
     match fields_with_udf(raw_fields, udf) {
-        Ok(coerced) => Ok(coerced),
+        Ok(coerced) => Ok(restore_unchanged_field_metadata(raw_fields, coerced)),
         Err(_) => Ok(raw_fields.to_vec()),
     }
 }
