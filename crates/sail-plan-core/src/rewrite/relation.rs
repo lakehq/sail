@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::{CommandKind, Origin, PlanGraph, PlanRoot, Relation, RelationId};
+use crate::graph::{CommandKind, DmlCommand, Origin, PlanGraph, PlanRoot, Relation, RelationId};
 
 /// Bottom-up relation rewriter used with `rewrite_relations`.
 pub trait RelationRewriter {
@@ -84,14 +84,21 @@ pub fn set_mapped_relation_root(
                 CommandKind::Action {
                     site,
                     kind,
+                    payload_id,
                     inputs,
                     declared_effect,
+                    declared_placement,
                 } => CommandKind::Action {
                     site: *site,
                     kind: *kind,
+                    payload_id: *payload_id,
                     inputs: remap_command_inputs(inputs.as_slice(), mapped, command.origin)?,
                     declared_effect: *declared_effect,
+                    declared_placement: *declared_placement,
                 },
+                CommandKind::Dml(dml) => {
+                    CommandKind::Dml(remap_dml_command_relations(dml, mapped, command.origin)?)
+                }
             };
             if let Some(slot) = graph.command_mut(command_id) {
                 slot.kind = remapped_kind;
@@ -113,22 +120,95 @@ fn remap_command_inputs(
     Ok(remapped)
 }
 
+fn remap_dml_command_relations(
+    dml: &DmlCommand,
+    mapped: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<DmlCommand> {
+    match dml {
+        DmlCommand::Delete {
+            site,
+            payload_id,
+            target,
+            condition,
+        } => Ok(DmlCommand::Delete {
+            site: *site,
+            payload_id: *payload_id,
+            target: require_mapped_relation(mapped, *target, origin)?,
+            condition: *condition,
+        }),
+        DmlCommand::Update {
+            site,
+            payload_id,
+            target,
+            condition,
+            assignments,
+        } => Ok(DmlCommand::Update {
+            site: *site,
+            payload_id: *payload_id,
+            target: require_mapped_relation(mapped, *target, origin)?,
+            condition: *condition,
+            assignments: assignments.clone(),
+        }),
+        DmlCommand::Merge {
+            site,
+            payload_id,
+            target,
+            source,
+            match_condition,
+            clauses,
+        } => Ok(DmlCommand::Merge {
+            site: *site,
+            payload_id: *payload_id,
+            target: require_mapped_relation(mapped, *target, origin)?,
+            source: require_mapped_relation(mapped, *source, origin)?,
+            match_condition: *match_condition,
+            clauses: clauses.clone(),
+        }),
+        DmlCommand::ScopedExpressions {
+            target,
+            source,
+            items,
+        } => {
+            let mapped_source = match source {
+                Some(src) => Some(require_mapped_relation(mapped, *src, origin)?),
+                None => None,
+            };
+            Ok(DmlCommand::ScopedExpressions {
+                target: require_mapped_relation(mapped, *target, origin)?,
+                source: mapped_source,
+                items: items.clone(),
+            })
+        }
+    }
+}
+
+/// Rewrites all reachable relations in topological order without updating the root or compacting,
+/// returning the partial relation remap table.
+pub fn rewrite_relations_without_compact<R: RelationRewriter>(
+    graph: &mut PlanGraph,
+    rewriter: &mut R,
+) -> PlanResult<Vec<Option<RelationId>>> {
+    let original_count = graph.relations().len();
+    let reachable = graph.reachable_relations();
+    let mut mapped = vec![None; original_count];
+    rewrite_relations_loop(
+        graph,
+        original_count,
+        reachable.as_slice(),
+        mapped.as_mut_slice(),
+        rewriter,
+    )?;
+    Ok(mapped)
+}
+
 /// Rewrites all reachable relations in topological order, updates the root, and compacts
 /// the resulting graph.
 pub fn rewrite_relations<R: RelationRewriter>(
     mut graph: PlanGraph,
     rewriter: &mut R,
 ) -> PlanResult<PlanGraph> {
-    let original_count = graph.relations().len();
-    let reachable = graph.reachable_relations();
-    let mut mapped = vec![None; original_count];
-    rewrite_relations_loop(
-        &mut graph,
-        original_count,
-        reachable.as_slice(),
-        mapped.as_mut_slice(),
-        rewriter,
-    )?;
+    let mapped = rewrite_relations_without_compact(&mut graph, rewriter)?;
     set_mapped_relation_root(&mut graph, mapped.as_slice())?;
     graph.compact()
 }

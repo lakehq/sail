@@ -18,7 +18,7 @@ use sail_plan_backend::datafusion::{
 };
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
-use sail_plan_core::graph::{CommandKind, Deferred, PlanGraph, PlanRoot};
+use sail_plan_core::graph::{CommandKind, Deferred, PlanGraph, PlanRoot, TaskPlacement};
 
 use crate::compile::{
     analyze_spec_with_operation, compile_graph_with_operation, compile_spec_with_operation,
@@ -27,8 +27,21 @@ use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::explain::explain_plan_with_operation;
-use crate::migration::TranslationAttachments;
 use crate::operation::PlanningOperation;
+
+/// Executable DataFusion physical plan paired with its authoritative portable `TaskPlacement`
+/// selected during physical planning (D18).
+pub struct BuiltExecutionPlan {
+    pub plan: Arc<dyn ExecutionPlan>,
+    pub placement: TaskPlacement,
+}
+
+impl BuiltExecutionPlan {
+    /// Returns `true` when physical planning placed this plan on the driver.
+    pub fn is_driver(&self) -> bool {
+        matches!(self.placement, TaskPlacement::Driver)
+    }
+}
 
 /// Runs analysis inside `op` and returns the Arrow output schema without executing or pinning leases.
 pub async fn analyze_schema_with_operation(
@@ -70,7 +83,7 @@ pub async fn analyze_schema_with_operation(
                 CommandKind::HtmlString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
                     arrow_schema::Field::new("html_string", arrow_schema::DataType::Utf8, false),
                 ]))),
-                CommandKind::Action { .. } => match &command.schema {
+                CommandKind::Action { .. } | CommandKind::Dml(_) => match &command.schema {
                     Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
                         graph.symbols(),
                         graph.data_types(),
@@ -99,11 +112,12 @@ pub async fn analyze_schema(
     result
 }
 
-/// Compiles `plan` inside `op`, admits it in the backend, and builds a DataFusion `ExecutionPlan`.
-pub async fn build_physical_plan_with_operation(
+/// Compiles `plan` inside `op` and builds a `BuiltExecutionPlan` carrying its authoritative
+/// `TaskPlacement` (D18).
+pub async fn build_physical_plan_with_placement_and_operation(
     op: PlanningOperation,
     plan: &spec::Plan,
-) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
+) -> PlanServiceResult<BuiltExecutionPlan> {
     let context = op.context.clone();
     if let spec::Plan::Command(command) = plan
         && let spec::CommandNode::Explain { mode, input } = &command.node
@@ -116,9 +130,14 @@ pub async fn build_physical_plan_with_operation(
         )]));
         let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![text]))])
             .map_err(PlanBackendError::from)?;
-        return Ok(context.read_batch(batch)?.create_physical_plan().await?);
+        let exec = context.read_batch(batch)?.create_physical_plan().await?;
+        return Ok(BuiltExecutionPlan {
+            plan: exec,
+            placement: TaskPlacement::Driver,
+        });
     }
     let compiled = compile_spec_with_operation(op, plan).await?;
+    let placement = compiled.plan.root_placement();
     let state = context.state();
     let (execution_plan, exit_schema) = build_execution_plan_for_optimization(
         &compiled.plan,
@@ -134,19 +153,46 @@ pub async fn build_physical_plan_with_operation(
         execution_plan,
         exit_schema.as_deref(),
     )?;
-    Ok(execution_plan)
+    Ok(BuiltExecutionPlan {
+        plan: execution_plan,
+        placement,
+    })
 }
 
-/// Compiles `plan` through the unified engine, admits it in the backend, and builds a DataFusion
-/// `ExecutionPlan`.
+/// Compiles `plan` inside `op` and builds a DataFusion `ExecutionPlan`.
+pub async fn build_physical_plan_with_operation(
+    op: PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
+    Ok(build_physical_plan_with_placement_and_operation(op, plan)
+        .await?
+        .plan)
+}
+
+/// Compiles `plan` through the unified engine and builds a `BuiltExecutionPlan` carrying its
+/// authoritative `TaskPlacement` (D18).
+pub async fn build_physical_plan_with_placement(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<BuiltExecutionPlan> {
+    let op = PlanningOperation::new(context, config, kernels);
+    build_physical_plan_with_placement_and_operation(op, plan).await
+}
+
+/// Compiles `plan` through the unified engine and builds a DataFusion `ExecutionPlan`.
 pub async fn build_physical_plan(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
-    let op = PlanningOperation::new(context, config, kernels);
-    build_physical_plan_with_operation(op, plan).await
+    Ok(
+        build_physical_plan_with_placement(context, config, kernels, plan)
+            .await?
+            .plan,
+    )
 }
 
 /// Applies the full session physical optimizer pipeline while preserving the `LakeProcedureExec`
@@ -178,21 +224,34 @@ pub(crate) fn optimize_required_physical_plan(
     Ok(plan)
 }
 
-/// Returns `true` when `plan` is a driver-only unified command node that mutates or inspects
-/// driver-local session or catalog state and must execute directly on the driver.
-pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    crate::services::is_driver_local_command_plan(plan)
+/// Centralized execution router honoring the authoritative `TaskPlacement` selected during
+/// physical planning (D18). Driver-placed plans execute directly on the driver; worker-placed
+/// plans dispatch through `JobService` when installed on the session.
+pub async fn execute_built_plan(
+    context: &SessionContext,
+    built: BuiltExecutionPlan,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    match built.placement {
+        TaskPlacement::Driver => Ok(execute_stream(built.plan, context.task_ctx())?),
+        TaskPlacement::Worker => {
+            if let Ok(job_service) = context.extension::<JobService>() {
+                Ok(job_service.runner().execute(context, built.plan).await?)
+            } else {
+                Ok(execute_stream(built.plan, context.task_ctx())?)
+            }
+        }
+    }
 }
 
 /// Compiles and executes an already-constructed portable `PlanGraph` inside `op` (used by
 /// scoped host requests such as distinct pivot-value discovery).
 pub(crate) async fn execute_graph_with_operation(
     op: PlanningOperation,
-    attachments: &mut TranslationAttachments,
     graph: PlanGraph,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
     let context = op.context.clone();
-    let compiled = compile_graph_with_operation(op, attachments, OriginMap::new(), graph).await?;
+    let compiled = compile_graph_with_operation(op, OriginMap::new(), graph).await?;
+    let placement = compiled.plan.root_placement();
     let state = context.state();
     let (execution_plan, exit_schema) = build_execution_plan_for_optimization(
         &compiled.plan,
@@ -208,16 +267,14 @@ pub(crate) async fn execute_graph_with_operation(
         execution_plan,
         exit_schema.as_deref(),
     )?;
-    if !is_driver_local_command_plan(&execution_plan)
-        && let Ok(job_service) = context.extension::<JobService>()
-    {
-        Ok(job_service
-            .runner()
-            .execute(&context, execution_plan)
-            .await?)
-    } else {
-        Ok(execute_stream(execution_plan, context.task_ctx())?)
-    }
+    execute_built_plan(
+        &context,
+        BuiltExecutionPlan {
+            plan: execution_plan,
+            placement,
+        },
+    )
+    .await
 }
 
 /// Compiles and executes `plan` inside an existing `PlanningOperation`.
@@ -226,21 +283,12 @@ pub async fn execute_plan_with_operation(
     plan: &spec::Plan,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
     let context = op.context.clone();
-    let execution_plan = build_physical_plan_with_operation(op, plan).await?;
-    if !is_driver_local_command_plan(&execution_plan)
-        && let Ok(job_service) = context.extension::<JobService>()
-    {
-        Ok(job_service
-            .runner()
-            .execute(&context, execution_plan)
-            .await?)
-    } else {
-        Ok(execute_stream(execution_plan, context.task_ctx())?)
-    }
+    let built = build_physical_plan_with_placement_and_operation(op, plan).await?;
+    execute_built_plan(&context, built).await
 }
 
-/// Compiles and executes `plan`, dispatching through `JobService` when installed on the session
-/// or executing directly via DataFusion otherwise.
+/// Compiles and executes `plan`, routing via the authoritative `TaskPlacement` through
+/// `JobService` or directly on the driver.
 pub async fn execute_plan(
     context: &SessionContext,
     config: &ServicePlanConfig,

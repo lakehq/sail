@@ -246,4 +246,30 @@ impl PlanGraph {
     pub fn function(&self, id: FunctionId) -> Option<&FunctionDefinition> {
         self.resources.function(id)
     }
+
+    /// Returns the resolved root execution placement for this graph.
+    /// Relations default to `TaskPlacement::Worker`; commands use their planned placement.
+    pub fn root_placement(&self) -> crate::graph::TaskPlacement {
+        match self.root {
+            PlanRoot::Relation(_) => crate::graph::TaskPlacement::Worker,
+            PlanRoot::Command(command_id) => match self.command(command_id) {
+                Some(command) => match command.placement {
+                    crate::graph::Deferred::Ready(placement) => placement,
+                    crate::graph::Deferred::Pending(_) => match &command.kind {
+                        crate::graph::CommandKind::Action {
+                            declared_placement, ..
+                        } => *declared_placement,
+                        crate::graph::CommandKind::Explain { .. }
+                        | crate::graph::CommandKind::Noop
+                        | crate::graph::CommandKind::Dml(_) => crate::graph::TaskPlacement::Driver,
+                        crate::graph::CommandKind::ShowString { .. }
+                        | crate::graph::CommandKind::HtmlString { .. } => {
+                            crate::graph::TaskPlacement::Worker
+                        }
+                    },
+                },
+                None => crate::graph::TaskPlacement::Worker,
+            },
+        }
+    }
 }

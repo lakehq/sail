@@ -2,8 +2,7 @@
 
 mod translate;
 
-pub(crate) use crate::migration::translate::spec_data_type_to_arrow;
 pub use crate::migration::translate::{
-    LocalRelationPayload, TranslationAttachments, translate_plan, translate_plan_with_attachments,
-    translate_query,
+    LocalRelationPayload, translate_plan, translate_plan_for_operation, translate_query,
 };
+pub(crate) use crate::migration::translate::{spec_data_type_to_arrow, translate_expr_into_graph};

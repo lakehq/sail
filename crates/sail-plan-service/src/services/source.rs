@@ -39,13 +39,13 @@ use sail_plan_analyzer::analysis::{
     ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,
     ResolvedSourcePayload,
 };
-use sail_plan_backend::arrow::schema_from_arrow;
+use sail_plan_backend::arrow::{schema_from_arrow, schema_to_arrow};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{
     FunctionKernels, LogicalPlanScanAdapter, PinnedScanProvider, PinnedSource, ResourceBindingKey,
     ResourceRegistry, SnapshotAcquisitionKey, TableProviderScanAdapter,
 };
-use sail_plan_core::graph::{CommandEffect, SourceCapabilities, SymbolTable};
+use sail_plan_core::graph::{CommandEffect, SourceCapabilities, SymbolTable, TaskPlacement};
 use sail_plan_engine::runtime::{
     DecodedSourceOption, SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
 };
@@ -54,19 +54,17 @@ use sail_sql_analyzer::statement::from_ast_statement;
 
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::{TranslationAttachments, translate_plan_with_attachments};
-use crate::operation::{CatalogLookupState, EvaluationContext};
+use crate::migration::translate_plan_for_operation;
+use crate::operation::{CatalogLookupState, EvaluationContext, PlanningOperation};
 use crate::services::command::resolve_command_action;
 
 /// Resolves one `SourceLookupRequest`, pinning providers/local relations/command builders inside
 /// `registry` under `scope_id`, and returns the portable `ResolvedSourcePayload`.
-#[expect(clippy::too_many_arguments)]
 pub async fn resolve_source_request(
     context: &SessionContext,
     config: &ServicePlanConfig,
     eval_context: &EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
-    attachments: &mut TranslationAttachments,
     catalog_state: &mut CatalogLookupState,
     registry: &mut ResourceRegistry,
     scope_id: u32,
@@ -77,14 +75,15 @@ pub async fn resolve_source_request(
         config,
         eval_context,
         kernels: Arc::clone(&kernels),
-        site: request.site.0,
         scope_id,
         selector_key: selector_tag(&request.selector),
         selector: &request.selector,
+        metadata_references: &request.metadata_references,
     };
     match &request.syntax {
         SourceLookupSyntax::DataSource {
             format,
+            schema,
             paths,
             options,
             ..
@@ -102,10 +101,7 @@ pub async fn resolve_source_request(
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>();
             if format == "iceberg" {
-                if attachments
-                    .data_source_schemas
-                    .contains_key(&request.site.0)
-                {
+                if schema.is_some() {
                     return Err(PlanServiceError::Unsupported(
                         "iceberg does not support user specified schema".to_string(),
                     ));
@@ -140,7 +136,6 @@ pub async fn resolve_source_request(
                     return resolution
                         .resolve_named_table(
                             registry,
-                            attachments,
                             catalog_state,
                             name,
                             options,
@@ -154,15 +149,15 @@ pub async fn resolve_source_request(
                 }
                 options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
             }
-            let explicit_schema = attachments
-                .data_source_schemas
-                .get(&request.site.0)
-                .map(|s| spec_schema_to_arrow_with_config(s, config))
+            let explicit_schema = schema
+                .as_ref()
+                .map(|desc| schema_to_arrow(&desc.symbols, &desc.data_types, &desc.schema))
                 .transpose()?;
             let desc = resolution
                 .resolve_data_source_by_path(
                     registry,
-                    &attachments.metadata_references,
+                    catalog_state,
+                    &request.metadata_references,
                     format,
                     paths,
                     options,
@@ -183,7 +178,8 @@ pub async fn resolve_source_request(
                     let desc = resolution
                         .resolve_data_source_by_path(
                             registry,
-                            &attachments.metadata_references,
+                            catalog_state,
+                            &request.metadata_references,
                             format,
                             vec![path_part.clone()],
                             options,
@@ -195,18 +191,11 @@ pub async fn resolve_source_request(
             }
 
             resolution
-                .resolve_named_table(
-                    registry,
-                    attachments,
-                    catalog_state,
-                    name.clone(),
-                    options,
-                    None,
-                )
+                .resolve_named_table(registry, catalog_state, name.clone(), options, None)
                 .await
         }
         SourceLookupSyntax::LocalRelation { binding_id } => {
-            let payload = attachments.local_relations.get(binding_id).ok_or_else(|| {
+            let payload = catalog_state.local_relation(binding_id).ok_or_else(|| {
                 PlanServiceError::InvalidInput(format!(
                     "missing local relation payload for '{binding_id}'"
                 ))
@@ -223,33 +212,41 @@ pub async fn resolve_source_request(
                 data_types,
                 schema,
                 effect: CommandEffect::ReadOnly,
+                placement: TaskPlacement::Worker,
             }))
         }
-        SourceLookupSyntax::CommandAction { kind: _, command } => {
+        SourceLookupSyntax::CommandAction {
+            kind: _,
+            command,
+            payload_id,
+        } => {
             let desc = resolve_command_action(
                 context,
                 config,
                 kernels,
-                attachments,
+                catalog_state,
                 registry,
                 scope_id,
                 request.site.0,
+                *payload_id,
                 *command,
             )
             .await?;
             Ok(ResolvedSourcePayload::Schema(desc))
         }
-        SourceLookupSyntax::TableFunction { name, .. } => {
+        SourceLookupSyntax::TableFunction {
+            name, payload_id, ..
+        } => {
             resolve_table_function_source(
                 context,
                 config,
                 eval_context,
                 kernels,
-                attachments,
                 catalog_state,
                 registry,
                 scope_id,
                 request.site.0,
+                *payload_id,
                 name,
             )
             .await
@@ -257,15 +254,18 @@ pub async fn resolve_source_request(
         SourceLookupSyntax::DynamicTable { .. } => Err(PlanServiceError::Unsupported(
             "dynamic table identifiers are not yet supported".to_string(),
         )),
-        SourceLookupSyntax::Extension { kind, .. } => {
+        SourceLookupSyntax::Extension {
+            kind, payload_id, ..
+        } => {
             resolve_relation_extension(
                 context,
                 config,
                 kernels,
-                attachments,
+                catalog_state,
                 registry,
                 scope_id,
                 request.site.0,
+                *payload_id,
                 kind,
             )
             .await
@@ -273,17 +273,19 @@ pub async fn resolve_source_request(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn resolve_relation_extension(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
-    attachments: &TranslationAttachments,
+    catalog_state: &CatalogLookupState,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     site: u32,
+    payload_id: u32,
     kind: &str,
 ) -> PlanServiceResult<ResolvedSourcePayload> {
-    let node = attachments.extensions.get(&site).ok_or_else(|| {
+    let node = catalog_state.extension_payload(payload_id).ok_or_else(|| {
         PlanServiceError::Unsupported(format!(
             "relation extension {kind} is not yet supported in unified planner"
         ))
@@ -312,6 +314,7 @@ async fn resolve_relation_extension(
                 data_types,
                 schema,
                 effect: CommandEffect::ReadOnly,
+                placement: TaskPlacement::Worker,
             }))
         }
         spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => {
@@ -401,6 +404,7 @@ async fn resolve_relation_extension(
                 data_types,
                 schema,
                 effect: CommandEffect::ReadOnly,
+                placement: TaskPlacement::Worker,
             }))
         }
         _ => Err(PlanServiceError::Unsupported(format!(
@@ -861,6 +865,7 @@ async fn resolve_inline_udtf_extension(
         data_types,
         schema,
         effect: CommandEffect::ReadOnly,
+        placement: TaskPlacement::Worker,
     }))
 }
 
@@ -943,17 +948,17 @@ struct SourceResolutionContext<'a> {
     config: &'a ServicePlanConfig,
     eval_context: &'a EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
-    site: u32,
     scope_id: u32,
     selector_key: String,
     selector: &'a SnapshotLookupSelector,
+    metadata_references: &'a [Vec<String>],
 }
 
 impl SourceResolutionContext<'_> {
     async fn selector_options(
         &self,
         format: &str,
-        attachments: Option<&TranslationAttachments>,
+        catalog_state: &CatalogLookupState,
     ) -> PlanServiceResult<Vec<(String, String)>> {
         let is_iceberg = format.eq_ignore_ascii_case("iceberg");
         match self.selector {
@@ -983,25 +988,10 @@ impl SourceResolutionContext<'_> {
                 let key = if is_iceberg { "ref" } else { "versionAsOf" };
                 Ok(vec![(key.to_string(), reference.clone())])
             }
-            SnapshotLookupSelector::VersionExpression { .. }
-            | SnapshotLookupSelector::TimestampExpression { .. } => {
-                let Some(temporal) = attachments.and_then(|a| a.temporals.get(&self.site)) else {
-                    return Ok(Vec::new());
-                };
-                self.evaluate_temporal_options(format, temporal).await
-            }
-        }
-    }
-
-    async fn evaluate_temporal_options(
-        &self,
-        format: &str,
-        temporal: &spec::TableTemporal,
-    ) -> PlanServiceResult<Vec<(String, String)>> {
-        let is_iceberg = format.eq_ignore_ascii_case("iceberg");
-        match temporal {
-            spec::TableTemporal::Version { value } => {
-                let scalar = self.evaluate_constant_expr(value).await?;
+            SnapshotLookupSelector::VersionExpression { fragment, .. } => {
+                let scalar = self
+                    .evaluate_temporal_fragment(fragment, false, catalog_state)
+                    .await?;
                 match scalar {
                     datafusion_common::ScalarValue::Int64(Some(v)) => Ok(vec![(
                         if is_iceberg {
@@ -1050,17 +1040,10 @@ impl SourceResolutionContext<'_> {
                     ))),
                 }
             }
-            spec::TableTemporal::Timestamp { value } => {
-                let cast_expr = spec::Expr::Cast {
-                    expr: Box::new(value.clone()),
-                    cast_to_type: spec::DataType::Timestamp {
-                        time_unit: spec::TimeUnit::Microsecond,
-                        timestamp_type: spec::TimestampType::WithLocalTimeZone,
-                    },
-                    naming: spec::CastNaming::Cast,
-                    is_try: false,
-                };
-                let scalar = self.evaluate_constant_expr(&cast_expr).await?;
+            SnapshotLookupSelector::TimestampExpression { fragment, .. } => {
+                let scalar = self
+                    .evaluate_temporal_fragment(fragment, true, catalog_state)
+                    .await?;
                 match scalar {
                     datafusion_common::ScalarValue::TimestampMicrosecond(Some(micros), _) => {
                         let seconds = micros.div_euclid(1_000_000);
@@ -1089,123 +1072,93 @@ impl SourceResolutionContext<'_> {
         }
     }
 
-    async fn evaluate_constant_expr(
+    async fn evaluate_temporal_fragment(
         &self,
-        expr: &spec::Expr,
+        fragment: &sail_plan_core::graph::ExpressionFragment,
+        cast_to_timestamp: bool,
+        catalog_state: &CatalogLookupState,
     ) -> PlanServiceResult<datafusion_common::ScalarValue> {
-        use arrow::record_batch::RecordBatchOptions;
-        use datafusion::physical_plan::execute_stream;
         use futures::TryStreamExt;
-        use sail_plan_backend::datafusion::build_execution_plan;
-        use sail_plan_backend::kernel::build_physical_expression;
-        use sail_plan_core::graph::{PlanRoot, RelationKind, SelectItem};
+        use sail_plan_core::graph::{
+            CastExpression, CastNaming, DataType, Expression, ExpressionKind, PlanRoot,
+            RelationKind, SelectItem, TimeUnit, TimestampZone,
+        };
 
-        if crate::services::dml::spec_expr_has_subquery(expr) {
-            let query = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
-                input: None,
-                expressions: vec![expr.clone()],
-            }));
-            let compiled = Box::pin(crate::compile::compile_spec(
-                self.context,
-                self.config,
-                Arc::clone(&self.kernels),
-                &query,
-            ))
-            .await?;
-            let state = self.context.state();
-            let physical =
-                build_execution_plan(&compiled.plan, compiled.lease(), compiled.kernels(), &state)
-                    .await?;
-            let physical = crate::execute::optimize_physical_plan(physical, &state)?;
-            let mut stream = execute_stream(physical, self.context.task_ctx())?;
-            let mut result = None;
-            while let Some(batch) = stream.try_next().await? {
-                if batch.num_rows() > 0 && batch.num_columns() > 0 {
-                    result = Some(
-                        datafusion_common::ScalarValue::try_from_array(batch.column(0), 0)
-                            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
-                    );
-                    break;
-                }
+        let mut eval_graph = fragment.to_eval_graph().map_err(PlanBackendError::from)?;
+        if cast_to_timestamp
+            && let PlanRoot::Relation(root_id) = eval_graph.root()
+            && let Some(RelationKind::Project(proj)) =
+                eval_graph.relation(root_id).map(|r| &r.kind).cloned()
+            && let Some(SelectItem::Expression {
+                expression,
+                alias,
+                metadata,
+            }) = proj.items.first().cloned()
+        {
+            let origin = eval_graph
+                .expression(expression)
+                .map(|e| e.origin)
+                .unwrap_or(sail_plan_core::graph::Origin::none());
+            let target_type = eval_graph
+                .add_data_type(DataType::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    zone: TimestampZone::Local,
+                })
+                .map_err(PlanBackendError::from)?;
+            let cast_expr = eval_graph
+                .add_expression(Expression::new(
+                    ExpressionKind::Cast(CastExpression {
+                        expression,
+                        target_type,
+                        naming: CastNaming::Cast,
+                        is_try: false,
+                    }),
+                    origin,
+                ))
+                .map_err(PlanBackendError::from)?;
+            if let Some(rel) = eval_graph.relation_mut(root_id)
+                && let RelationKind::Project(p) = &mut rel.kind
+            {
+                p.items = vec![SelectItem::Expression {
+                    expression: cast_expr,
+                    alias,
+                    metadata,
+                }];
             }
-            return result.ok_or_else(|| {
-                PlanServiceError::InvalidInput(
-                    "time travel expression produced no value".to_string(),
-                )
-            });
         }
-
-        let proj_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
-            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
-                produce_one_row: true,
-            }))),
-            expressions: vec![expr.clone()],
-        }));
-        let (analyzed, _, expr_registry) = Box::pin(crate::compile::analyze_spec_with_registry(
+        let child_op = PlanningOperation::with_snapshot(
             self.context,
             self.config,
             Arc::clone(&self.kernels),
-            &proj_plan,
+            self.eval_context.clone(),
+            catalog_state.clone(),
+        );
+        let mut stream = Box::pin(crate::execute::execute_graph_with_operation(
+            child_op, eval_graph,
         ))
         .await?;
-        let graph = analyzed.graph();
-        let PlanRoot::Relation(root) = graph.root() else {
-            return Err(PlanServiceError::InvalidInput(
-                "invalid time travel expression plan".to_string(),
-            ));
-        };
-        let Some(rel) = graph.relation(root) else {
-            return Err(PlanServiceError::InvalidInput(
-                "invalid time travel expression relation".to_string(),
-            ));
-        };
-        let RelationKind::Project(proj) = &rel.kind else {
-            return Err(PlanServiceError::InvalidInput(
-                "invalid time travel expression projection".to_string(),
-            ));
-        };
-        let Some(SelectItem::Expression { expression, .. }) = proj.items.first() else {
-            return Err(PlanServiceError::InvalidInput(
-                "invalid time travel expression item".to_string(),
-            ));
-        };
-        let empty_schema = Arc::new(arrow_schema::Schema::empty());
-        let one_row = RecordBatch::try_new_with_options(
-            Arc::clone(&empty_schema),
-            vec![],
-            &RecordBatchOptions::new().with_row_count(Some(1)),
-        )
-        .map_err(PlanBackendError::from)?;
-        let phys = build_physical_expression(
-            graph,
-            *expression,
-            &empty_schema,
-            self.kernels.as_ref(),
-            &expr_registry,
-        )?;
-        let cv = phys.evaluate(&one_row).map_err(PlanBackendError::from)?;
-        match cv {
-            datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
-            datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
-                datafusion_common::ScalarValue::try_from_array(&arr, 0)
-                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))
+        while let Some(batch) = stream.try_next().await? {
+            if batch.num_rows() > 0 && batch.num_columns() > 0 {
+                return datafusion_common::ScalarValue::try_from_array(batch.column(0), 0)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()));
             }
-            _ => Err(PlanServiceError::InvalidInput(
-                "time travel expression produced no value".to_string(),
-            )),
         }
+        Err(PlanServiceError::InvalidInput(
+            "time travel expression produced no value".to_string(),
+        ))
     }
 
     async fn resolve_data_source_by_path(
         &self,
         registry: &mut ResourceRegistry,
+        catalog_state: &CatalogLookupState,
         metadata_references: &[Vec<String>],
         format: String,
         paths: Vec<String>,
         mut options: Vec<(String, String)>,
         explicit_schema: Option<arrow_schema::Schema>,
     ) -> PlanServiceResult<ExternalSourceDescription> {
-        let selector_opts = self.selector_options(&format, None).await?;
+        let selector_opts = self.selector_options(&format, catalog_state).await?;
         let temporal_tag = format_temporal_selector_tag(&selector_opts);
         options.extend(selector_opts);
         let identifier = paths.join(",");
@@ -1379,7 +1332,6 @@ impl SourceResolutionContext<'_> {
     async fn resolve_named_table(
         &self,
         registry: &mut ResourceRegistry,
-        attachments: &mut TranslationAttachments,
         catalog_state: &mut CatalogLookupState,
         parts: Vec<String>,
         options: Vec<(String, String)>,
@@ -1458,7 +1410,6 @@ impl SourceResolutionContext<'_> {
         }
         self.resolve_catalog_table_status(
             registry,
-            attachments,
             catalog_state,
             status,
             resolved,
@@ -1471,7 +1422,6 @@ impl SourceResolutionContext<'_> {
     async fn resolve_catalog_table_status(
         &self,
         registry: &mut ResourceRegistry,
-        attachments: &mut TranslationAttachments,
         catalog_state: &mut CatalogLookupState,
         status: TableStatus,
         resolved: Option<LakehouseResolvedTable>,
@@ -1515,14 +1465,14 @@ impl SourceResolutionContext<'_> {
                     )));
                 }
                 let format = format.to_ascii_lowercase();
-                let temporal_options = self.selector_options(&format, Some(attachments)).await?;
+                let temporal_options = self.selector_options(&format, catalog_state).await?;
                 let temporal_tag = format_temporal_selector_tag(&temporal_options);
                 let acquisition_key = SnapshotAcquisitionKey {
                     format: format.clone(),
                     identifier: identifier.clone(),
                     selector: format!("{}{temporal_tag}", self.selector_key),
                 };
-                let pinned_pair = if attachments.metadata_references.is_empty()
+                let pinned_pair = if self.metadata_references.is_empty()
                     && let Some(existing) = registry.pins().get(&acquisition_key)
                 {
                     (existing, Vec::new())
@@ -1594,7 +1544,7 @@ impl SourceResolutionContext<'_> {
                     let (table_source, added_hidden) = apply_hidden_metadata_columns(
                         data_source_registry.as_ref(),
                         table_source,
-                        &attachments.metadata_references,
+                        self.metadata_references,
                         self.config.case_sensitive,
                     )?;
                     let provider = DataSourceScanAdapter::into_pinned_provider(
@@ -1646,7 +1596,7 @@ impl SourceResolutionContext<'_> {
                         "failed to analyze view '{identifier}' SQL AST: {e}"
                     ))
                 })?;
-                let (mut fragment, _, sub_attachments) = translate_plan_with_attachments(
+                let (mut fragment, _) = translate_plan_for_operation(
                     &spec_plan,
                     self.config.plan_context_with(
                         self.eval_context.operation_id,
@@ -1654,7 +1604,6 @@ impl SourceResolutionContext<'_> {
                     ),
                     catalog_state,
                 )?;
-                merge_translation_attachments(attachments, sub_attachments);
                 let alias = Some(
                     fragment
                         .intern_symbol(&status.name)
@@ -1753,7 +1702,7 @@ impl SourceResolutionContext<'_> {
                     )
                     .await?;
                 }
-                let (mut fragment, _, sub_attachments) = translate_plan_with_attachments(
+                let (mut fragment, _) = translate_plan_for_operation(
                     plan.as_ref(),
                     self.config.plan_context_with(
                         self.eval_context.operation_id,
@@ -1761,7 +1710,6 @@ impl SourceResolutionContext<'_> {
                     ),
                     catalog_state,
                 )?;
-                merge_translation_attachments(attachments, sub_attachments);
                 let alias = Some(
                     fragment
                         .intern_symbol(&status.name)
@@ -2272,30 +2220,23 @@ fn validate_view_data_type(
     }
 }
 
-fn merge_translation_attachments(target: &mut TranslationAttachments, sub: TranslationAttachments) {
-    target.local_relations.extend(sub.local_relations);
-    target.commands.extend(sub.commands);
-    target.extensions.extend(sub.extensions);
-    target.table_functions.extend(sub.table_functions);
-    target.data_source_schemas.extend(sub.data_source_schemas);
-    target.temporals.extend(sub.temporals);
-    target.metadata_references.extend(sub.metadata_references);
-}
-
 #[expect(clippy::too_many_arguments)]
 async fn resolve_table_function_source(
     context: &SessionContext,
     config: &ServicePlanConfig,
     eval_context: &EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
-    attachments: &mut TranslationAttachments,
     catalog_state: &mut CatalogLookupState,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     site: u32,
+    payload_id: Option<u32>,
     name: &[String],
 ) -> PlanServiceResult<ResolvedSourcePayload> {
-    let Some(read_udtf) = attachments.table_functions.get(&site).cloned() else {
+    let Some(read_udtf) = payload_id
+        .and_then(|id| catalog_state.table_function_payload(id))
+        .cloned()
+    else {
         return Err(PlanServiceError::Unsupported(format!(
             "table function {} is not yet supported in unified planner",
             name.join(".")
@@ -2327,7 +2268,7 @@ async fn resolve_table_function_source(
                 order_by: None,
             })],
         }));
-        let (fragment, _, sub_attachments) = translate_plan_with_attachments(
+        let (fragment, _) = translate_plan_for_operation(
             &gen_plan,
             config.plan_context_with(
                 eval_context.operation_id,
@@ -2335,7 +2276,6 @@ async fn resolve_table_function_source(
             ),
             catalog_state,
         )?;
-        merge_translation_attachments(attachments, sub_attachments);
         return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
             fragment: Box::new(fragment),
             alias: None,

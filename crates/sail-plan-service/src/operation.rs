@@ -14,6 +14,7 @@ use sail_plan_backend::registry::{FunctionKernels, ResourceRegistry};
 use sail_plan_core::graph::PlanContext;
 
 use crate::config::{ServicePlanConfig, current_timestamp_microseconds, next_operation_id};
+use crate::migration::LocalRelationPayload;
 
 /// Immutable statement-level evaluation snapshot captured once when a top-level planning
 /// operation starts and inherited by all nested views, subqueries, pivots, and DML commands.
@@ -76,7 +77,8 @@ impl EvaluationContext {
     }
 }
 
-/// Operation-scoped catalog lookup cache and scoped creating-session catalog providers.
+/// Operation-scoped catalog lookup cache, scoped creating-session catalog providers, and
+/// operation-wide opaque payload registrations (D04).
 #[derive(Default, Clone)]
 pub struct CatalogLookupState {
     lookup_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
@@ -85,6 +87,14 @@ pub struct CatalogLookupState {
     session_catalog_scopes: HashMap<u32, HashSet<String>>,
     inline_udfs: HashMap<u32, spec::CommonInlineUserDefinedFunction>,
     next_inline_udf_id: u32,
+    local_relations: HashMap<String, LocalRelationPayload>,
+    next_local_relation_id: u64,
+    commands: HashMap<u32, spec::CommandNode>,
+    next_command_payload_id: u32,
+    extensions: HashMap<u32, spec::QueryNode>,
+    next_extension_payload_id: u32,
+    table_functions: HashMap<u32, spec::ReadUdtf>,
+    next_table_function_payload_id: u32,
 }
 
 impl std::fmt::Debug for CatalogLookupState {
@@ -94,6 +104,10 @@ impl std::fmt::Debug for CatalogLookupState {
             .field("table_only_cache", &self.table_only_cache.len())
             .field("session_catalogs", &self.session_catalogs.len())
             .field("inline_udfs", &self.inline_udfs.len())
+            .field("local_relations", &self.local_relations.len())
+            .field("commands", &self.commands.len())
+            .field("extensions", &self.extensions.len())
+            .field("table_functions", &self.table_functions.len())
             .finish()
     }
 }
@@ -157,6 +171,60 @@ impl CatalogLookupState {
 
     pub fn inline_udf(&self, id: u32) -> Option<&spec::CommonInlineUserDefinedFunction> {
         self.inline_udfs.get(&id)
+    }
+
+    /// Registers an inline Arrow IPC or explicit-schema `LocalRelation` under a unique
+    /// operation-wide binding key so nested views never collide.
+    pub fn register_local_relation(
+        &mut self,
+        operation_id: u64,
+        payload: LocalRelationPayload,
+    ) -> String {
+        let id = self.next_local_relation_id;
+        self.next_local_relation_id = self.next_local_relation_id.saturating_add(1);
+        let key = format!("local_relation_{operation_id}_{id}");
+        self.local_relations.insert(key.clone(), payload);
+        key
+    }
+
+    pub fn local_relation(&self, binding_id: &str) -> Option<&LocalRelationPayload> {
+        self.local_relations.get(binding_id)
+    }
+
+    /// Registers an opaque command node payload under a stable operation-wide ID.
+    pub fn register_command_payload(&mut self, node: spec::CommandNode) -> u32 {
+        let id = self.next_command_payload_id;
+        self.next_command_payload_id = self.next_command_payload_id.saturating_add(1);
+        self.commands.insert(id, node);
+        id
+    }
+
+    pub fn command_payload(&self, id: u32) -> Option<&spec::CommandNode> {
+        self.commands.get(&id)
+    }
+
+    /// Registers an opaque relation extension payload under a stable operation-wide ID.
+    pub fn register_extension_payload(&mut self, node: spec::QueryNode) -> u32 {
+        let id = self.next_extension_payload_id;
+        self.next_extension_payload_id = self.next_extension_payload_id.saturating_add(1);
+        self.extensions.insert(id, node);
+        id
+    }
+
+    pub fn extension_payload(&self, id: u32) -> Option<&spec::QueryNode> {
+        self.extensions.get(&id)
+    }
+
+    /// Registers an opaque table function payload under a stable operation-wide ID.
+    pub fn register_table_function_payload(&mut self, udtf: spec::ReadUdtf) -> u32 {
+        let id = self.next_table_function_payload_id;
+        self.next_table_function_payload_id = self.next_table_function_payload_id.saturating_add(1);
+        self.table_functions.insert(id, udtf);
+        id
+    }
+
+    pub fn table_function_payload(&self, id: u32) -> Option<&spec::ReadUdtf> {
+        self.table_functions.get(&id)
     }
 
     pub fn retire_scope(&mut self, scope_id: u32) {

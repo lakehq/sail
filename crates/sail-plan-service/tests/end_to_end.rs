@@ -1315,3 +1315,307 @@ async fn test_m6_optimizer_system_binding_shadowing_and_trust_boundary()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_m7_native_dml_placement_and_attachment_removal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_core::graph::{
+        BinaryOperator, ColumnReference, Command, CommandKind, DataType as CoreDataType, Deferred,
+        DmlCommand, DmlExprScope, Expression, ExpressionKind, Field as CoreField, LocalRelation,
+        Relation, RelationKind, RelationSchema, ScopedDmlExpr, SubqueryAlias, TaskPlacement,
+        UnresolvedColumn,
+    };
+    use sail_plan_engine::schedule::{
+        PlanningOutput, PlanningProgress, ScheduleMode, advance, start,
+    };
+    use sail_plan_service::compile::compile_spec;
+    use sail_plan_service::execute::build_physical_plan_with_placement;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Authoritative TaskPlacement: ordinary query -> Worker, temp view -> Driver (D18).
+    let select_plan = parse_sql("SELECT 1 AS a")?;
+    let built_select =
+        build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &select_plan)
+            .await?;
+    assert_eq!(built_select.placement, TaskPlacement::Worker);
+    assert!(!built_select.is_driver());
+
+    let create_view_plan = parse_sql("CREATE TEMPORARY VIEW m7_no_mutate AS SELECT 1 AS a")?;
+    // Schema analysis and EXPLAIN must not create the temporary view.
+    let _ = analyze_schema(&session, &config, Arc::clone(&kernels), &create_view_plan).await?;
+    let _ = explain_plan(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &create_view_plan,
+        spec::ExplainMode::Extended,
+    )
+    .await?;
+    let catalog_manager = session.extension::<CatalogManager>()?;
+    assert!(
+        catalog_manager
+            .get_temporary_view("m7_no_mutate")
+            .await
+            .is_err(),
+        "analyze_schema and EXPLAIN must not mutate temporary views"
+    );
+
+    let built_view = build_physical_plan_with_placement(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &create_view_plan,
+    )
+    .await?;
+    assert_eq!(built_view.placement, TaskPlacement::Driver);
+    assert!(built_view.is_driver());
+    assert!(
+        catalog_manager
+            .get_temporary_view("m7_no_mutate")
+            .await
+            .is_err(),
+        "building physical plan must not execute side effects before ExecutionPlan::execute"
+    );
+
+    // 2. Two independent LocalRelation temporary views in the same operation do not collide (D04).
+    let make_local_view = |view_name: &str, fields: Vec<(&str, spec::DataType)>| {
+        let schema = spec::Schema {
+            fields: fields
+                .into_iter()
+                .map(|(name, data_type)| spec::Field {
+                    name: name.to_string(),
+                    data_type,
+                    nullable: true,
+                    metadata: Vec::new(),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let input = spec::QueryPlan::new(spec::QueryNode::LocalRelation {
+            data: None,
+            schema: Some(schema),
+        });
+        spec::Plan::Command(spec::CommandPlan::new(
+            spec::CommandNode::CreateTemporaryView {
+                view: spec::Identifier::from(view_name),
+                is_global: false,
+                definition: spec::TemporaryViewDefinition {
+                    input: Box::new(input),
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment: None,
+                    properties: Vec::new(),
+                },
+            },
+        ))
+    };
+    let v1 = make_local_view(
+        "m7_outer",
+        vec![
+            ("id", spec::DataType::Int32),
+            ("k", spec::DataType::Int32),
+            ("v", spec::DataType::Int32),
+        ],
+    );
+    let v2 = make_local_view(
+        "m7_inner",
+        vec![("k", spec::DataType::Int32), ("v", spec::DataType::Int32)],
+    );
+    let _ = execute_plan(&session, &config, Arc::clone(&kernels), &v1)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let _ = execute_plan(&session, &config, Arc::clone(&kernels), &v2)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let in_query =
+        parse_sql("SELECT id FROM m7_outer o WHERE o.k IN (SELECT r.k FROM m7_inner r)")?;
+    let compiled_in = compile_spec(&session, &config, Arc::clone(&kernels), &in_query).await?;
+    assert_eq!(compiled_in.output_schema().fields().len(), 1);
+    assert_eq!(compiled_in.output_schema().field(0).name(), "id");
+
+    // 3. Native portable CommandKind::Dml(ScopedExpressions) enforces explicit visibility scopes (D17).
+    let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let i32_dt = graph
+        .add_data_type(CoreDataType::Int32)
+        .map_err(|e| format!("{e:?}"))?;
+    let t_col = graph
+        .intern_symbol("t_only")
+        .map_err(|e| format!("{e:?}"))?;
+    let s_col = graph
+        .intern_symbol("s_only")
+        .map_err(|e| format!("{e:?}"))?;
+    let t_alias = graph.intern_symbol("t").map_err(|e| format!("{e:?}"))?;
+    let s_alias = graph.intern_symbol("s").map_err(|e| format!("{e:?}"))?;
+    let t_attrs = graph
+        .allocate_attributes(&[CoreField::new(t_col, i32_dt, false)])
+        .map_err(|e| format!("{e:?}"))?;
+    let s_attrs = graph
+        .allocate_attributes(&[CoreField::new(s_col, i32_dt, false)])
+        .map_err(|e| format!("{e:?}"))?;
+    let t_site = graph.allocate_site_id().map_err(|e| format!("{e:?}"))?;
+    let s_site = graph.allocate_site_id().map_err(|e| format!("{e:?}"))?;
+    let t_bind = graph
+        .intern_symbol("t_bind")
+        .map_err(|e| format!("{e:?}"))?;
+    let s_bind = graph
+        .intern_symbol("s_bind")
+        .map_err(|e| format!("{e:?}"))?;
+    let t_rel = graph
+        .add_relation_detached(Relation {
+            kind: RelationKind::LocalRelation(LocalRelation {
+                site: t_site,
+                binding_id: t_bind,
+            }),
+            schema: Deferred::Ready(RelationSchema::new(t_attrs)),
+            origin: Origin::none(),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let t_rel = graph
+        .add_relation_detached(Relation::new(
+            RelationKind::SubqueryAlias(SubqueryAlias {
+                input: t_rel,
+                alias: t_alias,
+                qualifier: Vec::new(),
+                columns: Vec::new(),
+            }),
+            Origin::none(),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    let s_rel = graph
+        .add_relation_detached(Relation {
+            kind: RelationKind::LocalRelation(LocalRelation {
+                site: s_site,
+                binding_id: s_bind,
+            }),
+            schema: Deferred::Ready(RelationSchema::new(s_attrs)),
+            origin: Origin::none(),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let s_rel = graph
+        .add_relation_detached(Relation::new(
+            RelationKind::SubqueryAlias(SubqueryAlias {
+                input: s_rel,
+                alias: s_alias,
+                qualifier: Vec::new(),
+                columns: Vec::new(),
+            }),
+            Origin::none(),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+
+    let t_ref = graph
+        .add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                qualifier: vec![t_alias],
+                name: t_col,
+                plan_id: None,
+                is_metadata_column: false,
+                resolved_index: None,
+            })),
+            Origin::none(),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    let s_ref = graph
+        .add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                qualifier: vec![s_alias],
+                name: s_col,
+                plan_id: None,
+                is_metadata_column: false,
+                resolved_index: None,
+            })),
+            Origin::none(),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    let both_eq = graph
+        .add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Equal,
+                left: t_ref,
+                right: s_ref,
+            },
+            Origin::none(),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+
+    // Valid: target-only reads t_only, source-only reads s_only, target+source reads both.
+    let mut valid_graph = graph.clone();
+    let cmd_id = valid_graph
+        .add_command(Command::new(
+            CommandKind::Dml(DmlCommand::ScopedExpressions {
+                target: t_rel,
+                source: Some(s_rel),
+                items: vec![
+                    ScopedDmlExpr {
+                        expression: t_ref,
+                        scope: DmlExprScope::Target,
+                    },
+                    ScopedDmlExpr {
+                        expression: s_ref,
+                        scope: DmlExprScope::Source,
+                    },
+                    ScopedDmlExpr {
+                        expression: both_eq,
+                        scope: DmlExprScope::TargetAndSource,
+                    },
+                ],
+            }),
+            Origin::none(),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    valid_graph
+        .set_command_root(cmd_id)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut progress = start(ScheduleMode::Compile, valid_graph);
+    let physical = loop {
+        match progress {
+            PlanningProgress::Advanced { state, .. } => progress = advance(state),
+            PlanningProgress::Complete(PlanningOutput::Physical(p)) => break p,
+            PlanningProgress::Failed(err) => {
+                return Err(format!("valid DML graph failed: {err:?}").into());
+            }
+            _ => return Err("unexpected progress for valid DML graph".into()),
+        }
+    };
+    assert_eq!(physical.root_placement(), TaskPlacement::Driver);
+
+    // Forbidden: Target-only scope referencing a source column must fail column resolution.
+    let mut forbidden_graph = graph;
+    let bad_cmd = forbidden_graph
+        .add_command(Command::new(
+            CommandKind::Dml(DmlCommand::ScopedExpressions {
+                target: t_rel,
+                source: Some(s_rel),
+                items: vec![ScopedDmlExpr {
+                    expression: s_ref,
+                    scope: DmlExprScope::Target,
+                }],
+            }),
+            Origin::none(),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    forbidden_graph
+        .set_command_root(bad_cmd)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut bad_progress = start(ScheduleMode::Analyze, forbidden_graph);
+    let failed = loop {
+        match bad_progress {
+            PlanningProgress::Advanced { state, .. } => bad_progress = advance(state),
+            PlanningProgress::Failed(_) => break true,
+            PlanningProgress::Complete(_) => break false,
+            PlanningProgress::Suspended { .. } => break false,
+        }
+    };
+    assert!(
+        failed,
+        "target-only DML scope must reject references to source-only columns"
+    );
+
+    Ok(())
+}

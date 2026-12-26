@@ -14,7 +14,9 @@ use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 pub use sail_plan_service::config::{ServicePlanConfig, StoreAssignmentPolicy};
 pub use sail_plan_service::error::{PlanServiceError, PlanServiceResult};
-use sail_plan_service::execute::{analyze_schema, build_physical_plan};
+use sail_plan_service::execute::{
+    BuiltExecutionPlan, analyze_schema, build_physical_plan, build_physical_plan_with_placement,
+};
 use sail_plan_service::explain::explain_plan;
 
 static FUNCTION_PRIMITIVES: OnceLock<Arc<FunctionPrimitiveRegistry>> = OnceLock::new();
@@ -47,10 +49,6 @@ impl UnifiedPlanner {
         self.kernels()
     }
 
-    pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
-        sail_plan_service::execute::is_driver_local_command_plan(plan)
-    }
-
     pub async fn build_physical_plan(
         &self,
         context: &SessionContext,
@@ -68,6 +66,21 @@ impl UnifiedPlanner {
         plan: &spec::Plan,
     ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
         build_physical_plan(
+            context,
+            configuration,
+            self.kernels_for_config(configuration),
+            plan,
+        )
+        .await
+    }
+
+    pub async fn build_physical_plan_with_placement_and_config(
+        &self,
+        context: &SessionContext,
+        configuration: &ServicePlanConfig,
+        plan: &spec::Plan,
+    ) -> PlanServiceResult<BuiltExecutionPlan> {
+        build_physical_plan_with_placement(
             context,
             configuration,
             self.kernels_for_config(configuration),

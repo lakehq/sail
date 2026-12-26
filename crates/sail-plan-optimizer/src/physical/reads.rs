@@ -170,6 +170,14 @@ fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<Attri
                                 }
                                 done = true;
                             }
+                            CommandKind::Dml(dml) => {
+                                let mut inputs = Vec::new();
+                                dml.push_input_relations(&mut inputs);
+                                for input in inputs {
+                                    seed_relation_demand(graph, input, demanded);
+                                }
+                                done = true;
+                            }
                             CommandKind::Noop => {
                                 done = true;
                             }

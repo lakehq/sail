@@ -19,18 +19,20 @@ use sail_plan_core::graph::{
     SnapshotKey, SnapshotMetadata, SnapshotSelector, Sort, SortOrderExpr, SourceCapabilities,
     SourceDefinition, SourceId, SourceKey, SourceOption, SourceSyntax, SparkPartitionId,
     SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod, Tail,
-    TimestampZone, TypedValue, UnionField, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn,
-    UpdateFields, Value, ValueId, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn,
-    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
-    WithCtes, WithParameters, WithRelations,
+    TaskPlacement, TimestampZone, TypedValue, UnionField, UnpivotSyntax, UnpivotValueSyntax,
+    UnresolvedColumn, UpdateFields, Value, ValueId, ValueReplacement, Values, WildcardOptions,
+    WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem,
+    WindowRelation, WindowSpec, WithCtes, WithParameters, WithRelations,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
-    rewrite_expression, rewrite_relations,
+    rewrite_expression, rewrite_relations, rewrite_relations_without_compact,
+    set_mapped_relation_root,
 };
 use sail_plan_macro::rule;
 
 use crate::analysis::bind_scopes::rebuild_expression_with_mapped_children;
+use crate::analysis::dml::{DmlExprRewriter, rewrite_dml_command_expressions, root_dml_relations};
 
 /// Pending scan source, local relation, extension, or command metadata lookup collected from a `PlanGraph`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +52,13 @@ pub enum PendingSourceItem {
         relation: RelationId,
         site: SiteId,
         kind: SymbolId,
+        payload_id: u32,
     },
     CommandAction {
         command: CommandId,
         site: SiteId,
         kind: SymbolId,
+        payload_id: u32,
     },
 }
 
@@ -87,6 +91,7 @@ pub struct ExternalSchemaDescription {
     pub data_types: Vec<DataType>,
     pub schema: Schema,
     pub effect: CommandEffect,
+    pub placement: TaskPlacement,
 }
 
 /// Resolved payload for one pending source or metadata request.
@@ -124,10 +129,21 @@ impl ImportResolvedSources {
         if view_replacements.is_empty() {
             Ok(graph)
         } else {
+            let dml_root = root_dml_relations(&graph);
             let mut rewriter = ReplaceViewRelationsRewriter {
                 replacements: view_replacements,
             };
-            rewrite_relations(graph, &mut rewriter)
+            if let Some((cmd_id, _, _)) = dml_root {
+                let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
+                let mut dml_rewriter = RemapViewDmlExprRewriter {
+                    mapped_rels: mapped.as_slice(),
+                };
+                rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+                set_mapped_relation_root(&mut graph, mapped.as_slice())?;
+                graph.compact()
+            } else {
+                rewrite_relations(graph, &mut rewriter)
+            }
         }
     }
 }
@@ -230,12 +246,18 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
     if let PlanRoot::Command(command_id) = graph.root()
         && let Some(command) = graph.command(command_id)
         && !command.schema.is_ready()
-        && let CommandKind::Action { site, kind, .. } = &command.kind
+        && let CommandKind::Action {
+            site,
+            kind,
+            payload_id,
+            ..
+        } = &command.kind
     {
         pending.push(PendingSourceItem::CommandAction {
             command: command_id,
             site: *site,
             kind: *kind,
+            payload_id: *payload_id,
         });
     }
     Ok(pending)
@@ -277,6 +299,7 @@ fn pending_source_from_relation(id: RelationId, relation: &Relation) -> Option<P
                     relation: id,
                     site: ext.site,
                     kind: ext.kind,
+                    payload_id: ext.payload_id,
                 })
             }
         }
@@ -402,6 +425,7 @@ fn import_resolved_source(
                     relation.kind = RelationKind::Extension(RelationExtension {
                         site,
                         kind,
+                        payload_id: 0,
                         inputs: Vec::new(),
                         effect: description.effect,
                     });
@@ -416,6 +440,7 @@ fn import_resolved_source(
                 };
                 command.schema = Deferred::Ready(schema);
                 command.effect = Deferred::Ready(description.effect);
+                command.placement = Deferred::Ready(description.placement);
                 Ok(())
             } else {
                 Err(PlanError::InvalidResponse {
@@ -550,6 +575,21 @@ fn remap_view_subquery_expr(
         mapped_rels: mapped.to_vec(),
     };
     rewrite_expression(graph, expr_id, true, &mut rewriter)
+}
+
+struct RemapViewDmlExprRewriter<'a> {
+    mapped_rels: &'a [Option<RelationId>],
+}
+
+impl DmlExprRewriter for RemapViewDmlExprRewriter<'_> {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        _scope: sail_plan_core::graph::DmlExprScope,
+    ) -> PlanResult<ExpressionId> {
+        remap_view_subquery_expr(graph, expr, self.mapped_rels)
+    }
 }
 
 fn remap_view_subquery_expr_list(
@@ -2559,10 +2599,12 @@ fn remap_source_syntax(
             name,
             arguments,
             options,
+            payload_id,
         } => Ok(SourceSyntax::TableFunction {
             name: remap_symbol_list(name.as_slice(), symbol_map)?,
             arguments: remap_call_args_full(arguments.as_slice(), symbol_map, expr_map, origin)?,
             options: remap_source_options(options.as_slice(), symbol_map)?,
+            payload_id: *payload_id,
         }),
         SourceSyntax::DynamicTable {
             name_expression,
@@ -2926,6 +2968,7 @@ fn import_relation(
                 RelationKind::Extension(RelationExtension {
                     site,
                     kind: require_mapped_symbol(ext.kind, symbol_map)?,
+                    payload_id: ext.payload_id,
                     inputs: remap_relation_ids(ext.inputs.as_slice(), relation_map, origin)?,
                     effect: ext.effect,
                 }),

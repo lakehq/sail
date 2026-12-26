@@ -4,7 +4,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::command::{Command, CommandKind};
+use crate::graph::command::{
+    Command, CommandKind, DmlAssignment, DmlCommand, MergeActionKind, MergeClause, ScopedDmlExpr,
+};
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, CaseExpression, CastExpression, Expression, ExpressionKind,
@@ -40,6 +42,7 @@ impl PlanGraph {
             PlanRoot::Command(command_id) => {
                 if let Some(command) = self.command(command_id) {
                     command.push_input_relations(&mut rel_stack);
+                    command.push_expressions(&mut expr_stack);
                 }
             }
         }
@@ -74,6 +77,11 @@ impl PlanGraph {
         let reachable_relations = self.reachable_relations();
         let mut reachable_expressions = vec![false; self.expressions.len()];
         let mut stack = Vec::new();
+        if let PlanRoot::Command(command_id) = self.root
+            && let Some(command) = self.command(command_id)
+        {
+            command.push_expressions(&mut stack);
+        }
         for (i, relation) in self.relations.iter().enumerate() {
             if i < reachable_relations.len() && reachable_relations[i] {
                 relation.kind.push_root_expressions(&mut stack);
@@ -186,19 +194,30 @@ impl PlanGraph {
                     CommandKind::Action {
                         site,
                         kind,
+                        payload_id,
                         inputs,
                         declared_effect,
+                        declared_placement,
                     } => CommandKind::Action {
                         site: *site,
                         kind: *kind,
+                        payload_id: *payload_id,
                         inputs: remap_relation_list(inputs.as_slice(), relation_map.as_slice())?,
                         declared_effect: *declared_effect,
+                        declared_placement: *declared_placement,
                     },
+                    CommandKind::Dml(dml) => CommandKind::Dml(remap_dml_command(
+                        dml,
+                        relation_map.as_slice(),
+                        expression_map.as_slice(),
+                        command.origin,
+                    )?),
                 };
                 commands.push(Command {
                     kind,
                     schema: command.schema.clone(),
                     effect: command.effect,
+                    placement: command.placement,
                     origin: command.origin,
                 });
                 PlanRoot::Command(CommandId(0))
@@ -245,6 +264,11 @@ impl PlanGraph {
             expr_map.as_slice(),
             rel_map.as_slice(),
         )?;
+        let commands = remap_all_commands(
+            self.commands.as_slice(),
+            rel_map.as_slice(),
+            expr_map.as_slice(),
+        )?;
         let rebuilt = PlanGraph {
             root: self.root,
             context: self.context.clone(),
@@ -253,7 +277,7 @@ impl PlanGraph {
             values: self.values.clone(),
             expressions,
             relations,
-            commands: self.commands.clone(),
+            commands,
             resources: self.resources.clone(),
             next_attribute_id: self.next_attribute_id,
             next_site_id: self.next_site_id,
@@ -1112,10 +1136,12 @@ fn remap_source_syntax(
             name,
             arguments,
             options,
+            payload_id,
         } => Ok(SourceSyntax::TableFunction {
             name: name.clone(),
             arguments: remap_call_arguments(arguments.as_slice(), expression_map, Origin::none())?,
             options: options.clone(),
+            payload_id: *payload_id,
         }),
         SourceSyntax::DynamicTable {
             name_expression,
@@ -1554,6 +1580,7 @@ fn remap_relation(
         RelationKind::Extension(ext) => RelationKind::Extension(RelationExtension {
             site: ext.site,
             kind: ext.kind,
+            payload_id: ext.payload_id,
             inputs: remap_relation_list(ext.inputs.as_slice(), relation_map)?,
             effect: ext.effect,
         }),
@@ -1630,4 +1657,176 @@ fn remap_relation(
         schema: relation.schema.clone(),
         origin: relation.origin,
     })
+}
+
+fn remap_all_commands(
+    commands: &[Command],
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Vec<Command>> {
+    let mut out = Vec::with_capacity(commands.len());
+    for command in commands {
+        let kind = match &command.kind {
+            CommandKind::Dml(dml) => CommandKind::Dml(remap_dml_command(
+                dml,
+                relation_map,
+                expression_map,
+                command.origin,
+            )?),
+            other => other.clone(),
+        };
+        out.push(Command {
+            kind,
+            schema: command.schema.clone(),
+            effect: command.effect,
+            placement: command.placement,
+            origin: command.origin,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_opt_expression(
+    expr: Option<ExpressionId>,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Option<ExpressionId>> {
+    match expr {
+        Some(id) => Ok(Some(require_mapped_expression(
+            expression_map,
+            id,
+            Origin::none(),
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_dml_command(
+    dml: &DmlCommand,
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<DmlCommand> {
+    match dml {
+        DmlCommand::Delete {
+            site,
+            payload_id,
+            target,
+            condition,
+        } => Ok(DmlCommand::Delete {
+            site: *site,
+            payload_id: *payload_id,
+            target: require_mapped_relation(relation_map, *target, origin)?,
+            condition: remap_opt_expression(*condition, expression_map)?,
+        }),
+        DmlCommand::Update {
+            site,
+            payload_id,
+            target,
+            condition,
+            assignments,
+        } => Ok(DmlCommand::Update {
+            site: *site,
+            payload_id: *payload_id,
+            target: require_mapped_relation(relation_map, *target, origin)?,
+            condition: remap_opt_expression(*condition, expression_map)?,
+            assignments: remap_dml_assignments(assignments.as_slice(), expression_map, origin)?,
+        }),
+        DmlCommand::Merge {
+            site,
+            payload_id,
+            target,
+            source,
+            match_condition,
+            clauses,
+        } => Ok(DmlCommand::Merge {
+            site: *site,
+            payload_id: *payload_id,
+            target: require_mapped_relation(relation_map, *target, origin)?,
+            source: require_mapped_relation(relation_map, *source, origin)?,
+            match_condition: require_mapped_expression(expression_map, *match_condition, origin)?,
+            clauses: remap_merge_clauses(clauses.as_slice(), expression_map, origin)?,
+        }),
+        DmlCommand::ScopedExpressions {
+            target,
+            source,
+            items,
+        } => {
+            let mapped_source = match source {
+                Some(src) => Some(require_mapped_relation(relation_map, *src, origin)?),
+                None => None,
+            };
+            Ok(DmlCommand::ScopedExpressions {
+                target: require_mapped_relation(relation_map, *target, origin)?,
+                source: mapped_source,
+                items: remap_scoped_dml_exprs(items.as_slice(), expression_map, origin)?,
+            })
+        }
+    }
+}
+
+fn remap_dml_assignments(
+    assignments: &[DmlAssignment],
+    expression_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<DmlAssignment>> {
+    let mut out = Vec::with_capacity(assignments.len());
+    for assignment in assignments {
+        out.push(DmlAssignment {
+            target_column: assignment.target_column.clone(),
+            value: require_mapped_expression(expression_map, assignment.value, origin)?,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_merge_clauses(
+    clauses: &[MergeClause],
+    expression_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<MergeClause>> {
+    let mut out = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let condition = remap_opt_expression(clause.condition, expression_map)?;
+        let action = remap_merge_action(&clause.action, expression_map, origin)?;
+        out.push(MergeClause {
+            kind: clause.kind,
+            condition,
+            action,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_merge_action(
+    action: &MergeActionKind,
+    expression_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<MergeActionKind> {
+    match action {
+        MergeActionKind::Delete => Ok(MergeActionKind::Delete),
+        MergeActionKind::UpdateAll => Ok(MergeActionKind::UpdateAll),
+        MergeActionKind::InsertAll => Ok(MergeActionKind::InsertAll),
+        MergeActionKind::UpdateSet(assignments) => Ok(MergeActionKind::UpdateSet(
+            remap_dml_assignments(assignments.as_slice(), expression_map, origin)?,
+        )),
+        MergeActionKind::InsertColumns { columns, values } => Ok(MergeActionKind::InsertColumns {
+            columns: columns.clone(),
+            values: remap_expression_list(values.as_slice(), expression_map)?,
+        }),
+    }
+}
+
+fn remap_scoped_dml_exprs(
+    items: &[ScopedDmlExpr],
+    expression_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<ScopedDmlExpr>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(ScopedDmlExpr {
+            expression: require_mapped_expression(expression_map, item.expression, origin)?,
+            scope: item.scope,
+        });
+    }
+    Ok(out)
 }

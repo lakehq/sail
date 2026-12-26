@@ -5,12 +5,12 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CommandEffect, CommandId, CommandKind, DataType, Deferred, Field, Origin, PlanGraph, PlanRoot,
-    Schema,
+    CommandEffect, CommandId, CommandKind, DataType, Deferred, DmlCommand, Field, Origin,
+    PlanGraph, PlanRoot, Schema, TaskPlacement,
 };
 use sail_plan_macro::rule;
 
-/// Declares command effects and verifies execution preconditions, establishing `EffectsPlanned`.
+/// Declares command effects and placement requirements independently, establishing `EffectsPlanned`.
 #[rule(
     method = run,
     requires(
@@ -44,7 +44,7 @@ impl PlanEffects {
 }
 
 fn plan_root_command_effects(graph: &mut PlanGraph, command_id: CommandId) -> PlanResult<()> {
-    let Some((schema_kind, effect)) = inspect_command_plan(graph, command_id) else {
+    let Some((schema_kind, effect, placement)) = inspect_command_plan(graph, command_id) else {
         return Err(PlanError::InvalidIndex {
             origin: Origin::none(),
         });
@@ -65,40 +65,98 @@ fn plan_root_command_effects(graph: &mut PlanGraph, command_id: CommandId) -> Pl
         command.schema = Deferred::Ready(ready_schema);
     }
     command.effect = Deferred::Ready(effect);
+    command.placement = Deferred::Ready(placement);
     Ok(())
 }
 
-fn inspect_command_plan(graph: &PlanGraph, command_id: CommandId) -> Option<(u8, CommandEffect)> {
-    let command = graph.command(command_id)?;
-    let needs_schema = command.schema.is_pending();
-    match command.kind {
-        CommandKind::ShowString { .. } => {
-            let kind = if needs_schema { 1 } else { 0 };
-            Some((kind, CommandEffect::ReadOnly))
-        }
-        CommandKind::HtmlString { .. } => {
-            let kind = if needs_schema { 2 } else { 0 };
-            Some((kind, CommandEffect::ReadOnly))
-        }
-        CommandKind::Explain { .. } => {
-            let kind = if needs_schema { 3 } else { 0 };
-            Some((kind, CommandEffect::ReadOnly))
-        }
-        CommandKind::Noop => {
-            let kind = if needs_schema { 4 } else { 0 };
-            Some((kind, CommandEffect::ReadOnly))
-        }
-        CommandKind::Action {
-            declared_effect, ..
-        } => {
-            let kind = if needs_schema { 4 } else { 0 };
-            let eff = match command.effect {
-                Deferred::Ready(existing) => existing,
-                Deferred::Pending(_) => declared_effect,
-            };
-            Some((kind, eff))
+fn resolve_deferred_effect(
+    current: Deferred<CommandEffect>,
+    fallback: CommandEffect,
+) -> CommandEffect {
+    match current {
+        Deferred::Ready(existing) => existing,
+        Deferred::Pending(_) => fallback,
+    }
+}
+
+fn resolve_deferred_placement(
+    current: Deferred<TaskPlacement>,
+    fallback: TaskPlacement,
+) -> TaskPlacement {
+    match current {
+        Deferred::Ready(existing) => existing,
+        Deferred::Pending(_) => fallback,
+    }
+}
+
+fn dml_default_effect(dml: &DmlCommand) -> CommandEffect {
+    match dml {
+        DmlCommand::ScopedExpressions { .. } => CommandEffect::ReadOnly,
+        DmlCommand::Delete { .. } | DmlCommand::Update { .. } | DmlCommand::Merge { .. } => {
+            CommandEffect::DataPublication
         }
     }
+}
+
+fn inspect_command_kind(
+    kind: &CommandKind,
+    needs_schema: bool,
+    current_effect: Deferred<CommandEffect>,
+    current_placement: Deferred<TaskPlacement>,
+) -> (u8, CommandEffect, TaskPlacement) {
+    match kind {
+        CommandKind::ShowString { .. } => (
+            if needs_schema { 1 } else { 0 },
+            CommandEffect::ReadOnly,
+            TaskPlacement::Worker,
+        ),
+        CommandKind::HtmlString { .. } => (
+            if needs_schema { 2 } else { 0 },
+            CommandEffect::ReadOnly,
+            TaskPlacement::Worker,
+        ),
+        CommandKind::Explain { .. } => (
+            if needs_schema { 3 } else { 0 },
+            CommandEffect::ReadOnly,
+            TaskPlacement::Driver,
+        ),
+        CommandKind::Noop => (
+            if needs_schema { 4 } else { 0 },
+            CommandEffect::ReadOnly,
+            TaskPlacement::Driver,
+        ),
+        CommandKind::Action {
+            declared_effect,
+            declared_placement,
+            ..
+        } => {
+            let eff = resolve_deferred_effect(current_effect, *declared_effect);
+            let place = resolve_deferred_placement(current_placement, *declared_placement);
+            let schema_kind = if needs_schema { 4 } else { 0 };
+            (schema_kind, eff, place)
+        }
+        CommandKind::Dml(dml) => {
+            let default_eff = dml_default_effect(dml);
+            let eff = resolve_deferred_effect(current_effect, default_eff);
+            let place = resolve_deferred_placement(current_placement, TaskPlacement::Driver);
+            let schema_kind = if needs_schema { 4 } else { 0 };
+            (schema_kind, eff, place)
+        }
+    }
+}
+
+fn inspect_command_plan(
+    graph: &PlanGraph,
+    command_id: CommandId,
+) -> Option<(u8, CommandEffect, TaskPlacement)> {
+    let command = graph.command(command_id)?;
+    let needs_schema = command.schema.is_pending();
+    Some(inspect_command_kind(
+        &command.kind,
+        needs_schema,
+        command.effect,
+        command.placement,
+    ))
 }
 
 fn build_single_utf8_schema(graph: &mut PlanGraph, col_name: &str) -> PlanResult<Schema> {

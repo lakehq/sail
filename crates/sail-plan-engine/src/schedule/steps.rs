@@ -10,15 +10,16 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CompactTableBuilder, Deferred, ExpressionId, ExpressionKind, Origin, PlanGraph, RelationKind,
-    SnapshotSelector, SourceOption, SourceSyntax, SymbolId,
+    ColumnReference, CompactTableBuilder, Deferred, ExpressionId, ExpressionKind, Metadata,
+    MetadataEntry, Origin, PlanGraph, RelationKind, Schema, SnapshotSelector, SourceOption,
+    SourceSyntax, SymbolId, UnresolvedColumn,
 };
 use sail_plan_optimizer::physical::ScanReadCandidate;
 
 use crate::runtime::{
     DecodedSourceOption, FunctionBindArgumentDescriptor, FunctionBindLookupRequest,
     FunctionDiscoverLookupRequest, PivotLookupRequest, ScanReadLookupRequest,
-    SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
+    SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax, SourceSchemaDescriptor,
 };
 
 // --- Request Builders ---
@@ -104,6 +105,7 @@ fn build_source_request(
                 },
                 SourceSyntax::DataSource {
                     format,
+                    schema,
                     paths,
                     options,
                     is_streaming,
@@ -113,20 +115,29 @@ fn build_source_request(
                         Some(symbol) => Some(graph.require_symbol_owned(*symbol, origin)?),
                         None => None,
                     };
+                    let schema = match schema {
+                        Some(s) => Some(build_source_schema_descriptor(graph, s)?),
+                        None => None,
+                    };
                     SourceLookupSyntax::DataSource {
                         format,
+                        schema,
                         paths: build_symbol_list(graph, paths.as_slice())?,
                         options: build_options(graph, options.as_slice())?,
                         is_streaming: *is_streaming,
                     }
                 }
-                SourceSyntax::TableFunction { name, options, .. } => {
-                    SourceLookupSyntax::TableFunction {
-                        name: build_symbol_list(graph, name.as_slice())?,
-                        options: build_options(graph, options.as_slice())?,
-                        relation: *relation,
-                    }
-                }
+                SourceSyntax::TableFunction {
+                    name,
+                    options,
+                    payload_id,
+                    ..
+                } => SourceLookupSyntax::TableFunction {
+                    name: build_symbol_list(graph, name.as_slice())?,
+                    options: build_options(graph, options.as_slice())?,
+                    relation: *relation,
+                    payload_id: *payload_id,
+                },
                 SourceSyntax::DynamicTable { options, .. } => SourceLookupSyntax::DynamicTable {
                     options: build_options(graph, options.as_slice())?,
                     relation: *relation,
@@ -158,11 +169,13 @@ fn build_source_request(
                     }
                 }
             };
+            let metadata_references = collect_metadata_column_references(graph);
             Ok(SourceLookupRequest {
                 site: *site,
                 origin,
                 syntax,
                 selector,
+                metadata_references,
             })
         }
         PendingSourceItem::LocalRelation {
@@ -178,12 +191,14 @@ fn build_source_request(
                     binding_id: graph.require_symbol_owned(*binding_id, origin)?,
                 },
                 selector: SnapshotLookupSelector::Latest,
+                metadata_references: Vec::new(),
             })
         }
         PendingSourceItem::Extension {
             relation,
             site,
             kind,
+            payload_id,
         } => {
             let origin = relation_origin(graph, *relation);
             Ok(SourceLookupRequest {
@@ -192,14 +207,17 @@ fn build_source_request(
                 syntax: SourceLookupSyntax::Extension {
                     kind: graph.require_symbol_owned(*kind, origin)?,
                     relation: *relation,
+                    payload_id: *payload_id,
                 },
                 selector: SnapshotLookupSelector::Latest,
+                metadata_references: Vec::new(),
             })
         }
         PendingSourceItem::CommandAction {
             command,
             site,
             kind,
+            payload_id,
         } => {
             let origin = command_origin(graph, *command);
             Ok(SourceLookupRequest {
@@ -208,11 +226,107 @@ fn build_source_request(
                 syntax: SourceLookupSyntax::CommandAction {
                     kind: graph.require_symbol_owned(*kind, origin)?,
                     command: *command,
+                    payload_id: *payload_id,
                 },
                 selector: SnapshotLookupSelector::Latest,
+                metadata_references: Vec::new(),
             })
         }
     }
+}
+
+fn build_source_schema_descriptor(
+    graph: &PlanGraph,
+    schema: &Schema,
+) -> PlanResult<SourceSchemaDescriptor> {
+    let mut builder = CompactTableBuilder::new(graph.data_types().len(), graph.values().len());
+    let fields = copy_schema_fields(&mut builder, graph, schema.fields.as_slice())?;
+    let entries = copy_schema_metadata(&mut builder, graph, schema.metadata.entries.as_slice())?;
+    let (symbols, data_types, _) = builder.into_parts();
+    Ok(SourceSchemaDescriptor {
+        symbols,
+        data_types,
+        schema: Schema {
+            fields,
+            metadata: Metadata { entries },
+        },
+    })
+}
+
+fn copy_schema_fields(
+    builder: &mut CompactTableBuilder,
+    graph: &PlanGraph,
+    fields: &[sail_plan_core::graph::Field],
+) -> PlanResult<Vec<sail_plan_core::graph::Field>> {
+    let mut out = Vec::with_capacity(fields.len());
+    for field in fields {
+        out.push(builder.copy_field(graph.symbols(), graph.data_types(), field)?);
+    }
+    Ok(out)
+}
+
+fn copy_schema_metadata(
+    builder: &mut CompactTableBuilder,
+    graph: &PlanGraph,
+    entries: &[MetadataEntry],
+) -> PlanResult<Vec<MetadataEntry>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        out.push(MetadataEntry {
+            key: builder.copy_symbol(graph.symbols(), entry.key)?,
+            value: builder.copy_symbol(graph.symbols(), entry.value)?,
+        });
+    }
+    Ok(out)
+}
+
+fn starts_with_underscore(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        false
+    } else {
+        bytes[0] == b'_'
+    }
+}
+
+fn collect_metadata_column_references(graph: &PlanGraph) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for expr in graph.expressions() {
+        if let ExpressionKind::Column(ColumnReference::Unresolved(col)) = &expr.kind
+            && let Some(parts) = extract_metadata_column_parts(graph, col)
+        {
+            out.push(parts);
+        }
+    }
+    out
+}
+
+fn collect_qualifier_metadata_parts(
+    graph: &PlanGraph,
+    qualifier: &[SymbolId],
+    parts: &mut Vec<String>,
+) -> Option<bool> {
+    let mut has_underscore = false;
+    for &q in qualifier {
+        let s = graph.symbols().get(q)?;
+        if starts_with_underscore(s) {
+            has_underscore = true;
+        }
+        parts.push(String::from(s));
+    }
+    Some(has_underscore)
+}
+
+fn extract_metadata_column_parts(graph: &PlanGraph, col: &UnresolvedColumn) -> Option<Vec<String>> {
+    let mut parts = Vec::with_capacity(col.qualifier.len() + 1);
+    let qual_meta = collect_qualifier_metadata_parts(graph, col.qualifier.as_slice(), &mut parts)?;
+    let name = graph.symbols().get(col.name)?;
+    let name_meta = starts_with_underscore(name);
+    if !col.is_metadata_column && !qual_meta && !name_meta {
+        return None;
+    }
+    parts.push(String::from(name));
+    Some(parts)
 }
 
 pub(crate) fn build_function_discovery_requests(

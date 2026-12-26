@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
-
 use sail_common::spec;
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, AliasSyntax, BetweenSyntax, BinaryOperator, CallArgument,
@@ -14,9 +12,9 @@ use sail_plan_core::graph::{
     RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, Sample,
     SampleFraction, Scan, Schema, SelectItem, SetOpKind, SetOperation, SnapshotSelector, Sort,
     SortOrderExpr, SourceOption, SourceSyntax, SubqueryAlias, SubqueryRefKind, SurfaceRelationOp,
-    SymbolId, TableSampleMethod, Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue,
-    UnaryOperator, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn, UpdateFields, Value,
-    ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn, WindowExpression,
+    SymbolId, TableSampleMethod, Tail, TaskPlacement, TemporalLiteralKind, TimeUnit, TimestampZone,
+    TypedValue, UnaryOperator, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn, UpdateFields,
+    Value, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn, WindowExpression,
     WindowFrame, WindowFrameBoundary, WindowFrameKind, WindowSpec, WithCtes, WithParameters,
     WithRelations,
 };
@@ -32,32 +30,6 @@ pub struct LocalRelationPayload {
     pub schema: Option<spec::Schema>,
 }
 
-/// Out-of-band host payloads indexed by portable IDs stored in `PlanGraph`.
-#[derive(Default, Clone)]
-pub struct TranslationAttachments {
-    pub local_relations: HashMap<String, LocalRelationPayload>,
-    pub commands: HashMap<u32, spec::CommandNode>,
-    pub extensions: HashMap<u32, spec::QueryNode>,
-    pub table_functions: HashMap<u32, spec::ReadUdtf>,
-    pub data_source_schemas: HashMap<u32, spec::Schema>,
-    pub temporals: HashMap<u32, spec::TableTemporal>,
-    pub metadata_references: Vec<Vec<String>>,
-}
-
-impl std::fmt::Debug for TranslationAttachments {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TranslationAttachments")
-            .field("local_relations", &self.local_relations.len())
-            .field("commands", &self.commands.len())
-            .field("extensions", &self.extensions.len())
-            .field("table_functions", &self.table_functions.len())
-            .field("data_source_schemas", &self.data_source_schemas.len())
-            .field("temporals", &self.temporals.len())
-            .field("metadata_references", &self.metadata_references.len())
-            .finish()
-    }
-}
-
 /// Translates a standalone `spec::DataType` into an Arrow `DataType` using the unified IR type
 /// translator.
 pub(crate) fn spec_data_type_to_arrow(
@@ -67,9 +39,7 @@ pub(crate) fn spec_data_type_to_arrow(
     let mut translator = SpecTranslator {
         graph: PlanGraph::from_empty(PlanContext::default(), true, Origin::none()),
         origins: OriginMap::new(),
-        attachments: TranslationAttachments::default(),
         catalog_state: &mut catalog_state,
-        next_local_id: 0,
         next_lambda_id: 0,
     };
     let dt_id = translator.translate_data_type(data_type)?;
@@ -80,29 +50,46 @@ pub(crate) fn spec_data_type_to_arrow(
     )?)
 }
 
+/// Translates a standalone `spec::Expr` directly into an existing `PlanGraph`, registering any
+/// opaque inline UDFs or nested relations in `catalog_state`.
+pub(crate) fn translate_expr_into_graph(
+    graph: PlanGraph,
+    origins: OriginMap,
+    catalog_state: &mut CatalogLookupState,
+    expr: &spec::Expr,
+    plan_id: Option<i64>,
+) -> PlanServiceResult<(PlanGraph, OriginMap, ExpressionId)> {
+    let mut translator = SpecTranslator {
+        graph,
+        origins,
+        catalog_state,
+        next_lambda_id: 0,
+    };
+    let expr_id = translator.translate_expression(expr, plan_id)?;
+    Ok((translator.graph, translator.origins, expr_id))
+}
+
 /// Translates a `sail_common::spec::Plan` into a raw `PlanGraph` and diagnostic `OriginMap`.
 pub fn translate_plan(
     plan: &spec::Plan,
     context: PlanContext,
 ) -> PlanServiceResult<(PlanGraph, OriginMap)> {
     let mut catalog_state = CatalogLookupState::new();
-    let (graph, origins, _) = translate_plan_with_attachments(plan, context, &mut catalog_state)?;
-    Ok((graph, origins))
+    translate_plan_for_operation(plan, context, &mut catalog_state)
 }
 
-/// Translates a `sail_common::spec::Plan` into a raw `PlanGraph`, `OriginMap`, and out-of-band
-/// host attachments while registering inline UDFs under operation-wide IDs in `catalog_state`.
-pub fn translate_plan_with_attachments(
+/// Translates a `sail_common::spec::Plan` into a raw `PlanGraph` and `OriginMap`, registering
+/// operation-wide opaque payloads (inline UDFs, local relations, commands, extensions, table
+/// functions) directly in `catalog_state` (D04).
+pub fn translate_plan_for_operation(
     plan: &spec::Plan,
     context: PlanContext,
     catalog_state: &mut CatalogLookupState,
-) -> PlanServiceResult<(PlanGraph, OriginMap, TranslationAttachments)> {
+) -> PlanServiceResult<(PlanGraph, OriginMap)> {
     let mut translator = SpecTranslator {
         graph: PlanGraph::from_empty(context, false, Origin::none()),
         origins: OriginMap::new(),
-        attachments: TranslationAttachments::default(),
         catalog_state,
-        next_local_id: 0,
         next_lambda_id: 0,
     };
     match plan {
@@ -117,7 +104,7 @@ pub fn translate_plan_with_attachments(
             translator.translate_command(command)?;
         }
     }
-    Ok((translator.graph, translator.origins, translator.attachments))
+    Ok((translator.graph, translator.origins))
 }
 
 /// Translates a `sail_common::spec::QueryPlan` into a raw `PlanGraph` and diagnostic `OriginMap`.
@@ -131,9 +118,7 @@ pub fn translate_query(
 struct SpecTranslator<'a> {
     graph: PlanGraph,
     origins: OriginMap,
-    attachments: TranslationAttachments,
     catalog_state: &'a mut CatalogLookupState,
-    next_local_id: u64,
     next_lambda_id: u32,
 }
 
@@ -330,17 +315,33 @@ impl SpecTranslator<'_> {
                 for child_query in command_input_queries(other) {
                     inputs.push(self.translate_query(child_query)?);
                 }
+                if let spec::CommandNode::MergeInto(merge) = other
+                    && let spec::MergeSource::Table { name, .. } = &merge.source
+                {
+                    let read_plan = spec::QueryPlan::new(spec::QueryNode::Read {
+                        read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                            name: name.clone(),
+                            temporal: None,
+                            sample: None,
+                            options: Vec::new(),
+                        })),
+                        is_streaming: false,
+                    });
+                    inputs.push(self.translate_query(&read_plan)?);
+                }
                 let site = self.alloc_site()?;
                 let kind_sym = self.intern(kind_label)?;
-                self.attachments.commands.insert(site.0, other.clone());
+                let payload_id = self.catalog_state.register_command_payload(other.clone());
                 let cmd_id = self
                     .graph
                     .add_command(Command::new(
                         CommandKind::Action {
                             site,
                             kind: kind_sym,
+                            payload_id,
                             inputs,
                             declared_effect: command_declared_effect(other),
+                            declared_placement: command_declared_placement(other),
                         },
                         origin,
                     ))
@@ -603,11 +604,15 @@ impl SpecTranslator<'_> {
                             });
                         }
                         let options = self.translate_source_options(&udtf.options)?;
+                        let payload_id = self
+                            .catalog_state
+                            .register_table_function_payload(udtf.as_ref().clone());
                         (
                             SourceSyntax::TableFunction {
                                 name,
                                 arguments,
                                 options,
+                                payload_id: Some(payload_id),
                             },
                             SnapshotSelector::Latest,
                         )
@@ -627,26 +632,6 @@ impl SpecTranslator<'_> {
                     }
                 };
                 let site = self.alloc_site()?;
-                match read_type {
-                    spec::ReadType::NamedTable(table) => {
-                        if let Some(temporal) = &table.temporal {
-                            self.attachments.temporals.insert(site.0, temporal.clone());
-                        }
-                    }
-                    spec::ReadType::Udtf(udtf) => {
-                        self.attachments
-                            .table_functions
-                            .insert(site.0, udtf.as_ref().clone());
-                    }
-                    spec::ReadType::DataSource(source) => {
-                        if let Some(schema) = &source.schema {
-                            self.attachments
-                                .data_source_schemas
-                                .insert(site.0, schema.clone());
-                        }
-                    }
-                    _ => {}
-                }
                 let mut rel = self.add_relation(Relation::new(
                     RelationKind::Scan(Scan {
                         site,
@@ -832,12 +817,9 @@ impl SpecTranslator<'_> {
             }
             spec::QueryNode::LocalRelation { data, schema } => {
                 let origin = self.origins.record("LocalRelation", plan_id);
-                let id_num = self.next_local_id;
-                self.next_local_id += 1;
                 let op_id = self.graph.context().operation_id;
-                let binding_key = format!("local_relation_{op_id}_{id_num}");
-                self.attachments.local_relations.insert(
-                    binding_key.clone(),
+                let binding_key = self.catalog_state.register_local_relation(
+                    op_id,
                     LocalRelationPayload {
                         data: data.clone(),
                         schema: schema.clone(),
@@ -1661,11 +1643,12 @@ impl SpecTranslator<'_> {
                 }
                 let site = self.alloc_site()?;
                 let kind_sym = self.intern(kind_label)?;
-                self.attachments.extensions.insert(site.0, other.clone());
+                let payload_id = self.catalog_state.register_extension_payload(other.clone());
                 self.add_relation(Relation::new(
                     RelationKind::Extension(RelationExtension {
                         site,
                         kind: kind_sym,
+                        payload_id,
                         inputs,
                         effect: sail_plan_core::graph::CommandEffect::ReadOnly,
                     }),
@@ -1876,11 +1859,6 @@ impl SpecTranslator<'_> {
                         "empty unresolved attribute name".to_string(),
                     ));
                 };
-                if *is_metadata_column || parts.iter().any(|p| p.as_ref().starts_with('_')) {
-                    self.attachments
-                        .metadata_references
-                        .push(parts.iter().map(|p| p.as_ref().to_string()).collect());
-                }
                 let origin = self
                     .origins
                     .record(format!("Column({})", column_name.as_ref()), plan_id);
@@ -3223,7 +3201,7 @@ impl SpecTranslator<'_> {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Second,
-                    zone: timestamp_zone_from_spec(timestamp_type),
+                    zone: self.timestamp_zone(timestamp_type),
                 },
                 seconds.map(Value::Timestamp),
             ),
@@ -3233,7 +3211,7 @@ impl SpecTranslator<'_> {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Millisecond,
-                    zone: timestamp_zone_from_spec(timestamp_type),
+                    zone: self.timestamp_zone(timestamp_type),
                 },
                 milliseconds.map(Value::Timestamp),
             ),
@@ -3243,7 +3221,7 @@ impl SpecTranslator<'_> {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Microsecond,
-                    zone: timestamp_zone_from_spec(timestamp_type),
+                    zone: self.timestamp_zone(timestamp_type),
                 },
                 microseconds.map(Value::Timestamp),
             ),
@@ -3253,7 +3231,7 @@ impl SpecTranslator<'_> {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Nanosecond,
-                    zone: timestamp_zone_from_spec(timestamp_type),
+                    zone: self.timestamp_zone(timestamp_type),
                 },
                 nanoseconds.map(Value::Timestamp),
             ),
@@ -3508,6 +3486,20 @@ impl SpecTranslator<'_> {
             .collect()
     }
 
+    fn timestamp_zone(&self, timestamp_type: &spec::TimestampType) -> TimestampZone {
+        match timestamp_type {
+            spec::TimestampType::Configured => {
+                if self.graph.context().semantic.default_timestamp_type_ntz {
+                    TimestampZone::None
+                } else {
+                    TimestampZone::Local
+                }
+            }
+            spec::TimestampType::WithLocalTimeZone => TimestampZone::Local,
+            spec::TimestampType::WithoutTimeZone => TimestampZone::None,
+        }
+    }
+
     fn translate_metadata_pairs(
         &mut self,
         pairs: &[(String, String)],
@@ -3545,15 +3537,6 @@ fn translate_join_type(join_type: &spec::JoinType) -> JoinKind {
         spec::JoinType::LeftAnti => JoinKind::LeftAnti,
         spec::JoinType::RightAnti => JoinKind::RightAnti,
         spec::JoinType::Cross => JoinKind::Cross,
-    }
-}
-
-fn timestamp_zone_from_spec(timestamp_type: &spec::TimestampType) -> TimestampZone {
-    match timestamp_type {
-        spec::TimestampType::Configured | spec::TimestampType::WithLocalTimeZone => {
-            TimestampZone::Local
-        }
-        spec::TimestampType::WithoutTimeZone => TimestampZone::None,
     }
 }
 
@@ -3668,6 +3651,22 @@ fn command_declared_effect(node: &spec::CommandNode) -> CommandEffect {
         | spec::CommandNode::InsertOverwriteDirectory { .. }
         | spec::CommandNode::CreateTableAsSelect { .. } => CommandEffect::DataPublication,
         _ => CommandEffect::CatalogMetadata,
+    }
+}
+
+fn command_declared_placement(node: &spec::CommandNode) -> TaskPlacement {
+    match node {
+        spec::CommandNode::CreateTemporaryView { .. }
+        | spec::CommandNode::CreateTableLike { .. }
+        | spec::CommandNode::ShowTableProperties { .. }
+        | spec::CommandNode::CreateTableAsSelect { .. }
+        | spec::CommandNode::InsertInto { .. }
+        | spec::CommandNode::InsertOverwriteDirectory { .. }
+        | spec::CommandNode::Write(_)
+        | spec::CommandNode::WriteTo(_)
+        | spec::CommandNode::SetVariable { .. }
+        | spec::CommandNode::ResetVariable { .. } => TaskPlacement::Driver,
+        _ => TaskPlacement::Worker,
     }
 }
 

@@ -17,7 +17,6 @@ use sail_plan_engine::runtime::PivotLookupRequest;
 use crate::compile::analyze_graph_with_operation;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::execute::execute_graph_with_operation;
-use crate::migration::TranslationAttachments;
 use crate::operation::PlanningOperation;
 use crate::services::function::{
     expression_is_foldable_constant, try_evaluate_constant_expression,
@@ -32,7 +31,6 @@ use crate::services::function::{
 ///   omitted (M4).
 pub async fn resolve_pivot_request(
     op: &PlanningOperation,
-    attachments: &mut TranslationAttachments,
     request: &PivotLookupRequest,
 ) -> PlanServiceResult<ExternalPivotResolution> {
     let fragment = request.pivot_fragment.as_ref();
@@ -63,8 +61,7 @@ pub async fn resolve_pivot_request(
     // 1. Analyze pivot column types against `pivot.input`.
     let pivot_col_graph = build_project_subgraph(fragment, pivot.input, &pivot.columns)?;
     let mut col_op = op.child_with_pinned_resources();
-    let pivot_col_analyzed =
-        analyze_graph_with_operation(&mut col_op, attachments, pivot_col_graph).await?;
+    let pivot_col_analyzed = analyze_graph_with_operation(&mut col_op, pivot_col_graph).await?;
     let pivot_col_schema = analyzed_relation_arrow_schema(pivot_col_analyzed.graph())?;
     drop(col_op);
 
@@ -83,7 +80,7 @@ pub async fn resolve_pivot_request(
     //    multi-aggregate column naming).
     let agg_graph = build_aggregate_subgraph(fragment, pivot.input, &[], &pivot.aggregate, false)?;
     let mut agg_op = op.child_with_pinned_resources();
-    let agg_analyzed = analyze_graph_with_operation(&mut agg_op, attachments, agg_graph).await?;
+    let agg_analyzed = analyze_graph_with_operation(&mut agg_op, agg_graph).await?;
     let agg_schema = analyzed_relation_arrow_schema(agg_analyzed.graph())?;
     drop(agg_op);
 
@@ -103,7 +100,6 @@ pub async fn resolve_pivot_request(
     let resolved_pairs: Vec<(Vec<ScalarValue>, String)> = if pivot.values.is_empty() {
         discover_distinct_pivot_values(
             op,
-            attachments,
             fragment,
             pivot.input,
             &pivot.columns,
@@ -112,15 +108,8 @@ pub async fn resolve_pivot_request(
         )
         .await?
     } else {
-        evaluate_explicit_pivot_values(
-            op,
-            attachments,
-            fragment,
-            &pivot.values,
-            &pivot_col_types,
-            column_arity,
-        )
-        .await?
+        evaluate_explicit_pivot_values(op, fragment, &pivot.values, &pivot_col_types, column_arity)
+            .await?
     };
 
     // 4. Pack resolved types, aggregate names, and typed scalar values into a self-contained
@@ -293,7 +282,6 @@ fn build_distinct_limit_subgraph(
 
 async fn discover_distinct_pivot_values(
     op: &PlanningOperation,
-    attachments: &mut TranslationAttachments,
     fragment: &PlanGraph,
     input: sail_plan_core::graph::RelationId,
     columns: &[ExpressionId],
@@ -308,12 +296,8 @@ async fn discover_distinct_pivot_values(
         columns,
         max_values.saturating_add(1) as i64,
     )?;
-    let mut stream = execute_graph_with_operation(
-        op.child_with_pinned_resources(),
-        attachments,
-        distinct_graph,
-    )
-    .await?;
+    let mut stream =
+        execute_graph_with_operation(op.child_with_pinned_resources(), distinct_graph).await?;
     let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
     while let Some(batch) = stream.try_next().await? {
         if batch.num_columns() >= column_arity {
@@ -356,7 +340,6 @@ async fn discover_distinct_pivot_values(
 
 async fn evaluate_explicit_pivot_values(
     op: &PlanningOperation,
-    attachments: &mut TranslationAttachments,
     fragment: &PlanGraph,
     values: &[sail_plan_core::graph::PivotValueSyntax],
     pivot_col_types: &[arrow_schema::DataType],
@@ -413,7 +396,7 @@ async fn evaluate_explicit_pivot_values(
     let eval_graph = eval_graph.compact().map_err(PlanBackendError::from)?;
 
     let mut eval_op = op.child_with_pinned_resources();
-    let analyzed = analyze_graph_with_operation(&mut eval_op, attachments, eval_graph).await?;
+    let analyzed = analyze_graph_with_operation(&mut eval_op, eval_graph).await?;
     let analyzed_graph = analyzed.graph();
     let PlanRoot::Relation(analyzed_root) = analyzed_graph.root() else {
         return Err(PlanServiceError::InvalidInput(

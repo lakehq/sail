@@ -9,7 +9,7 @@ use sail_plan_core::graph::{
     CallArgument, CastExpression, CastNaming, DataType, DataTypeId, Deferred, Expression,
     ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall,
     FunctionDefinition, FunctionInvocationCapabilities, FunctionKey, FunctionKind, FunctionOptions,
-    FunctionPrimitiveKey, FunctionSyntax, Metadata, Origin, PlanGraph, SiteId, SymbolId,
+    FunctionPrimitiveKey, FunctionSyntax, Metadata, Origin, PlanGraph, PlanRoot, SiteId, SymbolId,
     SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_macro::rule;
@@ -208,7 +208,44 @@ pub fn collect_pending_functions(graph: &PlanGraph) -> PlanResult<Vec<PendingFun
         }
         i += 1;
     }
+    if let PlanRoot::Command(cmd_id) = graph.root()
+        && let Some(cmd) = graph.command(cmd_id)
+    {
+        collect_command_pending_functions(
+            graph,
+            cmd,
+            rel_has_pending.as_slice(),
+            rel_blocked.as_slice(),
+            &mut pending,
+        );
+    }
     Ok(pending)
+}
+
+fn collect_command_pending_functions(
+    graph: &PlanGraph,
+    cmd: &sail_plan_core::graph::Command,
+    rel_has_pending: &[bool],
+    rel_blocked: &[bool],
+    pending: &mut Vec<PendingFunctionItem>,
+) {
+    let mut inputs = Vec::new();
+    cmd.push_input_relations(&mut inputs);
+    for input in inputs {
+        let idx = input.0 as usize;
+        if idx < rel_has_pending.len() && (rel_has_pending[idx] || rel_blocked[idx]) {
+            return;
+        }
+    }
+    let mut exprs = Vec::new();
+    cmd.push_expressions(&mut exprs);
+    if exprs.is_empty() {
+        return;
+    }
+    if any_expr_stack_subquery_blocked(graph, exprs.clone(), rel_has_pending, rel_blocked) {
+        return;
+    }
+    collect_expr_stack_pending_functions(graph, exprs, pending);
 }
 
 fn step_collect_pending_relation(
@@ -253,6 +290,15 @@ fn any_subquery_expression_blocked(
 ) -> bool {
     let mut stack = Vec::new();
     kind.push_root_expressions(&mut stack);
+    any_expr_stack_subquery_blocked(graph, stack, rel_has_pending, rel_blocked)
+}
+
+fn any_expr_stack_subquery_blocked(
+    graph: &PlanGraph,
+    mut stack: Vec<ExpressionId>,
+    rel_has_pending: &[bool],
+    rel_blocked: &[bool],
+) -> bool {
     let max_visits = graph.expressions().len() + 1;
     let mut visits = 0;
     while let Some(id) = stack.pop() {
@@ -314,6 +360,14 @@ fn collect_relation_pending_functions(
 ) {
     let mut stack = Vec::new();
     kind.push_root_expressions(&mut stack);
+    collect_expr_stack_pending_functions(graph, stack, pending);
+}
+
+fn collect_expr_stack_pending_functions(
+    graph: &PlanGraph,
+    mut stack: Vec<ExpressionId>,
+    pending: &mut Vec<PendingFunctionItem>,
+) {
     let mut visited = vec![false; graph.expressions().len()];
     while let Some(id) = stack.pop() {
         let idx = id.0 as usize;

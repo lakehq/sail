@@ -10,7 +10,7 @@ use sail_plan_analyzer::analysis::{
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CommandId, DataType, ExpressionFragment, ExpressionId, Field, FunctionInvocationCapabilities,
-    Origin, PlanGraph, RelationId, SiteId, SymbolTable, TypedValue, ValueStore,
+    Origin, PlanGraph, RelationId, Schema, SiteId, SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
@@ -39,6 +39,14 @@ pub struct DecodedSourceOption {
     pub value: String,
 }
 
+/// Self-contained portable schema descriptor carried on `SourceLookupSyntax::DataSource`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSchemaDescriptor {
+    pub symbols: SymbolTable,
+    pub data_types: Vec<DataType>,
+    pub schema: Schema,
+}
+
 /// Decoded source syntax sent to the service for asynchronous catalog or provider lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceLookupSyntax {
@@ -48,6 +56,7 @@ pub enum SourceLookupSyntax {
     },
     DataSource {
         format: Option<String>,
+        schema: Option<SourceSchemaDescriptor>,
         paths: Vec<String>,
         options: Vec<DecodedSourceOption>,
         is_streaming: bool,
@@ -56,6 +65,7 @@ pub enum SourceLookupSyntax {
         name: Vec<String>,
         options: Vec<DecodedSourceOption>,
         relation: RelationId,
+        payload_id: Option<u32>,
     },
     DynamicTable {
         options: Vec<DecodedSourceOption>,
@@ -67,10 +77,12 @@ pub enum SourceLookupSyntax {
     Extension {
         kind: String,
         relation: RelationId,
+        payload_id: u32,
     },
     CommandAction {
         kind: String,
         command: CommandId,
+        payload_id: u32,
     },
 }
 
@@ -99,6 +111,7 @@ pub struct SourceLookupRequest {
     pub origin: Origin,
     pub syntax: SourceLookupSyntax,
     pub selector: SnapshotLookupSelector,
+    pub metadata_references: Vec<Vec<String>>,
 }
 
 /// Self-contained descriptor for one argument in a `FunctionBindLookupRequest`.

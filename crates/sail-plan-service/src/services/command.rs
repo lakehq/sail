@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
-use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -64,31 +63,49 @@ use sail_plan_backend::arrow::schema_from_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::kernel::build_physical_cast;
 use sail_plan_backend::registry::{FunctionKernels, PinnedPlanBuilder, ResourceRegistry};
-use sail_plan_core::graph::{CommandEffect, CommandId, SymbolTable};
+use sail_plan_core::graph::{CommandEffect, CommandId, SymbolTable, TaskPlacement};
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::{TranslationAttachments, spec_data_type_to_arrow};
+use crate::migration::spec_data_type_to_arrow;
+use crate::operation::CatalogLookupState;
 
-/// Resolves a `CommandKind::Action` by computing its output schema, effect policy, and registering
-/// a lazy, side-effect-free `PinnedPlanBuilder` in `registry`.
+/// Resolves a `CommandKind::Action` by computing its output schema, effect policy, and explicit
+/// `TaskPlacement`, registering a lazy, side-effect-free `PinnedPlanBuilder` in `registry`.
 ///
 /// Analysis and physical plan construction (`EXPLAIN`) never mutate catalog or storage state.
 /// All side effects execute strictly inside `ExecutionPlan::execute`.
+#[expect(clippy::too_many_arguments)]
 pub async fn resolve_command_action(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
-    attachments: &TranslationAttachments,
+    catalog_state: &CatalogLookupState,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     site: u32,
+    payload_id: u32,
     command_id: CommandId,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
-    let command_node = attachments.commands.get(&site).ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("missing command payload for site {site}"))
+    let command_node = catalog_state.command_payload(payload_id).ok_or_else(|| {
+        PlanServiceError::InvalidInput(format!(
+            "missing command payload {payload_id} for site {site}"
+        ))
     })?;
+    let placement = match command_node {
+        spec::CommandNode::CreateTemporaryView { .. }
+        | spec::CommandNode::CreateTableLike { .. }
+        | spec::CommandNode::ShowTableProperties { .. }
+        | spec::CommandNode::CreateTableAsSelect { .. }
+        | spec::CommandNode::InsertInto { .. }
+        | spec::CommandNode::InsertOverwriteDirectory { .. }
+        | spec::CommandNode::Write(_)
+        | spec::CommandNode::WriteTo(_)
+        | spec::CommandNode::SetVariable { .. }
+        | spec::CommandNode::ResetVariable { .. } => TaskPlacement::Driver,
+        _ => TaskPlacement::Worker,
+    };
 
     let (arrow_schema, effect, builder): (
         Arc<arrow_schema::Schema>,
@@ -1251,6 +1268,7 @@ pub async fn resolve_command_action(
         data_types,
         schema,
         effect,
+        placement,
     })
 }
 
@@ -10529,21 +10547,6 @@ pub(crate) async fn lookup_insert_target_columns(
         }
         _ => Vec::new(),
     }
-}
-
-/// Returns `true` when `plan` is a driver-only unified command node (possibly wrapped in
-/// `CooperativeExec`) that must execute on the driver instead of being serialized to cluster
-/// workers.
-pub(crate) fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let mut current = plan.as_ref();
-    while let Some(coop) = current.downcast_ref::<CooperativeExec>() {
-        current = coop.input().as_ref();
-    }
-    current.is::<CreateUnifiedTempViewExec>()
-        || current.is::<DeferredWriteExec>()
-        || current.is::<ShowTablePropertiesExec>()
-        || current.is::<CreateTableLikeExec>()
-        || current.is::<SetVariableExec>()
 }
 
 fn cast_if_needed(

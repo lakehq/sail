@@ -119,7 +119,7 @@ fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {
     true
 }
 
-/// Checks that every reachable command declares its schema and effect policy.
+/// Checks that every reachable command declares its schema, effect policy, and placement.
 pub fn are_effects_planned(graph: &PlanGraph) -> bool {
     if !graph.is_valid_storage() {
         return false;
@@ -127,7 +127,11 @@ pub fn are_effects_planned(graph: &PlanGraph) -> bool {
     match graph.root() {
         PlanRoot::Relation(_) => true,
         PlanRoot::Command(command_id) => match graph.command(command_id) {
-            Some(command) => command.schema.is_ready() && command.effect.is_ready(),
+            Some(command) => {
+                command.schema.is_ready()
+                    && command.effect.is_ready()
+                    && command.placement.is_ready()
+            }
             None => false,
         },
     }

@@ -40,9 +40,8 @@ use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::error::PlanBackendResult;
-use sail_plan_backend::kernel::build_datafusion_filter_expression;
 use sail_plan_backend::registry::{FunctionKernels, PinnedPlanBuilder};
-use sail_plan_core::graph::{CommandEffect, Deferred, PlanRoot, RelationKind};
+use sail_plan_core::graph::{CommandEffect, Deferred, PlanRoot};
 use uuid::Uuid;
 
 use crate::compile::{analyze_spec, compile_spec};
@@ -850,138 +849,16 @@ async fn parse_and_resolve_procedure_predicate(
         .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
     let pred_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
         .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
-    let spec_fields: Vec<spec::Field> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let dt = arrow_to_spec_type(f.data_type())?;
-            Ok(spec::Field {
-                name: f.name().clone(),
-                data_type: dt,
-                nullable: f.is_nullable(),
-                metadata: f
-                    .metadata()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            })
-        })
-        .collect::<PlanServiceResult<Vec<_>>>()?;
-    let local_rel = spec::QueryPlan::new(spec::QueryNode::LocalRelation {
-        data: None,
-        schema: Some(spec::Schema {
-            fields: spec_fields.into(),
-        }),
-    });
-    let filter_query = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Filter {
-        input: Box::new(local_rel),
-        condition: pred_expr,
-    }));
-    let (analyzed, _) = Box::pin(analyze_spec(context, config, kernels, &filter_query)).await?;
-    let graph = analyzed.graph();
-    let PlanRoot::Relation(root) = graph.root() else {
-        return Err(PlanServiceError::InvalidInput(
-            "Invalid procedure predicate".to_string(),
-        ));
-    };
-    let Some(rel) = graph.relation(root) else {
-        return Err(PlanServiceError::InvalidInput(
-            "Invalid procedure predicate".to_string(),
-        ));
-    };
-    let RelationKind::Filter(filter) = &rel.kind else {
-        return Err(PlanServiceError::InvalidInput(
-            "Invalid procedure predicate".to_string(),
-        ));
-    };
-    let input_rel = graph.relation(filter.input).ok_or_else(|| {
-        PlanServiceError::InvalidInput("Invalid procedure predicate input".to_string())
-    })?;
-    let Deferred::Ready(rel_schema) = &input_rel.schema else {
-        return Err(PlanServiceError::InvalidInput(
-            "Invalid procedure predicate schema".to_string(),
-        ));
-    };
-    let df_expr = build_datafusion_filter_expression(
-        graph,
-        filter.predicate,
-        schema.as_ref(),
-        Some(rel_schema),
-    )?
-    .ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!("Unsupported procedure predicate: {sql}"))
-    })?;
+    let df_expr = crate::services::dml::resolve_row_level_expr(
+        context, config, kernels, &pred_expr, &schema, None, None,
+    )
+    .await?;
     if df_expr.is_volatile() {
         return Err(PlanServiceError::InvalidInput(
             "Procedure predicates must be deterministic".to_string(),
         ));
     }
     Ok(df_expr)
-}
-
-fn arrow_to_spec_type(dt: &DataType) -> PlanServiceResult<spec::DataType> {
-    match dt {
-        DataType::Null => Ok(spec::DataType::Null),
-        DataType::Boolean => Ok(spec::DataType::Boolean),
-        DataType::Int8 => Ok(spec::DataType::Int8),
-        DataType::Int16 => Ok(spec::DataType::Int16),
-        DataType::Int32 => Ok(spec::DataType::Int32),
-        DataType::Int64 => Ok(spec::DataType::Int64),
-        DataType::UInt8 => Ok(spec::DataType::UInt8),
-        DataType::UInt16 => Ok(spec::DataType::UInt16),
-        DataType::UInt32 => Ok(spec::DataType::UInt32),
-        DataType::UInt64 => Ok(spec::DataType::UInt64),
-        DataType::Float16 => Ok(spec::DataType::Float16),
-        DataType::Float32 => Ok(spec::DataType::Float32),
-        DataType::Float64 => Ok(spec::DataType::Float64),
-        DataType::Decimal128(precision, scale) => Ok(spec::DataType::Decimal128 {
-            precision: *precision,
-            scale: *scale,
-        }),
-        DataType::Decimal256(precision, scale) => Ok(spec::DataType::Decimal256 {
-            precision: *precision,
-            scale: *scale,
-        }),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(spec::DataType::Utf8),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            Ok(spec::DataType::Binary)
-        }
-        DataType::FixedSizeBinary(size) => Ok(spec::DataType::FixedSizeBinary { size: *size }),
-        DataType::Date32 => Ok(spec::DataType::Date32),
-        DataType::Date64 => Ok(spec::DataType::Date64),
-        DataType::Timestamp(unit, tz) => Ok(spec::DataType::Timestamp {
-            time_unit: match unit {
-                arrow_schema::TimeUnit::Second => spec::TimeUnit::Second,
-                arrow_schema::TimeUnit::Millisecond => spec::TimeUnit::Millisecond,
-                arrow_schema::TimeUnit::Microsecond => spec::TimeUnit::Microsecond,
-                arrow_schema::TimeUnit::Nanosecond => spec::TimeUnit::Nanosecond,
-            },
-            timestamp_type: if tz.is_some() {
-                spec::TimestampType::WithLocalTimeZone
-            } else {
-                spec::TimestampType::WithoutTimeZone
-            },
-        }),
-        DataType::List(f) | DataType::LargeList(f) => Ok(spec::DataType::List {
-            data_type: Box::new(arrow_to_spec_type(f.data_type())?),
-            nullable: f.is_nullable(),
-        }),
-        DataType::Struct(fields) => Ok(spec::DataType::Struct {
-            fields: fields
-                .iter()
-                .map(|f| {
-                    Ok(spec::Field {
-                        name: f.name().clone(),
-                        data_type: arrow_to_spec_type(f.data_type())?,
-                        nullable: f.is_nullable(),
-                        metadata: Vec::new(),
-                    })
-                })
-                .collect::<PlanServiceResult<Vec<_>>>()?
-                .into(),
-        }),
-        _ => Ok(spec::DataType::Utf8),
-    }
 }
 
 async fn bind_iceberg_catalog_procedure_tables(

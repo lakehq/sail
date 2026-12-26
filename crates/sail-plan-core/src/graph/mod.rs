@@ -22,7 +22,10 @@ mod value;
 
 use alloc::vec::Vec;
 
-pub use crate::graph::command::{Command, CommandEffect, CommandKind};
+pub use crate::graph::command::{
+    Command, CommandEffect, CommandKind, DmlAssignment, DmlCommand, DmlExprScope, MergeActionKind,
+    MergeClause, MergeClauseKind, ScopedDmlExpr,
+};
 pub use crate::graph::compare::{
     ExprComparePolicy, expr_is_safe_to_share, exprs_equal, exprs_equal_bound, exprs_equal_syntax,
 };

@@ -7,23 +7,27 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, BinaryOperatorKind, CallArgument,
     CaseExpression, CastExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred,
-    Distinct, Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter,
-    FunctionCall, Generate, GetStructField, GroupingSetExpr, InListExpression, Join, JoinCondition,
-    JoinKeyPair, JoinKind, LambdaExpression, LambdaId, LambdaParam, LateralJoin, LikeExpression,
-    Limit, Metadata, MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension,
-    RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot,
-    SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail,
-    TimeUnit, TimestampZone, UnaryOperator, UpdateFields, Values, WindowExpression, WindowItem,
-    WindowRelation, WindowSpec,
+    Distinct, DmlExprScope, Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field,
+    Filter, FunctionCall, Generate, GetStructField, GroupingSetExpr, InListExpression, Join,
+    JoinCondition, JoinKeyPair, JoinKind, LambdaExpression, LambdaId, LambdaParam, LateralJoin,
+    LikeExpression, Limit, Metadata, MonotonicId, Origin, PlanGraph, PlanRoot, Project, Relation,
+    RelationExtension, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
+    Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr,
+    SparkPartitionId, SymbolId, Tail, TimeUnit, TimestampZone, UnaryOperator, UpdateFields, Values,
+    WindowExpression, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
-    rewrite_expression, rewrite_relations,
+    rewrite_expression, rewrite_relations, rewrite_relations_without_compact,
+    set_mapped_relation_root,
 };
 use sail_plan_macro::rule;
 
 use crate::analysis::bind_scopes::{
     remap_mapped_exprs, remap_mapped_opt_expr, remap_mapped_sort_orders, remap_mapped_window_frame,
+};
+use crate::analysis::dml::{
+    DmlExprRewriter, combine_relation_schemas, rewrite_dml_command_expressions, root_dml_relations,
 };
 
 /// Best-effort bottom-up type propagation run before each function-binding wavefront so
@@ -58,8 +62,81 @@ fn run_propagate_pass(
         known_attributes,
         known_lambda_params,
     };
-    let graph = rewrite_relations(graph, &mut rewriter)?;
+    let graph = run_type_check_graph(graph, &mut rewriter)?;
     Ok((graph, inferred))
+}
+
+fn run_type_check_graph(
+    mut graph: PlanGraph,
+    rewriter: &mut TypeCheckRelationRewriter,
+) -> PlanResult<PlanGraph> {
+    if let Some((cmd_id, orig_target, orig_source)) = root_dml_relations(&graph) {
+        let mapped = rewrite_relations_without_compact(&mut graph, rewriter)?;
+        let mapped_target =
+            require_mapped_relation(mapped.as_slice(), orig_target, Origin::none())?;
+        let target_schema = graph
+            .require_relation_schema(mapped_target, Origin::none())?
+            .clone();
+        let source_schema = match orig_source {
+            Some(src) => {
+                let mapped_src = require_mapped_relation(mapped.as_slice(), src, Origin::none())?;
+                Some(
+                    graph
+                        .require_relation_schema(mapped_src, Origin::none())?
+                        .clone(),
+                )
+            }
+            None => None,
+        };
+        let combined_schema = match &source_schema {
+            Some(src) => combine_relation_schemas(&target_schema, src),
+            None => target_schema.clone(),
+        };
+        let mut dml_rewriter = TypeCheckDmlExprRewriter {
+            rel_rewriter: rewriter,
+            target_schema,
+            source_schema,
+            combined_schema,
+        };
+        rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+        set_mapped_relation_root(&mut graph, mapped.as_slice())?;
+        graph.compact()
+    } else {
+        rewrite_relations(graph, rewriter)
+    }
+}
+
+struct TypeCheckDmlExprRewriter<'a> {
+    rel_rewriter: &'a TypeCheckRelationRewriter,
+    target_schema: RelationSchema,
+    source_schema: Option<RelationSchema>,
+    combined_schema: RelationSchema,
+}
+
+impl DmlExprRewriter for TypeCheckDmlExprRewriter<'_> {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        scope: DmlExprScope,
+    ) -> PlanResult<ExpressionId> {
+        match scope {
+            DmlExprScope::Target => {
+                self.rel_rewriter
+                    .type_check_expression(graph, expr, &self.target_schema)
+            }
+            DmlExprScope::Source => match &self.source_schema {
+                Some(src) => self.rel_rewriter.type_check_expression(graph, expr, src),
+                None => self
+                    .rel_rewriter
+                    .type_check_expression(graph, expr, &self.target_schema),
+            },
+            DmlExprScope::TargetAndSource => {
+                self.rel_rewriter
+                    .type_check_expression(graph, expr, &self.combined_schema)
+            }
+        }
+    }
 }
 
 impl PropagateTypes {
@@ -121,6 +198,13 @@ fn propagate_ready_in_place(graph: &mut PlanGraph) {
     while r < rel_count {
         propagate_relation_in_place(graph, RelationId(r as u32), &mut known_attributes);
         r += 1;
+    }
+    if let PlanRoot::Command(cmd_id) = graph.root() {
+        let mut cmd_exprs = Vec::new();
+        if let Some(cmd) = graph.command(cmd_id) {
+            cmd.push_expressions(&mut cmd_exprs);
+        }
+        propagate_exprs_in_place(graph, cmd_exprs.as_slice(), known_attributes.as_slice());
     }
 }
 
@@ -470,7 +554,7 @@ impl CheckTypes {
             known_attributes,
             known_lambda_params,
         };
-        rewrite_relations(graph, &mut rewriter)
+        run_type_check_graph(graph, &mut rewriter)
     }
 }
 
@@ -1191,6 +1275,7 @@ impl TypeCheckRelationRewriter {
                     kind: RelationKind::Extension(RelationExtension {
                         site: ext.site,
                         kind: ext.kind,
+                        payload_id: ext.payload_id,
                         inputs,
                         effect: ext.effect,
                     }),

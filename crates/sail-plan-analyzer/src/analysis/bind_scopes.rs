@@ -6,16 +6,17 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression, CommandId,
-    CommandKind, Deferred, Expression, ExpressionId, ExpressionKind, Filter, FunctionCall,
-    FunctionSyntax, Generate, GetStructField, GroupingSetExpr, Hint, InListExpression, Join,
-    JoinCondition, JoinCriteriaSyntax, JoinKeyPair, LambdaExpression, LateralJoin, LikeExpression,
-    Limit, MonotonicId, MultiAliasSyntax, Origin, PivotSyntax, PivotValueSyntax, PlanGraph,
-    PlanIdScope, PlanRoot, Project, Relation, RelationExtension, RelationId, RelationKind,
-    Repartition, RepartitionKind, Sample, Scan, SchemaPivot, SeededRandom, SelectItem,
-    SetOperation, SnapshotSelector, Sort, SortOrderExpr, SourceSyntax, SparkPartitionId,
-    SubqueryAlias, SubqueryRefKind, SurfaceRelationOp, SymbolId, Tail, UnpivotSyntax,
-    UnpivotValueSyntax, UpdateFields, Values, WildcardOptions, WildcardReplaceColumn,
-    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
+    CommandKind, Deferred, DmlCommand, Expression, ExpressionId, ExpressionKind, Filter,
+    FunctionCall, FunctionSyntax, Generate, GetStructField, GroupingSetExpr, Hint,
+    InListExpression, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, LambdaExpression,
+    LateralJoin, LikeExpression, Limit, MonotonicId, MultiAliasSyntax, Origin, PivotSyntax,
+    PivotValueSyntax, PlanGraph, PlanIdScope, PlanRoot, Project, Relation, RelationExtension,
+    RelationId, RelationKind, Repartition, RepartitionKind, Sample, Scan, SchemaPivot,
+    SeededRandom, SelectItem, SetOperation, SnapshotSelector, Sort, SortOrderExpr, SourceSyntax,
+    SparkPartitionId, SubqueryAlias, SubqueryRefKind, SurfaceRelationOp, SymbolId, Tail,
+    UnpivotSyntax, UnpivotValueSyntax, UpdateFields, Values, WildcardOptions,
+    WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem,
+    WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, remap_call_arguments, require_mapped_expression, rewrite_expression,
@@ -133,6 +134,31 @@ fn apply_bound_command_inputs(
         CommandKind::Action { inputs, .. } => {
             *inputs = bound.to_vec();
         }
+        CommandKind::Dml(dml) => match dml {
+            DmlCommand::Delete { target, .. } | DmlCommand::Update { target, .. } => {
+                if let Some(&mapped) = bound.first() {
+                    *target = mapped;
+                }
+            }
+            DmlCommand::Merge { target, source, .. } => {
+                if let Some(&mapped_target) = bound.first() {
+                    *target = mapped_target;
+                }
+                if let Some(&mapped_source) = bound.get(1) {
+                    *source = mapped_source;
+                }
+            }
+            DmlCommand::ScopedExpressions { target, source, .. } => {
+                if let Some(&mapped_target) = bound.first() {
+                    *target = mapped_target;
+                }
+                if source.is_some()
+                    && let Some(&mapped_source) = bound.get(1)
+                {
+                    *source = Some(mapped_source);
+                }
+            }
+        },
     }
     Ok(())
 }
@@ -1046,6 +1072,7 @@ fn rebuild_relation_with_bound_scope(
                 kind: RelationKind::Extension(RelationExtension {
                     site: ext.site,
                     kind: ext.kind,
+                    payload_id: ext.payload_id,
                     inputs,
                     effect: ext.effect,
                 }),
@@ -1136,10 +1163,12 @@ fn bind_source_syntax(
             name,
             arguments,
             options,
+            payload_id,
         } => Ok(SourceSyntax::TableFunction {
             name,
             arguments: bind_call_arguments(graph, arguments.as_slice(), scope, sub_map)?,
             options,
+            payload_id,
         }),
         SourceSyntax::DynamicTable {
             name_expression,

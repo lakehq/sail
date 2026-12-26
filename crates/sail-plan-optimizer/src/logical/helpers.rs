@@ -138,6 +138,7 @@ pub(crate) fn remap_relation_children(
         RelationKind::Extension(ext) => RelationKind::Extension(RelationExtension {
             site: ext.site,
             kind: ext.kind,
+            payload_id: ext.payload_id,
             inputs: remap_relation_list(ext.inputs.as_slice(), mapped, origin)?,
             effect: ext.effect,
         }),

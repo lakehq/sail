@@ -11,8 +11,8 @@ use sail_plan_backend::registry::{
     parse_leased_function_id,
 };
 use sail_plan_core::graph::{
-    CommandKind, Deferred, ExpressionId, ExpressionKind, PlanGraph, PlanRoot, RelationId,
-    RelationKind,
+    CommandKind, Deferred, DmlCommand, ExpressionId, ExpressionKind, PlanGraph, PlanRoot,
+    RelationId, RelationKind,
 };
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
 use sail_plan_engine::schedule::{
@@ -23,7 +23,7 @@ use sail_plan_engine::schedule::{
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::{TranslationAttachments, translate_plan_with_attachments};
+use crate::migration::translate_plan_for_operation;
 use crate::operation::{EvaluationContext, PlanningOperation};
 use crate::services::{
     bind_function_request, discover_function_request, plan_scan_read_request,
@@ -67,12 +67,12 @@ pub async fn analyze_spec_with_operation(
     let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
     let resolved_plan =
-        resolve_insert_defaults_in_plan(&op.context, &op.config, effective_plan).await?;
+        resolve_insert_defaults_in_plan(&op.context, &op.config, &op.eval_context, effective_plan)
+            .await?;
     let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
-    let (graph, origins, mut attachments) =
-        translate_plan_with_attachments(effective_plan, op.plan_context(), &mut op.catalog_state)?;
-    let output =
-        drive_schedule(op, &mut attachments, &origins, ScheduleMode::Analyze, graph).await?;
+    let (graph, origins) =
+        translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)?;
+    let output = drive_schedule(op, &origins, ScheduleMode::Analyze, graph).await?;
     match output {
         PlanningOutput::Analyzed(analyzed) => Ok((analyzed, origins)),
         PlanningOutput::Physical(_) => Err(PlanServiceError::InvalidInput(
@@ -84,11 +84,10 @@ pub async fn analyze_spec_with_operation(
 /// Runs the analysis-only schedule on an already-constructed portable `PlanGraph` inside `op`.
 pub(crate) async fn analyze_graph_with_operation(
     op: &mut PlanningOperation,
-    attachments: &mut TranslationAttachments,
     graph: PlanGraph,
 ) -> PlanServiceResult<AnalyzedPlan> {
     let origins = OriginMap::new();
-    let output = drive_schedule(op, attachments, &origins, ScheduleMode::Analyze, graph).await?;
+    let output = drive_schedule(op, &origins, ScheduleMode::Analyze, graph).await?;
     match output {
         PlanningOutput::Analyzed(analyzed) => Ok(analyzed),
         PlanningOutput::Physical(_) => Err(PlanServiceError::InvalidInput(
@@ -124,8 +123,8 @@ pub async fn analyze_spec(
     result
 }
 
-/// Runs the full compilation schedule inside `op`, builds an `ExecutionLease` for reachable
-/// bindings, and validates the result through `AdmittedPlan::try_new`.
+/// Runs the full compilation schedule inside `op` and builds an `ExecutionLease` for reachable
+/// bindings.
 pub async fn compile_spec_with_operation(
     mut op: PlanningOperation,
     plan: &spec::Plan,
@@ -133,22 +132,21 @@ pub async fn compile_spec_with_operation(
     let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
     let resolved_plan =
-        resolve_insert_defaults_in_plan(&op.context, &op.config, effective_plan).await?;
+        resolve_insert_defaults_in_plan(&op.context, &op.config, &op.eval_context, effective_plan)
+            .await?;
     let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
-    let (graph, origins, mut attachments) =
-        translate_plan_with_attachments(effective_plan, op.plan_context(), &mut op.catalog_state)?;
-    compile_graph_with_operation(op, &mut attachments, origins, graph).await
+    let (graph, origins) =
+        translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)?;
+    compile_graph_with_operation(op, origins, graph).await
 }
 
 /// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`.
 pub(crate) async fn compile_graph_with_operation(
     mut op: PlanningOperation,
-    attachments: &mut TranslationAttachments,
     origins: OriginMap,
     graph: PlanGraph,
 ) -> PlanServiceResult<CompiledPlan> {
-    let output =
-        drive_schedule(&mut op, attachments, &origins, ScheduleMode::Compile, graph).await?;
+    let output = drive_schedule(&mut op, &origins, ScheduleMode::Compile, graph).await?;
     let plan: PhysicalPlan = match output {
         PlanningOutput::Physical(plan) => plan,
         PlanningOutput::Analyzed(_) => {
@@ -183,7 +181,6 @@ pub async fn compile_spec(
 
 fn drive_schedule<'a>(
     op: &'a mut PlanningOperation,
-    attachments: &'a mut TranslationAttachments,
     origins: &'a OriginMap,
     mode: ScheduleMode,
     graph: PlanGraph,
@@ -205,7 +202,7 @@ fn drive_schedule<'a>(
                     for scope in retired_scopes {
                         op.retire_scope(scope.0);
                     }
-                    let responses = fulfill_requests(op, attachments, requests).await?;
+                    let responses = fulfill_requests(op, requests).await?;
                     progress = resume(state, responses);
                 }
                 PlanningProgress::Complete(output) => return Ok(output),
@@ -219,7 +216,6 @@ fn drive_schedule<'a>(
 
 async fn fulfill_requests(
     op: &mut PlanningOperation,
-    attachments: &mut TranslationAttachments,
     requests: Vec<Request>,
 ) -> PlanServiceResult<Vec<Response>> {
     let mut responses = Vec::with_capacity(requests.len());
@@ -231,7 +227,6 @@ async fn fulfill_requests(
                     &op.config,
                     &op.eval_context,
                     Arc::clone(&op.kernels),
-                    attachments,
                     &mut op.catalog_state,
                     &mut op.registry,
                     request.scope.0,
@@ -250,7 +245,7 @@ async fn fulfill_requests(
                 ResponsePayload::FunctionDiscovered(capabilities)
             }
             RequestPayload::ResolvePivot(pivot_request) => {
-                let resolved = resolve_pivot_request(op, attachments, pivot_request).await?;
+                let resolved = resolve_pivot_request(op, pivot_request).await?;
                 ResponsePayload::PivotResolved(resolved)
             }
             RequestPayload::BindFunction(function_request) => {
@@ -287,11 +282,22 @@ pub(crate) fn collect_reachable_resources(
     graph: &PlanGraph,
 ) -> PlanServiceResult<ReachableResources> {
     let mut reachable = ReachableResources::default();
+    let scoped_dml_placeholders: (Option<RelationId>, Option<RelationId>) =
+        if let PlanRoot::Command(cmd_id) = graph.root()
+            && let Some(command) = graph.command(cmd_id)
+            && let CommandKind::Dml(DmlCommand::ScopedExpressions { target, source, .. }) =
+                &command.kind
+        {
+            (Some(*target), *source)
+        } else {
+            (None, None)
+        };
     for (i, is_reachable) in graph.reachable_relations().into_iter().enumerate() {
         if !is_reachable {
             continue;
         }
-        let Some(relation) = graph.relation(RelationId(i as u32)) else {
+        let rel_id = RelationId(i as u32);
+        let Some(relation) = graph.relation(rel_id) else {
             continue;
         };
         match &relation.kind {
@@ -305,8 +311,12 @@ pub(crate) fn collect_reachable_resources(
                 }
             }
             RelationKind::LocalRelation(local) => {
-                let binding_id = require_symbol(graph.symbols(), local.binding_id)?;
-                reachable.local_relations.insert(binding_id);
+                if scoped_dml_placeholders.0 != Some(rel_id)
+                    && scoped_dml_placeholders.1 != Some(rel_id)
+                {
+                    let binding_id = require_symbol(graph.symbols(), local.binding_id)?;
+                    reachable.local_relations.insert(binding_id);
+                }
             }
             RelationKind::Extension(ext) => {
                 reachable.site_builders.insert(ext.site.0);
@@ -399,10 +409,11 @@ async fn qualify_write_target_in_plan(
 }
 
 /// Resolves `spec::Expr::DefaultColumnValue` inside `INSERT INTO ... VALUES` / `Project` inputs
-/// against the target table column defaults before translating into `PlanGraph`.
+/// against the target table column defaults using the operation snapshot before translation.
 async fn resolve_insert_defaults_in_plan(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    eval_context: &EvaluationContext,
     plan: &spec::Plan,
 ) -> PlanServiceResult<Option<spec::Plan>> {
     let spec::Plan::Command(cmd) = plan else {
@@ -421,8 +432,17 @@ async fn resolve_insert_defaults_in_plan(
     if !query_plan_has_default_value(input) {
         return Ok(None);
     }
+    let parts: Vec<String> = table
+        .parts()
+        .iter()
+        .map(|p| p.as_ref().to_string())
+        .collect();
+    let qualified_table = eval_context
+        .qualify_object_name(&parts)
+        .map(spec::ObjectName::from)
+        .unwrap_or_else(|| table.clone());
     let target_columns =
-        crate::services::lookup_insert_target_columns(context, config, table).await;
+        crate::services::lookup_insert_target_columns(context, config, &qualified_table).await;
     let mut cloned = plan.clone();
     if let spec::Plan::Command(ref mut cloned_cmd) = cloned
         && let spec::CommandNode::InsertInto { ref mut input, .. } = cloned_cmd.node

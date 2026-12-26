@@ -7,25 +7,27 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, BinaryOperator, CallArgument, CaseExpression, CastExpression,
-    CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, Empty, Expression,
-    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionInvocationCapabilities,
-    FunctionSyntax, Generate, GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax,
-    JoinKeyPair, JoinKind, LateralJoin, Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project,
-    Relation, RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind,
-    ResolvedPivotData, ResolvedPivotValue, Sample, Schema, SelectItem, SetOperation, Sort,
-    SortOrderExpr, SurfaceRelationOp, SymbolId, TableSampleMethod, Tail, TemporalLiteralKind,
-    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax, UnresolvedColumn, Value,
-    Values, WildcardOptions, WindowItem, WindowRelation,
+    CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, DmlExprScope, Empty,
+    Expression, ExpressionId, ExpressionKind, Field, Filter, FunctionCall,
+    FunctionInvocationCapabilities, FunctionSyntax, Generate, GroupingSetExpr, Join, JoinCondition,
+    JoinCriteriaSyntax, JoinKeyPair, JoinKind, LateralJoin, Limit, Metadata, Origin, PivotSyntax,
+    PlanGraph, Project, Relation, RelationExtension, RelationId, RelationKind, Repartition,
+    RepartitionKind, ResolvedPivotData, ResolvedPivotValue, Sample, Schema, SelectItem,
+    SetOperation, Sort, SortOrderExpr, SurfaceRelationOp, SymbolId, TableSampleMethod, Tail,
+    TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax,
+    UnresolvedColumn, Value, Values, WildcardOptions, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
-    rewrite_expression, rewrite_relations,
+    rewrite_expression, rewrite_relations, rewrite_relations_without_compact,
+    set_mapped_relation_root,
 };
 use sail_plan_macro::rule;
 
 use crate::analysis::bind_scopes::{
     rebuild_expression_with_mapped_children, remap_mapped_opt_expr, remap_mapped_sort_orders,
 };
+use crate::analysis::dml::{DmlExprRewriter, rewrite_dml_command_expressions, root_dml_relations};
 
 type DesugaredAggregateList = (Vec<ExpressionId>, Vec<Option<SymbolId>>, Vec<SymbolId>);
 
@@ -45,6 +47,7 @@ impl DesugarPlan {
         let rel_count = graph.relations().len();
         let root_rels = collect_plan_root_relations(&graph);
         let outer_index_sentinel = graph.intern_symbol("__sail_outer_index")?;
+        let dml_root = root_dml_relations(&graph);
         let mut rewriter = DesugarPlanRelationRewriter {
             case_sensitive: graph.context().semantic.case_sensitive,
             group_by_aliases: graph.context().semantic.group_by_aliases,
@@ -54,7 +57,79 @@ impl DesugarPlan {
             scopes: vec![None; rel_count],
             mapped_rels: vec![None; rel_count],
         };
-        rewrite_relations(graph, &mut rewriter)
+        if let Some((cmd_id, orig_target, orig_source)) = dml_root {
+            let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
+            let target_scope =
+                require_scope(rewriter.scopes.as_slice(), orig_target, Origin::none())?.clone();
+            let source_scope = match orig_source {
+                Some(src) => {
+                    Some(require_scope(rewriter.scopes.as_slice(), src, Origin::none())?.clone())
+                }
+                None => None,
+            };
+            let combined_scope = match &source_scope {
+                Some(src) => combine_scopes(&target_scope, src),
+                None => target_scope.clone(),
+            };
+            let mut dml_rewriter = DesugarDmlExprRewriter {
+                rel_rewriter: &rewriter,
+                target_scope,
+                source_scope,
+                combined_scope,
+            };
+            rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+            set_mapped_relation_root(&mut graph, mapped.as_slice())?;
+            graph.compact()
+        } else {
+            rewrite_relations(graph, &mut rewriter)
+        }
+    }
+}
+
+fn combine_scopes(target: &ScopeInfo, source: &ScopeInfo) -> ScopeInfo {
+    let mut columns = Vec::with_capacity(target.columns.len() + source.columns.len());
+    for col in &target.columns {
+        columns.push(col.clone());
+    }
+    for col in &source.columns {
+        columns.push(col.clone());
+    }
+    ScopeInfo {
+        columns,
+        transparent_parent: None,
+    }
+}
+
+struct DesugarDmlExprRewriter<'a> {
+    rel_rewriter: &'a DesugarPlanRelationRewriter,
+    target_scope: ScopeInfo,
+    source_scope: Option<ScopeInfo>,
+    combined_scope: ScopeInfo,
+}
+
+impl DmlExprRewriter for DesugarDmlExprRewriter<'_> {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        scope: DmlExprScope,
+    ) -> PlanResult<ExpressionId> {
+        match scope {
+            DmlExprScope::Target => {
+                self.rel_rewriter
+                    .desugar_expression(graph, expr, &self.target_scope)
+            }
+            DmlExprScope::Source => match &self.source_scope {
+                Some(src) => self.rel_rewriter.desugar_expression(graph, expr, src),
+                None => self
+                    .rel_rewriter
+                    .desugar_expression(graph, expr, &self.target_scope),
+            },
+            DmlExprScope::TargetAndSource => {
+                self.rel_rewriter
+                    .desugar_expression(graph, expr, &self.combined_scope)
+            }
+        }
     }
 }
 
@@ -337,6 +412,7 @@ impl DesugarPlanRelationRewriter {
                     kind: RelationKind::Extension(RelationExtension {
                         site: ext.site,
                         kind: ext.kind,
+                        payload_id: ext.payload_id,
                         inputs,
                         effect: ext.effect,
                     }),

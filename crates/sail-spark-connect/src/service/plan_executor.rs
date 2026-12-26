@@ -173,31 +173,36 @@ async fn handle_execute_plan(
             return Err(SparkError::internal("operation interrupted"));
         }
         result = async {
-            let plan = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
-                ctx.read_batch(batch)?.create_physical_plan().await?
+            let (plan, run_on_driver) = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
+                (ctx.read_batch(batch)?.create_physical_plan().await?, false)
             } else {
                 match Planner::from_context(ctx).as_ref() {
-                    Planner::Legacy => {
+                    Planner::Legacy => (
                         resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
                             .await?
-                            .0
-                    }
+                            .0,
+                        false,
+                    ),
                     Planner::Unified(unified) => {
                         let service_config = spark.service_plan_config(ctx)?;
-                        unified
-                            .build_physical_plan_with_config(ctx, &service_config, &plan)
-                            .await?
+                        let built = unified
+                            .build_physical_plan_with_placement_and_config(
+                                ctx,
+                                &service_config,
+                                &plan,
+                            )
+                            .await?;
+                        let run_on_driver = built.is_driver();
+                        (built.plan, run_on_driver)
                     }
                 }
             };
             let span = Span::enter_with_parent("JobRunner::execute", &span);
-            let stream =
-                if sail_session::unified_planner::UnifiedPlanner::is_driver_local_command_plan(&plan)
-                {
-                    datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?
-                } else {
-                    service.runner().execute(ctx, plan).in_span(span).await?
-                };
+            let stream = if run_on_driver {
+                datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?
+            } else {
+                service.runner().execute(ctx, plan).in_span(span).await?
+            };
             Ok::<_, SparkError>(stream)
         } => result?,
     };

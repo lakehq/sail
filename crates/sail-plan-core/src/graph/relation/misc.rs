@@ -100,6 +100,7 @@ pub struct SchemaPivot {
 pub struct RelationExtension {
     pub site: SiteId,
     pub kind: SymbolId,
+    pub payload_id: u32,
     pub inputs: Vec<RelationId>,
     pub effect: CommandEffect,
 }

@@ -6,22 +6,26 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, CallArgument, CastExpression, CastNaming,
-    ColumnReference, DataType, DataTypeId, Deferred, Distinct, Expression, ExpressionId,
-    ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate, GetStructField,
-    GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LambdaId,
-    LateralJoin, Limit, Metadata, MonotonicId, Origin, PlanGraph, Project, Relation,
-    RelationExtension, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
-    Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr,
-    SparkPartitionId, SymbolId, Tail, TypedValue, UnaryOperator, Value, Values, WindowItem,
-    WindowRelation,
+    ColumnReference, DataType, DataTypeId, Deferred, Distinct, DmlExprScope, Expression,
+    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate,
+    GetStructField, GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair,
+    JoinKind, LambdaId, LateralJoin, Limit, Metadata, MonotonicId, Origin, PlanGraph, PlanRoot,
+    Project, Relation, RelationExtension, RelationId, RelationKind, RelationSchema, Repartition,
+    RepartitionKind, Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort,
+    SortOrderExpr, SparkPartitionId, SymbolId, Tail, TypedValue, UnaryOperator, Value, Values,
+    WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
-    rewrite_expression, rewrite_relations, split_conjuncts,
+    rewrite_expression, rewrite_relations, rewrite_relations_without_compact,
+    set_mapped_relation_root, split_conjuncts,
 };
 use sail_plan_macro::rule;
 
 use crate::analysis::bind_scopes::rebuild_expression_with_mapped_children;
+use crate::analysis::dml::{
+    DmlExprRewriter, combine_relation_schemas, rewrite_dml_command_expressions, root_dml_relations,
+};
 
 type ResolvedProjectItem = (SelectItem, Attribute, bool, Option<(SymbolId, AttributeId)>);
 
@@ -54,6 +58,7 @@ impl ResolveColumns {
         let int32_type = graph.add_data_type(DataType::Int32)?;
         let float64_type = graph.add_data_type(DataType::Float64)?;
         let utf8_type = graph.add_data_type(DataType::Utf8)?;
+        let dml_root = root_dml_relations(&graph);
         let mut rewriter = ResolveColumnsRelationRewriter {
             case_sensitive,
             allow_deferred_outer: has_subqueries,
@@ -64,11 +69,95 @@ impl ResolveColumns {
             float64_type,
             utf8_type,
         };
-        let graph = rewrite_relations(graph, &mut rewriter)?;
+        let graph = if let Some((cmd_id, orig_target, orig_source)) = dml_root {
+            let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
+            let mapped_target =
+                require_mapped_relation(mapped.as_slice(), orig_target, Origin::none())?;
+            let target_schema = graph
+                .require_relation_schema(mapped_target, Origin::none())?
+                .clone();
+            let source_schema = match orig_source {
+                Some(src) => {
+                    let mapped_src =
+                        require_mapped_relation(mapped.as_slice(), src, Origin::none())?;
+                    Some(
+                        graph
+                            .require_relation_schema(mapped_src, Origin::none())?
+                            .clone(),
+                    )
+                }
+                None => None,
+            };
+            let combined_schema = match &source_schema {
+                Some(src) => combine_relation_schemas(&target_schema, src),
+                None => target_schema.clone(),
+            };
+            let mut dml_rewriter = ResolveColumnsDmlExprRewriter {
+                rel_rewriter: &rewriter,
+                target_schema,
+                source_schema,
+                combined_schema,
+            };
+            rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+            set_mapped_relation_root(&mut graph, mapped.as_slice())?;
+            graph.compact()?
+        } else {
+            rewrite_relations(graph, &mut rewriter)?
+        };
         if has_subqueries {
             verify_no_unresolved_columns(&graph)?;
         }
         Ok(graph)
+    }
+}
+
+struct ResolveColumnsDmlExprRewriter<'a> {
+    rel_rewriter: &'a ResolveColumnsRelationRewriter,
+    target_schema: RelationSchema,
+    source_schema: Option<RelationSchema>,
+    combined_schema: RelationSchema,
+}
+
+impl ResolveColumnsDmlExprRewriter<'_> {
+    fn resolve_with_schema(
+        &self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        active_schema: &RelationSchema,
+    ) -> PlanResult<ExpressionId> {
+        let resolved = self
+            .rel_rewriter
+            .resolve_expression(graph, expr, active_schema, None)?;
+        if self.rel_rewriter.allow_deferred_outer {
+            bind_outer_refs_in_expression_subqueries(
+                graph,
+                resolved,
+                active_schema,
+                self.rel_rewriter.case_sensitive,
+                self.rel_rewriter.placeholder_null_type,
+            )?;
+        }
+        Ok(resolved)
+    }
+}
+
+impl DmlExprRewriter for ResolveColumnsDmlExprRewriter<'_> {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        scope: DmlExprScope,
+    ) -> PlanResult<ExpressionId> {
+        match scope {
+            DmlExprScope::Target => self.resolve_with_schema(graph, expr, &self.target_schema),
+            DmlExprScope::Source => match &self.source_schema {
+                Some(src) => self.resolve_with_schema(graph, expr, src),
+                None => self.resolve_with_schema(graph, expr, &self.target_schema),
+            },
+            DmlExprScope::TargetAndSource => {
+                self.resolve_with_schema(graph, expr, &self.combined_schema)
+            }
+        }
     }
 }
 
@@ -121,6 +210,11 @@ fn graph_has_lambda(graph: &PlanGraph) -> bool {
 
 fn collect_all_root_expressions(graph: &PlanGraph) -> Vec<ExpressionId> {
     let mut roots = Vec::new();
+    if let PlanRoot::Command(cmd_id) = graph.root()
+        && let Some(command) = graph.command(cmd_id)
+    {
+        command.push_expressions(&mut roots);
+    }
     let relations = graph.relations();
     let mut r = 0;
     while r < relations.len() {
@@ -746,6 +840,7 @@ impl ResolveColumnsRelationRewriter {
                     kind: RelationKind::Extension(RelationExtension {
                         site: ext.site,
                         kind: ext.kind,
+                        payload_id: ext.payload_id,
                         inputs,
                         effect: ext.effect,
                     }),

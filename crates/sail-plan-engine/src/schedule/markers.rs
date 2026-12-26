@@ -87,6 +87,11 @@ impl PhysicalPlan {
     pub fn into_graph(self) -> PlanGraph {
         self.graph
     }
+
+    /// Returns the authoritative root execution placement planned for this physical plan.
+    pub fn root_placement(&self) -> sail_plan_core::graph::TaskPlacement {
+        self.graph.root_placement()
+    }
 }
 
 /// Typed plan pairing a `PlanGraph` with a compile-time marker `M`.

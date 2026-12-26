@@ -319,20 +319,20 @@ structure logical.simplify_predicates.SimplifyPredicatesRelationRewriter where
   or_name : sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumns]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 55:0-55:23
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 57:0-57:23
     Visibility: public -/
 @[reducible]
 def physical.bind_columns.BindColumns := Unit
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 334:0-337:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 593:0-596:1 -/
 structure physical.bind_columns.BindColumnsExpressionRewriter where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : core.option.Option
     sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 64:0-64:35 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 323:0-323:35 -/
 @[reducible]
 def physical.bind_columns.BindColumnsRelationRewriter := Unit
 
@@ -396,12 +396,12 @@ structure physical.reads.ImportScanReads where
   decisions : alloc.vec.Vec physical.reads.ScanReadDecision
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReadsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 357:0-359:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 365:0-367:1 -/
 structure physical.reads.ImportScanReadsExpressionRewriter where
   source_relation_schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 186:0-192:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 194:0-200:1 -/
 structure physical.reads.ImportScanReadsRelationRewriter where
   decisions : Slice physical.reads.ScanReadDecision
   boolean_type : sail_plan_core.graph.id.DataTypeId

@@ -88,8 +88,15 @@ pub fn compute_plan_output_schema(
                         Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
                     }
                 }
-                CommandKind::Explain { .. } | CommandKind::Noop => {
-                    Ok(Arc::new(arrow_schema::Schema::empty()))
+                CommandKind::Explain { .. } | CommandKind::Noop | CommandKind::Dml(_) => {
+                    match &command.schema {
+                        Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
+                            graph.symbols(),
+                            graph.data_types(),
+                            schema,
+                        )?)),
+                        Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                    }
                 }
             }
         }
@@ -449,6 +456,11 @@ pub async fn build_execution_plan_for_optimization(
                 CommandKind::Explain { .. } => {
                     return Err(PlanBackendError::Unsupported(
                         "Explain command should be handled by sail-plan-service".to_string(),
+                    ));
+                }
+                CommandKind::Dml(_) => {
+                    return Err(PlanBackendError::Unsupported(
+                        "Dml command should be lowered by sail-plan-service".to_string(),
                     ));
                 }
             };

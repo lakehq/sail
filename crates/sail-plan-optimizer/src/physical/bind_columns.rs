@@ -5,16 +5,18 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, AggregateSlotMapping, ColumnReference, Deferred, Distinct, ExchangeDistribution,
-    ExchangeRead, ExchangeWrite, Expression, ExpressionId, ExpressionKind, Filter, FunctionKind,
-    Generate, GroupingSetExpr, InputIndex, InputSlot, Join, JoinCondition, JoinKeyPair, Origin,
-    PlanGraph, Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema,
-    Repartition, RepartitionKind, Scan, ScanRead, Schema, SelectItem, Sort, SortOrderExpr, Values,
-    WindowItem, WindowRelation, exprs_equal_bound,
+    Aggregate, AggregateSlotMapping, ColumnReference, CommandId, CommandKind, Deferred, Distinct,
+    DmlAssignment, DmlCommand, DmlExprScope, ExchangeDistribution, ExchangeRead, ExchangeWrite,
+    Expression, ExpressionId, ExpressionKind, Filter, FunctionKind, Generate, GroupingSetExpr,
+    InputIndex, InputSlot, Join, JoinCondition, JoinKeyPair, MergeActionKind, MergeClause,
+    MergeClauseKind, Origin, PlanGraph, PlanRoot, Project, PushedFilter, Relation, RelationId,
+    RelationKind, RelationSchema, Repartition, RepartitionKind, Scan, ScanRead, Schema,
+    ScopedDmlExpr, SelectItem, Sort, SortOrderExpr, Values, WindowItem, WindowRelation,
+    exprs_equal_bound,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_relation, rewrite_expression,
-    rewrite_relations,
+    rewrite_relations, rewrite_relations_without_compact, set_mapped_relation_root,
 };
 use sail_plan_macro::rule;
 
@@ -55,9 +57,266 @@ use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_childr
 pub struct BindColumns;
 
 impl BindColumns {
-    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let dml_root = root_dml_command_id(&graph);
         let mut rewriter = BindColumnsRelationRewriter;
-        rewrite_relations(graph, &mut rewriter)
+        if let Some(cmd_id) = dml_root {
+            let mapped = rewrite_relations_without_compact(&mut graph, &mut rewriter)?;
+            set_mapped_relation_root(&mut graph, mapped.as_slice())?;
+            bind_dml_command_columns(&mut graph, cmd_id)?;
+            graph.compact()
+        } else {
+            rewrite_relations(graph, &mut rewriter)
+        }
+    }
+}
+
+fn root_dml_command_id(graph: &PlanGraph) -> Option<CommandId> {
+    let PlanRoot::Command(cmd_id) = graph.root() else {
+        return None;
+    };
+    let command = graph.command(cmd_id)?;
+    if matches!(command.kind, CommandKind::Dml(_)) {
+        Some(cmd_id)
+    } else {
+        None
+    }
+}
+
+fn bind_dml_command_columns(graph: &mut PlanGraph, cmd_id: CommandId) -> PlanResult<()> {
+    let Some(command) = graph.command(cmd_id).cloned() else {
+        return Err(PlanError::InvalidIndex {
+            origin: Origin::none(),
+        });
+    };
+    let CommandKind::Dml(dml) = command.kind else {
+        return Ok(());
+    };
+    let origin = command.origin;
+    let bound = match dml {
+        DmlCommand::Delete {
+            site,
+            payload_id,
+            target,
+            condition,
+        } => {
+            let target_schema = graph.require_relation_schema(target, origin)?.clone();
+            let condition = bind_opt_dml_expr(graph, condition, &target_schema)?;
+            DmlCommand::Delete {
+                site,
+                payload_id,
+                target,
+                condition,
+            }
+        }
+        DmlCommand::Update {
+            site,
+            payload_id,
+            target,
+            condition,
+            assignments,
+        } => {
+            let target_schema = graph.require_relation_schema(target, origin)?.clone();
+            let condition = bind_opt_dml_expr(graph, condition, &target_schema)?;
+            let assignments = bind_dml_assignments(graph, assignments.as_slice(), &target_schema)?;
+            DmlCommand::Update {
+                site,
+                payload_id,
+                target,
+                condition,
+                assignments,
+            }
+        }
+        DmlCommand::Merge {
+            site,
+            payload_id,
+            target,
+            source,
+            match_condition,
+            clauses,
+        } => {
+            let target_schema = graph.require_relation_schema(target, origin)?.clone();
+            let source_schema = graph.require_relation_schema(source, origin)?.clone();
+            let combined_schema = combine_schemas_for_dml(&target_schema, &source_schema);
+            let match_condition =
+                bind_expression_to_relation(graph, match_condition, &combined_schema)?;
+            let clauses = bind_merge_clauses(
+                graph,
+                clauses.as_slice(),
+                &target_schema,
+                &source_schema,
+                &combined_schema,
+            )?;
+            DmlCommand::Merge {
+                site,
+                payload_id,
+                target,
+                source,
+                match_condition,
+                clauses,
+            }
+        }
+        DmlCommand::ScopedExpressions {
+            target,
+            source,
+            items,
+        } => {
+            let target_schema = graph.require_relation_schema(target, origin)?.clone();
+            let source_schema = match source {
+                Some(src) => Some(graph.require_relation_schema(src, origin)?.clone()),
+                None => None,
+            };
+            let combined_schema = match &source_schema {
+                Some(src) => combine_schemas_for_dml(&target_schema, src),
+                None => target_schema.clone(),
+            };
+            let items = bind_scoped_dml_exprs(
+                graph,
+                items.as_slice(),
+                &target_schema,
+                source_schema.as_ref(),
+                &combined_schema,
+            )?;
+            DmlCommand::ScopedExpressions {
+                target,
+                source,
+                items,
+            }
+        }
+    };
+    if let Some(slot) = graph.command_mut(cmd_id) {
+        slot.kind = CommandKind::Dml(bound);
+    }
+    Ok(())
+}
+
+fn combine_schemas_for_dml(target: &RelationSchema, source: &RelationSchema) -> RelationSchema {
+    let mut attributes = Vec::with_capacity(target.attributes.len() + source.attributes.len());
+    for attr in &target.attributes {
+        attributes.push(attr.clone());
+    }
+    for attr in &source.attributes {
+        attributes.push(attr.clone());
+    }
+    RelationSchema::new(attributes)
+}
+
+fn bind_opt_dml_expr(
+    graph: &mut PlanGraph,
+    expr: Option<ExpressionId>,
+    schema: &RelationSchema,
+) -> PlanResult<Option<ExpressionId>> {
+    match expr {
+        Some(e) => Ok(Some(bind_expression_to_relation(graph, e, schema)?)),
+        None => Ok(None),
+    }
+}
+
+fn bind_dml_assignments(
+    graph: &mut PlanGraph,
+    assignments: &[DmlAssignment],
+    schema: &RelationSchema,
+) -> PlanResult<Vec<DmlAssignment>> {
+    let mut out = Vec::with_capacity(assignments.len());
+    for assignment in assignments {
+        out.push(DmlAssignment {
+            target_column: assignment.target_column.clone(),
+            value: bind_expression_to_relation(graph, assignment.value, schema)?,
+        });
+    }
+    Ok(out)
+}
+
+fn bind_merge_clauses(
+    graph: &mut PlanGraph,
+    clauses: &[MergeClause],
+    target_schema: &RelationSchema,
+    source_schema: &RelationSchema,
+    combined_schema: &RelationSchema,
+) -> PlanResult<Vec<MergeClause>> {
+    let mut out = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let schema = match clause.kind {
+            MergeClauseKind::Matched => combined_schema,
+            MergeClauseKind::NotMatchedByTarget => source_schema,
+            MergeClauseKind::NotMatchedBySource => target_schema,
+        };
+        let condition = bind_opt_dml_expr(graph, clause.condition, schema)?;
+        let action = bind_merge_action(graph, &clause.action, schema)?;
+        out.push(MergeClause {
+            kind: clause.kind,
+            condition,
+            action,
+        });
+    }
+    Ok(out)
+}
+
+fn bind_merge_action(
+    graph: &mut PlanGraph,
+    action: &MergeActionKind,
+    schema: &RelationSchema,
+) -> PlanResult<MergeActionKind> {
+    match action {
+        MergeActionKind::Delete => Ok(MergeActionKind::Delete),
+        MergeActionKind::UpdateAll => Ok(MergeActionKind::UpdateAll),
+        MergeActionKind::InsertAll => Ok(MergeActionKind::InsertAll),
+        MergeActionKind::UpdateSet(assignments) => Ok(MergeActionKind::UpdateSet(
+            bind_dml_assignments(graph, assignments.as_slice(), schema)?,
+        )),
+        MergeActionKind::InsertColumns { columns, values } => {
+            let mut bound_values = Vec::with_capacity(values.len());
+            for &val in values {
+                bound_values.push(bind_expression_to_relation(graph, val, schema)?);
+            }
+            Ok(MergeActionKind::InsertColumns {
+                columns: columns.clone(),
+                values: bound_values,
+            })
+        }
+    }
+}
+
+fn bind_scoped_dml_exprs(
+    graph: &mut PlanGraph,
+    items: &[ScopedDmlExpr],
+    target_schema: &RelationSchema,
+    source_schema: Option<&RelationSchema>,
+    combined_schema: &RelationSchema,
+) -> PlanResult<Vec<ScopedDmlExpr>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let expression = bind_one_scoped_dml_expr(
+            graph,
+            item.expression,
+            item.scope,
+            target_schema,
+            source_schema,
+            combined_schema,
+        )?;
+        out.push(ScopedDmlExpr {
+            expression,
+            scope: item.scope,
+        });
+    }
+    Ok(out)
+}
+
+fn bind_one_scoped_dml_expr(
+    graph: &mut PlanGraph,
+    expr: ExpressionId,
+    scope: DmlExprScope,
+    target_schema: &RelationSchema,
+    source_schema: Option<&RelationSchema>,
+    combined_schema: &RelationSchema,
+) -> PlanResult<ExpressionId> {
+    match scope {
+        DmlExprScope::Target => bind_expression_to_relation(graph, expr, target_schema),
+        DmlExprScope::Source => match source_schema {
+            Some(src) => bind_expression_to_relation(graph, expr, src),
+            None => bind_expression_to_relation(graph, expr, target_schema),
+        },
+        DmlExprScope::TargetAndSource => bind_expression_to_relation(graph, expr, combined_schema),
     }
 }
 
