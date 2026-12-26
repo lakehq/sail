@@ -35432,7 +35432,7 @@ impl_def
 }
 
 /-- [sail_plan_core::graph::expr_fragment::are_exprs_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 831:4-838:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 834:4-841:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.are_exprs_below_loop.body
   (exprs : Slice graph.id.ExpressionId) (max_rank : Std.Usize) (i : Std.Usize)
@@ -35451,7 +35451,7 @@ def graph.expr_fragment.are_exprs_below_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::expr_fragment::are_exprs_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 831:4-838:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 834:4-841:1 -/
 @[rust_loop]
 def graph.expr_fragment.are_exprs_below_loop
   (exprs : Slice graph.id.ExpressionId) (max_rank : Std.Usize) (i : Std.Usize)
@@ -35463,7 +35463,7 @@ def graph.expr_fragment.are_exprs_below_loop
     i
 
 /-- [sail_plan_core::graph::expr_fragment::are_exprs_below]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 829:0-838:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 832:0-841:1 -/
 @[reducible]
 def graph.expr_fragment.are_exprs_below
   (exprs : Slice graph.id.ExpressionId) (max_rank : Std.Usize) :
@@ -35472,7 +35472,7 @@ def graph.expr_fragment.are_exprs_below
   graph.expr_fragment.are_exprs_below_loop exprs max_rank 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::are_grouping_sets_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 949:4-956:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 952:4-959:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.are_grouping_sets_below_loop.body
   (sets : Slice (alloc.vec.Vec graph.id.ExpressionId)) (max_rank : Std.Usize)
@@ -35492,7 +35492,7 @@ def graph.expr_fragment.are_grouping_sets_below_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::expr_fragment::are_grouping_sets_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 949:4-956:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 952:4-959:1 -/
 @[rust_loop]
 def graph.expr_fragment.are_grouping_sets_below_loop
   (sets : Slice (alloc.vec.Vec graph.id.ExpressionId)) (max_rank : Std.Usize)
@@ -35505,7 +35505,7 @@ def graph.expr_fragment.are_grouping_sets_below_loop
     i
 
 /-- [sail_plan_core::graph::expr_fragment::are_grouping_sets_below]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 947:0-956:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 950:0-959:1 -/
 @[reducible]
 def graph.expr_fragment.are_grouping_sets_below
   (sets : Slice (alloc.vec.Vec graph.id.ExpressionId)) (max_rank : Std.Usize) :
@@ -35514,7 +35514,7 @@ def graph.expr_fragment.are_grouping_sets_below
   graph.expr_fragment.are_grouping_sets_below_loop sets max_rank 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::is_grouping_set_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 958:0-965:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 961:0-968:1 -/
 def graph.expr_fragment.is_grouping_set_valid
   (grouping : graph.expression.GroupingSetExpr) (max_rank : Std.Usize) :
   RustM Bool
@@ -35636,7 +35636,7 @@ def graph.expr_fragment.are_symbols_valid
   graph.expr_fragment.are_symbols_valid_loop symbols list 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::are_lambda_params_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 933:4-945:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 936:4-948:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.are_lambda_params_valid_loop.body
   (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
@@ -35665,7 +35665,7 @@ def graph.expr_fragment.are_lambda_params_valid_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::expr_fragment::are_lambda_params_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 933:4-945:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 936:4-948:1 -/
 @[rust_loop]
 def graph.expr_fragment.are_lambda_params_valid_loop
   (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
@@ -35678,7 +35678,7 @@ def graph.expr_fragment.are_lambda_params_valid_loop
     i
 
 /-- [sail_plan_core::graph::expr_fragment::are_lambda_params_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 927:0-945:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 930:0-948:1 -/
 @[reducible]
 def graph.expr_fragment.are_lambda_params_valid
   (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
@@ -35689,7 +35689,7 @@ def graph.expr_fragment.are_lambda_params_valid
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::is_window_boundary_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 889:0-898:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 892:0-901:1 -/
 def graph.expr_fragment.is_window_boundary_valid
   (boundary1 : graph.expression.WindowFrameBoundary) (max_rank : Std.Usize) :
   RustM Bool
@@ -35709,7 +35709,7 @@ def graph.expr_fragment.is_window_boundary_valid
     ok (i < max_rank)
 
 /-- [sail_plan_core::graph::expr_fragment::is_opt_window_frame_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 900:0-908:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 903:0-911:1 -/
 def graph.expr_fragment.is_opt_window_frame_valid
   (frame : core.option.Option graph.expression.WindowFrame)
   (max_rank : Std.Usize) :
@@ -35724,7 +35724,7 @@ def graph.expr_fragment.is_opt_window_frame_valid
     else ok false
 
 /-- [sail_plan_core::graph::expr_fragment::are_sort_orders_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 842:4-849:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 845:4-852:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.are_sort_orders_below_loop.body
   (orders : Slice graph.expression.SortOrderExpr) (max_rank : Std.Usize)
@@ -35744,7 +35744,7 @@ def graph.expr_fragment.are_sort_orders_below_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::expr_fragment::are_sort_orders_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 842:4-849:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 845:4-852:1 -/
 @[rust_loop]
 def graph.expr_fragment.are_sort_orders_below_loop
   (orders : Slice graph.expression.SortOrderExpr) (max_rank : Std.Usize)
@@ -35757,7 +35757,7 @@ def graph.expr_fragment.are_sort_orders_below_loop
     i
 
 /-- [sail_plan_core::graph::expr_fragment::are_sort_orders_below]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 840:0-849:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 843:0-852:1 -/
 @[reducible]
 def graph.expr_fragment.are_sort_orders_below
   (orders : Slice graph.expression.SortOrderExpr) (max_rank : Std.Usize) :
@@ -35766,7 +35766,7 @@ def graph.expr_fragment.are_sort_orders_below
   graph.expr_fragment.are_sort_orders_below_loop orders max_rank 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::is_window_spec_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 910:0-925:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 913:0-928:1 -/
 def graph.expr_fragment.is_window_spec_valid
   (symbols : graph.symbol.SymbolTable) (spec : graph.expression.WindowSpec)
   (max_rank : Std.Usize) :
@@ -35796,7 +35796,7 @@ def graph.expr_fragment.is_window_spec_valid
     else ok false
 
 /-- [sail_plan_core::graph::expr_fragment::are_case_branches_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 853:4-861:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 856:4-864:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.are_case_branches_below_loop.body
   (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -35821,7 +35821,7 @@ def graph.expr_fragment.are_case_branches_below_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::expr_fragment::are_case_branches_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 853:4-861:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 856:4-864:1 -/
 @[rust_loop]
 def graph.expr_fragment.are_case_branches_below_loop
   (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -35834,7 +35834,7 @@ def graph.expr_fragment.are_case_branches_below_loop
     i
 
 /-- [sail_plan_core::graph::expr_fragment::are_case_branches_below]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 851:0-861:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 854:0-864:1 -/
 @[reducible]
 def graph.expr_fragment.are_case_branches_below
   (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -35844,7 +35844,7 @@ def graph.expr_fragment.are_case_branches_below
   graph.expr_fragment.are_case_branches_below_loop branches max_rank 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::opt_expr_below]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 822:0-827:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 825:0-830:1 -/
 def graph.expr_fragment.opt_expr_below
   (expr : core.option.Option graph.id.ExpressionId) (max_rank : Std.Usize) :
   RustM Bool
@@ -35856,7 +35856,7 @@ def graph.expr_fragment.opt_expr_below
     ok (i < max_rank)
 
 /-- [sail_plan_core::graph::expr_fragment::is_case_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 863:0-867:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 866:0-870:1 -/
 def graph.expr_fragment.is_case_valid
   (case : graph.expression.CaseExpression) (max_rank : Std.Usize) :
   RustM Bool
@@ -35873,7 +35873,7 @@ def graph.expr_fragment.is_case_valid
   else ok false
 
 /-- [sail_plan_core::graph::expr_fragment::is_typed_value_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 812:0-820:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 815:0-823:1 -/
 def graph.expr_fragment.is_typed_value_valid
   (type_count : Std.Usize) (values : graph.value.ValueStore)
   (tv : graph.value.TypedValue) :
@@ -35901,7 +35901,7 @@ def graph.expr_fragment.is_opt_metadata_valid
     graph.expr_fragment.is_metadata_valid symbols «meta»
 
 /-- [sail_plan_core::graph::expr_fragment::is_opt_symbol_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 869:0-874:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 872:0-877:1 -/
 def graph.expr_fragment.is_opt_symbol_valid
   (symbols : graph.symbol.SymbolTable)
   («name» : core.option.Option graph.id.SymbolId) :
@@ -35913,7 +35913,7 @@ def graph.expr_fragment.is_opt_symbol_valid
     graph.symbol.SymbolTable.contains symbols sym
 
 /-- [sail_plan_core::graph::expr_fragment::are_call_args_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 878:4-887:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 881:4-890:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.are_call_args_valid_loop.body
   (symbols : graph.symbol.SymbolTable)
@@ -35938,7 +35938,7 @@ def graph.expr_fragment.are_call_args_valid_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::expr_fragment::are_call_args_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 878:4-887:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 881:4-890:1 -/
 @[rust_loop]
 def graph.expr_fragment.are_call_args_valid_loop
   (symbols : graph.symbol.SymbolTable)
@@ -35952,7 +35952,7 @@ def graph.expr_fragment.are_call_args_valid_loop
     i
 
 /-- [sail_plan_core::graph::expr_fragment::are_call_args_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 876:0-887:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 879:0-890:1 -/
 @[reducible]
 def graph.expr_fragment.are_call_args_valid
   (symbols : graph.symbol.SymbolTable)
@@ -36629,7 +36629,7 @@ def graph.expr_fragment.are_all_functions_valid
   graph.expr_fragment.are_all_functions_valid_loop symbols functions 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::is_opt_value_below]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 779:0-784:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 782:0-787:1 -/
 def graph.expr_fragment.is_opt_value_below
   (item : core.option.Option graph.id.ValueId) (max_rank : Std.Usize) :
   RustM Bool
@@ -36641,7 +36641,7 @@ def graph.expr_fragment.is_opt_value_below
     ok (i < max_rank)
 
 /-- [sail_plan_core::graph::expr_fragment::are_opt_values_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 788:4-795:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 791:4-798:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.are_opt_values_below_loop.body
   (items : Slice (core.option.Option graph.id.ValueId)) (max_rank : Std.Usize)
@@ -36660,7 +36660,7 @@ def graph.expr_fragment.are_opt_values_below_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::expr_fragment::are_opt_values_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 788:4-795:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 791:4-798:1 -/
 @[rust_loop]
 def graph.expr_fragment.are_opt_values_below_loop
   (items : Slice (core.option.Option graph.id.ValueId)) (max_rank : Std.Usize)
@@ -36673,7 +36673,7 @@ def graph.expr_fragment.are_opt_values_below_loop
     i
 
 /-- [sail_plan_core::graph::expr_fragment::are_opt_values_below]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 786:0-795:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 789:0-798:1 -/
 @[reducible]
 def graph.expr_fragment.are_opt_values_below
   (items : Slice (core.option.Option graph.id.ValueId)) (max_rank : Std.Usize)
@@ -36683,7 +36683,7 @@ def graph.expr_fragment.are_opt_values_below
   graph.expr_fragment.are_opt_values_below_loop items max_rank 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::is_value_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 797:0-810:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 800:0-813:1 -/
 def graph.expr_fragment.is_value_valid
   (symbols : graph.symbol.SymbolTable) (value : graph.value.Value)
   (max_value_rank : Std.Usize) :
@@ -36824,7 +36824,7 @@ def graph.expr_fragment.are_union_fields_valid
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::is_data_type_valid]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 750:0-777:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 750:0-780:1 -/
 def graph.expr_fragment.is_data_type_valid
   (symbols : graph.symbol.SymbolTable) (dt : graph.data_type.DataType)
   (max_type_rank : Std.Usize) :
@@ -36886,7 +36886,12 @@ def graph.expr_fragment.is_data_type_valid
   | graph.data_type.DataType.Union fields _ =>
     let s ← alloc.vec.Vec.as_slice fields
     graph.expr_fragment.are_union_fields_valid symbols max_type_rank s
-  | graph.data_type.DataType.Dictionary _ _ => ok true
+  | graph.data_type.DataType.Dictionary key value =>
+    let i ← lift (UScalar.cast .Usize key)
+    if i < max_type_rank
+    then let i1 ← lift (UScalar.cast .Usize value)
+         ok (i1 < max_type_rank)
+    else ok false
 
 /-- [sail_plan_core::graph::expr_fragment::are_all_data_types_valid]: loop body 0:
     Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 535:4-542:1 -/
@@ -37317,7 +37322,7 @@ def graph.expr_fragment.CompactTableBuilder.copy_symbol
     ok (r, { self with symbols := st })
 
 /-- [sail_plan_core::graph::expr_fragment::push_union_field_types]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1068:4-1071:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1071:4-1074:5 -/
 @[rust_loop_body]
 def graph.expr_fragment.push_union_field_types_loop.body
   (fields : Slice graph.data_type.UnionField)
@@ -37335,7 +37340,7 @@ def graph.expr_fragment.push_union_field_types_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::expr_fragment::push_union_field_types]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1068:4-1071:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1071:4-1074:5 -/
 @[rust_loop]
 def graph.expr_fragment.push_union_field_types_loop
   (fields : Slice graph.data_type.UnionField)
@@ -37348,7 +37353,7 @@ def graph.expr_fragment.push_union_field_types_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::expr_fragment::push_union_field_types]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1066:0-1072:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1069:0-1075:1 -/
 @[reducible]
 def graph.expr_fragment.push_union_field_types
   (fields : Slice graph.data_type.UnionField)
@@ -37358,7 +37363,7 @@ def graph.expr_fragment.push_union_field_types
   graph.expr_fragment.push_union_field_types_loop fields stack 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::push_struct_field_types]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1060:4-1063:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1063:4-1066:5 -/
 @[rust_loop_body]
 def graph.expr_fragment.push_struct_field_types_loop.body
   (fields : Slice graph.data_type.Field)
@@ -37376,7 +37381,7 @@ def graph.expr_fragment.push_struct_field_types_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::expr_fragment::push_struct_field_types]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1060:4-1063:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1063:4-1066:5 -/
 @[rust_loop]
 def graph.expr_fragment.push_struct_field_types_loop
   (fields : Slice graph.data_type.Field)
@@ -37389,7 +37394,7 @@ def graph.expr_fragment.push_struct_field_types_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::expr_fragment::push_struct_field_types]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1058:0-1064:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1061:0-1067:1 -/
 @[reducible]
 def graph.expr_fragment.push_struct_field_types
   (fields : Slice graph.data_type.Field)
@@ -37399,7 +37404,7 @@ def graph.expr_fragment.push_struct_field_types
   graph.expr_fragment.push_struct_field_types_loop fields stack 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::push_data_type_children]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1074:0-1087:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1077:0-1094:1 -/
 def graph.expr_fragment.push_data_type_children
   (dt : graph.data_type.DataType) (stack : alloc.vec.Vec graph.id.DataTypeId) :
   RustM (alloc.vec.Vec graph.id.DataTypeId)
@@ -37449,10 +37454,12 @@ def graph.expr_fragment.push_data_type_children
   | graph.data_type.DataType.Union fields _ =>
     let s ← alloc.vec.Vec.as_slice fields
     graph.expr_fragment.push_union_field_types s stack
-  | graph.data_type.DataType.Dictionary _ _ => ok stack
+  | graph.data_type.DataType.Dictionary key value =>
+    let stack1 ← alloc.vec.Vec.push stack key
+    alloc.vec.Vec.push stack1 value
 
 /-- [sail_plan_core::graph::expr_fragment::mark_reachable_types_from_id]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1043:4-1056:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1046:4-1059:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.mark_reachable_types_from_id_loop.body
   (src_types : Slice graph.data_type.DataType)
@@ -37489,7 +37496,7 @@ def graph.expr_fragment.mark_reachable_types_from_id_loop.body
           ok (cont (stack2, s))
 
 /-- [sail_plan_core::graph::expr_fragment::mark_reachable_types_from_id]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1043:4-1056:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1046:4-1059:1 -/
 @[rust_loop]
 def graph.expr_fragment.mark_reachable_types_from_id_loop
   (stack : alloc.vec.Vec graph.id.DataTypeId)
@@ -37503,7 +37510,7 @@ def graph.expr_fragment.mark_reachable_types_from_id_loop
     (stack, needed)
 
 /-- [sail_plan_core::graph::expr_fragment::mark_reachable_types_from_id]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1037:0-1056:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1040:0-1059:1 -/
 def graph.expr_fragment.mark_reachable_types_from_id
   (src_types : Slice graph.data_type.DataType) (root : graph.id.DataTypeId)
   (needed : Slice Bool) :
@@ -37516,7 +37523,7 @@ def graph.expr_fragment.mark_reachable_types_from_id
   graph.expr_fragment.mark_reachable_types_from_id_loop ret src_types needed
 
 /-- [sail_plan_core::graph::expr_fragment::copy_metadata]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1160:4-1179:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1167:4-1186:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_metadata_loop.body
   (v : alloc.vec.Vec graph.metadata.MetadataEntry)
@@ -37578,7 +37585,7 @@ def graph.expr_fragment.copy_metadata_loop.body
   else ok (done (core.result.Result.Ok { entries }, dest_symbols))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_metadata]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1160:4-1179:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1167:4-1186:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_metadata_loop
   (v : alloc.vec.Vec graph.metadata.MetadataEntry)
@@ -37595,7 +37602,7 @@ def graph.expr_fragment.copy_metadata_loop
     (dest_symbols, entries, i)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_metadata]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1153:0-1179:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1160:0-1186:1 -/
 def graph.expr_fragment.copy_metadata
   (metadata : graph.metadata.Metadata) (src_symbols : graph.symbol.SymbolTable)
   (dest_symbols : graph.symbol.SymbolTable) :
@@ -37608,7 +37615,7 @@ def graph.expr_fragment.copy_metadata
     dest_symbols entries 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_field_with_opt_type_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1181:0-1205:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1188:0-1212:1 -/
 def graph.expr_fragment.remap_field_with_opt_type_map
   (field : graph.data_type.Field) (src_symbols : graph.symbol.SymbolTable)
   (dest_symbols : graph.symbol.SymbolTable)
@@ -37667,7 +37674,7 @@ def graph.expr_fragment.remap_field_with_opt_type_map
       ok (r1, dest_symbols1)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_opt_map]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1235:4-1248:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1242:4-1255:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_union_fields_with_opt_map_loop.body
   (fields : Slice graph.data_type.UnionField)
@@ -37702,7 +37709,7 @@ def graph.expr_fragment.remap_union_fields_with_opt_map_loop.body
   else ok (done (core.result.Result.Ok out, dest_symbols))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_opt_map]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1235:4-1248:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1242:4-1255:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_union_fields_with_opt_map_loop
   (fields : Slice graph.data_type.UnionField)
@@ -37720,7 +37727,7 @@ def graph.expr_fragment.remap_union_fields_with_opt_map_loop
     (dest_symbols, out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_opt_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1227:0-1248:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1234:0-1255:1 -/
 def graph.expr_fragment.remap_union_fields_with_opt_map
   (fields : Slice graph.data_type.UnionField)
   (src_symbols : graph.symbol.SymbolTable)
@@ -37735,7 +37742,7 @@ def graph.expr_fragment.remap_union_fields_with_opt_map
     dest_symbols type_map out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_opt_map]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1215:4-1225:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1222:4-1232:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_struct_fields_with_opt_map_loop.body
   (fields : Slice graph.data_type.Field)
@@ -37769,7 +37776,7 @@ def graph.expr_fragment.remap_struct_fields_with_opt_map_loop.body
   else ok (done (core.result.Result.Ok out, dest_symbols))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_opt_map]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1215:4-1225:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1222:4-1232:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_struct_fields_with_opt_map_loop
   (fields : Slice graph.data_type.Field)
@@ -37787,7 +37794,7 @@ def graph.expr_fragment.remap_struct_fields_with_opt_map_loop
     (dest_symbols, out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_opt_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1207:0-1225:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1214:0-1232:1 -/
 def graph.expr_fragment.remap_struct_fields_with_opt_map
   (fields : Slice graph.data_type.Field)
   (src_symbols : graph.symbol.SymbolTable)
@@ -37802,7 +37809,7 @@ def graph.expr_fragment.remap_struct_fields_with_opt_map
     dest_symbols type_map out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_data_type_with_opt_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1250:0-1322:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1257:0-1345:1 -/
 def graph.expr_fragment.remap_data_type_with_opt_map
   (dt : graph.data_type.DataType) (src_symbols : graph.symbol.SymbolTable)
   (dest_symbols : graph.symbol.SymbolTable)
@@ -38085,9 +38092,41 @@ def graph.expr_fragment.remap_data_type_with_opt_map
           graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
           residual
       ok (r1, dest_symbols1)
-  | graph.data_type.DataType.Dictionary _ _ =>
-    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
-    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Dictionary key value =>
+    let i ← lift (UScalar.cast .Usize key)
+    let o ←
+      core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        (core.option.Option graph.id.DataTypeId)) type_map i
+    match o with
+    | core.option.Option.None =>
+      let o1 ← graph.origin.Origin.none
+      ok (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+        dest_symbols)
+    | core.option.Option.Some o1 =>
+      match o1 with
+      | core.option.Option.None =>
+        let o2 ← graph.origin.Origin.none
+        ok (core.result.Result.Err (error.PlanError.InvalidIndex o2),
+          dest_symbols)
+      | core.option.Option.Some mapped_key =>
+        let i1 ← lift (UScalar.cast .Usize value)
+        let o2 ←
+          core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+            (core.option.Option graph.id.DataTypeId)) type_map i1
+        match o2 with
+        | core.option.Option.None =>
+          let o3 ← graph.origin.Origin.none
+          ok (core.result.Result.Err (error.PlanError.InvalidIndex o3),
+            dest_symbols)
+        | core.option.Option.Some o3 =>
+          match o3 with
+          | core.option.Option.None =>
+            let o4 ← graph.origin.Origin.none
+            ok (core.result.Result.Err (error.PlanError.InvalidIndex o4),
+              dest_symbols)
+          | core.option.Option.Some mapped_value =>
+            ok (core.result.Result.Ok (graph.data_type.DataType.Dictionary
+              mapped_key mapped_value), dest_symbols)
 
 /-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_needed_data_types]: loop body 0:
     Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 313:8-328:5 -/
@@ -38298,7 +38337,7 @@ def graph.expr_fragment.CompactTableBuilder.copy_field
     ok (r1, self1)
 
 /-- [sail_plan_core::graph::expr_fragment::push_opt_value_id]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1115:0-1119:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1122:0-1126:1 -/
 def graph.expr_fragment.push_opt_value_id
   (item : core.option.Option graph.id.ValueId)
   (stack : alloc.vec.Vec graph.id.ValueId) :
@@ -38309,7 +38348,7 @@ def graph.expr_fragment.push_opt_value_id
   | core.option.Option.Some id => alloc.vec.Vec.push stack id
 
 /-- [sail_plan_core::graph::expr_fragment::push_opt_value_ids]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1123:4-1126:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1130:4-1133:5 -/
 @[rust_loop_body]
 def graph.expr_fragment.push_opt_value_ids_loop.body
   (items : Slice (core.option.Option graph.id.ValueId))
@@ -38327,7 +38366,7 @@ def graph.expr_fragment.push_opt_value_ids_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::expr_fragment::push_opt_value_ids]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1123:4-1126:5 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1130:4-1133:5 -/
 @[rust_loop]
 def graph.expr_fragment.push_opt_value_ids_loop
   (items : Slice (core.option.Option graph.id.ValueId))
@@ -38340,7 +38379,7 @@ def graph.expr_fragment.push_opt_value_ids_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::expr_fragment::push_opt_value_ids]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1121:0-1127:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1128:0-1134:1 -/
 @[reducible]
 def graph.expr_fragment.push_opt_value_ids
   (items : Slice (core.option.Option graph.id.ValueId))
@@ -38350,7 +38389,7 @@ def graph.expr_fragment.push_opt_value_ids
   graph.expr_fragment.push_opt_value_ids_loop items stack 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::push_value_children]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1129:0-1140:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1136:0-1147:1 -/
 def graph.expr_fragment.push_value_children
   (val : graph.value.Value) (stack : alloc.vec.Vec graph.id.ValueId) :
   RustM (alloc.vec.Vec graph.id.ValueId)
@@ -38394,7 +38433,7 @@ def graph.expr_fragment.push_value_children
     graph.expr_fragment.push_opt_value_ids s1 stack1
 
 /-- [sail_plan_core::graph::expr_fragment::mark_reachable_values_from_id]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1095:4-1113:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1102:4-1120:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.mark_reachable_values_from_id_loop.body
   (src_values : graph.value.ValueStore)
@@ -38439,7 +38478,7 @@ def graph.expr_fragment.mark_reachable_values_from_id_loop.body
             ok (cont (stack2, s))
 
 /-- [sail_plan_core::graph::expr_fragment::mark_reachable_values_from_id]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1095:4-1113:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1102:4-1120:1 -/
 @[rust_loop]
 def graph.expr_fragment.mark_reachable_values_from_id_loop
   (stack : alloc.vec.Vec graph.id.ValueId)
@@ -38453,7 +38492,7 @@ def graph.expr_fragment.mark_reachable_values_from_id_loop
     (stack, needed)
 
 /-- [sail_plan_core::graph::expr_fragment::mark_reachable_values_from_id]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1089:0-1113:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1096:0-1120:1 -/
 def graph.expr_fragment.mark_reachable_values_from_id
   (src_values : graph.value.ValueStore) (root : graph.id.ValueId)
   (needed : Slice Bool) :
@@ -38466,7 +38505,7 @@ def graph.expr_fragment.mark_reachable_values_from_id
   graph.expr_fragment.mark_reachable_values_from_id_loop ret src_values needed
 
 /-- [sail_plan_core::graph::expr_fragment::remap_one_opt_value_with_opt_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1324:0-1337:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1347:0-1360:1 -/
 def graph.expr_fragment.remap_one_opt_value_with_opt_map
   (item : core.option.Option graph.id.ValueId)
   (value_map : Slice (core.option.Option graph.id.ValueId)) :
@@ -38493,7 +38532,7 @@ def graph.expr_fragment.remap_one_opt_value_with_opt_map
       | core.option.Option.Some _ => ok (core.result.Result.Ok o1)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_opt_map]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1345:4-1350:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1368:4-1373:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_opt_values_with_opt_map_loop.body
   (items : Slice (core.option.Option graph.id.ValueId))
@@ -38523,7 +38562,7 @@ def graph.expr_fragment.remap_opt_values_with_opt_map_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_opt_map]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1345:4-1350:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1368:4-1373:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_opt_values_with_opt_map_loop
   (items : Slice (core.option.Option graph.id.ValueId))
@@ -38539,7 +38578,7 @@ def graph.expr_fragment.remap_opt_values_with_opt_map_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_opt_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1339:0-1350:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1362:0-1373:1 -/
 def graph.expr_fragment.remap_opt_values_with_opt_map
   (items : Slice (core.option.Option graph.id.ValueId))
   (value_map : Slice (core.option.Option graph.id.ValueId)) :
@@ -38553,7 +38592,7 @@ def graph.expr_fragment.remap_opt_values_with_opt_map
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_value_with_opt_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1352:0-1381:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1375:0-1404:1 -/
 def graph.expr_fragment.remap_value_with_opt_map
   (val : graph.value.Value) (src_symbols : graph.symbol.SymbolTable)
   (dest_symbols : graph.symbol.SymbolTable)
@@ -38950,7 +38989,7 @@ def graph.expr_fragment.CompactTableBuilder.copy_typed_value
     ok (r1, self1)
 
 /-- [sail_plan_core::graph::expr_fragment::extract_fragment_output_meta]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1663:0-1675:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1686:0-1698:1 -/
 def graph.expr_fragment.extract_fragment_output_meta
   (expressions : Slice graph.expression.Expression)
   (mapped_roots : Slice graph.id.ExpressionId) :
@@ -38976,7 +39015,7 @@ def graph.expr_fragment.extract_fragment_output_meta
        ok (core.option.Option.None, o)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_symbol_slice]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1426:4-1431:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1449:4-1454:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_symbol_slice_loop.body
   (src : graph.symbol.SymbolTable) (symbols : Slice graph.id.SymbolId)
@@ -39008,7 +39047,7 @@ def graph.expr_fragment.copy_symbol_slice_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_symbol_slice]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1426:4-1431:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1449:4-1454:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_symbol_slice_loop
   (src : graph.symbol.SymbolTable)
@@ -39024,7 +39063,7 @@ def graph.expr_fragment.copy_symbol_slice_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_symbol_slice]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1419:0-1431:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1442:0-1454:1 -/
 def graph.expr_fragment.copy_symbol_slice
   (src : graph.symbol.SymbolTable)
   (tables : graph.expr_fragment.CompactTableBuilder)
@@ -39037,7 +39076,7 @@ def graph.expr_fragment.copy_symbol_slice
   graph.expr_fragment.copy_symbol_slice_loop src tables symbols out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::copy_lambda_params_into_fragment]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1614:4-1632:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1637:4-1655:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_lambda_params_into_fragment_loop.body
   (graph1 : graph.PlanGraph) (params : Slice graph.expression.LambdaParam)
@@ -39114,7 +39153,7 @@ def graph.expr_fragment.copy_lambda_params_into_fragment_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_lambda_params_into_fragment]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1614:4-1632:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1637:4-1655:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_lambda_params_into_fragment_loop
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
@@ -39130,7 +39169,7 @@ def graph.expr_fragment.copy_lambda_params_into_fragment_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_lambda_params_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1607:0-1632:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1630:0-1655:1 -/
 def graph.expr_fragment.copy_lambda_params_into_fragment
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
   (params : Slice graph.expression.LambdaParam) :
@@ -39143,7 +39182,7 @@ def graph.expr_fragment.copy_lambda_params_into_fragment
     params out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::map_expr_id]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1473:0-1482:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1496:0-1505:1 -/
 def graph.expr_fragment.map_expr_id
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
   (id : graph.id.ExpressionId) (origin : graph.origin.Origin) :
@@ -39163,7 +39202,7 @@ def graph.expr_fragment.map_expr_id
     | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_call_args_into_fragment]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1592:4-1605:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1615:4-1628:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_call_args_into_fragment_loop.body
   (src_symbols : graph.symbol.SymbolTable)
@@ -39232,7 +39271,7 @@ def graph.expr_fragment.copy_call_args_into_fragment_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_call_args_into_fragment]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1592:4-1605:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1615:4-1628:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_call_args_into_fragment_loop
   (src_symbols : graph.symbol.SymbolTable)
@@ -39251,7 +39290,7 @@ def graph.expr_fragment.copy_call_args_into_fragment_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_call_args_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1583:0-1605:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1606:0-1628:1 -/
 def graph.expr_fragment.copy_call_args_into_fragment
   (src_symbols : graph.symbol.SymbolTable)
   (tables : graph.expr_fragment.CompactTableBuilder)
@@ -39267,7 +39306,7 @@ def graph.expr_fragment.copy_call_args_into_fragment
     expr_map origin out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::map_window_boundary]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1562:0-1581:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1585:0-1604:1 -/
 def graph.expr_fragment.map_window_boundary
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
   (boundary1 : graph.expression.WindowFrameBoundary)
@@ -39319,7 +39358,7 @@ def graph.expr_fragment.map_window_boundary
         error.PlanError) residual
 
 /-- [sail_plan_core::graph::expr_fragment::map_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1548:4-1560:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1571:4-1583:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.map_sort_orders_loop.body
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39350,7 +39389,7 @@ def graph.expr_fragment.map_sort_orders_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::map_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1548:4-1560:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1571:4-1583:1 -/
 @[rust_loop]
 def graph.expr_fragment.map_sort_orders_loop
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39366,7 +39405,7 @@ def graph.expr_fragment.map_sort_orders_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::map_sort_orders]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1541:0-1560:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1564:0-1583:1 -/
 def graph.expr_fragment.map_sort_orders
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
   (orders : Slice graph.expression.SortOrderExpr)
@@ -39379,7 +39418,7 @@ def graph.expr_fragment.map_sort_orders
   graph.expr_fragment.map_sort_orders_loop expr_map orders origin out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::map_expr_slice]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1502:4-1507:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1525:4-1530:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.map_expr_slice_loop.body
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39408,7 +39447,7 @@ def graph.expr_fragment.map_expr_slice_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::map_expr_slice]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1502:4-1507:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1525:4-1530:1 -/
 @[rust_loop]
 def graph.expr_fragment.map_expr_slice_loop
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39423,7 +39462,7 @@ def graph.expr_fragment.map_expr_slice_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::map_expr_slice]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1495:0-1507:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1518:0-1530:1 -/
 def graph.expr_fragment.map_expr_slice
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
   (ids : Slice graph.id.ExpressionId) (origin : graph.origin.Origin) :
@@ -39435,7 +39474,7 @@ def graph.expr_fragment.map_expr_slice
   graph.expr_fragment.map_expr_slice_loop expr_map ids origin out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::map_grouping_sets]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1534:4-1539:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1557:4-1562:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.map_grouping_sets_loop.body
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39467,7 +39506,7 @@ def graph.expr_fragment.map_grouping_sets_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::map_grouping_sets]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1534:4-1539:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1557:4-1562:1 -/
 @[rust_loop]
 def graph.expr_fragment.map_grouping_sets_loop
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39483,7 +39522,7 @@ def graph.expr_fragment.map_grouping_sets_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::map_grouping_sets]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1527:0-1539:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1550:0-1562:1 -/
 def graph.expr_fragment.map_grouping_sets
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
   (sets : Slice (alloc.vec.Vec graph.id.ExpressionId))
@@ -39497,7 +39536,7 @@ def graph.expr_fragment.map_grouping_sets
   graph.expr_fragment.map_grouping_sets_loop expr_map sets origin out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::map_case_branches]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1516:4-1525:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1539:4-1548:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.map_case_branches_loop.body
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39541,7 +39580,7 @@ def graph.expr_fragment.map_case_branches_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::map_case_branches]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1516:4-1525:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1539:4-1548:1 -/
 @[rust_loop]
 def graph.expr_fragment.map_case_branches_loop
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -39558,7 +39597,7 @@ def graph.expr_fragment.map_case_branches_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::map_case_branches]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1509:0-1525:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1532:0-1548:1 -/
 def graph.expr_fragment.map_case_branches
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
   (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -39574,7 +39613,7 @@ def graph.expr_fragment.map_case_branches
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::map_opt_expr_id]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1484:0-1493:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1507:0-1516:1 -/
 def graph.expr_fragment.map_opt_expr_id
   (expr_map : Slice (core.option.Option graph.id.ExpressionId))
   (id : core.option.Option graph.id.ExpressionId)
@@ -39597,7 +39636,7 @@ def graph.expr_fragment.map_opt_expr_id
         error.PlanError) residual
 
 /-- [sail_plan_core::graph::expr_fragment::copy_function_id]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1433:0-1471:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1456:0-1494:1 -/
 def graph.expr_fragment.copy_function_id
   (graph1 : graph.PlanGraph) (id : graph.id.FunctionId)
   (tables : graph.expr_fragment.CompactTableBuilder)
@@ -39667,7 +39706,7 @@ def graph.expr_fragment.copy_function_id
       ok (core.result.Result.Ok mapped, tables, functions, func_map)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_opt_metadata]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1142:0-1151:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1149:0-1158:1 -/
 def graph.expr_fragment.copy_opt_metadata
   (metadata : core.option.Option graph.metadata.Metadata)
   (src_symbols : graph.symbol.SymbolTable)
@@ -39693,7 +39732,7 @@ def graph.expr_fragment.copy_opt_metadata
       ok (r1, dest_symbols1)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_expression_kind_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1703:0-1936:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1726:0-1959:1 -/
 def graph.expr_fragment.copy_expression_kind_into_fragment
   (graph1 : graph.PlanGraph) (kind : graph.expression.ExpressionKind)
   (origin : graph.origin.Origin)
@@ -40635,7 +40674,7 @@ def graph.expr_fragment.copy_expression_kind_into_fragment
       ok (r1, tables, functions, func_map)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_expression_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1677:0-1701:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1700:0-1724:1 -/
 def graph.expr_fragment.copy_expression_into_fragment
   (graph1 : graph.PlanGraph) (expr : graph.expression.Expression)
   (tables : graph.expr_fragment.CompactTableBuilder)
@@ -40698,7 +40737,7 @@ def graph.expr_fragment.copy_expression_into_fragment
       ok (r1, tables1, functions, func_map)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_reachable_expressions_into_fragment]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1644:4-1661:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1667:4-1684:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_reachable_expressions_into_fragment_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -40786,7 +40825,7 @@ def graph.expr_fragment.copy_reachable_expressions_into_fragment_loop.body
       func_map))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_reachable_expressions_into_fragment]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1644:4-1661:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1667:4-1684:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_reachable_expressions_into_fragment_loop
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -40816,7 +40855,7 @@ def graph.expr_fragment.copy_reachable_expressions_into_fragment_loop
     (tables, functions, func_map, expr_map, expressions, i2)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_reachable_expressions_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1634:0-1661:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1657:0-1684:1 -/
 def graph.expr_fragment.copy_reachable_expressions_into_fragment
   (graph1 : graph.PlanGraph) (reachable_exprs : Slice Bool)
   (tables : graph.expr_fragment.CompactTableBuilder)
@@ -40840,7 +40879,7 @@ def graph.expr_fragment.copy_reachable_expressions_into_fragment
     functions func_map expr_map expressions 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::copy_field_slice]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1412:4-1417:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1435:4-1440:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_field_slice_loop.body
   (graph1 : graph.PlanGraph) (fields : Slice graph.data_type.Field)
@@ -40874,7 +40913,7 @@ def graph.expr_fragment.copy_field_slice_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_field_slice]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1412:4-1417:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1435:4-1440:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_field_slice_loop
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
@@ -40889,7 +40928,7 @@ def graph.expr_fragment.copy_field_slice_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_field_slice]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1405:0-1417:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1428:0-1440:1 -/
 def graph.expr_fragment.copy_field_slice
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
   (fields : Slice graph.data_type.Field) :
@@ -40901,7 +40940,7 @@ def graph.expr_fragment.copy_field_slice
   graph.expr_fragment.copy_field_slice_loop graph1 tables fields out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::copy_relation_schema]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1390:4-1403:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1413:4-1426:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_relation_schema_loop.body
   (graph1 : graph.PlanGraph) (v : alloc.vec.Vec graph.data_type.Attribute)
@@ -40953,7 +40992,7 @@ def graph.expr_fragment.copy_relation_schema_loop.body
       ok (done (r1, { tables with symbols := st }))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_relation_schema]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1390:4-1403:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1413:4-1426:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_relation_schema_loop
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
@@ -40969,7 +41008,7 @@ def graph.expr_fragment.copy_relation_schema_loop
     (tables, attributes, i)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_relation_schema]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1383:0-1403:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1406:0-1426:1 -/
 def graph.expr_fragment.copy_relation_schema
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
   (schema : graph.data_type.RelationSchema) :
@@ -40982,7 +41021,7 @@ def graph.expr_fragment.copy_relation_schema
     schema.metadata attributes 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::is_disallowed_in_expression_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1025:0-1035:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1028:0-1038:1 -/
 def graph.expr_fragment.is_disallowed_in_expression_fragment
   (kind : graph.expression.ExpressionKind) : RustM Bool := do
   match kind with
@@ -41021,7 +41060,7 @@ def graph.expr_fragment.is_disallowed_in_expression_fragment
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::expr_fragment::visit_fragment_expr]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 988:0-1011:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 991:0-1014:1 -/
 def graph.expr_fragment.visit_fragment_expr
   (graph1 : graph.PlanGraph) (id : graph.id.ExpressionId)
   (reachable : Slice Bool) (stack : alloc.vec.Vec graph.id.ExpressionId) :
@@ -41056,7 +41095,7 @@ def graph.expr_fragment.visit_fragment_expr
         ok (core.result.Result.Ok (), reachable1, stack1)
 
 /-- [sail_plan_core::graph::expr_fragment::collect_initial_fragment_stack]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 975:4-986:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 978:4-989:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.collect_initial_fragment_stack_loop.body
   (expr_count : Std.Usize) (roots : Slice graph.id.ExpressionId)
@@ -41080,7 +41119,7 @@ def graph.expr_fragment.collect_initial_fragment_stack_loop.body
   else ok (done (core.result.Result.Ok stack))
 
 /-- [sail_plan_core::graph::expr_fragment::collect_initial_fragment_stack]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 975:4-986:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 978:4-989:1 -/
 @[rust_loop]
 def graph.expr_fragment.collect_initial_fragment_stack_loop
   (expr_count : Std.Usize) (roots : Slice graph.id.ExpressionId)
@@ -41095,7 +41134,7 @@ def graph.expr_fragment.collect_initial_fragment_stack_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::expr_fragment::collect_initial_fragment_stack]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 969:0-986:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 972:0-989:1 -/
 def graph.expr_fragment.collect_initial_fragment_stack
   (expr_count : Std.Usize) (roots : Slice graph.id.ExpressionId) :
   RustM (core.result.Result (alloc.vec.Vec graph.id.ExpressionId)
@@ -41107,7 +41146,7 @@ def graph.expr_fragment.collect_initial_fragment_stack
     stack 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::collect_reachable_fragment_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1019:4-1023:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1022:4-1026:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.collect_reachable_fragment_expressions_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -41155,7 +41194,7 @@ def graph.expr_fragment.collect_reachable_fragment_expressions_loop.body
       ok (done r1)
 
 /-- [sail_plan_core::graph::expr_fragment::collect_reachable_fragment_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1019:4-1023:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1022:4-1026:1 -/
 @[rust_loop]
 def graph.expr_fragment.collect_reachable_fragment_expressions_loop
   (stack : alloc.vec.Vec graph.id.ExpressionId) (pr : graph.PlanRoot)
@@ -41175,7 +41214,7 @@ def graph.expr_fragment.collect_reachable_fragment_expressions_loop
     (stack, reachable)
 
 /-- [sail_plan_core::graph::expr_fragment::collect_reachable_fragment_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1013:0-1023:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1016:0-1026:1 -/
 def graph.expr_fragment.collect_reachable_fragment_expressions
   (graph1 : graph.PlanGraph) (roots : Slice graph.id.ExpressionId) :
   RustM (core.result.Result (alloc.vec.Vec Bool) error.PlanError)
@@ -41396,7 +41435,7 @@ def graph.expr_fragment.PlanGraph.extract_expression_fragment
     ok (core.result.Result.Err (error.PlanError.InvalidStorage o))
 
 /-- [sail_plan_core::graph::expr_fragment::require_sym]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1940:0-1947:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1963:0-1970:1 -/
 def graph.expr_fragment.require_sym
   (map : Slice graph.id.SymbolId) (id : graph.id.SymbolId) :
   RustM (core.result.Result graph.id.SymbolId error.PlanError)
@@ -41412,7 +41451,7 @@ def graph.expr_fragment.require_sym
   | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_sym_slice]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2219:4-2224:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2246:4-2251:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_sym_slice_loop.body
   (symbols : Slice graph.id.SymbolId) (symbol_map : Slice graph.id.SymbolId)
@@ -41440,7 +41479,7 @@ def graph.expr_fragment.remap_sym_slice_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_sym_slice]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2219:4-2224:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2246:4-2251:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_sym_slice_loop
   (symbols : Slice graph.id.SymbolId) (symbol_map : Slice graph.id.SymbolId)
@@ -41453,7 +41492,7 @@ def graph.expr_fragment.remap_sym_slice_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_sym_slice]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2216:0-2224:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2243:0-2251:1 -/
 def graph.expr_fragment.remap_sym_slice
   (symbols : Slice graph.id.SymbolId) (symbol_map : Slice graph.id.SymbolId) :
   RustM (core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)
@@ -41463,7 +41502,7 @@ def graph.expr_fragment.remap_sym_slice
   graph.expr_fragment.remap_sym_slice_loop symbols symbol_map out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_metadata_with_map]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2004:4-2013:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2027:4-2036:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_metadata_with_map_loop.body
   (v : alloc.vec.Vec graph.metadata.MetadataEntry)
@@ -41507,7 +41546,7 @@ def graph.expr_fragment.remap_metadata_with_map_loop.body
   else ok (done (core.result.Result.Ok { entries }))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_metadata_with_map]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2004:4-2013:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2027:4-2036:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_metadata_with_map_loop
   (v : alloc.vec.Vec graph.metadata.MetadataEntry)
@@ -41522,7 +41561,7 @@ def graph.expr_fragment.remap_metadata_with_map_loop
     (entries, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_metadata_with_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2001:0-2013:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2024:0-2036:1 -/
 def graph.expr_fragment.remap_metadata_with_map
   (metadata : graph.metadata.Metadata) (symbol_map : Slice graph.id.SymbolId) :
   RustM (core.result.Result graph.metadata.Metadata error.PlanError)
@@ -41533,7 +41572,7 @@ def graph.expr_fragment.remap_metadata_with_map
     entries 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::require_dt]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1949:0-1956:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1972:0-1979:1 -/
 def graph.expr_fragment.require_dt
   (map : Slice graph.id.DataTypeId) (id : graph.id.DataTypeId) :
   RustM (core.result.Result graph.id.DataTypeId error.PlanError)
@@ -41549,7 +41588,7 @@ def graph.expr_fragment.require_dt
   | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_field_with_maps]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2015:0-2026:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2038:0-2049:1 -/
 def graph.expr_fragment.remap_field_with_maps
   (field : graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
   (type_map : Slice graph.id.DataTypeId) :
@@ -41584,7 +41623,7 @@ def graph.expr_fragment.remap_field_with_maps
       residual
 
 /-- [sail_plan_core::graph::expr_fragment::import_lambda_params]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2256:4-2270:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2283:4-2297:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_lambda_params_loop.body
   (params : Slice graph.expression.LambdaParam)
@@ -41655,7 +41694,7 @@ def graph.expr_fragment.import_lambda_params_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::import_lambda_params]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2256:4-2270:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2283:4-2297:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_lambda_params_loop
   (params : Slice graph.expression.LambdaParam)
@@ -41670,7 +41709,7 @@ def graph.expr_fragment.import_lambda_params_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_lambda_params]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2249:0-2270:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2276:0-2297:1 -/
 def graph.expr_fragment.import_lambda_params
   (params : Slice graph.expression.LambdaParam)
   (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
@@ -41684,7 +41723,7 @@ def graph.expr_fragment.import_lambda_params
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::import_call_args]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2234:4-2247:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2261:4-2274:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_call_args_loop.body
   (args : Slice graph.expression.CallArgument)
@@ -41749,7 +41788,7 @@ def graph.expr_fragment.import_call_args_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::import_call_args]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2234:4-2247:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2261:4-2274:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_call_args_loop
   (args : Slice graph.expression.CallArgument)
@@ -41766,7 +41805,7 @@ def graph.expr_fragment.import_call_args_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_call_args]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2226:0-2247:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2253:0-2274:1 -/
 def graph.expr_fragment.import_call_args
   (args : Slice graph.expression.CallArgument)
   (symbol_map : Slice graph.id.SymbolId)
@@ -41781,7 +41820,7 @@ def graph.expr_fragment.import_call_args
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_opt_metadata_with_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1991:0-1999:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2014:0-2022:1 -/
 def graph.expr_fragment.remap_opt_metadata_with_map
   (metadata : core.option.Option graph.metadata.Metadata)
   (symbol_map : Slice graph.id.SymbolId) :
@@ -41803,7 +41842,7 @@ def graph.expr_fragment.remap_opt_metadata_with_map
         error.PlanError) residual
 
 /-- [sail_plan_core::graph::expr_fragment::require_fn]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1967:0-1974:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1990:0-1997:1 -/
 def graph.expr_fragment.require_fn
   (map : Slice graph.id.FunctionId) (id : graph.id.FunctionId) :
   RustM (core.result.Result graph.id.FunctionId error.PlanError)
@@ -41819,7 +41858,7 @@ def graph.expr_fragment.require_fn
   | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_core::graph::expr_fragment::require_val]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1958:0-1965:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1981:0-1988:1 -/
 def graph.expr_fragment.require_val
   (map : Slice graph.id.ValueId) (id : graph.id.ValueId) :
   RustM (core.result.Result graph.id.ValueId error.PlanError)
@@ -41835,7 +41874,7 @@ def graph.expr_fragment.require_val
   | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_core::graph::expr_fragment::import_fragment_expression_kind]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2362:0-2584:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2389:0-2611:1 -/
 def graph.expr_fragment.import_fragment_expression_kind
   (graph1 : graph.PlanGraph) (kind : graph.expression.ExpressionKind)
   (origin : graph.origin.Origin) (symbol_map : Slice graph.id.SymbolId)
@@ -42772,7 +42811,7 @@ def graph.expr_fragment.import_fragment_expression_kind
       ok (r1, graph1)
 
 /-- [sail_plan_core::graph::expr_fragment::import_fragment_expression]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2336:0-2360:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2363:0-2387:1 -/
 def graph.expr_fragment.import_fragment_expression
   (graph1 : graph.PlanGraph) (expr : graph.expression.Expression)
   (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
@@ -42836,7 +42875,7 @@ def graph.expr_fragment.import_fragment_expression
       ok (r1, graph1)
 
 /-- [sail_plan_core::graph::expr_fragment::import_one_fragment_expression_or_slot]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2303:0-2334:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2330:0-2361:1 -/
 def graph.expr_fragment.import_one_fragment_expression_or_slot
   (graph1 : graph.PlanGraph) (expr : graph.expression.Expression)
   (arg_bindings : Slice graph.id.ExpressionId)
@@ -43308,7 +43347,7 @@ def graph.expr_fragment.import_one_fragment_expression_or_slot
       ok (r1, graph2)
 
 /-- [sail_plan_core::graph::expr_fragment::import_all_fragment_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2284:4-2300:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2311:4-2327:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_all_fragment_expressions_loop.body
   (expressions : Slice graph.expression.Expression)
@@ -43351,7 +43390,7 @@ def graph.expr_fragment.import_all_fragment_expressions_loop.body
   else ok (done (core.result.Result.Ok expr_map, graph1))
 
 /-- [sail_plan_core::graph::expr_fragment::import_all_fragment_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2284:4-2300:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2311:4-2327:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_all_fragment_expressions_loop
   (graph1 : graph.PlanGraph) (expressions : Slice graph.expression.Expression)
@@ -43372,7 +43411,7 @@ def graph.expr_fragment.import_all_fragment_expressions_loop
     (graph1, expr_map, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_all_fragment_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2272:0-2300:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2299:0-2327:1 -/
 def graph.expr_fragment.import_all_fragment_expressions
   (graph1 : graph.PlanGraph) (expressions : Slice graph.expression.Expression)
   (arg_bindings : Slice graph.id.ExpressionId)
@@ -43512,7 +43551,7 @@ def graph.resources.PlanResources.add_function
     ok (core.result.Result.Err (error.PlanError.InvalidGraph o), self)
 
 /-- [sail_plan_core::graph::expr_fragment::import_function_defs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2196:4-2214:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2223:4-2241:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_function_defs_loop.body
   (functions : Slice graph.resources.FunctionDefinition)
@@ -43573,7 +43612,7 @@ def graph.expr_fragment.import_function_defs_loop.body
   else ok (done (core.result.Result.Ok map, graph1))
 
 /-- [sail_plan_core::graph::expr_fragment::import_function_defs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2196:4-2214:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2223:4-2241:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_function_defs_loop
   (graph1 : graph.PlanGraph)
@@ -43590,7 +43629,7 @@ def graph.expr_fragment.import_function_defs_loop
     (graph1, map, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_function_defs]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2189:0-2214:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2216:0-2241:1 -/
 def graph.expr_fragment.import_function_defs
   (graph1 : graph.PlanGraph)
   (functions : Slice graph.resources.FunctionDefinition)
@@ -43604,7 +43643,7 @@ def graph.expr_fragment.import_function_defs
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_one_opt_value_with_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2123:0-2131:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2150:0-2158:1 -/
 def graph.expr_fragment.remap_one_opt_value_with_map
   (item : core.option.Option graph.id.ValueId)
   (value_map : Slice graph.id.ValueId) :
@@ -43626,7 +43665,7 @@ def graph.expr_fragment.remap_one_opt_value_with_map
         error.PlanError) residual
 
 /-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_map]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2139:4-2144:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2166:4-2171:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_opt_values_with_map_loop.body
   (items : Slice (core.option.Option graph.id.ValueId))
@@ -43656,7 +43695,7 @@ def graph.expr_fragment.remap_opt_values_with_map_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_map]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2139:4-2144:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2166:4-2171:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_opt_values_with_map_loop
   (items : Slice (core.option.Option graph.id.ValueId))
@@ -43671,7 +43710,7 @@ def graph.expr_fragment.remap_opt_values_with_map_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_map]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2133:0-2144:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2160:0-2171:1 -/
 def graph.expr_fragment.remap_opt_values_with_map
   (items : Slice (core.option.Option graph.id.ValueId))
   (value_map : Slice graph.id.ValueId) :
@@ -43685,7 +43724,7 @@ def graph.expr_fragment.remap_opt_values_with_map
     0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_single_value]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2146:0-2167:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2173:0-2194:1 -/
 def graph.expr_fragment.remap_single_value
   (val : graph.value.Value) (symbol_map : Slice graph.id.SymbolId)
   (value_map : Slice graph.id.ValueId) :
@@ -43814,7 +43853,7 @@ def graph.expr_fragment.remap_single_value
         graph.value.Value (core.convert.From.Blanket error.PlanError) residual
 
 /-- [sail_plan_core::graph::expr_fragment::import_value_store]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2176:4-2187:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2203:4-2214:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_value_store_loop.body
   (src_values : graph.value.ValueStore) (symbol_map : Slice graph.id.SymbolId)
@@ -43862,7 +43901,7 @@ def graph.expr_fragment.import_value_store_loop.body
   else ok (done (core.result.Result.Ok value_map, graph1))
 
 /-- [sail_plan_core::graph::expr_fragment::import_value_store]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2176:4-2187:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2203:4-2214:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_value_store_loop
   (graph1 : graph.PlanGraph) (src_values : graph.value.ValueStore)
@@ -43878,7 +43917,7 @@ def graph.expr_fragment.import_value_store_loop
     (graph1, value_map, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_value_store]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2169:0-2187:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2196:0-2214:1 -/
 def graph.expr_fragment.import_value_store
   (graph1 : graph.PlanGraph) (src_values : graph.value.ValueStore)
   (symbol_map : Slice graph.id.SymbolId) :
@@ -43891,7 +43930,7 @@ def graph.expr_fragment.import_value_store
     value_map 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_maps]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2049:4-2057:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2072:4-2080:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_union_fields_with_maps_loop.body
   (fields : Slice graph.data_type.UnionField)
@@ -43922,7 +43961,7 @@ def graph.expr_fragment.remap_union_fields_with_maps_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_maps]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2049:4-2057:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2072:4-2080:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_union_fields_with_maps_loop
   (fields : Slice graph.data_type.UnionField)
@@ -43938,7 +43977,7 @@ def graph.expr_fragment.remap_union_fields_with_maps_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_maps]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2042:0-2057:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2065:0-2080:1 -/
 def graph.expr_fragment.remap_union_fields_with_maps
   (fields : Slice graph.data_type.UnionField)
   (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
@@ -43952,7 +43991,7 @@ def graph.expr_fragment.remap_union_fields_with_maps
     type_map out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_maps]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2035:4-2040:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2058:4-2063:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.remap_struct_fields_with_maps_loop.body
   (fields : Slice graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
@@ -43981,7 +44020,7 @@ def graph.expr_fragment.remap_struct_fields_with_maps_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_maps]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2035:4-2040:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2058:4-2063:1 -/
 @[rust_loop]
 def graph.expr_fragment.remap_struct_fields_with_maps_loop
   (fields : Slice graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
@@ -43997,7 +44036,7 @@ def graph.expr_fragment.remap_struct_fields_with_maps_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_maps]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2028:0-2040:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2051:0-2063:1 -/
 def graph.expr_fragment.remap_struct_fields_with_maps
   (fields : Slice graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
   (type_map : Slice graph.id.DataTypeId) :
@@ -44010,7 +44049,7 @@ def graph.expr_fragment.remap_struct_fields_with_maps
     type_map out 0#usize
 
 /-- [sail_plan_core::graph::expr_fragment::remap_single_data_type]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2059:0-2106:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2082:0-2133:1 -/
 def graph.expr_fragment.remap_single_data_type
   (dt : graph.data_type.DataType) (symbol_map : Slice graph.id.SymbolId)
   (type_map : Slice graph.id.DataTypeId) :
@@ -44245,12 +44284,28 @@ def graph.expr_fragment.remap_single_data_type
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
         residual
-  | graph.data_type.DataType.Dictionary _ _ =>
-    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
-    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Dictionary key value =>
+    let r ← graph.expr_fragment.require_dt type_map key
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.require_dt type_map value
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.data_type.DataType.Dictionary val
+          val1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+        residual
 
 /-- [sail_plan_core::graph::expr_fragment::import_data_type_table]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2115:4-2121:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2142:4-2148:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_data_type_table_loop.body
   (src_types : Slice graph.data_type.DataType)
@@ -44291,7 +44346,7 @@ def graph.expr_fragment.import_data_type_table_loop.body
   else ok (done (core.result.Result.Ok type_map, graph1))
 
 /-- [sail_plan_core::graph::expr_fragment::import_data_type_table]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2115:4-2121:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2142:4-2148:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_data_type_table_loop
   (graph1 : graph.PlanGraph) (src_types : Slice graph.data_type.DataType)
@@ -44307,7 +44362,7 @@ def graph.expr_fragment.import_data_type_table_loop
     (graph1, type_map, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_data_type_table]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2108:0-2121:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2135:0-2148:1 -/
 def graph.expr_fragment.import_data_type_table
   (graph1 : graph.PlanGraph) (src_types : Slice graph.data_type.DataType)
   (symbol_map : Slice graph.id.SymbolId) :
@@ -44327,7 +44382,7 @@ def graph.symbol.SymbolTable.len
   alloc.vec.Vec.len self.entries
 
 /-- [sail_plan_core::graph::expr_fragment::import_symbol_table]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1979:4-1989:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2002:4-2012:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_symbol_table_loop.body
   (src : graph.symbol.SymbolTable) (graph1 : graph.PlanGraph)
@@ -44363,7 +44418,7 @@ def graph.expr_fragment.import_symbol_table_loop.body
   else ok (done (core.result.Result.Ok map, graph1))
 
 /-- [sail_plan_core::graph::expr_fragment::import_symbol_table]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1979:4-1989:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2002:4-2012:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_symbol_table_loop
   (graph1 : graph.PlanGraph) (src : graph.symbol.SymbolTable)
@@ -44377,7 +44432,7 @@ def graph.expr_fragment.import_symbol_table_loop
     (graph1, map, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_symbol_table]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1976:0-1989:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1999:0-2012:1 -/
 def graph.expr_fragment.import_symbol_table
   (graph1 : graph.PlanGraph) (src : graph.symbol.SymbolTable) :
   RustM ((core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)

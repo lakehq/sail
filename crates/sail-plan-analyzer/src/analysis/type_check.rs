@@ -193,10 +193,16 @@ impl PropagateTypes {
 
 fn propagate_ready_in_place(graph: &mut PlanGraph) {
     let mut known_attributes = collect_known_attributes(graph);
+    let mut visited = vec![false; graph.expressions().len()];
     let rel_count = graph.relations().len();
     let mut r = 0usize;
     while r < rel_count {
-        propagate_relation_in_place(graph, RelationId(r as u32), &mut known_attributes);
+        propagate_relation_in_place(
+            graph,
+            RelationId(r as u32),
+            &mut known_attributes,
+            visited.as_mut_slice(),
+        );
         r += 1;
     }
     if let PlanRoot::Command(cmd_id) = graph.root() {
@@ -204,7 +210,12 @@ fn propagate_ready_in_place(graph: &mut PlanGraph) {
         if let Some(cmd) = graph.command(cmd_id) {
             cmd.push_expressions(&mut cmd_exprs);
         }
-        propagate_exprs_in_place(graph, cmd_exprs.as_slice(), known_attributes.as_slice());
+        propagate_exprs_in_place(
+            graph,
+            cmd_exprs.as_slice(),
+            known_attributes.as_slice(),
+            visited.as_mut_slice(),
+        );
     }
 }
 
@@ -212,13 +223,19 @@ fn propagate_relation_in_place(
     graph: &mut PlanGraph,
     rel_id: RelationId,
     known_attributes: &mut Vec<Option<Field>>,
+    visited: &mut [bool],
 ) {
     let Some(rel) = graph.relation(rel_id) else {
         return;
     };
     let mut root_exprs = Vec::new();
     rel.kind.push_root_expressions(&mut root_exprs);
-    propagate_exprs_in_place(graph, root_exprs.as_slice(), known_attributes.as_slice());
+    propagate_exprs_in_place(
+        graph,
+        root_exprs.as_slice(),
+        known_attributes.as_slice(),
+        visited,
+    );
     update_simple_relation_schema_in_place(graph, rel_id);
     record_relation_attributes(graph, rel_id, known_attributes);
 }
@@ -244,11 +261,10 @@ fn propagate_exprs_in_place(
     graph: &mut PlanGraph,
     roots: &[ExpressionId],
     known_attributes: &[Option<Field>],
+    visited: &mut [bool],
 ) {
     let mut stack = Vec::with_capacity(roots.len());
     push_expr_slice(&mut stack, roots);
-    let expr_len = graph.expressions().len();
-    let mut visited = vec![false; expr_len];
     while let Some(id) = stack.pop() {
         let idx = id.0 as usize;
         if idx >= visited.len() || visited[idx] {

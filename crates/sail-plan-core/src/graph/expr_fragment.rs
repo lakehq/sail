@@ -772,6 +772,9 @@ fn is_data_type_valid(symbols: &SymbolTable, dt: &DataType, max_type_rank: usize
         DataType::Union { fields, .. } => {
             are_union_fields_valid(symbols, max_type_rank, fields.as_slice())
         }
+        DataType::Dictionary { key, value } => {
+            (key.0 as usize) < max_type_rank && (value.0 as usize) < max_type_rank
+        }
         _ => true,
     }
 }
@@ -1082,6 +1085,10 @@ fn push_data_type_children(dt: &DataType, stack: &mut Vec<DataTypeId>) {
             stack.push(value.data_type);
         }
         DataType::Union { fields, .. } => push_union_field_types(fields.as_slice(), stack),
+        DataType::Dictionary { key, value } => {
+            stack.push(*key);
+            stack.push(*value);
+        }
         _ => {}
     }
 }
@@ -1317,6 +1324,22 @@ fn remap_data_type_with_opt_map(
             )?,
             mode: *mode,
         }),
+        DataType::Dictionary { key, value } => {
+            let Some(&Some(mapped_key)) = type_map.get(key.0 as usize) else {
+                return Err(PlanError::InvalidIndex {
+                    origin: Origin::none(),
+                });
+            };
+            let Some(&Some(mapped_value)) = type_map.get(value.0 as usize) else {
+                return Err(PlanError::InvalidIndex {
+                    origin: Origin::none(),
+                });
+            };
+            Ok(DataType::Dictionary {
+                key: mapped_key,
+                value: mapped_value,
+            })
+        }
         other => Ok(other.clone()),
     }
 }
@@ -2100,6 +2123,10 @@ fn remap_single_data_type(
         DataType::Union { fields, mode } => Ok(DataType::Union {
             fields: remap_union_fields_with_maps(fields.as_slice(), symbol_map, type_map)?,
             mode: *mode,
+        }),
+        DataType::Dictionary { key, value } => Ok(DataType::Dictionary {
+            key: require_dt(type_map, *key)?,
+            value: require_dt(type_map, *value)?,
         }),
         other => Ok(other.clone()),
     }

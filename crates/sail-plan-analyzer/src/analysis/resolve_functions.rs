@@ -193,6 +193,7 @@ pub fn collect_pending_functions(graph: &PlanGraph) -> PlanResult<Vec<PendingFun
     let relations = graph.relations();
     let mut rel_has_pending = vec![false; relations.len()];
     let mut rel_blocked = vec![false; relations.len()];
+    let mut visited = vec![false; graph.expressions().len()];
     let mut pending = Vec::new();
     let mut i = 0;
     while i < relations.len() {
@@ -203,6 +204,7 @@ pub fn collect_pending_functions(graph: &PlanGraph) -> PlanResult<Vec<PendingFun
                 i,
                 &mut rel_has_pending,
                 &mut rel_blocked,
+                visited.as_mut_slice(),
                 &mut pending,
             );
         }
@@ -216,6 +218,7 @@ pub fn collect_pending_functions(graph: &PlanGraph) -> PlanResult<Vec<PendingFun
             cmd,
             rel_has_pending.as_slice(),
             rel_blocked.as_slice(),
+            visited.as_mut_slice(),
             &mut pending,
         );
     }
@@ -227,6 +230,7 @@ fn collect_command_pending_functions(
     cmd: &sail_plan_core::graph::Command,
     rel_has_pending: &[bool],
     rel_blocked: &[bool],
+    visited: &mut [bool],
     pending: &mut Vec<PendingFunctionItem>,
 ) {
     let mut inputs = Vec::new();
@@ -245,7 +249,7 @@ fn collect_command_pending_functions(
     if any_expr_stack_subquery_blocked(graph, exprs.clone(), rel_has_pending, rel_blocked) {
         return;
     }
-    collect_expr_stack_pending_functions(graph, exprs, pending);
+    collect_expr_stack_pending_functions(graph, exprs, visited, pending);
 }
 
 fn step_collect_pending_relation(
@@ -254,14 +258,17 @@ fn step_collect_pending_relation(
     index: usize,
     rel_has_pending: &mut [bool],
     rel_blocked: &mut [bool],
+    visited: &mut [bool],
     pending: &mut Vec<PendingFunctionItem>,
 ) {
     let blocked = any_child_blocked(graph, kind, rel_has_pending, rel_blocked);
     rel_blocked[index] = blocked;
-    let has_any = relation_has_pending_function(graph, kind);
-    rel_has_pending[index] = has_any;
-    if has_any && !blocked {
-        collect_relation_pending_functions(graph, kind, pending);
+    if !blocked {
+        let has_any = relation_has_pending_function(graph, kind);
+        rel_has_pending[index] = has_any;
+        if has_any {
+            collect_relation_pending_functions(graph, kind, visited, pending);
+        }
     }
 }
 
@@ -356,19 +363,20 @@ fn relation_has_pending_function(
 fn collect_relation_pending_functions(
     graph: &PlanGraph,
     kind: &sail_plan_core::graph::RelationKind,
+    visited: &mut [bool],
     pending: &mut Vec<PendingFunctionItem>,
 ) {
     let mut stack = Vec::new();
     kind.push_root_expressions(&mut stack);
-    collect_expr_stack_pending_functions(graph, stack, pending);
+    collect_expr_stack_pending_functions(graph, stack, visited, pending);
 }
 
 fn collect_expr_stack_pending_functions(
     graph: &PlanGraph,
     mut stack: Vec<ExpressionId>,
+    visited: &mut [bool],
     pending: &mut Vec<PendingFunctionItem>,
 ) {
-    let mut visited = vec![false; graph.expressions().len()];
     while let Some(id) = stack.pop() {
         let idx = id.0 as usize;
         if idx >= visited.len() || visited[idx] {

@@ -168,6 +168,12 @@ pub fn data_type_to_arrow(
             Ok(arrow_schema::DataType::Union(union_fields, union_mode))
         }
         DataType::Dictionary { key, value } => {
+            if key.0 >= id.0 || value.0 >= id.0 {
+                return Err(PlanBackendError::Admission(format!(
+                    "cyclic or out-of-order dictionary data type id {} (key={}, value={})",
+                    id.0, key.0, value.0
+                )));
+            }
             let key = data_type_to_arrow(symbols, data_types, *key)?;
             let value = data_type_to_arrow(symbols, data_types, *value)?;
             Ok(arrow_schema::DataType::Dictionary(

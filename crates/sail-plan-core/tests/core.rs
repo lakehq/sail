@@ -609,3 +609,62 @@ fn test_m2_expression_comparison_modifiers_and_sharing_safety() -> Result<(), Pl
     };
     Ok(())
 }
+
+#[test]
+fn test_dictionary_data_type_compact_table_and_fragment_roundtrip() -> Result<(), PlanError> {
+    let mut graph = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+    // Seed several unrelated types first so the dictionary key/value IDs are non-zero.
+    let _pad0 = graph.add_data_type(DataType::Boolean)?;
+    let _pad1 = graph.add_data_type(DataType::Int8)?;
+    let _pad2 = graph.add_data_type(DataType::Int16)?;
+    let _pad3 = graph.add_data_type(DataType::Int32)?;
+    let key_ty = graph.add_data_type(DataType::Int64)?;
+    let val_ty = graph.add_data_type(DataType::Utf8)?;
+    let dict_ty = graph.add_data_type(DataType::Dictionary {
+        key: key_ty,
+        value: val_ty,
+    })?;
+    let col_sym = graph.intern_symbol("k")?;
+    let field = Field::new(col_sym, dict_ty, true);
+
+    let mut builder = sail_plan_core::graph::CompactTableBuilder::new(
+        graph.data_types().len(),
+        graph.values().len(),
+    );
+    let copied = builder.copy_field(graph.symbols(), graph.data_types(), &field)?;
+    let (_syms, types, _vals) = builder.into_parts();
+    assert_eq!(types.len(), 3);
+    let DataType::Dictionary { key, value } = types[copied.data_type.0 as usize] else {
+        return Err(PlanError::InvalidGraph {
+            origin: Origin::none(),
+        });
+    };
+    assert!(key.0 < copied.data_type.0);
+    assert!(value.0 < copied.data_type.0);
+    assert_eq!(types[key.0 as usize], DataType::Int64);
+    assert_eq!(types[value.0 as usize], DataType::Utf8);
+
+    // Also verify ExpressionFragment extract + validate + import round-trip for Dictionary.
+    let slot = graph.build_argument_slot(0, field.clone(), Origin::none())?;
+    let frag = graph.extract_expression_fragment(&[slot], None, vec![field])?;
+    frag.validate()?;
+
+    let mut dst = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+    let dst_key = dst.add_data_type(DataType::Int64)?;
+    let dst_val = dst.add_data_type(DataType::Utf8)?;
+    let dst_dict = dst.add_data_type(DataType::Dictionary {
+        key: dst_key,
+        value: dst_val,
+    })?;
+    let dst_sym = dst.intern_symbol("k")?;
+    let dst_attr = dst.allocate_attribute_id()?;
+    let col = dst.build_column(
+        ColumnReference::Resolved(dst_attr),
+        Deferred::Ready(Field::new(dst_sym, dst_dict, true)),
+        Deferred::Ready(ExpressionProperties::pure_total()),
+        Origin::none(),
+    )?;
+    let roots = dst.import_expression_fragment(&frag, &[col], None)?;
+    assert_eq!(roots, vec![col]);
+    Ok(())
+}
