@@ -159,7 +159,50 @@ fn build_physical_expression_inner(
             )?;
             match operator {
                 UnaryOperator::Not => Ok(Arc::new(NotExpr::new(child))),
-                UnaryOperator::Negate => Ok(Arc::new(NegativeExpr::new(child))),
+                UnaryOperator::Negate => {
+                    let schema = multi_input.effective_schema(input_schema);
+                    let child_type = child.data_type(schema.as_ref())?;
+                    let ansi_mode = graph.context().semantic.ansi_mode;
+                    match child_type {
+                        arrow_schema::DataType::Duration(_) => {
+                            let udf = datafusion_expr::ScalarUDF::from(
+                                sail_function::scalar::datetime::negate_duration::NegateDuration::new(
+                                ),
+                            );
+                            wrap_scalar_udf_call(udf, vec![child], schema.as_ref())
+                        }
+                        arrow_schema::DataType::Utf8
+                        | arrow_schema::DataType::LargeUtf8
+                        | arrow_schema::DataType::Utf8View => {
+                            let casted: Arc<dyn PhysicalExpr> = if ansi_mode {
+                                let options = CastOptions {
+                                    safe: false,
+                                    ..CastOptions::default()
+                                };
+                                Arc::new(CastExpr::new(
+                                    child,
+                                    arrow_schema::DataType::Float64,
+                                    Some(options),
+                                ))
+                            } else {
+                                Arc::new(TryCastExpr::new(child, arrow_schema::DataType::Float64))
+                            };
+                            let udf = datafusion_expr::ScalarUDF::from(
+                                sail_function::scalar::math::negative::Negative::new(ansi_mode),
+                            );
+                            wrap_scalar_udf_call(udf, vec![casted], schema.as_ref())
+                        }
+                        arrow_schema::DataType::Float16
+                        | arrow_schema::DataType::Float32
+                        | arrow_schema::DataType::Float64 => Ok(Arc::new(NegativeExpr::new(child))),
+                        _ => {
+                            let udf = datafusion_expr::ScalarUDF::from(
+                                sail_function::scalar::math::negative::Negative::new(ansi_mode),
+                            );
+                            wrap_scalar_udf_call(udf, vec![child], schema.as_ref())
+                        }
+                    }
+                }
                 UnaryOperator::BitwiseNot => {
                     let df_schema = input_schema.as_ref();
                     let child_type = child.data_type(df_schema)?;
@@ -310,23 +353,72 @@ fn build_physical_expression_inner(
                     left.data_type(schema.as_ref()),
                     right.data_type(schema.as_ref()),
                 )
-                && let (
+            {
+                if let (
                     arrow_schema::DataType::Struct(left_fields),
                     arrow_schema::DataType::Struct(right_fields),
                 ) = (&left_dt, &right_dt)
-                && left_fields.len() == right_fields.len()
-            {
-                let renamed = build_positional_struct_rename_type(&right_dt, &left_dt);
-                let right = if renamed != right_dt {
-                    wrap_struct_rename(right, renamed, schema.as_ref())?
-                } else {
-                    right
-                };
-                return Ok(Arc::new(BinaryExpr::new(
-                    left,
-                    to_datafusion_operator(*operator),
-                    right,
-                )));
+                    && left_fields.len() == right_fields.len()
+                {
+                    let renamed = build_positional_struct_rename_type(&right_dt, &left_dt);
+                    let right = if renamed != right_dt {
+                        wrap_struct_rename(right, renamed, schema.as_ref())?
+                    } else {
+                        right
+                    };
+                    return Ok(Arc::new(BinaryExpr::new(
+                        left,
+                        to_datafusion_operator(*operator),
+                        right,
+                    )));
+                }
+                if left_dt != right_dt
+                    && matches!(
+                        &left_dt,
+                        arrow_schema::DataType::Decimal32(_, _)
+                            | arrow_schema::DataType::Decimal64(_, _)
+                            | arrow_schema::DataType::Decimal128(_, _)
+                            | arrow_schema::DataType::Decimal256(_, _)
+                    )
+                    && matches!(
+                        &right_dt,
+                        arrow_schema::DataType::Decimal32(_, _)
+                            | arrow_schema::DataType::Decimal64(_, _)
+                            | arrow_schema::DataType::Decimal128(_, _)
+                            | arrow_schema::DataType::Decimal256(_, _)
+                    )
+                {
+                    let target_dt = match (&left_dt, &right_dt) {
+                        (arrow_schema::DataType::Decimal256(p, s), _)
+                        | (_, arrow_schema::DataType::Decimal256(p, s)) => {
+                            arrow_schema::DataType::Decimal256(*p, *s)
+                        }
+                        (arrow_schema::DataType::Decimal128(p, s), _)
+                        | (_, arrow_schema::DataType::Decimal128(p, s)) => {
+                            arrow_schema::DataType::Decimal128(*p, *s)
+                        }
+                        (arrow_schema::DataType::Decimal64(p, s), _)
+                        | (_, arrow_schema::DataType::Decimal64(p, s)) => {
+                            arrow_schema::DataType::Decimal64(*p, *s)
+                        }
+                        _ => left_dt.clone(),
+                    };
+                    let left: Arc<dyn PhysicalExpr> = if left_dt == target_dt {
+                        left
+                    } else {
+                        Arc::new(CastExpr::new(left, target_dt.clone(), None))
+                    };
+                    let right: Arc<dyn PhysicalExpr> = if right_dt == target_dt {
+                        right
+                    } else {
+                        Arc::new(CastExpr::new(right, target_dt, None))
+                    };
+                    return Ok(Arc::new(BinaryExpr::new(
+                        left,
+                        to_datafusion_operator(*operator),
+                        right,
+                    )));
+                }
             }
             let right = if !graph.context().semantic.ansi_mode
                 && matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo)
@@ -370,20 +462,26 @@ fn build_physical_expression_inner(
                 .map(|f| f.name().clone())
                 .unwrap_or_else(|_| "cast".to_string());
             let target_field = arrow_schema::Field::new(target_name, target_type, true);
-            let source_interval_meta =
-                graph
-                    .expression(cast.expression)
-                    .and_then(|e| match &e.field {
-                        Deferred::Ready(f) => f.metadata.entries.iter().find_map(|entry| {
-                            let key = graph.symbols().get(entry.key)?;
-                            if key == "SAIL::spark::interval" {
-                                graph.symbols().get(entry.value).map(str::to_owned)
-                            } else {
-                                None
-                            }
-                        }),
-                        Deferred::Pending(_) => None,
-                    });
+            let source_interval_meta = graph
+                .expression(cast.expression)
+                .and_then(|e| match &e.field {
+                    Deferred::Ready(f) => f.metadata.entries.iter().find_map(|entry| {
+                        let key = graph.symbols().get(entry.key)?;
+                        if key == sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY {
+                            graph.symbols().get(entry.value).map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    }),
+                    Deferred::Pending(_) => None,
+                })
+                .or_else(|| {
+                    child.return_field(schema.as_ref()).ok().and_then(|f| {
+                        f.metadata()
+                            .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                            .cloned()
+                    })
+                });
             build_physical_cast_with_interval_meta(
                 child,
                 &target_field,
@@ -652,11 +750,22 @@ fn build_physical_expression_inner(
                                 ScalarValue::Int64(Some(1)),
                             )),
                         ));
+                    let array_elem_return_field = match &child_dt {
+                        arrow_schema::DataType::List(item)
+                        | arrow_schema::DataType::LargeList(item)
+                        | arrow_schema::DataType::FixedSizeList(item, _) => Arc::new(
+                            return_field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(item.data_type().clone()),
+                        ),
+                        _ => return_field,
+                    };
                     Ok(Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
                         "array_element",
                         datafusion::functions_nested::extract::array_element_udf(),
                         vec![child_phys, one_based],
-                        return_field,
+                        array_elem_return_field,
                         Arc::new(datafusion::config::ConfigOptions::default()),
                     )))
                 }

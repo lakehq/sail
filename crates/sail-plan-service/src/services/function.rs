@@ -123,6 +123,7 @@ pub fn bind_function_request(
                 &argument_names,
                 &argument_aliases,
                 is_window,
+                Arc::clone(&config.pyspark_udf_config),
             )? {
                 BuiltPythonUdf::Scalar(udf) => {
                     context.register_udf(udf);
@@ -150,6 +151,7 @@ pub fn bind_function_request(
                         &argument_names,
                         &argument_aliases,
                         is_window,
+                        Arc::clone(&config.pyspark_udf_config),
                     )? {
                         BuiltPythonUdf::Scalar(udf) => {
                             context.register_udf(udf);
@@ -247,6 +249,7 @@ fn build_inline_python_udf(
     argument_names: &[String],
     kwarg_names: &[Option<String>],
     is_window: bool,
+    udf_config: Arc<PySparkUdfConfig>,
 ) -> PlanServiceResult<BuiltPythonUdf> {
     let spec::FunctionDefinition::PythonUdf {
         output_type,
@@ -273,6 +276,7 @@ fn build_inline_python_udf(
         kwarg_names,
         arrow_output_type,
         is_window,
+        udf_config,
     )
 }
 
@@ -283,6 +287,7 @@ fn build_catalog_python_udf(
     argument_names: &[String],
     kwarg_names: &[Option<String>],
     is_window: bool,
+    udf_config: Arc<PySparkUdfConfig>,
 ) -> PlanServiceResult<BuiltPythonUdf> {
     let arrow_output_type = unresolved
         .output_type()
@@ -299,6 +304,7 @@ fn build_catalog_python_udf(
         kwarg_names,
         arrow_output_type,
         is_window,
+        udf_config,
     )
 }
 
@@ -314,8 +320,8 @@ fn build_python_udf_common(
     kwarg_names: &[Option<String>],
     arrow_output_type: arrow_schema::DataType,
     is_window: bool,
+    udf_config: Arc<PySparkUdfConfig>,
 ) -> PlanServiceResult<BuiltPythonUdf> {
-    let udf_config = Arc::new(PySparkUdfConfig::default());
     let arg_offsets: Vec<usize> = (0..input_types.len()).collect();
     let payload = PySparkUdfPayload::build(
         python_version,

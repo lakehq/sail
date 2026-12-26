@@ -93,7 +93,13 @@ impl From<PlanError> for PlanBackendError {
         match error {
             PlanError::DataFusionError(e) => PlanBackendError::DataFusion(e),
             PlanError::ArrowError(e) => PlanBackendError::Arrow(e),
-            other => PlanBackendError::Unsupported(other.to_string()),
+            PlanError::AnalysisError(m) => PlanBackendError::Analysis(m),
+            PlanError::InvalidArgument(m) => PlanBackendError::InvalidArgument(m),
+            PlanError::MissingArgument(m) => PlanBackendError::MissingArgument(m),
+            PlanError::NotSupported(m) | PlanError::NotImplemented(m) => {
+                PlanBackendError::Unsupported(m)
+            }
+            PlanError::InternalError(m) => PlanBackendError::Admission(m),
         }
     }
 }

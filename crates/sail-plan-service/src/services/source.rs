@@ -174,7 +174,7 @@ pub async fn resolve_source_request(
                     "missing local relation payload for '{binding_id}'"
                 ))
             })?;
-            let (arrow_schema, batches) = decode_local_relation(payload)?;
+            let (arrow_schema, batches) = decode_local_relation(payload, config)?;
             let exec =
                 MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&arrow_schema), None)?;
             registry.register_local_relation(binding_id.clone(), exec);
@@ -333,7 +333,7 @@ async fn resolve_relation_extension(
                     ));
                 }
             };
-            let udf_config = Arc::new(sail_python_udf::config::PySparkUdfConfig::default());
+            let udf_config = Arc::clone(&config.pyspark_udf_config);
             let payload = sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload::build(
                 python_version,
                 command,
@@ -625,7 +625,6 @@ async fn resolve_inline_udtf_extension(
     use sail_plan_backend::kernel::build_physical_expression;
     use sail_plan_core::graph::{PlanRoot, RelationKind, SelectItem};
     use sail_python_udf::cereal::pyspark_udtf::PySparkUdtfPayload;
-    use sail_python_udf::config::PySparkUdfConfig;
     use sail_python_udf::get_udf_name;
     use sail_python_udf::udf::pyspark_udtf::{PySparkUDTF, PySparkUdtfKind};
 
@@ -736,7 +735,7 @@ async fn resolve_inline_udtf_extension(
         }
     }
 
-    let udf_config = Arc::new(PySparkUdfConfig::default());
+    let udf_config = Arc::clone(&config.pyspark_udf_config);
     let resolver = sail_common_datafusion::data_type::DataTypeResolver {
         session_timezone: Arc::from(config.session_timezone.as_str()),
         default_timestamp_ltz: true,
@@ -836,22 +835,36 @@ impl sail_plan_backend::registry::PinnedPlanBuilder for PrebuiltExecutionPlanBui
 
 fn decode_local_relation(
     payload: &crate::migration::LocalRelationPayload,
+    config: &ServicePlanConfig,
 ) -> PlanServiceResult<(Arc<arrow_schema::Schema>, Vec<RecordBatch>)> {
+    let mut ipc_schema: Option<Arc<arrow_schema::Schema>> = None;
+    let mut batches = Vec::new();
     if let Some(bytes) = &payload.data
         && !bytes.is_empty()
     {
         let reader = StreamReader::try_new(Cursor::new(bytes.as_slice()), None)
             .map_err(PlanBackendError::from)?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
+        ipc_schema = Some(reader.schema());
         for batch in reader {
             batches.push(batch.map_err(PlanBackendError::from)?);
         }
-        return Ok((schema, batches));
     }
     if let Some(spec_schema) = &payload.schema {
-        let arrow_schema = spec_schema_to_arrow(spec_schema)?;
-        return Ok((Arc::new(arrow_schema), Vec::new()));
+        let target_schema = Arc::new(spec_schema_to_arrow_with_config(spec_schema, config)?);
+        let cast_batches = batches
+            .into_iter()
+            .map(|batch| {
+                sail_common_datafusion::array::record_batch::cast_record_batch_positionally(
+                    batch,
+                    Arc::clone(&target_schema),
+                )
+                .map_err(PlanBackendError::from)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok((target_schema, cast_batches));
+    }
+    if let Some(schema) = ipc_schema {
+        return Ok((schema, batches));
     }
     Ok((Arc::new(arrow_schema::Schema::empty()), Vec::new()))
 }
@@ -863,15 +876,6 @@ fn looks_like_url(path: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     })
-}
-
-fn spec_schema_to_arrow(schema: &spec::Schema) -> PlanServiceResult<arrow_schema::Schema> {
-    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-        session_timezone: Arc::from("UTC"),
-        default_timestamp_ltz: true,
-        use_large_var_types: false,
-    };
-    Ok(resolver.resolve_schema(schema.clone())?)
 }
 
 fn spec_schema_to_arrow_with_config(

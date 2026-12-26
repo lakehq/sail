@@ -863,7 +863,10 @@ fn time_with_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Functio
 }
 
 fn time_to_micros(expr: FunctionExpr) -> FunctionExpr {
-    cast(expr, DataType::Int64)
+    cast(
+        cast(expr, DataType::Time64(TimeUnit::Microsecond)),
+        DataType::Int64,
+    )
 }
 
 fn time_to_seconds(expr: FunctionExpr) -> FunctionExpr {

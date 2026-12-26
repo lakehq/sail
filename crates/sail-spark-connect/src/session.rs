@@ -173,6 +173,7 @@ impl SparkSession {
             plan_config.json_generator_ignore_null_fields;
         service_config.lakehouse_options = plan_config.lakehouse_options.clone();
         service_config.property_redaction = plan_config.property_redaction.clone();
+        service_config.pyspark_udf_config = Arc::clone(&plan_config.pyspark_udf_config);
         Ok(service_config)
     }
 

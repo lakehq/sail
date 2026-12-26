@@ -87,6 +87,23 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arguments = coerce_date_timestamp_values(arguments, &function_context)?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
     if arguments.len() > 1 && !arguments.iter().any(FunctionExpr::contains_python_udf) {
+        let arg_types = arguments
+            .iter()
+            .map(|arg| arg.data_type(type_ctx))
+            .collect::<PlanResult<Vec<_>>>()?;
+        let arguments = if let Ok(target_types) =
+            datafusion_expr::ScalarUDFImpl::coerce_types(&CoalesceFunc::new(), &arg_types)
+            && target_types.len() == arguments.len()
+        {
+            arguments
+                .into_iter()
+                .zip(arg_types)
+                .zip(target_types)
+                .map(|((arg, from), to)| if from == to { arg } else { cast(arg, to) })
+                .collect()
+        } else {
+            arguments
+        };
         let mut iter = arguments.into_iter();
         let first = iter
             .next()

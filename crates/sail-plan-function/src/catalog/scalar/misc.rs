@@ -135,9 +135,17 @@ fn format_arrow_type_simple(dt: &DataType) -> String {
         DataType::Int16 => "smallint".to_string(),
         DataType::Int32 => "int".to_string(),
         DataType::Int64 => "bigint".to_string(),
-        DataType::Float16 | DataType::Float32 => "float".to_string(),
+        DataType::UInt8 => "unsigned tinyint".to_string(),
+        DataType::UInt16 => "unsigned smallint".to_string(),
+        DataType::UInt32 => "unsigned int".to_string(),
+        DataType::UInt64 => "unsigned bigint".to_string(),
+        DataType::Float16 => "half float".to_string(),
+        DataType::Float32 => "float".to_string(),
         DataType::Float64 => "double".to_string(),
-        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => format!("decimal({p},{s})"),
+        DataType::Decimal32(p, s)
+        | DataType::Decimal64(p, s)
+        | DataType::Decimal128(p, s)
+        | DataType::Decimal256(p, s) => format!("decimal({p},{s})"),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string".to_string(),
         DataType::Binary
         | DataType::LargeBinary
@@ -146,6 +154,10 @@ fn format_arrow_type_simple(dt: &DataType) -> String {
         DataType::Date32 | DataType::Date64 => "date".to_string(),
         DataType::Timestamp(_, Some(_)) => "timestamp".to_string(),
         DataType::Timestamp(_, None) => "timestamp_ntz".to_string(),
+        DataType::Time32(arrow_schema::TimeUnit::Second) => "time(0)".to_string(),
+        DataType::Time32(arrow_schema::TimeUnit::Millisecond) => "time(3)".to_string(),
+        DataType::Time64(arrow_schema::TimeUnit::Microsecond) => "time(6)".to_string(),
+        DataType::Time64(arrow_schema::TimeUnit::Nanosecond) => "time(9)".to_string(),
         DataType::Time32(_) | DataType::Time64(_) => "time".to_string(),
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
             format!("array<{}>", format_arrow_type_simple(f.data_type()))
@@ -332,6 +344,56 @@ fn spark_cast_to_interval(is_day_time: bool, is_try: bool) -> ScalarFunction {
     })
 }
 
+fn spark_cast_to_udt(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+    let (value_expr, target_expr) = input.arguments.two()?;
+    let target_json = match target_expr.as_literal(input.function_context.type_ctx) {
+        Some(
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)),
+        ) => s.clone(),
+        _ => {
+            return Err(PlanError::invalid(
+                "UDT cast metadata must be a string literal",
+            ));
+        }
+    };
+    let target: sail_common::spec::SparkUdtMetadata = serde_json::from_str(&target_json)
+        .map_err(|e| PlanError::internal(format!("invalid UDT metadata: {e}")))?;
+    let source_field = value_expr.infer_field(input.function_context.type_ctx)?;
+    if let Some(source_meta) = source_field
+        .metadata()
+        .get(sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY)
+    {
+        let source: sail_common::spec::SparkUdtMetadata = serde_json::from_str(source_meta)
+            .map_err(|e| PlanError::internal(format!("invalid UDT metadata: {e}")))?;
+        let same_type = match (&source.jvm_class, &target.jvm_class) {
+            (Some(src), Some(dst)) => src == dst,
+            (None, None) => {
+                source.python_class.is_some() && source.python_class == target.python_class
+            }
+            _ => false,
+        };
+        if same_type {
+            return Ok(FunctionExpr::WithMetadata {
+                expr: Box::new(value_expr),
+                metadata: std::collections::HashMap::from([(
+                    sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY.to_string(),
+                    source_meta.clone(),
+                )]),
+            });
+        }
+        if source.jvm_class.is_none() || target.jvm_class.is_none() {
+            return Err(PlanError::analysis(
+                "cannot cast between incompatible user-defined types",
+            ));
+        }
+    }
+    Err(PlanError::unsupported(
+        "user defined data type should only exist in a field",
+    ))
+}
+
 pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::catalog::common::ScalarFunctionBuilder as F;
 
@@ -361,6 +423,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
             "spark_try_cast_to_year_month_interval",
             spark_cast_to_interval(false, true),
         ),
+        ("spark_cast_to_udt", F::custom(spark_cast_to_udt)),
         (
             "spark_cast_to_day_time_interval",
             spark_cast_to_interval(true, false),

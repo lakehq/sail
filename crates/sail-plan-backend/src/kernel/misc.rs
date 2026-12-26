@@ -51,15 +51,83 @@ pub fn build_values_execution_plan(
     )?;
     let num_cols = expected_schema.fields().len();
     let mut col_chunks: Vec<Vec<ArrayRef>> = vec![Vec::with_capacity(values.rows.len()); num_cols];
+    let mut col_interval_metas: Vec<Option<sail_common::spec::SparkIntervalMetadata>> =
+        vec![None; num_cols];
 
     for row in &values.rows {
         for (c, &expr_id) in row.iter().enumerate() {
             let phys = build_physical_expression(graph, expr_id, &empty_schema, kernels)?;
+            if c < num_cols {
+                let meta_json = graph
+                    .expression(expr_id)
+                    .and_then(|e| match &e.field {
+                        sail_plan_core::graph::Deferred::Ready(f) => {
+                            f.metadata.entries.iter().find_map(|entry| {
+                                let key = graph.symbols().get(entry.key)?;
+                                if key == sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY {
+                                    graph.symbols().get(entry.value).map(str::to_owned)
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                        sail_plan_core::graph::Deferred::Pending(_) => None,
+                    })
+                    .or_else(|| {
+                        phys.return_field(&empty_schema).ok().and_then(|f| {
+                            f.metadata()
+                                .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                                .cloned()
+                        })
+                    });
+                if let Some(meta_json) = meta_json
+                    && let Ok(meta) =
+                        sail_common::spec::SparkIntervalMetadata::from_json(&meta_json)
+                {
+                    col_interval_metas[c] = Some(match col_interval_metas[c] {
+                        Some(existing) => existing.wider(meta).unwrap_or(meta),
+                        None => meta,
+                    });
+                }
+            }
             let col_val = phys.evaluate(&one_row_batch)?;
             let array = col_val.into_array(1)?;
             col_chunks[c].push(array);
         }
     }
+
+    let output_schema = if col_interval_metas.iter().any(Option::is_some) {
+        let fields: Vec<Arc<arrow_schema::Field>> = expected_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(c, field)| {
+                if !field
+                    .metadata()
+                    .contains_key(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+                    && let Some(meta) = col_interval_metas[c]
+                    && let Ok(json) = meta.to_json()
+                {
+                    let mut updated = field.as_ref().clone();
+                    let mut metadata = updated.metadata().clone();
+                    metadata.insert(
+                        sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                        json,
+                    );
+                    updated = updated.with_metadata(metadata);
+                    Arc::new(updated)
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect();
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            expected_schema.metadata().clone(),
+        ))
+    } else {
+        expected_schema
+    };
 
     let columns: Vec<ArrayRef> = col_chunks
         .into_iter()
@@ -69,10 +137,10 @@ pub fn build_values_execution_plan(
             Ok(concat(&refs)?)
         })
         .collect::<PlanBackendResult<Vec<_>>>()?;
-    let batch = RecordBatch::try_new(Arc::clone(&expected_schema), columns)?;
+    let batch = RecordBatch::try_new(Arc::clone(&output_schema), columns)?;
     Ok(MemorySourceConfig::try_new_exec(
         &[vec![batch]],
-        expected_schema,
+        output_schema,
         None,
     )?)
 }

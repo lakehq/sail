@@ -26,6 +26,15 @@ pub enum PlanBackendError {
     #[error("unsupported backend construct: {0}")]
     Unsupported(String),
 
+    #[error("analysis error: {0}")]
+    Analysis(String),
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("missing argument: {0}")]
+    MissingArgument(String),
+
     #[error("arrow error: {0}")]
     Arrow(#[from] ArrowError),
 

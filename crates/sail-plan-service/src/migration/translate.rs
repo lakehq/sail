@@ -1931,6 +1931,61 @@ impl SpecTranslator {
                 naming,
                 is_try,
             } => {
+                if let spec::DataType::UserDefined {
+                    jvm_class,
+                    python_class,
+                    serialized_python_class,
+                    ..
+                } = cast_to_type
+                {
+                    let udt_meta = spec::SparkUdtMetadata {
+                        jvm_class: jvm_class.clone(),
+                        python_class: python_class.clone(),
+                        serialized_python_class: serialized_python_class.clone(),
+                    };
+                    let meta_json = serde_json::to_string(&udt_meta).map_err(|e| {
+                        PlanServiceError::InvalidInput(format!("invalid UDT metadata: {e}"))
+                    })?;
+                    let origin = self.origins.record("CastToUdt", plan_id);
+                    let inner_id = self.translate_expression(inner, plan_id)?;
+                    let meta_lit = self.translate_expression(
+                        &spec::Expr::Literal(spec::Literal::Utf8 {
+                            value: Some(meta_json),
+                        }),
+                        plan_id,
+                    )?;
+                    let fn_name = self.intern("spark_cast_to_udt")?;
+                    let site = self.alloc_site()?;
+                    return self.add_expression(Expression::new(
+                        ExpressionKind::FunctionCall(FunctionCall {
+                            site,
+                            function: Deferred::Pending(FunctionSyntax {
+                                name: vec![fn_name],
+                                is_distinct: false,
+                                is_user_defined: false,
+                                is_internal: Some(true),
+                                ignore_nulls: None,
+                                filter: None,
+                                order_by: Vec::new(),
+                            }),
+                            arguments: vec![
+                                CallArgument {
+                                    name: None,
+                                    expression: inner_id,
+                                },
+                                CallArgument {
+                                    name: None,
+                                    expression: meta_lit,
+                                },
+                            ],
+                            is_distinct: false,
+                            ignore_nulls: None,
+                            filter: None,
+                            order_by: Vec::new(),
+                        }),
+                        origin,
+                    ));
+                }
                 if matches!(cast_to_type, spec::DataType::Variant) {
                     let origin = self.origins.record("CastToVariant", plan_id);
                     let inner_id = self.translate_expression(inner, plan_id)?;
@@ -3787,11 +3842,14 @@ fn extract_cast_preserved_alias(expr: &spec::Expr) -> Option<&str> {
     else {
         return None;
     };
-    let is_uuid = matches!(cast_to_type, spec::DataType::Uuid);
+    let preserves_name = matches!(
+        cast_to_type,
+        spec::DataType::Uuid | spec::DataType::UserDefined { .. }
+    );
     match naming {
         spec::CastNaming::Cast => None,
         spec::CastNaming::SqlProjectionItem => {
-            if !is_uuid {
+            if !preserves_name {
                 return None;
             }
             match inner.as_ref() {
@@ -3809,7 +3867,7 @@ fn extract_cast_preserved_alias(expr: &spec::Expr) -> Option<&str> {
                     spec::Expr::Alias { name, .. } if name.len() == 1 => {
                         return Some(name[0].as_ref());
                     }
-                    spec::Expr::UnresolvedAttribute { name, .. } if is_uuid => {
+                    spec::Expr::UnresolvedAttribute { name, .. } if preserves_name => {
                         return name.parts().last().map(AsRef::as_ref);
                     }
                     spec::Expr::Cast { expr: next, .. } => {

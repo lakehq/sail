@@ -49,7 +49,38 @@ pub fn build_project_execution_plan(
         .zip(names)
         .map(|(expr, name)| ProjectionExpr::new(expr, name))
         .collect();
-    let plan = ProjectionExec::try_new_with_schema_metadata(expressions, input, expected_schema)?;
+    let final_input_schema = input.schema();
+    let merged_fields: Vec<Arc<arrow_schema::Field>> = expected_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let Ok(expr_field) = expressions[i].expr.return_field(&final_input_schema) else {
+                return Arc::clone(field);
+            };
+            let mut metadata = field.metadata().clone();
+            let mut updated = false;
+            for key in [
+                sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY,
+                sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY,
+            ] {
+                if !metadata.contains_key(key)
+                    && let Some(val) = expr_field.metadata().get(key)
+                {
+                    metadata.insert(key.to_string(), val.clone());
+                    updated = true;
+                }
+            }
+            if updated {
+                Arc::new(field.as_ref().clone().with_metadata(metadata))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect();
+    let merged_schema =
+        arrow_schema::Schema::new_with_metadata(merged_fields, expected_schema.metadata().clone());
+    let plan = ProjectionExec::try_new_with_schema_metadata(expressions, input, &merged_schema)?;
     Ok(Arc::new(plan))
 }
 

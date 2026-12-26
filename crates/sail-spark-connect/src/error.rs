@@ -142,6 +142,9 @@ impl From<PlanServiceError> for SparkError {
                 PlanBackendError::DataFusion(df) => SparkError::DataFusionError(df),
                 PlanBackendError::Arrow(a) => SparkError::ArrowError(a),
                 PlanBackendError::Unsupported(m) => SparkError::NotSupported(m),
+                PlanBackendError::Analysis(m) => SparkError::AnalysisError(m),
+                PlanBackendError::InvalidArgument(m) => SparkError::InvalidArgument(m),
+                PlanBackendError::MissingArgument(m) => SparkError::MissingArgument(m),
                 other => SparkError::AnalysisError(other.to_string()),
             },
         }

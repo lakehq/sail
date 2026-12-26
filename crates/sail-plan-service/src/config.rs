@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::prelude::SessionContext;
 use sail_plan_core::graph::{PlanContext, PlanningOptions, SemanticOptions};
+use sail_python_udf::config::PySparkUdfConfig;
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -34,6 +36,7 @@ pub struct ServicePlanConfig {
     pub json_generator_ignore_null_fields: bool,
     pub lakehouse_options: Vec<(String, String)>,
     pub property_redaction: sail_common_datafusion::catalog::display::PropertyRedaction,
+    pub pyspark_udf_config: Arc<PySparkUdfConfig>,
     pub enable_predicate_simplification: bool,
     pub enable_filter_pushdown: bool,
     pub enable_projection_pruning: bool,
@@ -64,6 +67,7 @@ impl Default for ServicePlanConfig {
             json_generator_ignore_null_fields: true,
             lakehouse_options: Vec::new(),
             property_redaction: Default::default(),
+            pyspark_udf_config: Arc::new(PySparkUdfConfig::default()),
             enable_predicate_simplification: planning.enable_predicate_simplification,
             enable_filter_pushdown: planning.enable_filter_pushdown,
             enable_projection_pruning: planning.enable_projection_pruning,
