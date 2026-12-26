@@ -1,5 +1,11 @@
 [
   {
+    "module": "pyspark.sql.avro.functions",
+    "function": "from_avro",
+    "status": "partially supported",
+    "note": "Schema evolution (avroSchema), top-level and multi-branch unions, recursive schemas, avroSchemaUrl, and rebase modes other than CORRECTED are not supported yet."
+  },
+  {
     "module": "pyspark.sql.functions",
     "function": "aes_decrypt",
     "status": "supported"
@@ -54,12 +60,6 @@
     "module": "pyspark.sql.functions",
     "function": "current_user",
     "status": "supported"
-  },
-  {
-    "module": "pyspark.sql.functions",
-    "function": "from_avro",
-    "status": "planned",
-    "note": "This is Spark SQL only (not available in PySpark)."
   },
   {
     "module": "pyspark.sql.functions",

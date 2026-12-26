@@ -192,6 +192,7 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::Sequence;
 use sail_function::scalar::array::shuffle::Shuffle;
+use sail_function::scalar::avro::{AvroParseMode, FromAvro, FromAvroOptions};
 use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::collection::reverse::Reverse;
@@ -4978,6 +4979,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FromJson::new(Arc::from(session_timezone));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
+            UdfKind::SparkFromAvro(r#gen::SparkFromAvroUdf {
+                session_timezone,
+                writer_schema,
+                mode,
+            }) => {
+                let mode = Self::try_decode_avro_parse_mode(mode)?;
+                let options = FromAvroOptions { mode };
+                let udf = FromAvro::try_new(Arc::from(session_timezone), writer_schema, options)?;
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
             UdfKind::SparkVariantGet(r#gen::SparkVariantGetUdf { safe, timezone }) => {
                 let timezone = timezone.as_deref().unwrap_or("UTC").into();
                 return Ok(Arc::new(ScalarUDF::from(VariantGet::new(safe, timezone))));
@@ -5660,6 +5671,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<FromJson>() {
             let session_timezone = func.session_timezone().to_string();
             UdfKind::SparkFromJson(r#gen::SparkFromJsonUdf { session_timezone })
+        } else if let Some(func) = node.inner().downcast_ref::<FromAvro>() {
+            let session_timezone = func.session_timezone().to_string();
+            let writer_schema = func.writer_schema().to_string();
+            let FromAvroOptions { mode } = func.options();
+            UdfKind::SparkFromAvro(r#gen::SparkFromAvroUdf {
+                session_timezone,
+                writer_schema,
+                mode: Self::try_encode_avro_parse_mode(mode),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<NextDay>() {
             let ansi_mode = func.ansi_mode();
             UdfKind::SparkNextDay(r#gen::SparkNextDayUdf { ansi_mode })
@@ -6516,6 +6536,22 @@ impl RemoteExecutionCodec {
             SchemaEvolutionCastMode::RelaxedTimezone => {
                 r#gen::SchemaEvolutionCastMode::RelaxedTimezone
             }
+        }) as i32
+    }
+
+    fn try_decode_avro_parse_mode(mode: i32) -> Result<AvroParseMode> {
+        match r#gen::AvroParseMode::try_from(mode)
+            .map_err(|_| plan_datafusion_err!("invalid Avro parse mode: {mode}"))?
+        {
+            r#gen::AvroParseMode::FailFast => Ok(AvroParseMode::FailFast),
+            r#gen::AvroParseMode::Permissive => Ok(AvroParseMode::Permissive),
+        }
+    }
+
+    fn try_encode_avro_parse_mode(mode: AvroParseMode) -> i32 {
+        (match mode {
+            AvroParseMode::FailFast => r#gen::AvroParseMode::FailFast,
+            AvroParseMode::Permissive => r#gen::AvroParseMode::Permissive,
         }) as i32
     }
 
@@ -14029,6 +14065,27 @@ mod tests {
             .downcast_ref::<CsvSource>()
             .ok_or_else(|| plan_datafusion_err!("expected CsvSource"))?;
         assert_eq!(decoded_csv.eq_filters(), eq_filters.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_spark_from_avro_udf() -> Result<()> {
+        let writer_schema =
+            r#"{"type":"record","name":"R","fields":[{"name":"id","type":"int"}]}"#.to_string();
+        let options = FromAvroOptions {
+            mode: AvroParseMode::Permissive,
+        };
+        let udf = FromAvro::try_new(
+            Arc::from("America/New_York"),
+            writer_schema.clone(),
+            options,
+        )?;
+        let decoded = round_trip_udf(ScalarUDF::from(udf))?;
+        let decoded = downcast_udf::<FromAvro>(&decoded, "FromAvro")?;
+        assert_eq!(decoded.session_timezone(), "America/New_York");
+        assert_eq!(decoded.writer_schema(), writer_schema);
+        assert_eq!(decoded.options(), options);
+        assert!(RemoteExecutionCodec::try_decode_avro_parse_mode(i32::MAX).is_err());
         Ok(())
     }
 }

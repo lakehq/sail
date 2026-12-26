@@ -12,7 +12,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: from_avro"
+        "failure": "error in DataFusion: Error during planning: from_avro only supports nullable unions [\"null\", T]; multi-branch and single-branch unions are not supported yet"
       }
     },
     {

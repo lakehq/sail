@@ -381,6 +381,7 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    SparkFromAvroUdf spark_from_avro = 47;
   }
 }
 
@@ -489,6 +490,17 @@ message SparkToXmlUdf {
 
 message SparkFromXmlUdf {
   string session_timezone = 1;
+}
+
+enum AvroParseMode {
+  AVRO_PARSE_MODE_FAIL_FAST = 0;
+  AVRO_PARSE_MODE_PERMISSIVE = 1;
+}
+
+message SparkFromAvroUdf {
+  string session_timezone = 1;
+  string writer_schema = 2;
+  AvroParseMode mode = 3;
 }
 
 message SparkUnixTimestampUdf {
