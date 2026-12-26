@@ -48,10 +48,6 @@ impl PreparedAvroSchema {
         // Arrow alone accepts invalid names, duplicate fields, and duplicate enum symbols.
         Schema::parse(schema.clone())
             .map_err(|error| plan_datafusion_err!("invalid Avro schema: {error}"))?;
-        // prepare_decoder_schema would redefine a writer type with this name.
-        if schema.to_string().contains(NULL_RECORD_NAME) {
-            return plan_err!("from_avro reserves the Avro name '{NULL_RECORD_NAME}'");
-        }
 
         let mut wrapped_schema_json = wrap_in_synthetic_root(&schema)?;
         let arrow_schema = build_avro_decoder(&wrapped_schema_json, 1)
@@ -83,7 +79,8 @@ impl PreparedAvroSchema {
                 )
         });
         if needs_restore {
-            prepare_decoder_schema(&mut schema);
+            let null_record_name = unused_null_record_name(&schema);
+            prepare_decoder_schema(&mut schema, &null_record_name);
             wrapped_schema_json = wrap_in_synthetic_root(&schema)?;
         }
         Ok(Self {
@@ -329,19 +326,29 @@ fn is_json_null(value: &Value) -> bool {
     }
 }
 
+/// Extends the name until it occurs nowhere in the schema, so that it cannot redefine a writer type.
+fn unused_null_record_name(schema: &Value) -> String {
+    let schema_json = schema.to_string();
+    let mut name = NULL_RECORD_NAME.to_string();
+    while schema_json.contains(&name) {
+        name.push('_');
+    }
+    name
+}
+
 /// Arrow 60.2's nullable fast path treats every nonzero tag as branch 1.
 /// The equivalent object form of null selects its bounds-checked union decoder.
 /// Empty records also consume zero bytes and retain the row count that Arrow
 /// loses for zero-size fixed values or rejects for non-nullable null children.
-fn prepare_decoder_schema(schema: &mut Value) {
+fn prepare_decoder_schema(schema: &mut Value, null_record_name: &str) {
     if is_json_null(schema) {
-        *schema = json!({"type": "record", "name": NULL_RECORD_NAME, "fields": []});
+        *schema = json!({"type": "record", "name": null_record_name, "fields": []});
     } else if let Some(branches) = schema.as_array_mut() {
         for branch in branches {
             if is_json_null(branch) {
                 *branch = json!({"type": "null"});
             } else {
-                prepare_decoder_schema(branch);
+                prepare_decoder_schema(branch, null_record_name);
             }
         }
     } else if let Some(object) = schema.as_object_mut() {
@@ -354,12 +361,12 @@ fn prepare_decoder_schema(schema: &mut Value) {
             Some("record") => {
                 if let Some(Value::Array(fields)) = object.get_mut("fields") {
                     for field in fields {
-                        prepare_decoder_schema(&mut field["type"]);
+                        prepare_decoder_schema(&mut field["type"], null_record_name);
                     }
                 }
             }
-            Some("array") => prepare_decoder_schema(&mut object["items"]),
-            Some("map") => prepare_decoder_schema(&mut object["values"]),
+            Some("array") => prepare_decoder_schema(&mut object["items"], null_record_name),
+            Some("map") => prepare_decoder_schema(&mut object["values"], null_record_name),
             _ => {}
         }
     }

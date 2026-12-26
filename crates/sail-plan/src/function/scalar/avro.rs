@@ -32,7 +32,7 @@ fn from_avro(
         None => FromAvroOptions::default(),
     };
 
-    let session_timezone = function_context.plan_config.session_timezone.clone();
+    let session_timezone = function_context.plan_config.session_timezone_label();
     let udf = FromAvro::try_new(session_timezone, writer_schema, options)?;
     Ok(ScalarUDF::from(udf).call(vec![data.clone()]))
 }

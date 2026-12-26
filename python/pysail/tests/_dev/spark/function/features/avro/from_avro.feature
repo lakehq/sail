@@ -64,6 +64,23 @@ Feature: from_avro decodes binary Avro datums into Spark SQL values
         | 2 | 2    | NULL | 0    | 0      | []           | {}          | false   |
         | 3 | NULL | NULL | NULL | NULL   | NULL         | NULL        | true    |
 
+    Scenario: from_avro keeps writer types whose name matches the internal null record
+      When query
+        """
+        SELECT hex(v.fixed) AS fixed, v.missing, hex(v.reused) AS reused, v.symbol, v.number FROM (
+          SELECT from_avro(X'AA020004', '{"type":"record","name":"R","namespace":"com.example","fields":[
+            {"name":"fixed","type":{"type":"fixed","name":"__sail_avro_null","size":1}},
+            {"name":"missing","type":"null"},
+            {"name":"reused","type":"com.example.__sail_avro_null"},
+            {"name":"symbol","type":{"type":"enum","name":"E","symbols":["__sail_avro_null_"]}},
+            {"name":"number","type":"int"}
+          ]}') AS v
+        )
+        """
+      Then query result
+        | fixed | missing | reused | symbol            | number |
+        | AA    | NULL    | 02     | __sail_avro_null_ | 2      |
+
     Scenario: from_avro decodes record, empty record, nullable fields, array, map, enum, and named type reuse
       When query
         """
@@ -137,6 +154,16 @@ Feature: from_avro decodes binary Avro datums into Spark SQL values
       Then query result
         | d          | tm | ts_ms                   | ts_us                      | lts_ms                  | lts_us                     | dec_pos | dec_neg | dec_wide | dec_fixed | uid                                  | dur                      | big_dec | bad_scale | too_small |
         | 2024-01-15 | 42 | 2024-01-15 12:30:45.123 | 2024-01-15 12:30:45.123456 | 2024-01-15 12:30:45.123 | 2024-01-15 12:30:45.123456 | 123.45  | -123.45 | 0.01     | 123.45    | 123E4567-E89B-12D3-A456-426614174000 | 010000000200000003000000 | CAFE    | CAFE      | 1234      |
+
+    Scenario: from_avro timestamps support arithmetic with a session offset that includes seconds
+      Given config spark.sql.session.timeZone = +05:30:45
+      When query
+        """
+        SELECT CAST(from_avro(X'00', '{"type":"long","logicalType":"timestamp-micros"}') + INTERVAL 1 DAY AS STRING) AS next_day
+        """
+      Then query result
+        | next_day            |
+        | 1970-01-02 05:30:45 |
 
     # Matches JVM Spark 3.5.9, 4.0.5 and 4.2.1, which return bigint 42. Spark 4.3.0 returns
     # timestamp_ltz(9) and timestamp_ntz(9), which Sail does not support yet.
@@ -388,6 +415,5 @@ Feature: from_avro decodes binary Avro datums into Spark SQL values
         | datetimeRebaseMode LEGACY         | SELECT from_avro(X'00', '"int"', map('datetimeRebaseMode', 'LEGACY'))                                                                                                   | datetimeRebaseMode     |
         | recursiveFieldMaxDepth over 15    | SELECT from_avro(X'00', '"int"', map('recursiveFieldMaxDepth', '16'))                                                                                                   | recursiveFieldMaxDepth |
         | recursive Avro schema             | SELECT from_avro(X'00', '{"type":"record","name":"Node","fields":[{"name":"id","type":"int"},{"name":"next","type":["null","Node"]}]}', map('recursiveFieldMaxDepth', '2')) | recursive              |
-        | reserved type name                | SELECT from_avro(X'00', '{"type":"fixed","name":"__sail_avro_null","size":1}')                                                                                              | __sail_avro_null       |
         | decimal precision over 38         | SELECT from_avro(X'00', '{"type":"bytes","logicalType":"decimal","precision":39,"scale":2}')                                                                            | precision              |
         | spark catalyst type prop          | SELECT from_avro(X'00', '{"type":"int","spark.sql.catalyst.type":"smallint"}')                                                                                          | spark.sql.catalyst.type |
