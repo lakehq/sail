@@ -40,9 +40,9 @@ pub use crate::graph::relation::scan::{
 pub use crate::graph::relation::set_op::{SetOpKind, SetOperation};
 pub use crate::graph::relation::sort::{Limit, Sort, Tail};
 pub use crate::graph::relation::surface::{
-    Hint, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope, SampleFraction,
-    SurfaceRelationOp, TableSampleMethod, UnpivotSyntax, UnpivotValueSyntax, ValueReplacement,
-    WithCtes, WithParameters, WithRelations,
+    Hint, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope, ResolvedPivotData,
+    ResolvedPivotValue, SampleFraction, SurfaceRelationOp, TableSampleMethod, UnpivotSyntax,
+    UnpivotValueSyntax, ValueReplacement, WithCtes, WithParameters, WithRelations,
 };
 pub use crate::graph::relation::window::{WindowItem, WindowRelation};
 

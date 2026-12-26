@@ -18,12 +18,16 @@ use sail_plan_backend::datafusion::{
 };
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
-use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot};
+use sail_plan_core::graph::{CommandKind, Deferred, PlanGraph, PlanRoot};
 
-use crate::compile::{analyze_spec_with_operation, compile_spec_with_operation};
+use crate::compile::{
+    analyze_spec_with_operation, compile_graph_with_operation, compile_spec_with_operation,
+};
 use crate::config::ServicePlanConfig;
+use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::explain::explain_plan_with_operation;
+use crate::migration::TranslationAttachments;
 use crate::operation::PlanningOperation;
 
 /// Runs analysis inside `op` and returns the Arrow output schema without executing or pinning leases.
@@ -169,6 +173,33 @@ pub(crate) fn optimize_required_physical_plan(
 /// driver-local session or catalog state and must execute directly on the driver.
 pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
     crate::services::is_driver_local_command_plan(plan)
+}
+
+/// Compiles and executes an already-constructed portable `PlanGraph` inside `op` (used by
+/// scoped host requests such as distinct pivot-value discovery).
+pub(crate) async fn execute_graph_with_operation(
+    op: PlanningOperation,
+    attachments: &mut TranslationAttachments,
+    graph: PlanGraph,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    let context = op.context.clone();
+    let compiled = compile_graph_with_operation(op, attachments, OriginMap::new(), graph).await?;
+    let state = context.state();
+    let (execution_plan, exit_schema) =
+        build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
+    let execution_plan = optimize_physical_plan(execution_plan, &state)?;
+    let execution_plan =
+        finalize_execution_plan_output(&compiled.admitted, execution_plan, exit_schema.as_deref())?;
+    if !is_driver_local_command_plan(&execution_plan)
+        && let Ok(job_service) = context.extension::<JobService>()
+    {
+        Ok(job_service
+            .runner()
+            .execute(&context, execution_plan)
+            .await?)
+    } else {
+        Ok(execute_stream(execution_plan, context.task_ctx())?)
+    }
 }
 
 /// Compiles and executes `plan` inside an existing `PlanningOperation`.

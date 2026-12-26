@@ -65,6 +65,10 @@ fn run_propagate_pass(
 
 impl PropagateTypes {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        propagate_ready_in_place(&mut graph);
+        if !needs_full_propagate_pass(&graph) {
+            return Ok(graph);
+        }
         let boolean_type = graph.add_data_type(DataType::Boolean)?;
         let int32_type = graph.add_data_type(DataType::Int32)?;
         let int64_type = graph.add_data_type(DataType::Int64)?;
@@ -111,6 +115,332 @@ impl PropagateTypes {
     }
 }
 
+fn propagate_ready_in_place(graph: &mut PlanGraph) {
+    let mut known_attributes = collect_known_attributes(graph);
+    let rel_count = graph.relations().len();
+    let mut r = 0usize;
+    while r < rel_count {
+        propagate_relation_in_place(graph, RelationId(r as u32), &mut known_attributes);
+        r += 1;
+    }
+}
+
+fn propagate_relation_in_place(
+    graph: &mut PlanGraph,
+    rel_id: RelationId,
+    known_attributes: &mut Vec<Option<Field>>,
+) {
+    let Some(rel) = graph.relation(rel_id) else {
+        return;
+    };
+    let mut root_exprs = Vec::new();
+    rel.kind.push_root_expressions(&mut root_exprs);
+    propagate_exprs_in_place(graph, root_exprs.as_slice(), known_attributes.as_slice());
+    update_simple_relation_schema_in_place(graph, rel_id);
+    record_relation_attributes(graph, rel_id, known_attributes);
+}
+
+fn inspect_expr_for_propagation(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    stack: &mut Vec<ExpressionId>,
+) -> Option<AttributeId> {
+    let expr = graph.expression(id)?;
+    expr.push_children(stack);
+    if !is_expr_field_unset_or_null(graph, expr) {
+        return None;
+    }
+    match &expr.kind {
+        ExpressionKind::Column(ColumnReference::Resolved(attr)) => Some(*attr),
+        ExpressionKind::OuterReference { attribute, .. } => Some(*attribute),
+        _ => None,
+    }
+}
+
+fn propagate_exprs_in_place(
+    graph: &mut PlanGraph,
+    roots: &[ExpressionId],
+    known_attributes: &[Option<Field>],
+) {
+    let mut stack = Vec::with_capacity(roots.len());
+    push_expr_slice(&mut stack, roots);
+    let expr_len = graph.expressions().len();
+    let mut visited = vec![false; expr_len];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        if let Some(attr) = inspect_expr_for_propagation(graph, id, &mut stack)
+            && let Some(field) = lookup_known_attribute(known_attributes, attr)
+            && let Some(expr_mut) = graph.expression_mut(id)
+        {
+            expr_mut.field = Deferred::Ready(field);
+            expr_mut.properties = Deferred::Ready(ExpressionProperties {
+                constant: false,
+                volatile: false,
+                fallible: false,
+            });
+        }
+    }
+}
+
+fn push_expr_slice(stack: &mut Vec<ExpressionId>, roots: &[ExpressionId]) {
+    let mut i = 0usize;
+    while i < roots.len() {
+        stack.push(roots[i]);
+        i += 1;
+    }
+}
+
+fn is_null_data_type(graph: &PlanGraph, dt: DataTypeId) -> bool {
+    matches!(graph.data_type(dt), Some(DataType::Null))
+}
+
+fn is_expr_field_unset_or_null(graph: &PlanGraph, expr: &Expression) -> bool {
+    match &expr.field {
+        Deferred::Pending(_) => true,
+        Deferred::Ready(f) => is_null_data_type(graph, f.data_type),
+    }
+}
+
+fn update_simple_relation_schema_in_place(graph: &mut PlanGraph, rel_id: RelationId) {
+    let Some(rel) = graph.relation(rel_id) else {
+        return;
+    };
+    let updates: Option<Vec<(usize, DataTypeId, bool)>> = match (&rel.kind, &rel.schema) {
+        (RelationKind::Project(project), Deferred::Ready(schema)) => {
+            collect_project_schema_updates(
+                graph,
+                project.items.as_slice(),
+                schema.attributes.as_slice(),
+            )
+        }
+        (
+            RelationKind::Filter(Filter { input, .. })
+            | RelationKind::Sort(Sort { input, .. })
+            | RelationKind::Limit(Limit { input, .. })
+            | RelationKind::Tail(Tail { input, .. })
+            | RelationKind::Distinct(Distinct { input, .. })
+            | RelationKind::Repartition(Repartition { input, .. })
+            | RelationKind::Sample(Sample { input, .. })
+            | RelationKind::SubqueryAlias(sail_plan_core::graph::SubqueryAlias { input, .. }),
+            Deferred::Ready(schema),
+        ) => collect_passthrough_schema_updates(graph, *input, schema.attributes.as_slice()),
+        _ => None,
+    };
+    if let Some(updates) = updates
+        && !updates.is_empty()
+        && let Some(rel_mut) = graph.relation_mut(rel_id)
+        && let Deferred::Ready(schema) = &mut rel_mut.schema
+    {
+        apply_schema_attr_updates(schema.attributes.as_mut_slice(), updates.as_slice());
+    }
+}
+
+fn apply_schema_attr_updates(attributes: &mut [Attribute], updates: &[(usize, DataTypeId, bool)]) {
+    let mut u = 0usize;
+    while u < updates.len() {
+        let (idx, dt, nullable) = updates[u];
+        if idx < attributes.len() {
+            attributes[idx].field.data_type = dt;
+            attributes[idx].field.nullable = nullable;
+        }
+        u += 1;
+    }
+}
+
+fn project_item_schema_update(
+    graph: &PlanGraph,
+    item: &SelectItem,
+    attr: &Attribute,
+) -> Option<(DataTypeId, bool)> {
+    let SelectItem::Expression { expression, .. } = item else {
+        return None;
+    };
+    let field = graph.expression_field(*expression)?;
+    if is_null_data_type(graph, field.data_type) {
+        return None;
+    }
+    if attr.field.data_type != field.data_type || attr.field.nullable != field.nullable {
+        Some((field.data_type, field.nullable))
+    } else {
+        None
+    }
+}
+
+fn collect_project_schema_updates(
+    graph: &PlanGraph,
+    items: &[SelectItem],
+    attributes: &[Attribute],
+) -> Option<Vec<(usize, DataTypeId, bool)>> {
+    if items.len() != attributes.len() {
+        return None;
+    }
+    let mut updates = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if let Some((dt, nullable)) = project_item_schema_update(graph, &items[i], &attributes[i]) {
+            updates.push((i, dt, nullable));
+        }
+        i += 1;
+    }
+    Some(updates)
+}
+
+fn passthrough_attr_update(
+    graph: &PlanGraph,
+    child_attr: &Attribute,
+    attr: &Attribute,
+) -> Option<(DataTypeId, bool)> {
+    let dt = child_attr.field.data_type;
+    let nullable = child_attr.field.nullable;
+    if is_null_data_type(graph, dt) {
+        return None;
+    }
+    if attr.field.data_type != dt || attr.field.nullable != nullable {
+        Some((dt, nullable))
+    } else {
+        None
+    }
+}
+
+fn collect_passthrough_schema_updates(
+    graph: &PlanGraph,
+    input: RelationId,
+    attributes: &[Attribute],
+) -> Option<Vec<(usize, DataTypeId, bool)>> {
+    let child_schema = graph.relation_schema(input)?;
+    if child_schema.attributes.len() != attributes.len() {
+        return None;
+    }
+    let mut updates = Vec::new();
+    let mut i = 0usize;
+    while i < attributes.len() {
+        if let Some((dt, nullable)) =
+            passthrough_attr_update(graph, &child_schema.attributes[i], &attributes[i])
+        {
+            updates.push((i, dt, nullable));
+        }
+        i += 1;
+    }
+    Some(updates)
+}
+
+fn needs_full_propagate_pass(graph: &PlanGraph) -> bool {
+    any_reachable_expr_needs_full_propagate(graph) || any_reachable_rel_needs_full_propagate(graph)
+}
+
+fn any_reachable_expr_needs_full_propagate(graph: &PlanGraph) -> bool {
+    let reachable_exprs = graph.reachable_expressions();
+    let expressions = graph.expressions();
+    let mut i = 0usize;
+    while i < expressions.len() {
+        if i < reachable_exprs.len()
+            && reachable_exprs[i]
+            && expr_needs_full_propagate(graph, &expressions[i])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn any_reachable_rel_needs_full_propagate(graph: &PlanGraph) -> bool {
+    let reachable_rels = graph.reachable_relations();
+    let relations = graph.relations();
+    let mut r = 0usize;
+    while r < relations.len() {
+        if r < reachable_rels.len()
+            && reachable_rels[r]
+            && relation_needs_full_propagate(graph, &relations[r])
+        {
+            return true;
+        }
+        r += 1;
+    }
+    false
+}
+
+fn has_pending_lambda_param(params: &[LambdaParam]) -> bool {
+    let mut p = 0usize;
+    while p < params.len() {
+        if params[p].field.is_pending() {
+            return true;
+        }
+        p += 1;
+    }
+    false
+}
+
+fn expr_needs_full_propagate(graph: &PlanGraph, expr: &Expression) -> bool {
+    match &expr.kind {
+        ExpressionKind::Lambda(lambda) => {
+            has_pending_lambda_param(lambda.parameters.as_slice()) || expr.field.is_pending()
+        }
+        ExpressionKind::FunctionCall(call) => {
+            if call.function.is_pending() {
+                false
+            } else {
+                expr.field.is_pending()
+            }
+        }
+        ExpressionKind::Column(_) | ExpressionKind::OuterReference { .. } => false,
+        ExpressionKind::Wildcard { .. } | ExpressionKind::UnresolvedRegex { .. } => false,
+        _ => expr.field.is_pending() && all_expr_children_have_ready_field(graph, expr),
+    }
+}
+
+fn all_expr_children_have_ready_field(graph: &PlanGraph, expr: &Expression) -> bool {
+    let mut children = Vec::new();
+    expr.push_children(&mut children);
+    let mut i = 0usize;
+    while i < children.len() {
+        if let Some(child) = graph.expression(children[i]) {
+            if child.field.is_pending() {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn relation_needs_full_propagate(graph: &PlanGraph, rel: &Relation) -> bool {
+    if rel.schema.is_pending() {
+        return true;
+    }
+    match &rel.kind {
+        RelationKind::Values(_)
+        | RelationKind::Join(_)
+        | RelationKind::LateralJoin(_)
+        | RelationKind::Aggregate(_)
+        | RelationKind::Window(_)
+        | RelationKind::SetOperation(_)
+        | RelationKind::Generate(_)
+        | RelationKind::SchemaPivot(_) => relation_schema_has_null_attr(graph, rel),
+        _ => false,
+    }
+}
+
+fn relation_schema_has_null_attr(graph: &PlanGraph, rel: &Relation) -> bool {
+    let Deferred::Ready(schema) = &rel.schema else {
+        return true;
+    };
+    let mut i = 0usize;
+    while i < schema.attributes.len() {
+        if is_null_data_type(graph, schema.attributes[i].field.data_type) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Type-checks expressions and relations, inserts explicit coercions, and establishes `WellTyped`.
 #[rule(
     method = run,
@@ -152,7 +482,7 @@ struct TypeCheckRelationRewriter {
     default_name: SymbolId,
     strict: bool,
     mapped_rels: Vec<Option<RelationId>>,
-    known_attributes: Vec<(AttributeId, Field)>,
+    known_attributes: Vec<Option<Field>>,
     known_lambda_params: Vec<(LambdaId, Field)>,
 }
 
@@ -429,7 +759,7 @@ fn infer_lambda_parameter_fields(
 fn record_schema_attributes(
     graph: &PlanGraph,
     schema: &RelationSchema,
-    out: &mut Vec<(AttributeId, Field)>,
+    out: &mut Vec<Option<Field>>,
 ) {
     let mut a = 0;
     while a < schema.attributes.len() {
@@ -443,7 +773,7 @@ fn record_schema_attributes(
     }
 }
 
-fn collect_known_attributes(graph: &PlanGraph) -> Vec<(AttributeId, Field)> {
+fn collect_known_attributes(graph: &PlanGraph) -> Vec<Option<Field>> {
     let mut out = Vec::new();
     let relations = graph.relations();
     let mut r = 0;
@@ -456,11 +786,7 @@ fn collect_known_attributes(graph: &PlanGraph) -> Vec<(AttributeId, Field)> {
     out
 }
 
-fn record_relation_attributes(
-    graph: &PlanGraph,
-    rel_id: RelationId,
-    out: &mut Vec<(AttributeId, Field)>,
-) {
+fn record_relation_attributes(graph: &PlanGraph, rel_id: RelationId, out: &mut Vec<Option<Field>>) {
     if let Some(rel) = graph.relation(rel_id)
         && let Deferred::Ready(schema) = &rel.schema
     {
@@ -468,32 +794,18 @@ fn record_relation_attributes(
     }
 }
 
-fn upsert_known_attribute(known: &mut Vec<(AttributeId, Field)>, id: AttributeId, field: Field) {
-    let mut i = 0;
-    let mut found = false;
-    while i < known.len() && !found {
-        if known[i].0 == id {
-            known[i].1 = field.clone();
-            found = true;
-        }
-        i += 1;
+fn upsert_known_attribute(known: &mut Vec<Option<Field>>, id: AttributeId, field: Field) {
+    let idx = id.0 as usize;
+    while known.len() <= idx {
+        known.push(None);
     }
-    if !found {
-        known.push((id, field));
-    }
+    known[idx] = Some(field);
 }
 
-fn lookup_known_attribute(known: &[(AttributeId, Field)], id: AttributeId) -> Option<Field> {
-    let mut i = 0;
-    let mut found_idx = known.len();
-    while i < known.len() {
-        if known[i].0.0 == id.0 {
-            found_idx = i;
-        }
-        i += 1;
-    }
-    if found_idx < known.len() {
-        Some(known[found_idx].1.clone())
+fn lookup_known_attribute(known: &[Option<Field>], id: AttributeId) -> Option<Field> {
+    let idx = id.0 as usize;
+    if idx < known.len() {
+        known[idx].clone()
     } else {
         None
     }

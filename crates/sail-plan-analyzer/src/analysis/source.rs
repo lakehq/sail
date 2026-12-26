@@ -77,6 +77,7 @@ pub struct ExternalViewDescription {
     pub fragment: Box<PlanGraph>,
     pub alias: Option<SymbolId>,
     pub column_names: Vec<SymbolId>,
+    pub view_identity: Option<SymbolId>,
 }
 
 /// Self-contained portable schema description for a local relation, extension, or command action.
@@ -129,6 +130,83 @@ impl ImportResolvedSources {
             rewrite_relations(graph, &mut rewriter)
         }
     }
+}
+
+/// Counts the exact number of `SiteId` values allocated when importing `fragment` via
+/// `import_plan_graph_fragment` (used to map each expanded view to its child scan sites).
+pub fn count_fragment_sites(fragment: &PlanGraph) -> u32 {
+    let expr_sites = count_expr_sites(fragment.expressions());
+    let rel_sites = count_rel_sites(fragment.relations());
+    expr_sites.saturating_add(rel_sites)
+}
+
+fn count_expr_sites(expressions: &[Expression]) -> u32 {
+    let mut count = 0u32;
+    let mut i = 0usize;
+    while i < expressions.len() {
+        if matches!(expressions[i].kind, ExpressionKind::FunctionCall(_)) {
+            count = count.saturating_add(1);
+        }
+        i += 1;
+    }
+    count
+}
+
+fn is_site_relation(rel: &Relation) -> bool {
+    matches!(
+        rel.kind,
+        RelationKind::Scan(_)
+            | RelationKind::LocalRelation(_)
+            | RelationKind::Extension(_)
+            | RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(_))
+    )
+}
+
+fn count_rel_sites(relations: &[Relation]) -> u32 {
+    let mut count = 0u32;
+    let mut i = 0usize;
+    while i < relations.len() {
+        let delta = if is_site_relation(&relations[i]) {
+            1
+        } else {
+            0
+        };
+        count = count.saturating_add(delta);
+        i += 1;
+    }
+    count
+}
+
+fn pending_scan_site(rel: &Relation) -> Option<SiteId> {
+    match &rel.kind {
+        RelationKind::Scan(scan) => {
+            if scan.source.is_pending() {
+                Some(scan.site)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Collects all reachable pending scan site IDs in the graph (used to assign per-path view
+/// ancestry after importing view fragments).
+pub fn collect_reachable_scan_sites(graph: &PlanGraph) -> Vec<SiteId> {
+    let reachable = graph.reachable_relations();
+    let relations = graph.relations();
+    let mut sites = Vec::new();
+    let mut i = 0usize;
+    while i < relations.len() {
+        if i < reachable.len()
+            && reachable[i]
+            && let Some(site) = pending_scan_site(&relations[i])
+        {
+            sites.push(site);
+        }
+        i += 1;
+    }
+    sites
 }
 
 /// Collects all reachable scans, local relations, extensions, and command actions whose external
@@ -2200,6 +2278,7 @@ fn remap_named_windows_full(
 }
 
 fn import_surface_op(
+    graph: &mut PlanGraph,
     op: &SurfaceRelationOp,
     symbol_map: &[SymbolId],
     type_map: &[DataTypeId],
@@ -2274,7 +2353,9 @@ fn import_surface_op(
                 Some(g) => Some(remap_expr_list(g.as_slice(), expr_map, origin)?),
                 None => None,
             };
+            let site = graph.allocate_site_id()?;
             Ok(SurfaceRelationOp::Pivot(PivotSyntax {
+                site,
                 input: require_mapped_relation(relation_map, pivot.input, origin)?,
                 grouping,
                 aggregate: remap_expr_list(pivot.aggregate.as_slice(), expr_map, origin)?,
@@ -2285,6 +2366,7 @@ fn import_surface_op(
                     expr_map,
                     origin,
                 )?,
+                resolved: Deferred::pending(),
             }))
         }
         SurfaceRelationOp::Unpivot(unpivot) => {
@@ -2919,6 +3001,7 @@ fn import_relation(
         )),
         RelationKind::SurfaceOp(op) => Ok(Relation::new(
             RelationKind::SurfaceOp(import_surface_op(
+                graph,
                 op,
                 symbol_map,
                 type_map,

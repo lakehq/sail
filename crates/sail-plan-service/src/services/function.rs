@@ -764,14 +764,18 @@ fn build_python_udf_common(
     Ok(BuiltPythonUdf::Scalar(ScalarUDF::from(udf)))
 }
 
-fn expression_is_foldable_constant(graph: &PlanGraph, root: ExpressionId) -> bool {
+pub(crate) fn expression_is_foldable_constant(graph: &PlanGraph, root: ExpressionId) -> bool {
     let mut stack = vec![root];
-    let mut steps = 0usize;
+    let mut visited = vec![false; graph.expressions().len()];
     while let Some(id) = stack.pop() {
-        steps += 1;
-        if steps > 1024 {
+        let idx = id.0 as usize;
+        if idx >= visited.len() {
             return false;
         }
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
         let Some(expr) = graph.expression(id) else {
             return false;
         };
@@ -828,7 +832,7 @@ fn try_evaluate_constant_fragment(
     try_evaluate_constant_expression(&eval_graph, root, kernels, bound_functions)
 }
 
-fn try_evaluate_constant_expression(
+pub(crate) fn try_evaluate_constant_expression(
     graph: &PlanGraph,
     expr_id: ExpressionId,
     kernels: &dyn FunctionKernels,

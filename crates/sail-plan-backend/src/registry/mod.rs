@@ -238,6 +238,19 @@ pub struct LakeSnapshotPins {
     pins: RwLock<HashMap<SnapshotAcquisitionKey, PinnedSource>>,
 }
 
+impl Clone for LakeSnapshotPins {
+    fn clone(&self) -> Self {
+        let map = self
+            .pins
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        Self {
+            pins: RwLock::new(map),
+        }
+    }
+}
+
 impl LakeSnapshotPins {
     pub fn new() -> Self {
         Self::default()
@@ -260,6 +273,7 @@ impl LakeSnapshotPins {
 
 /// Per-operation registry holding pinned table providers, local relations, site builders,
 /// bound dynamic function implementations, snapshot pins, and speculative scopes.
+#[derive(Clone)]
 pub struct ResourceRegistry {
     pins: LakeSnapshotPins,
     bindings: HashMap<ResourceBindingKey, PinnedSource>,

@@ -974,11 +974,13 @@ fn remap_surface_op(
                 None => None,
             };
             Ok(SurfaceRelationOp::Pivot(PivotSyntax {
+                site: pivot.site,
                 input: require_mapped_relation(relation_map, pivot.input, origin)?,
                 grouping,
                 aggregate: remap_expression_list(pivot.aggregate.as_slice(), expression_map)?,
                 columns: remap_expression_list(pivot.columns.as_slice(), expression_map)?,
                 values: remap_pivot_values(pivot.values.as_slice(), expression_map)?,
+                resolved: pivot.resolved.clone(),
             }))
         }
         SurfaceRelationOp::Unpivot(unpivot) => {

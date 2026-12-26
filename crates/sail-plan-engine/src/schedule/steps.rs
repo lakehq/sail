@@ -1,692 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{
-    BindScopes, BoundFunctionEntry, CheckTypes, DesugarPlan, DiscoveredFunctionEntry,
-    ImportBoundFunctions, ImportDiscoveredFunctions, ImportResolvedSources,
-    PendingFunctionDiscoveryItem, PendingFunctionItem, PendingSourceItem, PropagateTypes,
-    ResolveColumns, ResolveFunctions, ResolvedSourceEntry, collect_pending_function_discoveries,
-    collect_pending_functions, collect_pending_sources,
+    PendingFunctionDiscoveryItem, PendingFunctionItem, PendingPivotItem, PendingSourceItem,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CompactTableBuilder, Deferred, ExpressionId, ExpressionKind, Origin, PlanGraph, RelationKind,
     SnapshotSelector, SourceOption, SourceSyntax, SymbolId,
 };
-use sail_plan_optimizer::logical::{
-    OptimizeProjections, PushDownFilter, RewriteSubqueries, SimplifyPredicates,
-};
-use sail_plan_optimizer::physical::{
-    BindColumns, CheckDomains, EnforcePhysicalRequirements, ImportScanReads, PlanEffects,
-    ScanReadCandidate, ScanReadDecision, SelectPhysicalStrategies, ValidateExchanges,
-    collect_scan_read_candidates,
-};
+use sail_plan_optimizer::physical::ScanReadCandidate;
 
-use crate::computation::{Computation, Either, LoopControl, LoopOutcome, Progress, PureStep};
 use crate::runtime::{
     DecodedSourceOption, FunctionBindArgumentDescriptor, FunctionBindLookupRequest,
-    FunctionDiscoverLookupRequest, PlanningRuntime, RequestKind, RequestPayload, RequestSlot,
-    ResponseBatch, ResponsePayload, ScanReadLookupRequest, SnapshotLookupSelector,
-    SourceLookupRequest, SourceLookupSyntax,
+    FunctionDiscoverLookupRequest, PivotLookupRequest, ScanReadLookupRequest,
+    SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
 };
-use crate::schedule::markers::{
-    AnalyzedMarker, AnalyzedPlan, Apply, ColumnsResolvedMarker, DispatchPlan, InputValidatedMarker,
-    LogicalInvariant, Optional, Plan, summarize_analyzed, summarize_columns_resolved,
-    summarize_input_validated, summarize_logical_invariant,
-};
-use crate::schedule::pipeline::{PlanningOutput, ScheduleMode};
-
-// --- Phase 1a: Scope Binding & Iterative Source/View Resolution ---
-
-pub(crate) struct BindScopesAndCollectSourcesStep;
-
-impl PureStep<Plan<InputValidatedMarker>, PlanningRuntime, PlanError>
-    for BindScopesAndCollectSourcesStep
-{
-    type Output = Either<
-        Plan<InputValidatedMarker>,
-        (
-            Plan<InputValidatedMarker>,
-            Vec<(PendingSourceItem, SourceLookupRequest)>,
-        ),
-    >;
-
-    fn run(
-        &self,
-        plan: Plan<InputValidatedMarker>,
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        runtime.charge_rewrite()?;
-        let plan = summarize_input_validated(plan.apply(&BindScopes)?);
-        let items = collect_pending_sources(plan.graph())?;
-        if items.is_empty() {
-            Ok(Either::Left(plan))
-        } else {
-            let built = build_source_requests(plan.graph(), items)?;
-            Ok(Either::Right((plan, built)))
-        }
-    }
-}
-
-pub(crate) struct BreakSourcesLoopStep;
-
-impl PureStep<Plan<InputValidatedMarker>, PlanningRuntime, PlanError> for BreakSourcesLoopStep {
-    type Output = LoopControl<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>;
-
-    fn run(
-        &self,
-        plan: Plan<InputValidatedMarker>,
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        Ok(LoopControl::Break(plan))
-    }
-}
-
-pub(crate) struct LookupSource;
-
-pub(crate) struct LookupSourceSuspension {
-    item: PendingSourceItem,
-    origin: Origin,
-    slot: RequestSlot,
-}
-
-impl
-    Computation<(PendingSourceItem, SourceLookupRequest), PlanningRuntime, ResponseBatch, PlanError>
-    for LookupSource
-{
-    type Output = ResolvedSourceEntry;
-    type Suspension = LookupSourceSuspension;
-
-    fn start(
-        &self,
-        input: (PendingSourceItem, SourceLookupRequest),
-        runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let (item, request) = input;
-        let origin = request.origin;
-        let slot = runtime.request(
-            RequestKind::ResolveSource,
-            origin,
-            RequestPayload::ResolveSource(request),
-        )?;
-        Ok(Progress::Suspended(LookupSourceSuspension {
-            item,
-            origin,
-            slot,
-        }))
-    }
-
-    fn resume(
-        &self,
-        suspension: Self::Suspension,
-        responses: &ResponseBatch,
-        _runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let response = responses.get(suspension.slot)?;
-        match &response.payload {
-            ResponsePayload::SourceResolved(payload) => {
-                let (relation, command, site) = pending_source_target(&suspension.item);
-                Ok(Progress::Complete(ResolvedSourceEntry {
-                    relation,
-                    command,
-                    site,
-                    payload: payload.clone(),
-                }))
-            }
-            _ => Err(PlanError::InvalidResponse {
-                origin: suspension.origin,
-            }),
-        }
-    }
-}
-
-pub(crate) struct ImportSourcesContinueStep;
-
-impl PureStep<(Plan<InputValidatedMarker>, Vec<ResolvedSourceEntry>), PlanningRuntime, PlanError>
-    for ImportSourcesContinueStep
-{
-    type Output = LoopControl<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>;
-
-    fn run(
-        &self,
-        input: (Plan<InputValidatedMarker>, Vec<ResolvedSourceEntry>),
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let (plan, resolved) = input;
-        runtime.charge_rewrite()?;
-        let plan = summarize_input_validated(plan.apply(&ImportResolvedSources { resolved })?);
-        Ok(LoopControl::Continue(plan))
-    }
-}
-
-pub(crate) struct AcceptSourcesAndCollectDiscoveriesStep;
-
-impl
-    PureStep<
-        LoopOutcome<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>,
-        PlanningRuntime,
-        PlanError,
-    > for AcceptSourcesAndCollectDiscoveriesStep
-{
-    type Output = (
-        Plan<InputValidatedMarker>,
-        Vec<(PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest)>,
-    );
-
-    fn run(
-        &self,
-        outcome: LoopOutcome<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>,
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let plan = match outcome {
-            LoopOutcome::Completed(plan) => plan,
-            LoopOutcome::LimitReached(_) => {
-                return Err(PlanError::ResourceLimit {
-                    origin: Origin::none(),
-                });
-            }
-        };
-        let items = collect_pending_function_discoveries(plan.graph())?;
-        let requests = build_function_discovery_requests(plan.graph(), items)?;
-        Ok((plan, requests))
-    }
-}
-
-pub(crate) struct LookupFunctionDiscovery;
-
-pub(crate) struct LookupFunctionDiscoverySuspension {
-    item: PendingFunctionDiscoveryItem,
-    origin: Origin,
-    slot: RequestSlot,
-}
-
-impl
-    Computation<
-        (PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest),
-        PlanningRuntime,
-        ResponseBatch,
-        PlanError,
-    > for LookupFunctionDiscovery
-{
-    type Output = DiscoveredFunctionEntry;
-    type Suspension = LookupFunctionDiscoverySuspension;
-
-    fn start(
-        &self,
-        input: (PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest),
-        runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let (item, request) = input;
-        let origin = request.origin;
-        let slot = runtime.request(
-            RequestKind::DiscoverFunction,
-            origin,
-            RequestPayload::DiscoverFunction(request),
-        )?;
-        Ok(Progress::Suspended(LookupFunctionDiscoverySuspension {
-            item,
-            origin,
-            slot,
-        }))
-    }
-
-    fn resume(
-        &self,
-        suspension: Self::Suspension,
-        responses: &ResponseBatch,
-        _runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let response = responses.get(suspension.slot)?;
-        match &response.payload {
-            ResponsePayload::FunctionDiscovered(capabilities) => {
-                Ok(Progress::Complete(DiscoveredFunctionEntry {
-                    expression: suspension.item.expression,
-                    site: suspension.item.site,
-                    capabilities: *capabilities,
-                }))
-            }
-            _ => Err(PlanError::InvalidResponse {
-                origin: suspension.origin,
-            }),
-        }
-    }
-}
-
-pub(crate) struct ImportDiscoveriesAndResolveColumnsStep;
-
-impl
-    PureStep<(Plan<InputValidatedMarker>, Vec<DiscoveredFunctionEntry>), PlanningRuntime, PlanError>
-    for ImportDiscoveriesAndResolveColumnsStep
-{
-    type Output = Plan<ColumnsResolvedMarker>;
-
-    fn run(
-        &self,
-        input: (Plan<InputValidatedMarker>, Vec<DiscoveredFunctionEntry>),
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let (mut plan, discovered) = input;
-        if !discovered.is_empty() {
-            runtime.charge_rewrite()?;
-            plan =
-                summarize_input_validated(plan.apply(&ImportDiscoveredFunctions { discovered })?);
-        }
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&DesugarPlan)?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&ResolveColumns)?;
-        Ok(summarize_columns_resolved(plan))
-    }
-}
-
-// --- Phase 1b: Wavefront Type Propagation & External Function Binding ---
-
-pub(crate) struct PropagateAndCollectFunctionsStep;
-
-impl PureStep<Plan<ColumnsResolvedMarker>, PlanningRuntime, PlanError>
-    for PropagateAndCollectFunctionsStep
-{
-    type Output = Either<
-        Plan<ColumnsResolvedMarker>,
-        (
-            Plan<ColumnsResolvedMarker>,
-            Vec<(PendingFunctionItem, FunctionBindLookupRequest)>,
-        ),
-    >;
-
-    fn run(
-        &self,
-        plan: Plan<ColumnsResolvedMarker>,
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        runtime.charge_rewrite()?;
-        let plan = summarize_columns_resolved(plan.apply(&PropagateTypes)?);
-        let items = collect_pending_functions(plan.graph())?;
-        if items.is_empty() {
-            Ok(Either::Left(plan))
-        } else {
-            let built = build_function_requests(plan.graph(), items)?;
-            Ok(Either::Right((plan, built)))
-        }
-    }
-}
-
-pub(crate) struct BreakFunctionsLoopStep;
-
-impl PureStep<Plan<ColumnsResolvedMarker>, PlanningRuntime, PlanError> for BreakFunctionsLoopStep {
-    type Output = LoopControl<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>;
-
-    fn run(
-        &self,
-        plan: Plan<ColumnsResolvedMarker>,
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        Ok(LoopControl::Break(plan))
-    }
-}
-
-pub(crate) struct LookupFunction;
-
-pub(crate) struct LookupFunctionSuspension {
-    item: PendingFunctionItem,
-    origin: Origin,
-    slot: RequestSlot,
-}
-
-impl
-    Computation<
-        (PendingFunctionItem, FunctionBindLookupRequest),
-        PlanningRuntime,
-        ResponseBatch,
-        PlanError,
-    > for LookupFunction
-{
-    type Output = BoundFunctionEntry;
-    type Suspension = LookupFunctionSuspension;
-
-    fn start(
-        &self,
-        input: (PendingFunctionItem, FunctionBindLookupRequest),
-        runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let (item, request) = input;
-        let origin = request.origin;
-        let slot = runtime.request(
-            RequestKind::BindFunction,
-            origin,
-            RequestPayload::BindFunction(request),
-        )?;
-        Ok(Progress::Suspended(LookupFunctionSuspension {
-            item,
-            origin,
-            slot,
-        }))
-    }
-
-    fn resume(
-        &self,
-        suspension: Self::Suspension,
-        responses: &ResponseBatch,
-        _runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let response = responses.get(suspension.slot)?;
-        match &response.payload {
-            ResponsePayload::FunctionBound(binding) => Ok(Progress::Complete(BoundFunctionEntry {
-                expression: suspension.item.expression,
-                site: suspension.item.site,
-                binding: binding.clone(),
-            })),
-            _ => Err(PlanError::InvalidResponse {
-                origin: suspension.origin,
-            }),
-        }
-    }
-}
-
-pub(crate) struct ImportFunctionsContinueStep;
-
-impl PureStep<(Plan<ColumnsResolvedMarker>, Vec<BoundFunctionEntry>), PlanningRuntime, PlanError>
-    for ImportFunctionsContinueStep
-{
-    type Output = LoopControl<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>;
-
-    fn run(
-        &self,
-        input: (Plan<ColumnsResolvedMarker>, Vec<BoundFunctionEntry>),
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let (plan, bindings) = input;
-        runtime.charge_rewrite()?;
-        let plan =
-            summarize_columns_resolved(plan.apply(&ImportBoundFunctions { bound: bindings })?);
-        Ok(LoopControl::Continue(plan))
-    }
-}
-
-pub(crate) struct FinalizeAnalysisStep;
-
-impl
-    PureStep<
-        LoopOutcome<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>,
-        PlanningRuntime,
-        PlanError,
-    > for FinalizeAnalysisStep
-{
-    type Output = Plan<AnalyzedMarker>;
-
-    fn run(
-        &self,
-        outcome: LoopOutcome<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>,
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let plan = match outcome {
-            LoopOutcome::Completed(plan) | LoopOutcome::LimitReached(plan) => plan,
-        };
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&ResolveFunctions)?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&CheckTypes)?;
-        Ok(summarize_analyzed(plan))
-    }
-}
-
-pub(crate) struct SelectOperationArmStep {
-    pub(crate) operation: ScheduleMode,
-}
-
-impl PureStep<Plan<AnalyzedMarker>, PlanningRuntime, PlanError> for SelectOperationArmStep {
-    type Output = Either<Plan<AnalyzedMarker>, Plan<AnalyzedMarker>>;
-
-    fn run(
-        &self,
-        plan: Plan<AnalyzedMarker>,
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        match self.operation {
-            ScheduleMode::Analyze => Ok(Either::Left(plan)),
-            ScheduleMode::Compile => Ok(Either::Right(plan)),
-        }
-    }
-}
-
-pub(crate) struct FinishAnalyzeStep;
-
-impl PureStep<Plan<AnalyzedMarker>, PlanningRuntime, PlanError> for FinishAnalyzeStep {
-    type Output = PlanningOutput;
-
-    fn run(
-        &self,
-        plan: Plan<AnalyzedMarker>,
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        Ok(PlanningOutput::Analyzed(AnalyzedPlan::from_plan(plan)))
-    }
-}
-
-// --- Phase 2: Logical Optimization Bounded Fixed-Point Loop ---
-
-pub(crate) struct PrepareLogicalStep;
-
-impl PureStep<Plan<AnalyzedMarker>, PlanningRuntime, PlanError> for PrepareLogicalStep {
-    type Output = Plan<LogicalInvariant>;
-
-    fn run(
-        &self,
-        plan: Plan<AnalyzedMarker>,
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&RewriteSubqueries)?;
-        Ok(summarize_logical_invariant(plan))
-    }
-}
-
-pub(crate) struct LogicalOptimizationRound;
-
-impl PureStep<Plan<LogicalInvariant>, PlanningRuntime, PlanError> for LogicalOptimizationRound {
-    type Output = LoopControl<Plan<LogicalInvariant>, Plan<LogicalInvariant>>;
-
-    fn run(
-        &self,
-        plan: Plan<LogicalInvariant>,
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let before = plan.graph().clone();
-        let enable_predicate_simplification = plan
-            .graph()
-            .context()
-            .planning
-            .enable_predicate_simplification;
-        let enable_filter_pushdown = plan.graph().context().planning.enable_filter_pushdown;
-        let enable_projection_pruning = plan.graph().context().planning.enable_projection_pruning;
-
-        let step = Optional {
-            enabled: enable_predicate_simplification,
-            inner: Apply(SimplifyPredicates),
-        };
-        let plan = match step.start(plan, runtime)? {
-            Progress::Complete(plan) => summarize_logical_invariant(plan),
-            Progress::Suspended(never) => match never {},
-        };
-
-        let step = Optional {
-            enabled: enable_filter_pushdown,
-            inner: Apply(PushDownFilter),
-        };
-        let plan = match step.start(plan, runtime)? {
-            Progress::Complete(plan) => summarize_logical_invariant(plan),
-            Progress::Suspended(never) => match never {},
-        };
-
-        let step = Optional {
-            enabled: enable_projection_pruning,
-            inner: Apply(OptimizeProjections),
-        };
-        let plan = match step.start(plan, runtime)? {
-            Progress::Complete(plan) => summarize_logical_invariant(plan),
-            Progress::Suspended(never) => match never {},
-        };
-
-        if before == *plan.graph() {
-            Ok(LoopControl::Break(plan))
-        } else {
-            Ok(LoopControl::Continue(plan))
-        }
-    }
-}
-
-pub(crate) struct AcceptBestEffortLogicalStep;
-
-impl
-    PureStep<
-        LoopOutcome<Plan<LogicalInvariant>, Plan<LogicalInvariant>>,
-        PlanningRuntime,
-        PlanError,
-    > for AcceptBestEffortLogicalStep
-{
-    type Output = Plan<LogicalInvariant>;
-
-    fn run(
-        &self,
-        outcome: LoopOutcome<Plan<LogicalInvariant>, Plan<LogicalInvariant>>,
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        match outcome {
-            LoopOutcome::Completed(plan) | LoopOutcome::LimitReached(plan) => Ok(plan),
-        }
-    }
-}
-
-// --- Phase 3: Physical Scan Read Planning & Finalization ---
-
-pub(crate) struct CollectScanReadRequestsStep;
-
-impl PureStep<Plan<LogicalInvariant>, PlanningRuntime, PlanError> for CollectScanReadRequestsStep {
-    type Output = (
-        Plan<LogicalInvariant>,
-        Vec<(ScanReadCandidate, ScanReadLookupRequest)>,
-    );
-
-    fn run(
-        &self,
-        plan: Plan<LogicalInvariant>,
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let candidates = collect_scan_read_candidates(plan.graph())?;
-        let pairs = build_scan_read_requests(plan.graph(), candidates)?;
-        Ok((plan, pairs))
-    }
-}
-
-pub(crate) struct LookupScanRead;
-
-pub(crate) struct LookupScanReadSuspension {
-    candidate: ScanReadCandidate,
-    origin: Origin,
-    slot: RequestSlot,
-}
-
-impl
-    Computation<
-        (ScanReadCandidate, ScanReadLookupRequest),
-        PlanningRuntime,
-        ResponseBatch,
-        PlanError,
-    > for LookupScanRead
-{
-    type Output = ScanReadDecision;
-    type Suspension = LookupScanReadSuspension;
-
-    fn start(
-        &self,
-        input: (ScanReadCandidate, ScanReadLookupRequest),
-        runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let (candidate, request) = input;
-        let origin = request.origin;
-        let slot = runtime.request(
-            RequestKind::PlanScanRead,
-            origin,
-            RequestPayload::PlanScanRead(request),
-        )?;
-        Ok(Progress::Suspended(LookupScanReadSuspension {
-            candidate,
-            origin,
-            slot,
-        }))
-    }
-
-    fn resume(
-        &self,
-        suspension: Self::Suspension,
-        responses: &ResponseBatch,
-        _runtime: &mut PlanningRuntime,
-    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let response = responses.get(suspension.slot)?;
-        match &response.payload {
-            ResponsePayload::ScanReadPlanned(planned) => {
-                if planned.filter_statuses.len() != suspension.candidate.candidate_filters.len()
-                    || planned.partition_count == 0
-                {
-                    return Err(PlanError::InvalidResponse {
-                        origin: suspension.origin,
-                    });
-                }
-                Ok(Progress::Complete(ScanReadDecision {
-                    scan_relation: suspension.candidate.scan_relation,
-                    site: suspension.candidate.site,
-                    filter_relation: suspension.candidate.filter_relation,
-                    candidate_filters: suspension.candidate.candidate_filters,
-                    non_pushable_filters: suspension.candidate.non_pushable_filters,
-                    filter_statuses: planned.filter_statuses.clone(),
-                    required_from_above: suspension.candidate.required_from_above,
-                    partition_count: planned.partition_count,
-                }))
-            }
-            _ => Err(PlanError::InvalidResponse {
-                origin: suspension.origin,
-            }),
-        }
-    }
-}
-
-pub(crate) struct FinalizePhysicalAndDispatchStep;
-
-impl PureStep<(Plan<LogicalInvariant>, Vec<ScanReadDecision>), PlanningRuntime, PlanError>
-    for FinalizePhysicalAndDispatchStep
-{
-    type Output = PlanningOutput;
-
-    fn run(
-        &self,
-        input: (Plan<LogicalInvariant>, Vec<ScanReadDecision>),
-        runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let (plan, decisions) = input;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&ImportScanReads { decisions })?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&PlanEffects)?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&CheckDomains)?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&SelectPhysicalStrategies)?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&EnforcePhysicalRequirements)?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&ValidateExchanges)?;
-        runtime.charge_rewrite()?;
-        let plan = plan.apply(&BindColumns)?;
-        Ok(PlanningOutput::Dispatch(DispatchPlan::from_plan(plan)))
-    }
-}
 
 // --- Request Builders ---
 
-fn pending_source_target(
+pub(crate) fn pending_source_target(
     item: &PendingSourceItem,
 ) -> (
     Option<sail_plan_core::graph::RelationId>,
@@ -701,7 +38,7 @@ fn pending_source_target(
     }
 }
 
-fn build_source_requests(
+pub(crate) fn build_source_requests(
     graph: &PlanGraph,
     items: Vec<PendingSourceItem>,
 ) -> PlanResult<Vec<(PendingSourceItem, SourceLookupRequest)>> {
@@ -709,6 +46,27 @@ fn build_source_requests(
     for item in items {
         let request = build_source_request(graph, &item)?;
         requests.push((item, request));
+    }
+    Ok(requests)
+}
+
+pub(crate) fn build_pivot_requests(
+    graph: &PlanGraph,
+    items: Vec<PendingPivotItem>,
+) -> PlanResult<Vec<(PendingPivotItem, PivotLookupRequest)>> {
+    let mut requests = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        let item = items[i].clone();
+        let pivot_fragment = graph.extract_relation_subgraph(item.relation)?;
+        let req = PivotLookupRequest {
+            site: item.site,
+            relation: item.relation,
+            origin: item.origin,
+            pivot_fragment: Box::new(pivot_fragment),
+        };
+        requests.push((item, req));
+        i += 1;
     }
     Ok(requests)
 }
@@ -857,7 +215,7 @@ fn build_source_request(
     }
 }
 
-fn build_function_discovery_requests(
+pub(crate) fn build_function_discovery_requests(
     graph: &PlanGraph,
     items: Vec<PendingFunctionDiscoveryItem>,
 ) -> PlanResult<Vec<(PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest)>> {
@@ -885,7 +243,7 @@ fn build_function_discovery_request(
     })
 }
 
-fn build_function_requests(
+pub(crate) fn build_function_requests(
     graph: &PlanGraph,
     items: Vec<PendingFunctionItem>,
 ) -> PlanResult<Vec<(PendingFunctionItem, FunctionBindLookupRequest)>> {
@@ -1167,7 +525,7 @@ fn build_options(
     Ok(built)
 }
 
-fn build_scan_read_requests(
+pub(crate) fn build_scan_read_requests(
     graph: &PlanGraph,
     candidates: Vec<ScanReadCandidate>,
 ) -> PlanResult<Vec<(ScanReadCandidate, ScanReadLookupRequest)>> {

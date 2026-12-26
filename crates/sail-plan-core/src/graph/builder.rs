@@ -81,7 +81,7 @@ impl PlanGraph {
         if let Some(existing) = self.find_data_type(&data_type) {
             return Ok(existing);
         }
-        if current_length >= self.context.planning.max_graph_nodes as usize {
+        if current_length >= u32::MAX as usize {
             return Err(PlanError::ResourceLimit {
                 origin: Origin::none(),
             });
@@ -97,7 +97,7 @@ impl PlanGraph {
                 origin: Origin::none(),
             });
         }
-        if current_length >= self.context.planning.max_graph_nodes as usize {
+        if current_length >= u32::MAX as usize {
             return Err(PlanError::ResourceLimit {
                 origin: Origin::none(),
             });
@@ -108,7 +108,7 @@ impl PlanGraph {
     /// Adds an expression without changing the graph root.
     pub fn add_expression(&mut self, expression: Expression) -> PlanResult<ExpressionId> {
         let next = self.expressions.len();
-        if next >= self.context.planning.max_graph_nodes as usize {
+        if next >= u32::MAX as usize {
             return Err(PlanError::ResourceLimit {
                 origin: expression.origin,
             });
@@ -141,7 +141,7 @@ impl PlanGraph {
     /// Adds a command atomically and updates the root to the new command.
     pub fn add_command(&mut self, command: Command) -> PlanResult<CommandId> {
         let next = self.commands.len();
-        if next >= self.context.planning.max_graph_nodes as usize {
+        if next >= u32::MAX as usize {
             return Err(PlanError::ResourceLimit {
                 origin: command.origin,
             });
@@ -211,7 +211,7 @@ impl PlanGraph {
 
     fn prepare_relation(&self, relation: &Relation) -> PlanResult<usize> {
         let next = self.relations.len();
-        if next >= self.context.planning.max_graph_nodes as usize {
+        if next >= u32::MAX as usize {
             return Err(PlanError::ResourceLimit {
                 origin: relation.origin,
             });
@@ -222,6 +222,13 @@ impl PlanGraph {
             });
         }
         Ok(next)
+    }
+
+    /// Extracts a closed, compacted subgraph rooted at `root`.
+    pub fn extract_relation_subgraph(&self, root: RelationId) -> PlanResult<Self> {
+        let mut subgraph = self.clone();
+        subgraph.set_relation_root(root)?;
+        subgraph.compact()
     }
 
     // --- Shared Graph Builder Helpers ---

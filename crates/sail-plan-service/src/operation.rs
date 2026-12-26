@@ -220,6 +220,15 @@ impl PlanningOperation {
         )
     }
 
+    /// Creates a child planning operation that also inherits already-pinned resources (sources,
+    /// local relations, site builders, and bound functions) while isolating newly allocated
+    /// provisional resources from the parent operation.
+    pub fn child_with_pinned_resources(&self) -> Self {
+        let mut child = self.child();
+        child.registry = self.registry.clone();
+        child
+    }
+
     /// Creates a planning operation reusing a captured `EvaluationContext` and `CatalogLookupState`.
     pub fn with_snapshot(
         context: &SessionContext,

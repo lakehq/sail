@@ -218,6 +218,24 @@ pub struct BoundFunctionEntry {
     pub binding: ExternalFunctionBinding,
 }
 
+/// Returns `true` if any reachable expression in `graph` still contains a pending `FunctionCall`.
+pub fn has_any_pending_function(graph: &PlanGraph) -> bool {
+    let reachable_exprs = graph.reachable_expressions();
+    let expressions = graph.expressions();
+    let mut i = 0usize;
+    while i < expressions.len() {
+        if i < reachable_exprs.len()
+            && reachable_exprs[i]
+            && let ExpressionKind::FunctionCall(call) = &expressions[i].kind
+            && call.function.is_pending()
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Collects reachable pending function calls whose argument fields are ready for binding,
 /// proceeding bottom-up by relation dependency so upstream relations (such as `Values` or inner
 /// `Project`s) bind their functions and propagate output schemas before downstream relations bind.

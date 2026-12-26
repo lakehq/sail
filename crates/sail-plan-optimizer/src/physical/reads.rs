@@ -140,38 +140,43 @@ fn seed_relation_demand(graph: &PlanGraph, rel_id: RelationId, demanded: &mut [V
 
 fn seed_root_demand(graph: &PlanGraph, root: PlanRoot, demanded: &mut [Vec<AttributeId>]) {
     let mut current = root;
-    let mut hops = 0usize;
+    let mut visited_commands = vec![false; graph.commands().len()];
     let mut done = false;
-    while hops < 16 && !done {
-        hops += 1;
+    while !done {
         match current {
             PlanRoot::Relation(root_id) => {
                 seed_relation_demand(graph, root_id, demanded);
                 done = true;
             }
             PlanRoot::Command(command_id) => {
-                if let Some(command) = graph.command(command_id) {
-                    match &command.kind {
-                        CommandKind::Explain { target } => {
-                            current = *target;
-                        }
-                        CommandKind::ShowString { input, .. }
-                        | CommandKind::HtmlString { input, .. } => {
-                            seed_relation_demand(graph, *input, demanded);
-                            done = true;
-                        }
-                        CommandKind::Action { inputs, .. } => {
-                            for &input in inputs {
-                                seed_relation_demand(graph, input, demanded);
-                            }
-                            done = true;
-                        }
-                        CommandKind::Noop => {
-                            done = true;
-                        }
-                    }
-                } else {
+                let cmd_idx = command_id.0 as usize;
+                if cmd_idx >= visited_commands.len() || visited_commands[cmd_idx] {
                     done = true;
+                } else {
+                    visited_commands[cmd_idx] = true;
+                    if let Some(command) = graph.command(command_id) {
+                        match &command.kind {
+                            CommandKind::Explain { target } => {
+                                current = *target;
+                            }
+                            CommandKind::ShowString { input, .. }
+                            | CommandKind::HtmlString { input, .. } => {
+                                seed_relation_demand(graph, *input, demanded);
+                                done = true;
+                            }
+                            CommandKind::Action { inputs, .. } => {
+                                for &input in inputs {
+                                    seed_relation_demand(graph, input, demanded);
+                                }
+                                done = true;
+                            }
+                            CommandKind::Noop => {
+                                done = true;
+                            }
+                        }
+                    } else {
+                        done = true;
+                    }
                 }
             }
         }

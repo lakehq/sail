@@ -24,9 +24,9 @@ use crate::graph::value::{TypedValue, Value};
 use crate::graph::{PlanGraph, PlanRoot};
 
 impl PlanGraph {
-    /// Checks storage invariants: root, arena sizes, checked indices, and strict topological rank.
+    /// Checks storage invariants: root, representation bounds, checked indices, and strict topological rank.
     pub fn is_valid_storage(&self) -> bool {
-        let limit = self.context.planning.max_graph_nodes as usize;
+        let limit = u32::MAX as usize;
         if self.data_types.len() > limit
             || self.values.len() > limit
             || self.expressions.len() > limit
@@ -674,6 +674,56 @@ impl PlanGraph {
         true
     }
 
+    fn are_typed_values_valid(&self, values: &[TypedValue]) -> bool {
+        for tv in values {
+            if !self.is_valid_typed_value(tv) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_valid_resolved_pivot_values(
+        &self,
+        values: &[crate::graph::relation::ResolvedPivotValue],
+    ) -> bool {
+        for value in values {
+            if !self.symbols.contains(value.alias)
+                || !self.are_typed_values_valid(value.values.as_slice())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_data_type_ids_valid(&self, types: &[crate::graph::id::DataTypeId]) -> bool {
+        for &dt in types {
+            if (dt.0 as usize) >= self.data_types.len() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_symbol_ids_valid(&self, symbols: &[SymbolId]) -> bool {
+        for &name in symbols {
+            if !self.symbols.contains(name) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_valid_resolved_pivot_data(
+        &self,
+        data: &crate::graph::relation::ResolvedPivotData,
+    ) -> bool {
+        self.are_data_type_ids_valid(data.pivot_col_types.as_slice())
+            && self.are_symbol_ids_valid(data.agg_names.as_slice())
+            && self.is_valid_resolved_pivot_values(data.values.as_slice())
+    }
+
     fn are_unpivot_values_valid(&self, values: &[UnpivotValueSyntax]) -> bool {
         for value in values {
             if let Some(alias) = value.alias
@@ -759,7 +809,15 @@ impl PlanGraph {
                 self.are_symbols_valid(columns.as_slice())
                     && self.are_replacements_valid(replacements.as_slice())
             }
-            SurfaceRelationOp::Pivot(pivot) => self.are_pivot_values_valid(pivot.values.as_slice()),
+            SurfaceRelationOp::Pivot(pivot) => {
+                if !self.are_pivot_values_valid(pivot.values.as_slice()) {
+                    return false;
+                }
+                match &pivot.resolved {
+                    Deferred::Pending(_) => true,
+                    Deferred::Ready(data) => self.is_valid_resolved_pivot_data(data),
+                }
+            }
             SurfaceRelationOp::Unpivot(unpivot) => {
                 let values_valid = match &unpivot.values {
                     Some(values) => self.are_unpivot_values_valid(values.as_slice()),

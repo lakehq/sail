@@ -396,12 +396,12 @@ structure physical.reads.ImportScanReads where
   decisions : alloc.vec.Vec physical.reads.ScanReadDecision
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReadsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 352:0-354:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 357:0-359:1 -/
 structure physical.reads.ImportScanReadsExpressionRewriter where
   source_relation_schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReadsRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 181:0-187:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 186:0-192:1 -/
 structure physical.reads.ImportScanReadsRelationRewriter where
   decisions : Slice physical.reads.ScanReadDecision
   boolean_type : sail_plan_core.graph.id.DataTypeId

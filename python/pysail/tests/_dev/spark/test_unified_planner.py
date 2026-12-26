@@ -244,3 +244,37 @@ def test_unified_planner_m3_namespace_policy_and_public_discovery(remote):
         assert "spark_cast_to_udt" not in fn_names
     finally:
         session.stop()
+
+
+def test_unified_planner_m4_pivot_max_values_and_shared_subquery(remote):
+    from pyspark.sql import SparkSession
+
+    session = SparkSession.builder.remote(remote).create()
+    try:
+        # Pivot cardinality at and above `spark.sql.pivotMaxValues`.
+        session.conf.set("spark.sql.pivotMaxValues", "2")
+        df_at_limit = session.createDataFrame([(1, "a", 10), (1, "b", 20), (2, "a", 30)], ["g", "p", "v"])
+        rows = sorted(
+            [(r.g, r.a, r.b) for r in df_at_limit.groupBy("g").pivot("p").sum("v").collect()],
+            key=lambda item: item[0],
+        )
+        assert rows == [(1, 10, 20), (2, 30, None)]
+
+        df_over_limit = session.createDataFrame(
+            [(1, "a", 10), (1, "b", 20), (1, "c", 30)],
+            ["g", "p", "v"],
+        )
+        with pytest.raises(Exception, match=r"spark\.sql\.pivotMaxValues"):
+            df_over_limit.groupBy("g").pivot("p").sum("v").collect()
+
+        # Shared subquery referenced from multiple expressions in the same projection.
+        subq_row = session.sql(
+            """
+            SELECT
+                (SELECT max(id) FROM range(5)) + (SELECT max(id) FROM range(5)) AS doubled_max,
+                (SELECT count(*) FROM range(5)) AS cnt
+            """
+        ).collect()[0]
+        assert (subq_row.doubled_max, subq_row.cnt) == (8, 5)
+    finally:
+        session.stop()

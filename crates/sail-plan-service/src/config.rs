@@ -53,8 +53,6 @@ pub struct ServicePlanConfig {
     pub enable_predicate_simplification: bool,
     pub enable_filter_pushdown: bool,
     pub enable_projection_pruning: bool,
-    pub max_rewrite_steps: u32,
-    pub max_requests: u32,
     pub max_optimization_rounds: u32,
     pub operation_timestamp_microseconds: Option<i64>,
 }
@@ -87,8 +85,6 @@ impl Default for ServicePlanConfig {
             enable_predicate_simplification: planning.enable_predicate_simplification,
             enable_filter_pushdown: planning.enable_filter_pushdown,
             enable_projection_pruning: planning.enable_projection_pruning,
-            max_rewrite_steps: planning.max_rewrite_steps,
-            max_requests: planning.max_requests,
             max_optimization_rounds: planning.max_optimization_rounds,
             operation_timestamp_microseconds: None,
         }
@@ -160,9 +156,6 @@ impl ServicePlanConfig {
                 enable_predicate_simplification: self.enable_predicate_simplification,
                 enable_filter_pushdown: self.enable_filter_pushdown,
                 enable_projection_pruning: self.enable_projection_pruning,
-                max_graph_nodes: default_planning.max_graph_nodes,
-                max_rewrite_steps: self.max_rewrite_steps,
-                max_requests: self.max_requests,
                 max_optimization_rounds: self.max_optimization_rounds,
             },
         }

@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sail_plan_analyzer::analysis::{ExternalFunctionBinding, ResolvedSourcePayload};
+use sail_plan_analyzer::analysis::{
+    ExternalFunctionBinding, ExternalPivotResolution, ResolvedSourcePayload,
+};
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CommandId, DataType, ExpressionFragment, ExpressionId, Field, FunctionInvocationCapabilities,
-    Origin, RelationId, SiteId, SymbolTable, TypedValue, ValueStore,
+    Origin, PlanGraph, RelationId, SiteId, SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_optimizer::physical::FilterPushdownStatus;
-
-use crate::computation::Runtime;
 
 /// Monotonic identifier unique to one request within an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,6 +27,7 @@ pub struct ScopeId(pub u32);
 pub enum RequestKind {
     ResolveSource,
     DiscoverFunction,
+    ResolvePivot,
     BindFunction,
     PlanScanRead,
 }
@@ -123,6 +125,17 @@ pub struct FunctionDiscoverLookupRequest {
     pub is_internal: Option<bool>,
 }
 
+/// Request payload carrying a closed portable subgraph rooted at a pending `PivotSyntax` node so
+/// the host can resolve input schema, pivot key types, aggregate fields, and explicit or
+/// distinct pivot values in a dedicated child scope (M4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PivotLookupRequest {
+    pub site: SiteId,
+    pub relation: RelationId,
+    pub origin: Origin,
+    pub pivot_fragment: Box<PlanGraph>,
+}
+
 /// Request payload asking the service to bind one function call contract against `sail-plan-function`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionBindLookupRequest {
@@ -164,6 +177,7 @@ pub struct ScanReadLookupRequest {
 pub enum RequestPayload {
     ResolveSource(SourceLookupRequest),
     DiscoverFunction(FunctionDiscoverLookupRequest),
+    ResolvePivot(PivotLookupRequest),
     BindFunction(FunctionBindLookupRequest),
     PlanScanRead(ScanReadLookupRequest),
 }
@@ -190,6 +204,7 @@ pub struct ScanReadLookupResponse {
 pub enum ResponsePayload {
     SourceResolved(ResolvedSourcePayload),
     FunctionDiscovered(FunctionInvocationCapabilities),
+    PivotResolved(ExternalPivotResolution),
     FunctionBound(ExternalFunctionBinding),
     ScanReadPlanned(ScanReadLookupResponse),
 }
@@ -204,7 +219,7 @@ pub struct Response {
     pub payload: ResponsePayload,
 }
 
-/// Single-use ticket connecting a suspended child to its expected response.
+/// Single-use ticket connecting a suspended request to its expected response.
 /// Private fields and no `Clone` or `Copy` prevent forging or reusing a slot.
 pub(crate) struct RequestSlot {
     index: usize,
@@ -241,42 +256,65 @@ pub(crate) struct RequestExpectation {
     pub(crate) origin: Origin,
 }
 
-/// Shared planning runtime owning budgets, request sequence numbers, scopes, and pending batches.
+/// Shared planning runtime owning request sequence numbers, scopes, expectations, and pending batches.
 pub(crate) struct PlanningRuntime {
     operation_id: u64,
     current_scope: ScopeId,
+    next_scope_id: u32,
     next_request_id: u64,
-    remaining_rewrite_steps: u32,
-    remaining_requests: u32,
+    active_scopes: Vec<ScopeId>,
     pending_requests: Vec<Request>,
     expectations: Vec<RequestExpectation>,
     retired_scopes: Vec<ScopeId>,
 }
 
 impl PlanningRuntime {
-    pub(crate) fn new(operation_id: u64, max_rewrite_steps: u32, max_requests: u32) -> Self {
+    pub(crate) fn new(operation_id: u64) -> Self {
+        let active_scopes = alloc::vec![ScopeId(0)];
         Self {
             operation_id,
             current_scope: ScopeId(0),
+            next_scope_id: 1,
             next_request_id: 1,
-            remaining_rewrite_steps: max_rewrite_steps,
-            remaining_requests: max_requests,
+            active_scopes,
             pending_requests: Vec::new(),
             expectations: Vec::new(),
             retired_scopes: Vec::new(),
         }
     }
 
-    pub(crate) fn charge_rewrite(&mut self) -> PlanResult<()> {
-        match self.remaining_rewrite_steps.checked_sub(1) {
-            Some(next) => {
-                self.remaining_rewrite_steps = next;
-                Ok(())
-            }
-            None => Err(PlanError::ResourceLimit {
-                origin: Origin::none(),
-            }),
+    pub(crate) fn current_scope(&self) -> ScopeId {
+        self.current_scope
+    }
+
+    pub(crate) fn open_child_scope(&mut self, origin: Origin) -> PlanResult<ScopeId> {
+        let Some(next) = self.next_scope_id.checked_add(1) else {
+            return Err(PlanError::ResourceLimit { origin });
+        };
+        let scope = ScopeId(self.next_scope_id);
+        self.next_scope_id = next;
+        self.active_scopes.push(scope);
+        Ok(scope)
+    }
+
+    pub(crate) fn retire_scope(&mut self, scope: ScopeId) {
+        remove_active_scope(&mut self.active_scopes, scope);
+        self.retired_scopes.push(scope);
+    }
+
+    pub(crate) fn cancel(&mut self) -> Vec<ScopeId> {
+        #[expect(clippy::mem_replace_with_default)]
+        let mut scopes = core::mem::replace(&mut self.retired_scopes, Vec::new());
+        #[expect(clippy::mem_replace_with_default)]
+        let active = core::mem::replace(&mut self.active_scopes, Vec::new());
+        let mut i = 0usize;
+        while i < active.len() {
+            scopes.push(active[i]);
+            i += 1;
         }
+        self.pending_requests.clear();
+        self.expectations.clear();
+        scopes
     }
 
     pub(crate) fn request(
@@ -285,26 +323,32 @@ impl PlanningRuntime {
         origin: Origin,
         payload: RequestPayload,
     ) -> PlanResult<RequestSlot> {
-        let Some(next_budget) = self.remaining_requests.checked_sub(1) else {
-            return Err(PlanError::ResourceLimit { origin });
-        };
+        self.request_in_scope(self.current_scope, kind, origin, payload)
+    }
+
+    pub(crate) fn request_in_scope(
+        &mut self,
+        scope: ScopeId,
+        kind: RequestKind,
+        origin: Origin,
+        payload: RequestPayload,
+    ) -> PlanResult<RequestSlot> {
         let Some(next_id) = self.next_request_id.checked_add(1) else {
             return Err(PlanError::ResourceLimit { origin });
         };
         let id = RequestId(self.next_request_id);
-        self.remaining_requests = next_budget;
         self.next_request_id = next_id;
         let index = self.pending_requests.len();
         self.pending_requests.push(Request {
             id,
             operation_id: self.operation_id,
-            scope: self.current_scope,
+            scope,
             kind,
             payload,
         });
         self.expectations.push(RequestExpectation {
             id,
-            scope: self.current_scope,
+            scope,
             kind,
             origin,
         });
@@ -340,6 +384,18 @@ impl PlanningRuntime {
         }
         Ok(ResponseBatch(responses))
     }
+}
+
+fn remove_active_scope(active: &mut Vec<ScopeId>, scope: ScopeId) {
+    let mut kept = Vec::with_capacity(active.len());
+    let mut i = 0usize;
+    while i < active.len() {
+        if active[i] != scope {
+            kept.push(active[i]);
+        }
+        i += 1;
+    }
+    *active = kept;
 }
 
 fn find_response_mismatch_origin(
@@ -382,12 +438,11 @@ fn is_matching_response(
         ) | (
             RequestKind::DiscoverFunction,
             ResponsePayload::FunctionDiscovered(_)
-        ) | (RequestKind::BindFunction, ResponsePayload::FunctionBound(_))
+        ) | (RequestKind::ResolvePivot, ResponsePayload::PivotResolved(_))
+            | (RequestKind::BindFunction, ResponsePayload::FunctionBound(_))
             | (
                 RequestKind::PlanScanRead,
                 ResponsePayload::ScanReadPlanned(_)
             )
     )
 }
-
-impl Runtime<ResponseBatch, PlanError> for PlanningRuntime {}

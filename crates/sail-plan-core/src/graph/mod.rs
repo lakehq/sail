@@ -59,10 +59,11 @@ pub use crate::graph::relation::{
     JoinCriteriaSyntax, JoinDataType, JoinKeyPair, JoinKind, JoinStrategy, LateralJoin, Limit,
     LocalRelation, MonotonicId, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope, Project,
     PushedFilter, Range, Relation, RelationExtension, RelationKind, Repartition, RepartitionKind,
-    Sample, SampleFraction, Scan, ScanRead, SchemaPivot, SeededRandom, SetOpKind, SetOperation,
-    SnapshotSelector, Sort, SourceOption, SourceSyntax, SparkPartitionId, SubqueryAlias,
-    SurfaceRelationOp, TableSampleMethod, Tail, TaskPlacement, UnpivotSyntax, UnpivotValueSyntax,
-    ValueReplacement, Values, WindowItem, WindowRelation, WithCtes, WithParameters, WithRelations,
+    ResolvedPivotData, ResolvedPivotValue, Sample, SampleFraction, Scan, ScanRead, SchemaPivot,
+    SeededRandom, SetOpKind, SetOperation, SnapshotSelector, Sort, SourceOption, SourceSyntax,
+    SparkPartitionId, SubqueryAlias, SurfaceRelationOp, TableSampleMethod, Tail, TaskPlacement,
+    UnpivotSyntax, UnpivotValueSyntax, ValueReplacement, Values, WindowItem, WindowRelation,
+    WithCtes, WithParameters, WithRelations,
 };
 pub use crate::graph::resources::{
     ArgumentCoercion, ArgumentDescriptor, FunctionContext, FunctionDefinition, FunctionKey,

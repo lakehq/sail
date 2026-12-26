@@ -3,8 +3,9 @@
 use alloc::vec::Vec;
 
 use crate::graph::data_type::Schema;
+use crate::graph::deferred::Deferred;
 use crate::graph::expression::{CallArgument, WindowSpec};
-use crate::graph::id::{ExpressionId, RelationId, SymbolId};
+use crate::graph::id::{DataTypeId, ExpressionId, RelationId, SiteId, SymbolId};
 use crate::graph::value::TypedValue;
 
 /// Common table expression scope (`WITH [RECURSIVE] ...`).
@@ -59,14 +60,32 @@ pub struct PivotValueSyntax {
     pub alias: Option<SymbolId>,
 }
 
+/// One resolved pivot value tuple with its formatted display alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPivotValue {
+    pub values: Vec<TypedValue>,
+    pub alias: SymbolId,
+}
+
+/// Dependency-resolved metadata and distinct/constant values for a `PivotSyntax` node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPivotData {
+    pub pivot_col_types: Vec<DataTypeId>,
+    pub agg_names: Vec<SymbolId>,
+    pub uses_pivot_first: bool,
+    pub values: Vec<ResolvedPivotValue>,
+}
+
 /// Surface `PIVOT` syntax lowered during analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PivotSyntax {
+    pub site: SiteId,
     pub input: RelationId,
     pub grouping: Option<Vec<ExpressionId>>,
     pub aggregate: Vec<ExpressionId>,
     pub columns: Vec<ExpressionId>,
     pub values: Vec<PivotValueSyntax>,
+    pub resolved: Deferred<ResolvedPivotData>,
 }
 
 /// One unpivot value group.

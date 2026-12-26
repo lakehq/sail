@@ -1183,13 +1183,19 @@ impl SpecTranslator<'_> {
                         })
                     })
                     .collect::<PlanServiceResult<Vec<_>>>()?;
+                let site = self
+                    .graph
+                    .allocate_site_id()
+                    .map_err(sail_plan_backend::error::PlanBackendError::from)?;
                 self.add_relation(Relation::new(
                     RelationKind::SurfaceOp(SurfaceRelationOp::Pivot(PivotSyntax {
+                        site,
                         input: input_id,
                         grouping,
                         aggregate,
                         columns,
                         values,
+                        resolved: Deferred::pending(),
                     })),
                     origin,
                 ))

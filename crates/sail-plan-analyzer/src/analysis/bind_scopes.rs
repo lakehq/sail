@@ -1484,6 +1484,7 @@ fn bind_surface_op(
             target_schema,
         }),
         SurfaceRelationOp::Pivot(pivot) => Ok(SurfaceRelationOp::Pivot(PivotSyntax {
+            site: pivot.site,
             input: lookup_rel_map(direct_map, pivot.input),
             grouping: match pivot.grouping {
                 Some(g) => Some(bind_expr_list(graph, g.as_slice(), scope, sub_map)?),
@@ -1492,6 +1493,7 @@ fn bind_surface_op(
             aggregate: bind_expr_list(graph, pivot.aggregate.as_slice(), scope, sub_map)?,
             columns: bind_expr_list(graph, pivot.columns.as_slice(), scope, sub_map)?,
             values: bind_pivot_values(graph, pivot.values.as_slice(), scope, sub_map)?,
+            resolved: pivot.resolved,
         })),
         SurfaceRelationOp::Unpivot(unpivot) => Ok(SurfaceRelationOp::Unpivot(UnpivotSyntax {
             input: lookup_rel_map(direct_map, unpivot.input),

@@ -6,5 +6,6 @@ mod steps;
 
 pub use crate::schedule::markers::{AnalyzedPlan, DispatchPlan};
 pub use crate::schedule::pipeline::{
-    Continuation, PlanningOutput, PlanningStep, ScheduleMode, resume, start,
+    PlanningOutput, PlanningProgress, PlanningState, PlanningStep, ScheduleMode, advance, cancel,
+    resume, start, start_observable,
 };

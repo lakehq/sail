@@ -8,13 +8,14 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, BinaryOperator, CallArgument, CaseExpression, CastExpression,
     CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, Empty, Expression,
-    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate,
-    GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LateralJoin,
-    Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project, Relation, RelationExtension,
-    RelationId, RelationKind, Repartition, RepartitionKind, Sample, Schema, SelectItem,
-    SetOperation, Sort, SortOrderExpr, SurfaceRelationOp, SymbolId, TableSampleMethod, Tail,
-    TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax,
-    UnresolvedColumn, Value, Values, WildcardOptions, WindowItem, WindowRelation,
+    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionInvocationCapabilities,
+    FunctionSyntax, Generate, GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax,
+    JoinKeyPair, JoinKind, LateralJoin, Limit, Metadata, Origin, PivotSyntax, PlanGraph, Project,
+    Relation, RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind,
+    ResolvedPivotData, ResolvedPivotValue, Sample, Schema, SelectItem, SetOperation, Sort,
+    SortOrderExpr, SurfaceRelationOp, SymbolId, TableSampleMethod, Tail, TemporalLiteralKind,
+    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax, UnresolvedColumn, Value,
+    Values, WildcardOptions, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -2730,12 +2731,11 @@ impl DesugarPlanRelationRewriter {
         mapped: &[Option<RelationId>],
         origin: Origin,
     ) -> PlanResult<(RelationId, ScopeInfo)> {
-        let mapped_input = require_mapped_relation(mapped, pivot.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), pivot.input, origin)?;
         let pivot_cols = self.desugar_expr_list(graph, pivot.columns.as_slice(), &input_scope)?;
         let agg_exprs = self.desugar_expr_list(graph, pivot.aggregate.as_slice(), &input_scope)?;
-        let grouping = match pivot.grouping {
-            Some(g) => self.desugar_expr_list(graph, g.as_slice(), &input_scope)?,
+        let raw_grouping = match pivot.grouping {
+            Some(g) => g,
             None => {
                 let used = collect_pivot_referenced_columns(
                     graph,
@@ -2753,41 +2753,53 @@ impl DesugarPlanRelationRewriter {
         };
         let mut out_aggs = Vec::new();
         let mut out_agg_aliases = Vec::new();
-        let mut grouping_names = Vec::new();
-        collect_derived_names(graph, grouping.as_slice(), &mut grouping_names)?;
         let mut agg_out_names = Vec::new();
-        self.build_pivot_aggregates(
+        match pivot.resolved {
+            Deferred::Ready(resolved) => {
+                build_resolved_pivot_aggregates(
+                    graph,
+                    &resolved,
+                    pivot_cols.as_slice(),
+                    agg_exprs.as_slice(),
+                    origin,
+                    &mut out_aggs,
+                    &mut out_agg_aliases,
+                    &mut agg_out_names,
+                )?;
+            }
+            Deferred::Pending(_) => {
+                self.build_pivot_aggregates(
+                    graph,
+                    pivot.values.as_slice(),
+                    pivot_cols.as_slice(),
+                    agg_exprs.as_slice(),
+                    &input_scope,
+                    origin,
+                    &mut out_aggs,
+                    &mut out_agg_aliases,
+                    &mut agg_out_names,
+                )?;
+            }
+        }
+        let grouping_unwrapped = unwrap_grouping_aliases(graph, raw_grouping.as_slice());
+        let combined_aggs = build_pivot_aggregate_items(
             graph,
-            pivot.values.as_slice(),
-            pivot_cols.as_slice(),
-            agg_exprs.as_slice(),
-            &input_scope,
+            raw_grouping.as_slice(),
+            out_aggs.as_slice(),
+            out_agg_aliases.as_slice(),
             origin,
-            &mut out_aggs,
-            &mut out_agg_aliases,
-            &mut agg_out_names,
         )?;
-        let pivot_scope = build_aggregate_output_scope(
-            graph,
-            grouping.as_slice(),
-            grouping_names.as_slice(),
-            agg_out_names.as_slice(),
-            &input_scope,
-            true,
-        );
-        let rewritten = graph.add_relation_detached(Relation::new(
-            RelationKind::Aggregate(Aggregate {
-                input: mapped_input,
-                grouping,
-                aggregates: out_aggs,
-                aggregate_aliases: out_agg_aliases,
-                having: None,
-                with_grouping_expressions: true,
-                mode: AggregateMode::Single,
-            }),
-            origin,
-        ))?;
-        Ok((rewritten, pivot_scope))
+        let agg_aliases = vec![None; combined_aggs.len()];
+        let synthetic_agg = Aggregate {
+            input: pivot.input,
+            grouping: grouping_unwrapped,
+            aggregates: combined_aggs,
+            aggregate_aliases: agg_aliases,
+            having: None,
+            with_grouping_expressions: false,
+            mode: AggregateMode::Single,
+        };
+        self.desugar_aggregate(graph, synthetic_agg, mapped, origin)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -4754,6 +4766,609 @@ fn apply_pivot_filter_to_agg(
         }
         _ => Ok(agg_expr),
     }
+}
+
+fn unwrap_grouping_aliases(graph: &PlanGraph, grouping: &[ExpressionId]) -> Vec<ExpressionId> {
+    let mut out = Vec::with_capacity(grouping.len());
+    let mut i = 0usize;
+    while i < grouping.len() {
+        out.push(strip_top_alias_expr(graph, grouping[i]));
+        i += 1;
+    }
+    out
+}
+
+fn build_pivot_aggregate_items(
+    graph: &mut PlanGraph,
+    grouping: &[ExpressionId],
+    pivot_aggs: &[ExpressionId],
+    pivot_aliases: &[Option<SymbolId>],
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut items = Vec::with_capacity(grouping.len() + pivot_aggs.len());
+    extend_expr_ids(&mut items, grouping);
+    append_aliased_pivot_aggs(graph, pivot_aggs, pivot_aliases, origin, &mut items)?;
+    Ok(items)
+}
+
+fn extend_expr_ids(out: &mut Vec<ExpressionId>, src: &[ExpressionId]) {
+    let mut i = 0usize;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+}
+
+fn append_aliased_pivot_aggs(
+    graph: &mut PlanGraph,
+    pivot_aggs: &[ExpressionId],
+    pivot_aliases: &[Option<SymbolId>],
+    origin: Origin,
+    items: &mut Vec<ExpressionId>,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < pivot_aggs.len() {
+        let alias = if i < pivot_aliases.len() {
+            pivot_aliases[i]
+        } else {
+            None
+        };
+        let expr = maybe_wrap_pivot_alias(graph, pivot_aggs[i], alias, origin)?;
+        items.push(expr);
+        i += 1;
+    }
+    Ok(())
+}
+
+fn maybe_wrap_pivot_alias(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    alias: Option<SymbolId>,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    match alias {
+        Some(name) => graph.add_expression(Expression::new(
+            ExpressionKind::Alias(sail_plan_core::graph::AliasSyntax {
+                expression: expr_id,
+                name,
+                metadata: None,
+            }),
+            origin,
+        )),
+        None => Ok(expr_id),
+    }
+}
+
+fn unwrap_alias_once(graph: &PlanGraph, expr_id: ExpressionId) -> Option<ExpressionId> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::Alias(alias) => Some(alias.expression),
+        _ => None,
+    }
+}
+
+fn strip_top_alias_expr(graph: &PlanGraph, mut expr_id: ExpressionId) -> ExpressionId {
+    let mut visited = 0usize;
+    let max_hops = graph.expressions().len();
+    let mut done = false;
+    while visited < max_hops && !done {
+        visited += 1;
+        match unwrap_alias_once(graph, expr_id) {
+            Some(inner) => expr_id = inner,
+            None => done = true,
+        }
+    }
+    expr_id
+}
+
+fn build_resolved_pivot_aggregates(
+    graph: &mut PlanGraph,
+    resolved: &ResolvedPivotData,
+    pivot_cols: &[ExpressionId],
+    agg_exprs: &[ExpressionId],
+    origin: Origin,
+    out_aggs: &mut Vec<ExpressionId>,
+    out_agg_aliases: &mut Vec<Option<SymbolId>>,
+    out_names: &mut Vec<SymbolId>,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < resolved.values.len() {
+        build_one_resolved_pivot_value(
+            graph,
+            &resolved.values[i],
+            resolved.agg_names.as_slice(),
+            resolved.uses_pivot_first,
+            pivot_cols,
+            agg_exprs,
+            origin,
+            out_aggs,
+            out_agg_aliases,
+            out_names,
+        )?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_one_resolved_pivot_value(
+    graph: &mut PlanGraph,
+    value: &ResolvedPivotValue,
+    agg_names: &[SymbolId],
+    uses_pivot_first: bool,
+    pivot_cols: &[ExpressionId],
+    agg_exprs: &[ExpressionId],
+    origin: Origin,
+    out_aggs: &mut Vec<ExpressionId>,
+    out_agg_aliases: &mut Vec<Option<SymbolId>>,
+    out_names: &mut Vec<SymbolId>,
+) -> PlanResult<()> {
+    let cond = build_resolved_pivot_condition(
+        graph,
+        pivot_cols,
+        value.values.as_slice(),
+        uses_pivot_first,
+        origin,
+    )?;
+    let row_present = if uses_pivot_first {
+        Some(build_pivot_row_present_expr(graph, cond, origin)?)
+    } else {
+        None
+    };
+    let force_ignore_nulls = !uses_pivot_first;
+    append_resolved_pivot_aggs_for_value(
+        graph,
+        value.alias,
+        agg_names,
+        agg_exprs,
+        cond,
+        row_present,
+        force_ignore_nulls,
+        origin,
+        out_aggs,
+        out_agg_aliases,
+        out_names,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn append_resolved_pivot_aggs_for_value(
+    graph: &mut PlanGraph,
+    value_alias: SymbolId,
+    agg_names: &[SymbolId],
+    agg_exprs: &[ExpressionId],
+    cond: ExpressionId,
+    row_present: Option<ExpressionId>,
+    force_ignore_nulls: bool,
+    origin: Origin,
+    out_aggs: &mut Vec<ExpressionId>,
+    out_agg_aliases: &mut Vec<Option<SymbolId>>,
+    out_names: &mut Vec<SymbolId>,
+) -> PlanResult<()> {
+    let single_aggregate = agg_exprs.len() == 1;
+    let mut agg_idx = 0usize;
+    while agg_idx < agg_exprs.len() {
+        let raw_agg = strip_top_alias_expr(graph, agg_exprs[agg_idx]);
+        let filtered = inject_pivot_filter_expr(graph, raw_agg, cond, force_ignore_nulls, origin)?;
+        let guarded = wrap_pivot_row_present(graph, filtered, row_present, origin)?;
+        let col_name = format_resolved_pivot_col_name(
+            graph,
+            value_alias,
+            agg_names,
+            agg_idx,
+            single_aggregate,
+            origin,
+        )?;
+        out_aggs.push(guarded);
+        out_agg_aliases.push(Some(col_name));
+        out_names.push(col_name);
+        agg_idx += 1;
+    }
+    Ok(())
+}
+
+fn is_typed_value_nan(graph: &PlanGraph, tv: TypedValue) -> bool {
+    let Some(val_id) = tv.value else {
+        return false;
+    };
+    let Some(val) = graph.value(val_id) else {
+        return false;
+    };
+    match *val {
+        Value::Float32Bits(bits) => {
+            (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0
+        }
+        Value::Float64Bits(bits) => {
+            (bits & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000
+                && (bits & 0x000f_ffff_ffff_ffff) != 0
+        }
+        Value::Float16Bits(bits) => {
+            let exp = (bits >> 10) & 0x1f;
+            let mant = bits & 0x03ff;
+            exp == 0x1f && mant != 0
+        }
+        _ => false,
+    }
+}
+
+fn build_resolved_pivot_pair_pred(
+    graph: &mut PlanGraph,
+    col_expr: ExpressionId,
+    tv: TypedValue,
+    uses_pivot_first: bool,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    if tv.value.is_none() {
+        return graph.add_expression(Expression::new(
+            ExpressionKind::Unary {
+                operator: UnaryOperator::IsNull,
+                expression: col_expr,
+            },
+            origin,
+        ));
+    }
+    if is_typed_value_nan(graph, tv) {
+        if uses_pivot_first {
+            let bool_ty = graph.add_data_type(DataType::Boolean)?;
+            let false_val = graph.add_value(Value::Boolean(false))?;
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Literal(TypedValue {
+                    data_type: bool_ty,
+                    value: Some(false_val),
+                }),
+                origin,
+            ));
+        }
+        let lit_expr =
+            graph.add_expression(Expression::new(ExpressionKind::Literal(tv), origin))?;
+        return graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::IsNotDistinctFrom,
+                left: col_expr,
+                right: lit_expr,
+            },
+            origin,
+        ));
+    }
+    let lit_expr = graph.add_expression(Expression::new(ExpressionKind::Literal(tv), origin))?;
+    graph.add_expression(Expression::new(
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Equal,
+            left: col_expr,
+            right: lit_expr,
+        },
+        origin,
+    ))
+}
+
+fn build_resolved_pivot_condition(
+    graph: &mut PlanGraph,
+    pivot_cols: &[ExpressionId],
+    values: &[TypedValue],
+    uses_pivot_first: bool,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    if pivot_cols.is_empty() || pivot_cols.len() != values.len() {
+        return Err(PlanError::InvalidArity { origin });
+    }
+    let initial =
+        build_resolved_pivot_pair_pred(graph, pivot_cols[0], values[0], uses_pivot_first, origin)?;
+    extend_resolved_pivot_condition(
+        graph,
+        initial,
+        &pivot_cols[1..],
+        &values[1..],
+        uses_pivot_first,
+        origin,
+    )
+}
+
+fn extend_resolved_pivot_condition(
+    graph: &mut PlanGraph,
+    mut cond: ExpressionId,
+    pivot_cols: &[ExpressionId],
+    values: &[TypedValue],
+    uses_pivot_first: bool,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let mut j = 0usize;
+    while j < pivot_cols.len() {
+        let next = build_resolved_pivot_pair_pred(
+            graph,
+            pivot_cols[j],
+            values[j],
+            uses_pivot_first,
+            origin,
+        )?;
+        cond = graph.add_expression(Expression::new(
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left: cond,
+                right: next,
+            },
+            origin,
+        ))?;
+        j += 1;
+    }
+    Ok(cond)
+}
+
+fn build_pivot_row_present_expr(
+    graph: &mut PlanGraph,
+    cond: ExpressionId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let int64_ty = graph.add_data_type(DataType::Int64)?;
+    let one_val = graph.add_value(Value::Int64(1))?;
+    let zero_val = graph.add_value(Value::Int64(0))?;
+    let one_expr = graph.add_expression(Expression::new(
+        ExpressionKind::Literal(TypedValue {
+            data_type: int64_ty,
+            value: Some(one_val),
+        }),
+        origin,
+    ))?;
+    let zero_expr = graph.add_expression(Expression::new(
+        ExpressionKind::Literal(TypedValue {
+            data_type: int64_ty,
+            value: Some(zero_val),
+        }),
+        origin,
+    ))?;
+    let count_sym = graph.intern_symbol("count")?;
+    let site = graph.allocate_site_id()?;
+    let mut syntax = FunctionSyntax::simple(vec![count_sym], false);
+    syntax.is_internal = Some(true);
+    syntax.filter = Some(cond);
+    syntax.capabilities = Deferred::Ready(FunctionInvocationCapabilities {
+        is_scalar: false,
+        is_aggregate: true,
+        is_window: true,
+        aggregate_as_window: true,
+        is_generator: false,
+        is_outer_generator: false,
+        generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+        is_volatile: false,
+    });
+    let count_call = graph.add_expression(Expression::new(
+        ExpressionKind::FunctionCall(FunctionCall {
+            site,
+            function: Deferred::Pending(syntax),
+            arguments: vec![CallArgument {
+                name: None,
+                expression: one_expr,
+            }],
+            is_distinct: false,
+            ignore_nulls: None,
+            filter: Some(cond),
+            order_by: Vec::new(),
+        }),
+        origin,
+    ))?;
+    graph.add_expression(Expression::new(
+        ExpressionKind::Binary {
+            operator: BinaryOperator::GreaterThan,
+            left: count_call,
+            right: zero_expr,
+        },
+        origin,
+    ))
+}
+
+fn wrap_pivot_row_present(
+    graph: &mut PlanGraph,
+    filtered: ExpressionId,
+    row_present: Option<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let Some(cond) = row_present else {
+        return Ok(filtered);
+    };
+    let null_ty = graph.add_data_type(DataType::Null)?;
+    let null_expr = graph.add_expression(Expression::new(
+        ExpressionKind::Literal(TypedValue {
+            data_type: null_ty,
+            value: None,
+        }),
+        origin,
+    ))?;
+    graph.add_expression(Expression::new(
+        ExpressionKind::Case(CaseExpression {
+            operand: None,
+            when_then: vec![(cond, filtered)],
+            else_expr: Some(null_expr),
+        }),
+        origin,
+    ))
+}
+
+fn resolve_pivot_agg_name_text(
+    graph: &PlanGraph,
+    agg_names: &[SymbolId],
+    agg_idx: usize,
+    origin: Origin,
+) -> PlanResult<String> {
+    if agg_idx < agg_names.len() {
+        graph.require_symbol_owned(agg_names[agg_idx], origin)
+    } else {
+        let mut s = String::from("_c");
+        push_usize_decimal(&mut s, agg_idx);
+        Ok(s)
+    }
+}
+
+fn format_resolved_pivot_col_name(
+    graph: &mut PlanGraph,
+    value_alias: SymbolId,
+    agg_names: &[SymbolId],
+    agg_idx: usize,
+    single_aggregate: bool,
+    origin: Origin,
+) -> PlanResult<SymbolId> {
+    if single_aggregate {
+        return Ok(value_alias);
+    }
+    let mut combined = graph.require_symbol_owned(value_alias, origin)?;
+    let agg_text = resolve_pivot_agg_name_text(graph, agg_names, agg_idx, origin)?;
+    #[expect(clippy::single_char_add_str)]
+    combined.push_str("_");
+    combined.push_str(agg_text.as_str());
+    graph.intern_symbol_owned(combined)
+}
+
+fn is_first_or_last_call(graph: &PlanGraph, call: &FunctionCall) -> bool {
+    let Deferred::Pending(syntax) = &call.function else {
+        return false;
+    };
+    if syntax.name.len() != 1 {
+        return false;
+    }
+    let Some(raw) = graph.symbols().get(syntax.name[0]) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("first")
+        || raw.eq_ignore_ascii_case("first_value")
+        || raw.eq_ignore_ascii_case("last")
+        || raw.eq_ignore_ascii_case("last_value")
+}
+
+struct PivotFilterRewriter {
+    cond: ExpressionId,
+    force_ignore_nulls: bool,
+}
+
+impl ExpressionRewriter for PivotFilterRewriter {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        match expression.kind {
+            ExpressionKind::FunctionCall(mut call) => {
+                if is_aggregate_call(graph, id) {
+                    let merged = match call.filter {
+                        Some(existing) => graph.add_expression(Expression::new(
+                            ExpressionKind::Binary {
+                                operator: BinaryOperator::And,
+                                left: existing,
+                                right: self.cond,
+                            },
+                            origin,
+                        ))?,
+                        None => self.cond,
+                    };
+                    if self.force_ignore_nulls && is_first_or_last_call(graph, &call) {
+                        if call.arguments.len() >= 2 {
+                            let bool_ty = graph.add_data_type(DataType::Boolean)?;
+                            let true_val = graph.add_value(Value::Boolean(true))?;
+                            let true_expr = graph.add_expression(Expression::new(
+                                ExpressionKind::Literal(TypedValue {
+                                    data_type: bool_ty,
+                                    value: Some(true_val),
+                                }),
+                                origin,
+                            ))?;
+                            call.arguments[1].expression = true_expr;
+                        } else if call.ignore_nulls.is_none() {
+                            call.ignore_nulls = Some(true);
+                        }
+                    }
+                    call.site = graph.allocate_site_id()?;
+                    call.filter = Some(merged);
+                    if let Deferred::Pending(mut syntax) = call.function {
+                        syntax.filter = Some(merged);
+                        if self.force_ignore_nulls && call.ignore_nulls == Some(true) {
+                            syntax.ignore_nulls = Some(true);
+                        }
+                        call.function = Deferred::Pending(syntax);
+                    }
+                    graph
+                        .add_expression(Expression::new(ExpressionKind::FunctionCall(call), origin))
+                } else {
+                    call.site = graph.allocate_site_id()?;
+                    call.arguments =
+                        remap_pivot_call_args(call.arguments.as_slice(), mapped, origin)?;
+                    graph
+                        .add_expression(Expression::new(ExpressionKind::FunctionCall(call), origin))
+                }
+            }
+            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        }
+    }
+}
+
+fn remap_pivot_call_args(
+    args: &[CallArgument],
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<CallArgument>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        out.push(CallArgument {
+            name: args[i].name,
+            expression: require_mapped_expression(mapped, args[i].expression, origin)?,
+        });
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn is_literal_expr(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    match graph.expression(expr_id) {
+        Some(e) => matches!(e.kind, ExpressionKind::Literal(_)),
+        None => false,
+    }
+}
+
+fn inject_pivot_filter_expr(
+    graph: &mut PlanGraph,
+    agg_expr: ExpressionId,
+    cond: ExpressionId,
+    force_ignore_nulls: bool,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    if is_literal_expr(graph, agg_expr) {
+        let first_sym = graph.intern_symbol("first")?;
+        let site = graph.allocate_site_id()?;
+        let mut syntax = FunctionSyntax::simple(vec![first_sym], false);
+        syntax.is_internal = Some(true);
+        syntax.filter = Some(cond);
+        syntax.ignore_nulls = if force_ignore_nulls { Some(true) } else { None };
+        syntax.capabilities = Deferred::Ready(FunctionInvocationCapabilities {
+            is_scalar: false,
+            is_aggregate: true,
+            is_window: true,
+            aggregate_as_window: true,
+            is_generator: false,
+            is_outer_generator: false,
+            generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+            is_volatile: false,
+        });
+        return graph.add_expression(Expression::new(
+            ExpressionKind::FunctionCall(FunctionCall {
+                site,
+                function: Deferred::Pending(syntax),
+                arguments: vec![CallArgument {
+                    name: None,
+                    expression: agg_expr,
+                }],
+                is_distinct: false,
+                ignore_nulls: if force_ignore_nulls { Some(true) } else { None },
+                filter: Some(cond),
+                order_by: Vec::new(),
+            }),
+            origin,
+        ));
+    }
+    let mut rewriter = PivotFilterRewriter {
+        cond,
+        force_ignore_nulls,
+    };
+    rewrite_expression(graph, agg_expr, false, &mut rewriter)
 }
 
 fn collect_pivot_referenced_columns(

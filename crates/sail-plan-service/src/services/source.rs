@@ -1666,10 +1666,16 @@ impl SourceResolutionContext<'_> {
                             .map_err(PlanBackendError::from)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                let view_identity = Some(
+                    fragment
+                        .intern_symbol(&format!("view:{}", identifier.to_ascii_lowercase()))
+                        .map_err(PlanBackendError::from)?,
+                );
                 Ok(ResolvedSourcePayload::View(ExternalViewDescription {
                     fragment: Box::new(fragment),
                     alias,
                     column_names,
+                    view_identity,
                 }))
             }
             TableKind::TemporaryView { plan, columns, .. }
@@ -1767,10 +1773,16 @@ impl SourceResolutionContext<'_> {
                             .map_err(PlanBackendError::from)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                let view_identity = Some(
+                    fragment
+                        .intern_symbol(&format!("temp_view:{:x}", Arc::as_ptr(&plan) as usize))
+                        .map_err(PlanBackendError::from)?,
+                );
                 Ok(ResolvedSourcePayload::View(ExternalViewDescription {
                     fragment: Box::new(fragment),
                     alias,
                     column_names,
+                    view_identity,
                 }))
             }
         }
@@ -2326,6 +2338,7 @@ async fn resolve_table_function_source(
             fragment: Box::new(fragment),
             alias: None,
             column_names: Vec::new(),
+            view_identity: None,
         }));
     }
 

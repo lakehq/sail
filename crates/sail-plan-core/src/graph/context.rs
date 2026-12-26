@@ -36,7 +36,7 @@ impl Default for SemanticOptions {
     }
 }
 
-/// Frozen planning, optimization, and limit options captured for one operation.
+/// Frozen planning and optimization policy options captured for one operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanningOptions {
     pub batch_size: u32,
@@ -44,10 +44,7 @@ pub struct PlanningOptions {
     pub enable_predicate_simplification: bool,
     pub enable_filter_pushdown: bool,
     pub enable_projection_pruning: bool,
-    pub max_graph_nodes: u32,
     pub max_optimization_rounds: u32,
-    pub max_rewrite_steps: u32,
-    pub max_requests: u32,
 }
 
 impl Default for PlanningOptions {
@@ -58,10 +55,7 @@ impl Default for PlanningOptions {
             enable_predicate_simplification: true,
             enable_filter_pushdown: true,
             enable_projection_pruning: true,
-            max_graph_nodes: 262144,
             max_optimization_rounds: 8,
-            max_rewrite_steps: 4096,
-            max_requests: 4096,
         }
     }
 }
