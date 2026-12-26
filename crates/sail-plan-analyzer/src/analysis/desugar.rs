@@ -883,7 +883,7 @@ impl DesugarPlanRelationRewriter {
         let grouping_aliases = extract_grouping_explicit_aliases(graph, agg.grouping.as_slice());
         let mut grouping = self.desugar_expr_list(graph, agg.grouping.as_slice(), &input_scope)?;
         let (aggregates, explicit_aliases, agg_names) =
-            self.desugar_aggregate_list(graph, agg.aggregates.as_slice(), &input_scope)?;
+            self.desugar_aggregate_list(graph, agg.aggregates.as_slice(), &input_scope, origin)?;
         if grouping.len() == 1
             && is_group_by_all_keyword(
                 graph,
@@ -891,6 +891,7 @@ impl DesugarPlanRelationRewriter {
                 &input_scope,
                 explicit_aliases.as_slice(),
                 self.case_sensitive,
+                self.group_by_aliases,
             )?
         {
             grouping = collect_non_aggregate_grouping_exprs(
@@ -916,7 +917,7 @@ impl DesugarPlanRelationRewriter {
                 origin,
             )?;
         }
-        let (input, grouping, aggregates) =
+        let (input, grouping, aggregates, extracted_part_ops) =
             extract_partition_ops_from_aggregate(graph, input, grouping, aggregates, origin)?;
         let (input, grouping, aggregates, extracted_windows) =
             extract_window_generators_from_aggregate(
@@ -994,6 +995,11 @@ impl DesugarPlanRelationRewriter {
         let rewritten_having = match agg.having {
             Some(having) => {
                 let desugared_having = self.desugar_expression(graph, having, &input_scope)?;
+                let desugared_having = replace_existing_partition_ops(
+                    graph,
+                    desugared_having,
+                    extracted_part_ops.as_slice(),
+                )?;
                 let desugared_having = rewrite_having_window_generators(
                     graph,
                     desugared_having,
@@ -1040,13 +1046,17 @@ impl DesugarPlanRelationRewriter {
             origin,
         ))?;
         let filtered = match rewritten_having {
-            Some(pred) => graph.add_relation_detached(Relation::new(
-                RelationKind::Filter(Filter {
-                    input: agg_id,
-                    predicate: pred,
-                }),
-                origin,
-            ))?,
+            Some(pred) => {
+                let (filter_input, pred, _) =
+                    extract_partition_ops_from_expr(graph, agg_id, pred, origin)?;
+                graph.add_relation_detached(Relation::new(
+                    RelationKind::Filter(Filter {
+                        input: filter_input,
+                        predicate: pred,
+                    }),
+                    origin,
+                ))?
+            }
             None => agg_id,
         };
         let empty_scope = ScopeInfo::empty();
@@ -1278,23 +1288,39 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let input = require_mapped_relation(mapped, rep.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), rep.input, origin)?;
-        let kind = match rep.kind {
-            RepartitionKind::RoundRobin => RepartitionKind::RoundRobin,
-            RepartitionKind::Coalesce => RepartitionKind::Coalesce,
-            RepartitionKind::Hash(exprs) => RepartitionKind::Hash(self.desugar_expr_list(
-                graph,
-                exprs.as_slice(),
-                &input_scope,
-            )?),
+        let (rep_input, kind, extra_part_cols) = match rep.kind {
+            RepartitionKind::RoundRobin => (input, RepartitionKind::RoundRobin, 0),
+            RepartitionKind::Coalesce => (input, RepartitionKind::Coalesce, 0),
+            RepartitionKind::Hash(exprs) => {
+                let desugared = self.desugar_expr_list(graph, exprs.as_slice(), &input_scope)?;
+                let (next_input, rewritten_exprs, extra) =
+                    extract_partition_ops_from_expr_list(graph, input, desugared, origin)?;
+                (next_input, RepartitionKind::Hash(rewritten_exprs), extra)
+            }
         };
-        let rewritten = graph.add_relation_detached(Relation::new(
+        let mut rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::Repartition(Repartition {
-                input,
+                input: rep_input,
                 kind,
                 num_partitions: rep.num_partitions,
             }),
             origin,
         ))?;
+        if extra_part_cols > 0 {
+            let restore_items = build_passthrough_items_by_index(
+                graph,
+                input_scope.columns.as_slice(),
+                input_scope.columns.len(),
+                origin,
+            )?;
+            rewritten = graph.add_relation_detached(Relation::new(
+                RelationKind::Project(Project {
+                    input: rewritten,
+                    items: restore_items,
+                }),
+                origin,
+            ))?;
+        }
         Ok((rewritten, input_scope.with_transparent_parent(rep.input)))
     }
 
@@ -2001,7 +2027,9 @@ impl DesugarPlanRelationRewriter {
                     Some(cols) if !cols.is_empty() => cols,
                     _ => default_generator_column_names(graph, gen_expr)?,
                 };
-                let mut out_scope = input_scope;
+                let (gen_input, gen_expr, extra_part_cols) =
+                    extract_partition_ops_from_expr(graph, mapped_input, gen_expr, origin)?;
+                let mut out_scope = input_scope.clone();
                 let qual_vec = match qualifier {
                     Some(q) => vec![q],
                     None => Vec::new(),
@@ -2017,16 +2045,28 @@ impl DesugarPlanRelationRewriter {
                         origin: None,
                     });
                 }
-                let rewritten = graph.add_relation_detached(Relation::new(
+                let generated = graph.add_relation_detached(Relation::new(
                     RelationKind::Generate(Generate {
-                        input: mapped_input,
+                        input: gen_input,
                         generator: gen_expr,
                         outer,
                         qualifier,
-                        column_names: col_names,
+                        column_names: col_names.clone(),
                     }),
                     origin,
                 ))?;
+                let rewritten = if extra_part_cols > 0 {
+                    trim_generate_partition_op_cols(
+                        graph,
+                        generated,
+                        input_scope.columns.as_slice(),
+                        extra_part_cols,
+                        col_names.as_slice(),
+                        origin,
+                    )?
+                } else {
+                    generated
+                };
                 Ok((rewritten, out_scope))
             }
             SurfaceRelationOp::TableSample {
@@ -2878,20 +2918,53 @@ impl DesugarPlanRelationRewriter {
         graph: &mut PlanGraph,
         exprs: &[ExpressionId],
         scope: &ScopeInfo,
+        origin: Origin,
     ) -> PlanResult<DesugaredAggregateList> {
         let mut out_exprs = Vec::with_capacity(exprs.len());
         let mut out_aliases = Vec::with_capacity(exprs.len());
         let mut out_names = Vec::with_capacity(exprs.len());
+        let empty_opts = WildcardOptions {
+            ilike_pattern: None,
+            exclude_columns: None,
+            except_columns: None,
+            replace_columns: None,
+            rename_columns: None,
+        };
         for (i, &expr) in exprs.iter().enumerate() {
             let (inner, alias, _) = unwrap_top_alias(graph, expr)?;
-            let desugared = self.desugar_expression(graph, inner, scope)?;
-            let name = match alias {
-                Some(a) => a,
-                None => derive_expression_name(graph, desugared, i)?,
-            };
-            out_exprs.push(desugared);
-            out_aliases.push(alias);
-            out_names.push(name);
+            if alias.is_none()
+                && let Some(qualifier) = extract_wildcard_qualifier(graph, inner)
+            {
+                let mut expanded_items = Vec::new();
+                let mut expanded_names = Vec::new();
+                self.expand_wildcard(
+                    graph,
+                    qualifier.as_slice(),
+                    None,
+                    &empty_opts,
+                    scope,
+                    origin,
+                    &mut expanded_items,
+                    &mut expanded_names,
+                )?;
+                append_expanded_aggregate_items(
+                    graph,
+                    expanded_items.as_slice(),
+                    expanded_names.as_slice(),
+                    &mut out_exprs,
+                    &mut out_aliases,
+                    &mut out_names,
+                )?;
+            } else {
+                let desugared = self.desugar_expression(graph, inner, scope)?;
+                let name = match alias {
+                    Some(a) => a,
+                    None => derive_expression_name(graph, desugared, i)?,
+                };
+                out_exprs.push(desugared);
+                out_aliases.push(alias);
+                out_names.push(name);
+            }
         }
         Ok((out_exprs, out_aliases, out_names))
     }
@@ -3643,43 +3716,205 @@ fn ascii_lower_byte(b: u8) -> u8 {
     if b >= b'A' && b <= b'Z' { b + 32 } else { b }
 }
 
-#[expect(clippy::needless_as_bytes)]
-fn simple_regex_matches(text: &str, pattern: &str, case_sensitive: bool) -> bool {
-    let pb = pattern.as_bytes();
+fn strip_regex_backticks(bytes: &[u8]) -> (&[u8], bool) {
+    if bytes.len() >= 3 && bytes[0] == b'`' && bytes[bytes.len() - 1] == b'`' {
+        return (&bytes[1..bytes.len() - 1], true);
+    }
     let mut start = 0usize;
-    while start < pb.len() && pb[start] == b'^' {
+    while start < bytes.len() && bytes[start] == b'`' {
         start += 1;
     }
-    let mut end = pb.len();
-    while end > start && pb[end - 1] == b'$' {
+    let mut end = bytes.len();
+    while end > start && bytes[end - 1] == b'`' {
         end -= 1;
     }
-    let trimmed = &pb[start..end];
-    if trimmed == b".*" {
-        return true;
+    (&bytes[start..end], false)
+}
+
+enum RegexAtom {
+    Any,
+    Byte(u8),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+    Class {
+        negated: bool,
+        ranges: Vec<(u8, u8)>,
+    },
+    AnchorStart,
+    AnchorEnd,
+}
+
+#[derive(Clone, Copy)]
+enum RegexQuant {
+    One,
+    ZeroOrMore,
+    OneOrMore,
+    ZeroOrOne,
+}
+
+struct RegexToken {
+    atom: RegexAtom,
+    quant: RegexQuant,
+}
+
+#[expect(clippy::manual_range_contains)]
+fn is_regex_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+#[expect(clippy::manual_range_contains)]
+fn is_regex_word(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+fn is_regex_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0B || b == 0x0C
+}
+
+fn decode_regex_escape_byte(b: u8) -> u8 {
+    match b {
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        other => other,
     }
-    if trimmed == b".+" {
-        return !text.as_bytes().is_empty();
+}
+
+fn parse_regex_class(bytes: &[u8], start: usize) -> (RegexAtom, usize) {
+    let mut i = start + 1;
+    let mut negated = false;
+    if i < bytes.len() && bytes[i] == b'^' {
+        negated = true;
+        i += 1;
     }
-    let tb = text.as_bytes();
-    if case_sensitive {
-        bytes_contains(tb, trimmed)
+    let mut ranges: Vec<(u8, u8)> = Vec::new();
+    let mut first = true;
+    while i < bytes.len() && (first || bytes[i] != b']') {
+        first = false;
+        let lo = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let b = decode_regex_escape_byte(bytes[i + 1]);
+            i += 2;
+            b
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] != b']' {
+            i += 1;
+            let hi = if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let b = decode_regex_escape_byte(bytes[i + 1]);
+                i += 2;
+                b
+            } else {
+                let b = bytes[i];
+                i += 1;
+                b
+            };
+            ranges.push((lo, hi));
+        } else {
+            ranges.push((lo, lo));
+        }
+    }
+    if i < bytes.len() && bytes[i] == b']' {
+        i += 1;
+    }
+    (RegexAtom::Class { negated, ranges }, i)
+}
+
+fn select_item_expr(item: &SelectItem) -> Option<(ExpressionId, Option<SymbolId>)> {
+    match item {
+        SelectItem::Expression {
+            expression, alias, ..
+        } => Some((*expression, *alias)),
+        SelectItem::Wildcard { .. } | SelectItem::Regex { .. } => None,
+    }
+}
+
+fn append_expanded_aggregate_items(
+    graph: &mut PlanGraph,
+    expanded_items: &[SelectItem],
+    expanded_names: &[SymbolId],
+    out_exprs: &mut Vec<ExpressionId>,
+    out_aliases: &mut Vec<Option<SymbolId>>,
+    out_names: &mut Vec<SymbolId>,
+) -> PlanResult<()> {
+    let mut k = 0usize;
+    while k < expanded_items.len() {
+        if let Some((expression, item_alias)) = select_item_expr(&expanded_items[k]) {
+            let item_name = if k < expanded_names.len() {
+                expanded_names[k]
+            } else {
+                derive_expression_name(graph, expression, out_exprs.len())?
+            };
+            out_exprs.push(expression);
+            out_aliases.push(item_alias);
+            out_names.push(item_name);
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+fn parse_regex_escape_atom(esc: u8) -> RegexAtom {
+    match esc {
+        b'd' => RegexAtom::Digit(false),
+        b'D' => RegexAtom::Digit(true),
+        b'w' => RegexAtom::Word(false),
+        b'W' => RegexAtom::Word(true),
+        b's' => RegexAtom::Space(false),
+        b'S' => RegexAtom::Space(true),
+        other => RegexAtom::Byte(decode_regex_escape_byte(other)),
+    }
+}
+
+fn parse_regex_atom(bytes: &[u8], i: usize) -> (RegexAtom, usize) {
+    let b = bytes[i];
+    if b == b'^' {
+        (RegexAtom::AnchorStart, i + 1)
+    } else if b == b'$' {
+        (RegexAtom::AnchorEnd, i + 1)
+    } else if b == b'.' {
+        (RegexAtom::Any, i + 1)
+    } else if b == b'[' {
+        parse_regex_class(bytes, i)
+    } else if b == b'\\' && i + 1 < bytes.len() {
+        (parse_regex_escape_atom(bytes[i + 1]), i + 2)
     } else {
-        bytes_contains_ignore_ascii_case(tb, trimmed)
+        (RegexAtom::Byte(b), i + 1)
     }
 }
 
-fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
+fn parse_regex_quant(bytes: &[u8], i: usize) -> (RegexQuant, usize) {
+    if i >= bytes.len() {
+        return (RegexQuant::One, i);
     }
-    if needle.len() > haystack.len() {
-        return false;
+    match bytes[i] {
+        b'*' => (RegexQuant::ZeroOrMore, i + 1),
+        b'+' => (RegexQuant::OneOrMore, i + 1),
+        b'?' => (RegexQuant::ZeroOrOne, i + 1),
+        _ => (RegexQuant::One, i),
     }
-    let max_start = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= max_start {
-        if &haystack[i..i + needle.len()] == needle {
+}
+
+fn parse_regex_branch(bytes: &[u8]) -> Vec<RegexToken> {
+    let mut tokens: Vec<RegexToken> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (atom, next_i) = parse_regex_atom(bytes, i);
+        let (quant, end_i) = parse_regex_quant(bytes, next_i);
+        i = end_i;
+        tokens.push(RegexToken { atom, quant });
+    }
+    tokens
+}
+
+fn regex_class_contains(ranges: &[(u8, u8)], b: u8) -> bool {
+    let mut i = 0usize;
+    while i < ranges.len() {
+        let (lo, hi) = ranges[i];
+        if b >= lo && b <= hi {
             return true;
         }
         i += 1;
@@ -3687,36 +3922,99 @@ fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn bytes_contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let max_start = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= max_start {
-        if slice_eq_ascii_ignore_case(&haystack[i..i + needle.len()], needle) {
-            return true;
+fn regex_atom_matches(atom: &RegexAtom, b: u8) -> bool {
+    match atom {
+        RegexAtom::Any => b != b'\n',
+        RegexAtom::Byte(expected) => b == *expected,
+        RegexAtom::Digit(neg) => is_regex_digit(b) != *neg,
+        RegexAtom::Word(neg) => is_regex_word(b) != *neg,
+        RegexAtom::Space(neg) => is_regex_space(b) != *neg,
+        RegexAtom::Class { negated, ranges } => {
+            regex_class_contains(ranges.as_slice(), b) != *negated
         }
-        i += 1;
+        RegexAtom::AnchorStart | RegexAtom::AnchorEnd => false,
     }
-    false
 }
 
-fn slice_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn regex_token_can_skip(token: &RegexToken, pos: usize, text_len: usize) -> bool {
+    match &token.atom {
+        RegexAtom::AnchorStart => pos == 0,
+        RegexAtom::AnchorEnd => pos == text_len,
+        _ => match token.quant {
+            RegexQuant::ZeroOrMore | RegexQuant::ZeroOrOne => true,
+            RegexQuant::One | RegexQuant::OneOrMore => false,
+        },
     }
-    let mut i = 0;
-    while i < a.len() {
-        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
-            return false;
+}
+
+fn advance_regex_epsilon(tokens: &[RegexToken], states: &mut [bool], pos: usize, text_len: usize) {
+    let mut s = 0usize;
+    while s < tokens.len() {
+        if states[s] && regex_token_can_skip(&tokens[s], pos, text_len) {
+            states[s + 1] = true;
+        }
+        s += 1;
+    }
+}
+
+fn match_regex_branch(text: &[u8], branch: &[u8]) -> bool {
+    let tokens = parse_regex_branch(branch);
+    let n = tokens.len();
+    let mut states = vec![false; n + 1];
+    states[0] = true;
+    advance_regex_epsilon(tokens.as_slice(), states.as_mut_slice(), 0, text.len());
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let b = text[pos];
+        let mut next = vec![false; n + 1];
+        let mut s = 0usize;
+        while s < n {
+            if states[s] && regex_atom_matches(&tokens[s].atom, b) {
+                match tokens[s].quant {
+                    RegexQuant::One | RegexQuant::ZeroOrOne => {
+                        next[s + 1] = true;
+                    }
+                    RegexQuant::ZeroOrMore => {
+                        next[s] = true;
+                    }
+                    RegexQuant::OneOrMore => {
+                        next[s] = true;
+                        next[s + 1] = true;
+                    }
+                }
+            }
+            s += 1;
+        }
+        advance_regex_epsilon(tokens.as_slice(), next.as_mut_slice(), pos + 1, text.len());
+        states = next;
+        pos += 1;
+    }
+    states[n]
+}
+
+fn simple_regex_matches(tb: &[u8], pb: &[u8]) -> bool {
+    let mut branch_start = 0usize;
+    let mut in_class = false;
+    let mut i = 0usize;
+    while i < pb.len() {
+        let b = pb[i];
+        if b == b'\\' && i + 1 < pb.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        } else if b == b'|' && !in_class {
+            if match_regex_branch(tb, &pb[branch_start..i]) {
+                return true;
+            }
+            branch_start = i + 1;
         }
         i += 1;
     }
-    true
+    match_regex_branch(tb, &pb[branch_start..pb.len()])
 }
 
 fn expand_regex_columns(
@@ -3752,7 +4050,7 @@ fn expand_single_regex_column(
     plan_id: Option<i64>,
     col: &ScopedColumn,
     col_idx: usize,
-    case_sensitive: bool,
+    _case_sensitive: bool,
     origin: Origin,
     items: &mut Vec<SelectItem>,
     output_names: &mut Vec<SymbolId>,
@@ -3760,13 +4058,15 @@ fn expand_single_regex_column(
     if col.is_hidden() {
         return Ok(());
     }
-    if let Some(pid) = plan_id
+    let (inner_pattern, is_quoted) = strip_regex_backticks(pattern_text.as_bytes());
+    let effective_plan_id = if is_quoted { None } else { plan_id };
+    if let Some(pid) = effective_plan_id
         && !col.has_plan_id(pid)
     {
         return Ok(());
     }
     let col_text = graph.require_symbol(col.name, origin)?;
-    if simple_regex_matches(col_text, pattern_text, case_sensitive) {
+    if simple_regex_matches(col_text.as_bytes(), inner_pattern) {
         let col_expr = make_indexed_unresolved_col(graph, col.name, col_idx, origin)?;
         items.push(SelectItem::Expression {
             expression: col_expr,
@@ -6490,6 +6790,7 @@ fn has_matching_scope_or_alias(
     explicit_aliases: &[Option<SymbolId>],
     name: SymbolId,
     case_sensitive: bool,
+    group_by_aliases: bool,
 ) -> bool {
     let mut found = false;
     for col in &input_scope.columns {
@@ -6497,11 +6798,13 @@ fn has_matching_scope_or_alias(
             found = true;
         }
     }
-    for alias_opt in explicit_aliases {
-        if let Some(alias) = *alias_opt
-            && symbols.matches(alias, name, case_sensitive)
-        {
-            found = true;
+    if group_by_aliases {
+        for alias_opt in explicit_aliases {
+            if let Some(alias) = *alias_opt
+                && symbols.matches(alias, name, case_sensitive)
+            {
+                found = true;
+            }
         }
     }
     found
@@ -6513,6 +6816,7 @@ fn is_group_by_all_keyword(
     input_scope: &ScopeInfo,
     explicit_aliases: &[Option<SymbolId>],
     case_sensitive: bool,
+    group_by_aliases: bool,
 ) -> PlanResult<bool> {
     let Some(name) = extract_bare_unresolved_name(graph, expr_id) else {
         return Ok(false);
@@ -6527,6 +6831,7 @@ fn is_group_by_all_keyword(
         explicit_aliases,
         name,
         case_sensitive,
+        group_by_aliases,
     ))
 }
 
@@ -8548,13 +8853,29 @@ fn split_identifier_parts(text: &str) -> Vec<String> {
     parts
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PartitionOpKind {
     SparkPartitionId,
     MonotonicId,
 }
 
+fn find_existing_partition_op(
+    ops: &[(PartitionOpKind, SymbolId)],
+    kind: PartitionOpKind,
+) -> Option<SymbolId> {
+    let mut i = 0usize;
+    while i < ops.len() {
+        if ops[i].0 == kind {
+            return Some(ops[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
 struct ExtractPartitionOpsRewriter {
     ops: Vec<(PartitionOpKind, SymbolId)>,
+    reuse_existing: bool,
 }
 
 impl ExpressionRewriter for ExtractPartitionOpsRewriter {
@@ -8569,6 +8890,12 @@ impl ExpressionRewriter for ExtractPartitionOpsRewriter {
         match expression.kind {
             ExpressionKind::FunctionCall(ref call) if call.arguments.is_empty() => {
                 if let Some(kind) = classify_partition_op_call(graph, call) {
+                    if self.reuse_existing
+                        && let Some(existing) =
+                            find_existing_partition_op(self.ops.as_slice(), kind)
+                    {
+                        return make_unresolved_col(graph, existing, origin);
+                    }
                     let col_name = intern_partition_op_column_name(graph, self.ops.len())?;
                     self.ops.push((kind, col_name));
                     return make_unresolved_col(graph, col_name, origin);
@@ -8578,6 +8905,45 @@ impl ExpressionRewriter for ExtractPartitionOpsRewriter {
             other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
         }
     }
+}
+
+struct ReplaceExistingPartitionOpsRewriter<'a> {
+    ops: &'a [(PartitionOpKind, SymbolId)],
+}
+
+impl ExpressionRewriter for ReplaceExistingPartitionOpsRewriter<'_> {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        _id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        match expression.kind {
+            ExpressionKind::FunctionCall(ref call) if call.arguments.is_empty() => {
+                if let Some(kind) = classify_partition_op_call(graph, call)
+                    && let Some(existing) = find_existing_partition_op(self.ops, kind)
+                {
+                    return make_unresolved_col(graph, existing, origin);
+                }
+                rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)
+            }
+            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        }
+    }
+}
+
+fn replace_existing_partition_ops(
+    graph: &mut PlanGraph,
+    expr: ExpressionId,
+    ops: &[(PartitionOpKind, SymbolId)],
+) -> PlanResult<ExpressionId> {
+    if ops.is_empty() {
+        return Ok(expr);
+    }
+    let mut rewriter = ReplaceExistingPartitionOpsRewriter { ops };
+    rewrite_expression(graph, expr, false, &mut rewriter)
 }
 
 fn classify_partition_op_call(graph: &PlanGraph, call: &FunctionCall) -> Option<PartitionOpKind> {
@@ -8609,13 +8975,32 @@ fn extract_partition_ops_from_expr(
     expr: ExpressionId,
     origin: Origin,
 ) -> PlanResult<(RelationId, ExpressionId, usize)> {
-    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+    let mut rewriter = ExtractPartitionOpsRewriter {
+        ops: Vec::new(),
+        reuse_existing: false,
+    };
     let rewritten = rewrite_expression(graph, expr, false, &mut rewriter)?;
     let count = rewriter.ops.len();
     for (kind, col_name) in rewriter.ops {
         input = wrap_partition_op_relation(graph, input, kind, col_name, origin)?;
     }
     Ok((input, rewritten, count))
+}
+
+fn extract_partition_ops_from_expr_list(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    exprs: Vec<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<ExpressionId>, usize)> {
+    let mut rewriter = ExtractPartitionOpsRewriter {
+        ops: Vec::new(),
+        reuse_existing: true,
+    };
+    let out_exprs = rewrite_expr_list_partition_ops(graph, exprs, &mut rewriter)?;
+    let count = rewriter.ops.len();
+    let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
+    Ok((input, out_exprs, count))
 }
 
 fn trim_generate_partition_op_cols(
@@ -8662,18 +9047,29 @@ fn rewrite_expr_list_partition_ops(
     Ok(out)
 }
 
+type ExtractedAggregatePartitionOps = (
+    RelationId,
+    Vec<ExpressionId>,
+    Vec<ExpressionId>,
+    Vec<(PartitionOpKind, SymbolId)>,
+);
+
 fn extract_partition_ops_from_aggregate(
     graph: &mut PlanGraph,
     input: RelationId,
     grouping: Vec<ExpressionId>,
     aggregates: Vec<ExpressionId>,
     origin: Origin,
-) -> PlanResult<(RelationId, Vec<ExpressionId>, Vec<ExpressionId>)> {
-    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+) -> PlanResult<ExtractedAggregatePartitionOps> {
+    let mut rewriter = ExtractPartitionOpsRewriter {
+        ops: Vec::new(),
+        reuse_existing: true,
+    };
     let out_grouping = rewrite_expr_list_partition_ops(graph, grouping, &mut rewriter)?;
     let out_aggs = rewrite_expr_list_partition_ops(graph, aggregates, &mut rewriter)?;
+    let extracted_ops = rewriter.ops.clone();
     let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
-    Ok((input, out_grouping, out_aggs))
+    Ok((input, out_grouping, out_aggs, extracted_ops))
 }
 
 fn is_window_generator_call(graph: &PlanGraph, call: &FunctionCall) -> bool {
@@ -9232,7 +9628,10 @@ fn extract_partition_ops_from_sort_orders(
     orders: Vec<SortOrderExpr>,
     origin: Origin,
 ) -> PlanResult<(RelationId, Vec<SortOrderExpr>, usize)> {
-    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+    let mut rewriter = ExtractPartitionOpsRewriter {
+        ops: Vec::new(),
+        reuse_existing: false,
+    };
     let mut out_orders = Vec::with_capacity(orders.len());
     for o in orders {
         let expression = rewrite_expression(graph, o.expression, false, &mut rewriter)?;
@@ -9934,7 +10333,10 @@ fn extract_partition_ops_from_single_expr(
     expr: ExpressionId,
     origin: Origin,
 ) -> PlanResult<(RelationId, ExpressionId)> {
-    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+    let mut rewriter = ExtractPartitionOpsRewriter {
+        ops: Vec::new(),
+        reuse_existing: false,
+    };
     let rewritten = rewrite_expression(graph, expr, false, &mut rewriter)?;
     let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
     Ok((input, rewritten))
@@ -9946,7 +10348,10 @@ fn extract_partition_ops_from_project(
     items: Vec<SelectItem>,
     origin: Origin,
 ) -> PlanResult<(RelationId, Vec<SelectItem>)> {
-    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+    let mut rewriter = ExtractPartitionOpsRewriter {
+        ops: Vec::new(),
+        reuse_existing: false,
+    };
     let out_items = rewrite_project_partition_ops(graph, items, &mut rewriter)?;
     let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
     Ok((input, out_items))

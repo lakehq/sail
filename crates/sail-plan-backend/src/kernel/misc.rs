@@ -795,6 +795,7 @@ pub fn build_monotonic_id_execution_plan(
     expected_schema: Arc<arrow_schema::Schema>,
     input: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let input = pin_input_sort(input)?;
     let col_idx = input.schema().fields().len();
     let col_name = expected_schema
         .fields()

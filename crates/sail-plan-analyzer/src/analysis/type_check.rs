@@ -1520,12 +1520,15 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                 let subquery = remap_typecheck_subquery(types.mapped_rels.as_slice(), subquery);
                 let sub_field = match graph.relation_schema(subquery) {
                     Some(schema) => match schema.attributes.first() {
-                        Some(attr) => Field {
-                            name: attr.field.name,
-                            data_type: attr.field.data_type,
-                            nullable: true,
-                            metadata: attr.field.metadata.clone(),
-                        },
+                        Some(attr) => {
+                            let metadata = strip_column_metadata(graph, &attr.field.metadata);
+                            Field {
+                                name: attr.field.name,
+                                data_type: attr.field.data_type,
+                                nullable: true,
+                                metadata,
+                            }
+                        }
                         None => return Err(PlanError::InvalidProjection { origin }),
                     },
                     None => return Err(PlanError::InvalidStorage { origin }),
@@ -1580,35 +1583,42 @@ impl TypeCheckRelationRewriter {
             graph.require_expression_field_and_properties(child, origin)?;
         let child_type_id = child_field.data_type;
         let child_nullable = child_field.nullable;
+        let child_metadata = child_field.metadata.clone();
         let Some(child_data_type) = graph.data_type(child_type_id) else {
             return Err(PlanError::InvalidIndex { origin });
         };
         let child_data_type = child_data_type.clone();
-        let (child, result_type, result_nullable) = match operator {
+        let (child, result_type, result_nullable, result_metadata) = match operator {
             UnaryOperator::Not => {
                 let child = self.coerce_to_boolean(graph, child, &child_data_type, origin)?;
-                (child, self.boolean_type, child_nullable)
+                (child, self.boolean_type, child_nullable, Metadata::empty())
             }
             UnaryOperator::IsNull
             | UnaryOperator::IsNotNull
             | UnaryOperator::IsUnknown
-            | UnaryOperator::IsNotUnknown => (child, self.boolean_type, false),
+            | UnaryOperator::IsNotUnknown => (child, self.boolean_type, false, Metadata::empty()),
             UnaryOperator::IsTrue
             | UnaryOperator::IsNotTrue
             | UnaryOperator::IsFalse
             | UnaryOperator::IsNotFalse => {
                 let child = self.coerce_to_boolean(graph, child, &child_data_type, origin)?;
-                (child, self.boolean_type, false)
+                (child, self.boolean_type, false, Metadata::empty())
             }
-            UnaryOperator::Negate => (child, child_type_id, child_nullable),
-            UnaryOperator::BitwiseNot => (child, child_type_id, child_nullable),
+            UnaryOperator::Negate => {
+                let metadata = strip_column_metadata(graph, &child_metadata);
+                (child, child_type_id, child_nullable, metadata)
+            }
+            UnaryOperator::BitwiseNot => (child, child_type_id, child_nullable, Metadata::empty()),
         };
         graph.add_expression(Expression {
             kind: ExpressionKind::Unary {
                 operator,
                 expression: child,
             },
-            field: Deferred::Ready(Field::new(self.default_name, result_type, result_nullable)),
+            field: Deferred::Ready(
+                Field::new(self.default_name, result_type, result_nullable)
+                    .with_metadata(result_metadata),
+            ),
             properties: Deferred::Ready(child_properties),
             origin,
         })
@@ -4122,9 +4132,29 @@ fn numeric_rank(data_type: &DataType) -> Option<u8> {
     }
 }
 
-fn decimal_precision_scale(data_type: &DataType) -> Option<(u8, i8)> {
+fn is_type_metadata_key(key: &str) -> bool {
+    key == "SAIL::spark::interval"
+        || key == "SAIL::spark::udt"
+        || key == "ARROW:extension:name"
+        || key == "ARROW:extension:metadata"
+}
+
+fn strip_column_metadata(graph: &PlanGraph, metadata: &Metadata) -> Metadata {
+    let mut entries = Vec::new();
+    for entry in &metadata.entries {
+        if let Some(key) = graph.symbols().get(entry.key)
+            && is_type_metadata_key(key)
+        {
+            entries.push(*entry);
+        }
+    }
+    Metadata { entries }
+}
+
+fn decimal_precision_scale(data_type: &DataType) -> Option<(u8, i8, bool)> {
     match data_type {
-        DataType::Decimal128 { precision, scale } => Some((*precision, *scale)),
+        DataType::Decimal128 { precision, scale } => Some((*precision, *scale, false)),
+        DataType::Decimal256 { precision, scale } => Some((*precision, *scale, true)),
         _ => None,
     }
 }
@@ -4140,20 +4170,31 @@ fn integer_decimal_precision(data_type: &DataType) -> Option<u8> {
 }
 
 #[expect(clippy::manual_clamp)]
-fn widen_decimal_pair(p1: u8, s1: i8, p2: u8, s2: i8) -> DataType {
+fn widen_decimal_pair(p1: u8, s1: i8, p2: u8, s2: i8, is_256: bool) -> DataType {
     let scale = if s1 >= s2 { s1 } else { s2 };
     let int1 = (p1 as i16) - (s1 as i16);
     let int2 = (p2 as i16) - (s2 as i16);
     let max_int = if int1 >= int2 { int1 } else { int2 };
     let raw_precision = max_int + (scale as i16);
-    let precision = if raw_precision < 1 {
-        1
-    } else if raw_precision > 38 {
-        38
+    if is_256 {
+        let precision = if raw_precision < 1 {
+            1
+        } else if raw_precision > 76 {
+            76
+        } else {
+            raw_precision
+        } as u8;
+        DataType::Decimal256 { precision, scale }
     } else {
-        raw_precision
-    } as u8;
-    DataType::Decimal128 { precision, scale }
+        let precision = if raw_precision < 1 {
+            1
+        } else if raw_precision > 38 {
+            38
+        } else {
+            raw_precision
+        } as u8;
+        DataType::Decimal128 { precision, scale }
+    }
 }
 
 fn is_float_type(data_type: &DataType) -> bool {
@@ -4163,8 +4204,8 @@ fn is_float_type(data_type: &DataType) -> bool {
 fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
     let left_dec = decimal_precision_scale(left);
     let right_dec = decimal_precision_scale(right);
-    if let (Some((p1, s1)), Some((p2, s2))) = (left_dec, right_dec) {
-        return Some(widen_decimal_pair(p1, s1, p2, s2));
+    if let (Some((p1, s1, w1)), Some((p2, s2, w2))) = (left_dec, right_dec) {
+        return Some(widen_decimal_pair(p1, s1, p2, s2, w1 || w2));
     }
     let left_rank = numeric_rank(left);
     let right_rank = numeric_rank(right);
@@ -4174,11 +4215,11 @@ fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
         if is_float_type(left) || is_float_type(right) {
             return Some(DataType::Float64);
         }
-        if let (Some((p1, s1)), Some(p2)) = (left_dec, integer_decimal_precision(right)) {
-            return Some(widen_decimal_pair(p1, s1, p2, 0));
+        if let (Some((p1, s1, w1)), Some(p2)) = (left_dec, integer_decimal_precision(right)) {
+            return Some(widen_decimal_pair(p1, s1, p2, 0, w1));
         }
-        if let (Some(p1), Some((p2, s2))) = (integer_decimal_precision(left), right_dec) {
-            return Some(widen_decimal_pair(p1, 0, p2, s2));
+        if let (Some(p1), Some((p2, s2, w2))) = (integer_decimal_precision(left), right_dec) {
+            return Some(widen_decimal_pair(p1, 0, p2, s2, w2));
         }
         return Some(DataType::Decimal128 {
             precision: 38,

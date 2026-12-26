@@ -682,6 +682,34 @@ fn build_physical_expression_inner(
                     )))
                 }
                 arrow_schema::DataType::Map(_, _) => {
+                    let ext_phys = if !graph.context().semantic.ansi_mode
+                        && let Some(ext_expr) = graph.expression(*extraction)
+                        && let ExpressionKind::Cast(cast) = &ext_expr.kind
+                        && cast.is_try
+                        && let Deferred::Ready(target_field) = &ext_expr.field
+                    {
+                        let inner_phys = build_physical_expression_inner(
+                            graph,
+                            cast.expression,
+                            input_schema,
+                            multi_input,
+                            lambda_vars,
+                            kernels,
+                        )?;
+                        let target_arrow =
+                            field_to_arrow(graph.symbols(), graph.data_types(), target_field)?;
+                        build_physical_cast_with_interval_meta(
+                            inner_phys,
+                            &target_arrow,
+                            false,
+                            false,
+                            &graph.context().semantic.session_timezone,
+                            schema.as_ref(),
+                            None,
+                        )?
+                    } else {
+                        ext_phys
+                    };
                     let map_elem_udf = Arc::new(datafusion_expr::ScalarUDF::from(
                         sail_function::scalar::collection::element::CollectionElement::map(),
                     ));
@@ -2169,6 +2197,43 @@ fn build_physical_cast_with_interval_meta(
                     };
                     Ok(Arc::new(CastExpr::new(value, target_type, Some(options))))
                 };
+            }
+            (
+                arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View,
+                arrow_schema::DataType::Int8
+                | arrow_schema::DataType::Int16
+                | arrow_schema::DataType::Int32
+                | arrow_schema::DataType::Int64,
+            ) if !is_try && !ansi_mode => {
+                if let Some(lit) = child.downcast_ref::<Literal>()
+                    && let Some(raw_opt) = lit.value().try_as_str()
+                {
+                    let parsed = raw_opt.and_then(|s| {
+                        sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64(s)
+                    });
+                    let scalar = match target_type {
+                        arrow_schema::DataType::Int8 => {
+                            ScalarValue::Int8(parsed.and_then(|v| i8::try_from(v).ok()))
+                        }
+                        arrow_schema::DataType::Int16 => {
+                            ScalarValue::Int16(parsed.and_then(|v| i16::try_from(v).ok()))
+                        }
+                        arrow_schema::DataType::Int32 => {
+                            ScalarValue::Int32(parsed.and_then(|v| i32::try_from(v).ok()))
+                        }
+                        arrow_schema::DataType::Int64 => ScalarValue::Int64(parsed),
+                        _ => unreachable!(),
+                    };
+                    return Ok(Arc::new(Literal::new(scalar)));
+                }
+                if matches!(target_type, arrow_schema::DataType::Int32) {
+                    let udf = datafusion_expr::ScalarUDF::from(
+                        sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32::new(),
+                    );
+                    return wrap_scalar_udf_call(udf, vec![child], schema);
+                }
             }
             (
                 arrow_schema::DataType::Utf8

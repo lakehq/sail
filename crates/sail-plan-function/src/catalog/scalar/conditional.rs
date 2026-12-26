@@ -87,10 +87,29 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let arguments = coerce_date_timestamp_values(arguments, &function_context)?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
     if arguments.len() > 1 && !arguments.iter().any(FunctionExpr::contains_python_udf) {
-        let arg_types = arguments
+        let arg_fields = arguments
             .iter()
-            .map(|arg| arg.data_type(type_ctx))
+            .map(|arg| arg.infer_field(type_ctx))
             .collect::<PlanResult<Vec<_>>>()?;
+        let arg_types = arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect::<Vec<_>>();
+        let return_metadata = datafusion_expr::ScalarUDFImpl::return_field_from_args(
+            &CoalesceFunc::new(),
+            datafusion_expr::ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &vec![None; arg_fields.len()],
+            },
+        )
+        .ok()
+        .map(|f| {
+            f.metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
         let arguments = if let Ok(target_types) =
             datafusion_expr::ScalarUDFImpl::coerce_types(&CoalesceFunc::new(), &arg_types)
             && target_types.len() == arguments.len()
@@ -111,8 +130,13 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
         let lazy_args: Vec<FunctionExpr> = std::iter::once(first)
             .chain(iter.map(|arg| lambda_with_fresh_parameter(arg, "_coalesce")))
             .collect();
+        let lazy_udf = if return_metadata.is_empty() {
+            CoalesceLazy::new()
+        } else {
+            CoalesceLazy::with_metadata(return_metadata)
+        };
         return Ok(call_higher_order(
-            HigherOrderUDF::new_from_impl(CoalesceLazy::new()),
+            HigherOrderUDF::new_from_impl(lazy_udf),
             lazy_args,
         ));
     }
