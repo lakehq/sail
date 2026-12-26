@@ -151,7 +151,7 @@ fn step_collect_pending_relation(
     rel_blocked: &mut [bool],
     pending: &mut Vec<PendingFunctionItem>,
 ) {
-    let blocked = any_child_blocked(kind, rel_has_pending, rel_blocked);
+    let blocked = any_child_blocked(graph, kind, rel_has_pending, rel_blocked);
     rel_blocked[index] = blocked;
     let has_any = relation_has_pending_function(graph, kind);
     rel_has_pending[index] = has_any;
@@ -161,6 +161,7 @@ fn step_collect_pending_relation(
 }
 
 fn any_child_blocked(
+    graph: &PlanGraph,
     kind: &sail_plan_core::graph::RelationKind,
     rel_has_pending: &[bool],
     rel_blocked: &[bool],
@@ -172,6 +173,42 @@ fn any_child_blocked(
         if idx < rel_has_pending.len() && (rel_has_pending[idx] || rel_blocked[idx]) {
             return true;
         }
+    }
+    any_subquery_expression_blocked(graph, kind, rel_has_pending, rel_blocked)
+}
+
+fn any_subquery_expression_blocked(
+    graph: &PlanGraph,
+    kind: &sail_plan_core::graph::RelationKind,
+    rel_has_pending: &[bool],
+    rel_blocked: &[bool],
+) -> bool {
+    let mut stack = Vec::new();
+    kind.push_root_expressions(&mut stack);
+    let max_visits = graph.expressions().len() + 1;
+    let mut visits = 0;
+    while let Some(id) = stack.pop() {
+        if visits >= max_visits {
+            return false;
+        }
+        visits += 1;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        let sub_opt = match &expr.kind {
+            ExpressionKind::ScalarSubquery { subquery } => Some(*subquery),
+            ExpressionKind::Exists { subquery, .. } => Some(*subquery),
+            ExpressionKind::InSubquery { subquery, .. } => Some(*subquery),
+            _ => None,
+        };
+        if let Some(sub) = sub_opt {
+            let sub_idx = sub.0 as usize;
+            if sub_idx < rel_has_pending.len() && (rel_has_pending[sub_idx] || rel_blocked[sub_idx])
+            {
+                return true;
+            }
+        }
+        expr.push_children(&mut stack);
     }
     false
 }

@@ -2545,7 +2545,10 @@ fn try_resolve_literal_function(
         Some("current_date")
     } else if text.eq_ignore_ascii_case("current_timestamp") {
         Some("current_timestamp")
-    } else if text.eq_ignore_ascii_case("current_user") || text.eq_ignore_ascii_case("user") {
+    } else if text.eq_ignore_ascii_case("current_user")
+        || text.eq_ignore_ascii_case("user")
+        || text.eq_ignore_ascii_case("session_user")
+    {
         Some("current_user")
     } else if text.eq_ignore_ascii_case("current_database")
         || text.eq_ignore_ascii_case("current_schema")
@@ -3867,6 +3870,21 @@ enum OuterStructSteps {
     ExtractPath(Vec<SymbolId>),
 }
 
+fn find_outer_column_preferring_visible(
+    graph: &PlanGraph,
+    outer_schema: &RelationSchema,
+    name: SymbolId,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<Option<AttributeId>> {
+    if let Some(attr_id) =
+        find_visible_column_optional(graph, outer_schema, name, case_sensitive, origin)?
+    {
+        return Ok(Some(attr_id));
+    }
+    find_column_optional(graph, outer_schema, name, case_sensitive, origin)
+}
+
 fn try_outer_struct_path_at(
     graph: &mut PlanGraph,
     qualifier: &[SymbolId],
@@ -3877,8 +3895,13 @@ fn try_outer_struct_path_at(
     origin: Origin,
 ) -> PlanResult<Option<OuterStructPath>> {
     let root_name = qualifier[start];
-    let Some(root_attr_id) =
-        find_column_optional(graph, outer_schema, root_name, case_sensitive, origin)?
+    let Some(root_attr_id) = find_outer_column_preferring_visible(
+        graph,
+        outer_schema,
+        root_name,
+        case_sensitive,
+        origin,
+    )?
     else {
         return Ok(None);
     };
@@ -4283,9 +4306,13 @@ fn drain_subquery_expressions(
             };
             if is_struct_path {
                 *has_outer_struct = true;
-            } else if let Some(attr_id) =
-                find_column_optional(graph, outer_schema, col_name, case_sensitive, origin)?
-            {
+            } else if let Some(attr_id) = find_outer_column_preferring_visible(
+                graph,
+                outer_schema,
+                col_name,
+                case_sensitive,
+                origin,
+            )? {
                 let field_opt =
                     find_outer_attribute_field(outer_schema, attr_id, placeholder_null_type);
                 if let Some(slot) = graph.expression_mut(expr_id) {

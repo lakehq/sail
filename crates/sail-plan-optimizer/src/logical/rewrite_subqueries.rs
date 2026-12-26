@@ -3255,6 +3255,41 @@ fn materialize_complex_corr_keys(
     Ok((base_rel, base_schema, rewritten_conjuncts))
 }
 
+fn can_defer_corr_materialization_across(wrapper: &OuterFilterWrapper) -> bool {
+    match wrapper {
+        OuterFilterWrapper::SubqueryAlias(_, _, _)
+        | OuterFilterWrapper::NonCorrFilter(_, _, _)
+        | OuterFilterWrapper::Project(_, _, _) => true,
+        OuterFilterWrapper::JoinLeft(join, _, _) => matches!(
+            join.kind,
+            JoinKind::Inner | JoinKind::Cross | JoinKind::LeftSemi | JoinKind::LeftAnti
+        ),
+        OuterFilterWrapper::JoinRight(join, _, _) => {
+            matches!(join.kind, JoinKind::Inner | JoinKind::Cross)
+        }
+        _ => false,
+    }
+}
+
+fn split_wrappers_before_first_agg_or_window(
+    wrappers: Vec<OuterFilterWrapper>,
+) -> (Vec<OuterFilterWrapper>, Vec<OuterFilterWrapper>) {
+    let mut cut = wrappers.len();
+    while cut > 0 && can_defer_corr_materialization_across(&wrappers[cut - 1]) {
+        cut -= 1;
+    }
+    let mut above = Vec::with_capacity(cut);
+    let mut below = Vec::with_capacity(wrappers.len() - cut);
+    for (idx, w) in wrappers.into_iter().enumerate() {
+        if idx < cut {
+            above.push(w);
+        } else {
+            below.push(w);
+        }
+    }
+    (above, below)
+}
+
 fn rebuild_from_outer_conjuncts(
     graph: &mut PlanGraph,
     wrappers: Vec<OuterFilterWrapper>,
@@ -3265,19 +3300,42 @@ fn rebuild_from_outer_conjuncts(
     and_name: SymbolId,
     origin: Origin,
 ) -> PlanResult<(RelationId, Option<ExpressionId>)> {
-    let (base_rel, base_schema, effective_outer) =
-        if wrappers_have_agg_or_window(wrappers.as_slice()) {
-            materialize_complex_corr_keys(
-                graph,
-                base_rel,
-                base_schema,
-                outer,
-                boolean_type,
-                origin,
-            )?
-        } else {
-            (base_rel, base_schema, outer.to_vec())
-        };
+    if !wrappers_have_agg_or_window(wrappers.as_slice()) {
+        let inner_corr_attrs = collect_resolved_column_attrs(graph, outer);
+        let converted_outer = convert_outer_refs_list(graph, outer)?;
+        let outer_pred = combine_conjuncts(
+            graph,
+            converted_outer.as_slice(),
+            boolean_type,
+            and_name,
+            origin,
+        )?;
+        let rebuilt = rebuild_outer_filter_wrappers(
+            graph,
+            wrappers,
+            base_rel,
+            base_schema,
+            inner_corr_attrs.as_slice(),
+        )?;
+        return Ok((rebuilt, outer_pred));
+    }
+    let (above_wrappers, below_wrappers) = split_wrappers_before_first_agg_or_window(wrappers);
+    let (mid_rel, mid_schema) = if below_wrappers.is_empty() {
+        (base_rel, base_schema)
+    } else {
+        let raw_attrs = collect_resolved_column_attrs(graph, outer);
+        let mid_rel = rebuild_outer_filter_wrappers(
+            graph,
+            below_wrappers,
+            base_rel,
+            base_schema,
+            raw_attrs.as_slice(),
+        )?;
+        let mid_schema = graph.require_relation_schema(mid_rel, origin)?.clone();
+        (mid_rel, mid_schema)
+    };
+    let (mat_rel, mat_schema, effective_outer) =
+        materialize_complex_corr_keys(graph, mid_rel, mid_schema, outer, boolean_type, origin)?;
     let inner_corr_attrs = collect_resolved_column_attrs(graph, effective_outer.as_slice());
     let converted_outer = convert_outer_refs_list(graph, effective_outer.as_slice())?;
     let outer_pred = combine_conjuncts(
@@ -3289,9 +3347,9 @@ fn rebuild_from_outer_conjuncts(
     )?;
     let rebuilt = rebuild_outer_filter_wrappers(
         graph,
-        wrappers,
-        base_rel,
-        base_schema,
+        above_wrappers,
+        mat_rel,
+        mat_schema,
         inner_corr_attrs.as_slice(),
     )?;
     Ok((rebuilt, outer_pred))
