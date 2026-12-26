@@ -54,16 +54,16 @@ pub use crate::graph::id::{
 pub use crate::graph::metadata::{Metadata, MetadataEntry};
 pub use crate::graph::origin::Origin;
 pub use crate::graph::relation::{
-    Aggregate, AggregateMode, Distinct, Empty, ExchangeDistribution, ExchangeInputMode,
-    ExchangeOutputMode, ExchangeRead, ExchangeWrite, Filter, Generate, Hint, Join, JoinCondition,
-    JoinCriteriaSyntax, JoinDataType, JoinKeyPair, JoinKind, JoinStrategy, LateralJoin, Limit,
-    LocalRelation, MonotonicId, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope, Project,
-    PushedFilter, Range, Relation, RelationExtension, RelationKind, Repartition, RepartitionKind,
-    ResolvedPivotData, ResolvedPivotValue, Sample, SampleFraction, Scan, ScanRead, SchemaPivot,
-    SeededRandom, SetOpKind, SetOperation, SnapshotSelector, Sort, SourceOption, SourceSyntax,
-    SparkPartitionId, SubqueryAlias, SurfaceRelationOp, TableSampleMethod, Tail, TaskPlacement,
-    UnpivotSyntax, UnpivotValueSyntax, ValueReplacement, Values, WindowItem, WindowRelation,
-    WithCtes, WithParameters, WithRelations,
+    Aggregate, AggregateMode, AggregateSlotMapping, Distinct, Empty, ExchangeDistribution,
+    ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite, Filter, Generate, Hint,
+    Join, JoinCondition, JoinCriteriaSyntax, JoinDataType, JoinKeyPair, JoinKind, JoinStrategy,
+    LateralJoin, Limit, LocalRelation, MonotonicId, NamedWindows, PivotSyntax, PivotValueSyntax,
+    PlanIdScope, Project, PushedFilter, Range, Relation, RelationExtension, RelationKind,
+    Repartition, RepartitionKind, ResolvedPivotData, ResolvedPivotValue, Sample, SampleFraction,
+    Scan, ScanRead, SchemaPivot, SeededRandom, SetOpKind, SetOperation, SnapshotSelector, Sort,
+    SourceOption, SourceSyntax, SparkPartitionId, SubqueryAlias, SurfaceRelationOp,
+    TableSampleMethod, Tail, TaskPlacement, UnpivotSyntax, UnpivotValueSyntax, ValueReplacement,
+    Values, WindowItem, WindowRelation, WithCtes, WithParameters, WithRelations,
 };
 pub use crate::graph::resources::{
     ArgumentCoercion, ArgumentDescriptor, FunctionContext, FunctionDefinition, FunctionKey,

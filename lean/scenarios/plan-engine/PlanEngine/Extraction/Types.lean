@@ -288,79 +288,84 @@ structure schedule.markers.AnalyzedPlan where
   graph : sail_plan_core.graph.PlanGraph
 
 /-- [sail_plan_engine::schedule::markers::Plan]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 81:0-84:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 94:0-97:1 -/
 structure schedule.markers.Plan (M : Type _) where
   graph : sail_plan_core.graph.PlanGraph
   marker : core.marker.PhantomData M
 
-/-- [sail_plan_engine::schedule::markers::DispatchPlan]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 45:0-47:1
+/-- [sail_plan_engine::schedule::markers::PhysicalPlan]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 46:0-48:1
     Visibility: public -/
-structure schedule.markers.DispatchPlan where
+structure schedule.markers.PhysicalPlan where
   graph : sail_plan_core.graph.PlanGraph
 
 /-- [sail_plan_engine::schedule::markers::InputValidatedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 122:0-122:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 135:0-135:39 -/
 @[reducible]
 def schedule.markers.InputValidatedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::DesugaredMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 125:0-125:34 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 138:0-138:34 -/
 @[reducible]
 def schedule.markers.DesugaredMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::ColumnsResolvedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 128:0-128:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 141:0-141:40 -/
 @[reducible]
 def schedule.markers.ColumnsResolvedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::FunctionsResolvedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 132:0-132:42 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 145:0-145:42 -/
 @[reducible]
 def schedule.markers.FunctionsResolvedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::AnalyzedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 137:0-137:33 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 150:0-150:33 -/
 @[reducible]
 def schedule.markers.AnalyzedMarker := Unit
 
+/-- [sail_plan_engine::schedule::markers::DecorrelatedPendingFunctionsMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 156:0-156:53 -/
+@[reducible]
+def schedule.markers.DecorrelatedPendingFunctionsMarker := Unit
+
 /-- [sail_plan_engine::schedule::markers::LogicalInvariant]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 143:0-143:35 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 162:0-162:35 -/
 @[reducible]
 def schedule.markers.LogicalInvariant := Unit
 
 /-- [sail_plan_engine::schedule::markers::SourcesPreparedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 150:0-150:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 169:0-169:40 -/
 @[reducible]
 def schedule.markers.SourcesPreparedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::EffectsPlannedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 158:0-158:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 177:0-177:39 -/
 @[reducible]
 def schedule.markers.EffectsPlannedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::DomainsConsistentMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 167:0-167:42 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 186:0-186:42 -/
 @[reducible]
 def schedule.markers.DomainsConsistentMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::StrategiesSelectedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 177:0-177:43 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 196:0-196:43 -/
 @[reducible]
 def schedule.markers.StrategiesSelectedMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::RequirementsMetMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 188:0-188:40 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 207:0-207:40 -/
 @[reducible]
 def schedule.markers.RequirementsMetMarker := Unit
 
 /-- [sail_plan_engine::schedule::markers::ExchangesValidMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 200:0-200:39 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 219:0-219:39 -/
 @[reducible]
 def schedule.markers.ExchangesValidMarker := Unit
 
 /-- [sail_plan_engine::schedule::pipeline::ScheduleMode]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 46:0-49:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 47:0-50:1
     Visibility: public -/
 @[discriminant isize]
 inductive schedule.pipeline.ScheduleMode where
@@ -368,43 +373,43 @@ inductive schedule.pipeline.ScheduleMode where
 | Compile : schedule.pipeline.ScheduleMode
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningOutput]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 53:0-56:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 54:0-57:1
     Visibility: public -/
 @[discriminant isize]
 inductive schedule.pipeline.PlanningOutput where
 | Analyzed : schedule.markers.AnalyzedPlan → schedule.pipeline.PlanningOutput
-| Dispatch : schedule.markers.DispatchPlan → schedule.pipeline.PlanningOutput
+| Physical : schedule.markers.PhysicalPlan → schedule.pipeline.PlanningOutput
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningStep]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 60:0-63:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 61:0-64:1
     Visibility: public -/
 structure schedule.pipeline.PlanningStep where
   rule : alloc.string.String
   scope : runtime.ScopeId
 
 /-- [sail_plan_engine::schedule::pipeline::PendingScanReadWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 132:0-136:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 133:0-137:1 -/
 structure schedule.pipeline.PendingScanReadWait where
   candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingFunctionWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 126:0-130:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 127:0-131:1 -/
 structure schedule.pipeline.PendingFunctionWait where
   item : sail_plan_analyzer.analysis.resolve_functions.PendingFunctionItem
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingPivotWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 120:0-124:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 121:0-125:1 -/
 structure schedule.pipeline.PendingPivotWait where
   item : sail_plan_analyzer.analysis.pivot.PendingPivotItem
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingDiscoveryWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 114:0-118:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 115:0-119:1 -/
 structure schedule.pipeline.PendingDiscoveryWait where
   item :
     sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
@@ -412,14 +417,14 @@ structure schedule.pipeline.PendingDiscoveryWait where
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingSourceWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 108:0-112:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 109:0-113:1 -/
 structure schedule.pipeline.PendingSourceWait where
   item : sail_plan_analyzer.analysis.source.PendingSourceItem
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::EngineStage]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 138:0-197:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 139:0-205:1 -/
 @[discriminant isize]
 inductive schedule.pipeline.EngineStage where
 | BindScopes :
@@ -472,6 +477,13 @@ inductive schedule.pipeline.EngineStage where
 | FinishOrOptimize :
   schedule.markers.Plan schedule.markers.AnalyzedMarker →
   schedule.pipeline.EngineStage
+| CollectOptimizerFunctions :
+  schedule.markers.Plan schedule.markers.DecorrelatedPendingFunctionsMarker →
+  schedule.pipeline.EngineStage
+| WaitOptimizerFunctions :
+  schedule.markers.Plan schedule.markers.DecorrelatedPendingFunctionsMarker →
+  alloc.vec.Vec schedule.pipeline.PendingFunctionWait →
+  schedule.pipeline.EngineStage
 | LogicalSimplify :
   schedule.markers.Plan schedule.markers.LogicalInvariant →
   sail_plan_core.graph.PlanGraph →
@@ -514,7 +526,7 @@ inductive schedule.pipeline.EngineStage where
   schedule.pipeline.EngineStage
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningState]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 82:0-89:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 83:0-90:1
     Visibility: public -/
 structure schedule.pipeline.PlanningState where
   mode : schedule.pipeline.ScheduleMode
@@ -526,7 +538,7 @@ structure schedule.pipeline.PlanningState where
   stage : schedule.pipeline.EngineStage
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningProgress]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 66:0-78:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 67:0-79:1
     Visibility: public -/
 @[discriminant isize]
 inductive schedule.pipeline.PlanningProgress where
@@ -547,7 +559,7 @@ inductive schedule.pipeline.PlanningProgress where
   schedule.pipeline.PlanningProgress
 
 /-- [sail_plan_engine::schedule::pipeline::StepOutcome]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 300:0-305:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 310:0-315:1 -/
 @[discriminant isize]
 inductive schedule.pipeline.StepOutcome where
 | Continue : schedule.pipeline.PlanningState → schedule.pipeline.StepOutcome
@@ -559,7 +571,7 @@ inductive schedule.pipeline.StepOutcome where
 | Complete : schedule.pipeline.PlanningOutput → schedule.pipeline.StepOutcome
 
 /-- [sail_plan_engine::schedule::pipeline::ViewSiteRange]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 963:0-967:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 996:0-1000:1 -/
 structure schedule.pipeline.ViewSiteRange where
   start_site : Std.U32
   end_site : Std.U32

@@ -3273,10 +3273,14 @@ async fn resolve_show_partitions(
         &spec::Plan::Query(query),
     ))
     .await?;
-    let output_schema = Arc::clone(compiled.admitted.output_schema());
-    let plan =
-        sail_plan_backend::datafusion::build_execution_plan(&compiled.admitted, &context.state())
-            .await?;
+    let output_schema = Arc::clone(compiled.output_schema());
+    let plan = sail_plan_backend::datafusion::build_execution_plan(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &context.state(),
+    )
+    .await?;
     Ok((
         output_schema,
         CommandEffect::ReadOnly,

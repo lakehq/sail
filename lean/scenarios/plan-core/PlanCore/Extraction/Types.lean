@@ -628,7 +628,7 @@ structure graph.relation.project.Project where
   items : alloc.vec.Vec graph.expression.SelectItem
 
 /-- [sail_plan_core::graph::relation::SubqueryAlias]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 57:0-62:1
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 59:0-64:1
     Visibility: public -/
 structure graph.relation.SubqueryAlias where
   input : graph.id.RelationId
@@ -637,7 +637,7 @@ structure graph.relation.SubqueryAlias where
   columns : alloc.vec.Vec graph.id.SymbolId
 
 /-- [sail_plan_core::graph::relation::Empty]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 51:0-53:1
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 53:0-55:1
     Visibility: public -/
 structure graph.relation.Empty where
   produce_one_row : Bool
@@ -898,11 +898,21 @@ structure graph.relation.exchange.ExchangeWrite where
   placement : graph.relation.exchange.TaskPlacement
 
 /-- [sail_plan_core::graph::relation::aggregate::Distinct]
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 29:0-32:1
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 45:0-48:1
     Visibility: public -/
 structure graph.relation.aggregate.Distinct where
   input : graph.id.RelationId
   on_exprs : core.option.Option (alloc.vec.Vec graph.id.ExpressionId)
+
+/-- [sail_plan_core::graph::relation::aggregate::AggregateSlotMapping]
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 18:0-28:1
+    Visibility: public -/
+structure graph.relation.aggregate.AggregateSlotMapping where
+  flat_group_exprs : alloc.vec.Vec graph.id.ExpressionId
+  grouping_set_masks : alloc.vec.Vec (alloc.vec.Vec Bool)
+  has_grouping_sets : Bool
+  grouping_fn_arg_slots : alloc.vec.Vec (core.option.Option (alloc.vec.Vec
+    Std.U32))
 
 /-- [sail_plan_core::graph::relation::aggregate::AggregateMode]
     Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 9:0-13:1
@@ -914,7 +924,7 @@ inductive graph.relation.aggregate.AggregateMode where
 | Final : graph.relation.aggregate.AggregateMode
 
 /-- [sail_plan_core::graph::relation::aggregate::Aggregate]
-    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 17:0-25:1
+    Source: 'crates/sail-plan-core/src/graph/relation/aggregate.rs', lines 32:0-41:1
     Visibility: public -/
 structure graph.relation.aggregate.Aggregate where
   input : graph.id.RelationId
@@ -924,6 +934,8 @@ structure graph.relation.aggregate.Aggregate where
   having : core.option.Option graph.id.ExpressionId
   with_grouping_expressions : Bool
   mode : graph.relation.aggregate.AggregateMode
+  slot_mapping : core.option.Option
+    graph.relation.aggregate.AggregateSlotMapping
 
 /-- [sail_plan_core::graph::id::FragmentInputId]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 7:8-7:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 81:0-84:1
@@ -932,7 +944,7 @@ structure graph.relation.aggregate.Aggregate where
 def graph.id.FragmentInputId := Std.U32
 
 /-- [sail_plan_core::graph::relation::RelationKind]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 66:0-105:1
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 68:0-107:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.relation.RelationKind where
@@ -1031,7 +1043,7 @@ structure graph.data_type.RelationSchema where
   metadata : graph.metadata.Metadata
 
 /-- [sail_plan_core::graph::relation::Relation]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 480:0-484:1
+    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 487:0-491:1
     Visibility: public -/
 structure graph.relation.Relation where
   kind : graph.relation.RelationKind

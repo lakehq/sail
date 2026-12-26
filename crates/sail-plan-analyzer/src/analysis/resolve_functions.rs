@@ -386,7 +386,7 @@ fn are_call_argument_types_ready(graph: &PlanGraph, arguments: &[CallArgument]) 
     method = run,
     requires(Desugared, ColumnsResolved),
     ensures(Desugared, ColumnsResolved),
-    preserves(),
+    preserves(WellTyped, Decorrelated),
 )]
 pub struct ImportBoundFunctions {
     pub bound: Vec<BoundFunctionEntry>,
@@ -710,7 +710,7 @@ fn coerce_single_call_argument(
     method = run,
     requires(Desugared, ColumnsResolved),
     ensures(Desugared, ColumnsResolved, FunctionsResolved),
-    preserves(),
+    preserves(WellTyped, Decorrelated),
 )]
 pub struct ResolveFunctions;
 

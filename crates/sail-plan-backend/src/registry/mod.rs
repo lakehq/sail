@@ -19,9 +19,10 @@ use datafusion_physical_expr::window::WindowExpr;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use sail_plan_core::graph::{
     ExpressionProperties, FunctionDefinition, FunctionInvocationCapabilities, FunctionKind,
-    FunctionOptions, SemanticOptions,
+    FunctionOptions, PlanGraph, SemanticOptions, SnapshotId, SourceId,
 };
 
+use crate::arrow::require_symbol;
 use crate::error::{PlanBackendError, PlanBackendResult};
 
 pub const LEASED_UDF_PREFIX: &str = "sail.leased.udf.";
@@ -757,8 +758,6 @@ pub struct WindowFunctionKernel {
 
 /// Backend kernel lookup interface implemented by `FunctionPrimitiveRegistry` in `sail-plan-function`.
 pub trait FunctionKernels: Send + Sync {
-    fn supports_primitive(&self, name: &str, version: u32) -> bool;
-
     /// Discovers built-in function capabilities, evaluation stability, and namespace policy for
     /// `name` without mutating session state (D02, D06, D07, D09).
     fn discover_function(
@@ -841,4 +840,38 @@ pub trait FunctionKernels: Send + Sync {
     ) -> Vec<sail_common_datafusion::catalog::FunctionStatus> {
         Vec::new()
     }
+}
+
+/// Constructs the portable `ResourceBindingKey` for a resolved source and optional snapshot.
+pub fn build_binding_key(
+    graph: &PlanGraph,
+    source_id: SourceId,
+    snapshot_id: Option<SnapshotId>,
+) -> PlanBackendResult<ResourceBindingKey> {
+    let source = graph
+        .resources()
+        .source(source_id)
+        .ok_or_else(|| PlanBackendError::Admission(format!("invalid source id {}", source_id.0)))?;
+    let format = require_symbol(graph.symbols(), source.key.format)?;
+    let identifier = require_symbol(graph.symbols(), source.key.identifier)?;
+    let snapshot_version = match snapshot_id {
+        Some(snapshot_id) => {
+            let snapshot = graph
+                .resources()
+                .snapshot(source_id, snapshot_id)
+                .ok_or_else(|| {
+                    PlanBackendError::Admission(format!(
+                        "invalid snapshot id {} for source {}",
+                        snapshot_id.0, source_id.0
+                    ))
+                })?;
+            Some(require_symbol(graph.symbols(), snapshot.key.version)?)
+        }
+        None => None,
+    };
+    Ok(ResourceBindingKey {
+        format,
+        identifier,
+        snapshot_version,
+    })
 }

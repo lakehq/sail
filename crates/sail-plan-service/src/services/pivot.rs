@@ -225,6 +225,7 @@ fn build_aggregate_subgraph(
                 having: None,
                 with_grouping_expressions,
                 mode: AggregateMode::Single,
+                slot_mapping: None,
             }),
             Origin::none(),
         ))
@@ -252,6 +253,7 @@ fn build_distinct_limit_subgraph(
                 having: None,
                 with_grouping_expressions: true,
                 mode: AggregateMode::Single,
+                slot_mapping: None,
             }),
             Origin::none(),
         ))

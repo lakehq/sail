@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
-use sail_plan_backend::admission::{AdmittedPlan, build_binding_key};
 use sail_plan_backend::arrow::require_symbol;
+use sail_plan_backend::datafusion::compute_plan_output_schema;
 use sail_plan_backend::registry::{
-    FunctionKernels, ReachableResources, ResourceRegistry, parse_leased_function_id,
+    ExecutionLease, FunctionKernels, ReachableResources, ResourceRegistry, build_binding_key,
+    parse_leased_function_id,
 };
 use sail_plan_core::graph::{
     CommandKind, Deferred, ExpressionId, ExpressionKind, PlanGraph, PlanRoot, RelationId,
@@ -15,7 +16,7 @@ use sail_plan_core::graph::{
 };
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
 use sail_plan_engine::schedule::{
-    AnalyzedPlan, DispatchPlan, PlanningOutput, PlanningProgress, ScheduleMode, advance, resume,
+    AnalyzedPlan, PhysicalPlan, PlanningOutput, PlanningProgress, ScheduleMode, advance, resume,
     start,
 };
 
@@ -29,10 +30,32 @@ use crate::services::{
     resolve_pivot_request, resolve_source_request,
 };
 
-/// Result of compiling a query plan through the unified engine and admitting it in the backend.
+/// Result of compiling a query plan through the unified engine into an opaque `PhysicalPlan`
+/// paired with its `ExecutionLease` and `FunctionKernels` (D12).
 pub struct CompiledPlan {
-    pub admitted: AdmittedPlan,
+    pub plan: PhysicalPlan,
+    pub lease: ExecutionLease,
+    pub kernels: Arc<dyn FunctionKernels>,
+    pub output_schema: Arc<arrow_schema::Schema>,
     pub origins: OriginMap,
+}
+
+impl CompiledPlan {
+    pub fn graph(&self) -> &PlanGraph {
+        self.plan.graph()
+    }
+
+    pub fn lease(&self) -> &ExecutionLease {
+        &self.lease
+    }
+
+    pub fn kernels(&self) -> &dyn FunctionKernels {
+        self.kernels.as_ref()
+    }
+
+    pub fn output_schema(&self) -> &Arc<arrow_schema::Schema> {
+        &self.output_schema
+    }
 }
 
 /// Runs the analysis-only schedule inside an existing `PlanningOperation`, retaining pinned
@@ -52,7 +75,7 @@ pub async fn analyze_spec_with_operation(
         drive_schedule(op, &mut attachments, &origins, ScheduleMode::Analyze, graph).await?;
     match output {
         PlanningOutput::Analyzed(analyzed) => Ok((analyzed, origins)),
-        PlanningOutput::Dispatch(_) => Err(PlanServiceError::InvalidInput(
+        PlanningOutput::Physical(_) => Err(PlanServiceError::InvalidInput(
             "expected analyzed output from Analyze schedule".to_string(),
         )),
     }
@@ -68,7 +91,7 @@ pub(crate) async fn analyze_graph_with_operation(
     let output = drive_schedule(op, attachments, &origins, ScheduleMode::Analyze, graph).await?;
     match output {
         PlanningOutput::Analyzed(analyzed) => Ok(analyzed),
-        PlanningOutput::Dispatch(_) => Err(PlanServiceError::InvalidInput(
+        PlanningOutput::Physical(_) => Err(PlanServiceError::InvalidInput(
             "expected analyzed output from Analyze schedule".to_string(),
         )),
     }
@@ -126,18 +149,24 @@ pub(crate) async fn compile_graph_with_operation(
 ) -> PlanServiceResult<CompiledPlan> {
     let output =
         drive_schedule(&mut op, attachments, &origins, ScheduleMode::Compile, graph).await?;
-    let dispatch: DispatchPlan = match output {
-        PlanningOutput::Dispatch(dispatch) => dispatch,
+    let plan: PhysicalPlan = match output {
+        PlanningOutput::Physical(plan) => plan,
         PlanningOutput::Analyzed(_) => {
             return Err(PlanServiceError::InvalidInput(
-                "expected dispatch output from Compile schedule".to_string(),
+                "expected physical plan output from Compile schedule".to_string(),
             ));
         }
     };
-    let reachable = collect_reachable_resources(dispatch.graph())?;
+    let reachable = collect_reachable_resources(plan.graph())?;
     let lease = op.registry.into_execution_lease(&reachable)?;
-    let admitted = AdmittedPlan::try_new(dispatch.into_graph(), lease, op.kernels)?;
-    Ok(CompiledPlan { admitted, origins })
+    let output_schema = compute_plan_output_schema(&plan, &lease)?;
+    Ok(CompiledPlan {
+        plan,
+        lease,
+        kernels: op.kernels,
+        output_schema,
+        origins,
+    })
 }
 
 /// Runs the full compilation schedule on `plan`, builds an `ExecutionLease` for reachable bindings,

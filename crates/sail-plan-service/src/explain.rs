@@ -34,11 +34,20 @@ pub async fn explain_plan_with_operation(
     drop(analyze_op);
     let compiled = compile_spec_with_operation(op, plan).await?;
     let state = context.state();
-    let (execution_plan, exit_schema) =
-        build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
+    let (execution_plan, exit_schema) = build_execution_plan_for_optimization(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &state,
+    )
+    .await?;
     let execution_plan = optimize_physical_plan(execution_plan, &state)?;
-    let execution_plan =
-        finalize_execution_plan_output(&compiled.admitted, execution_plan, exit_schema.as_deref())?;
+    let execution_plan = finalize_execution_plan_output(
+        &compiled.plan,
+        compiled.output_schema().as_ref(),
+        execution_plan,
+        exit_schema.as_deref(),
+    )?;
     let physical_display = displayable(execution_plan.as_ref())
         .indent(true)
         .to_string();
@@ -47,14 +56,14 @@ pub async fn explain_plan_with_operation(
     match mode {
         spec::ExplainMode::Unspecified | spec::ExplainMode::Simple => {
             let _ = writeln!(output, "== Unified Physical Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(compiled.admitted.graph()));
+            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }
         spec::ExplainMode::Codegen => {
             let _ = writeln!(output, "Whole-stage codegen is not supported.\n");
             let _ = writeln!(output, "== Unified Physical Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(compiled.admitted.graph()));
+            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
             if let Ok(service) = context.extension::<JobService>() {
@@ -74,7 +83,7 @@ pub async fn explain_plan_with_operation(
             let _ = writeln!(output, "== Analyzed Unified Plan ==");
             let _ = write!(output, "{}", format_graph_tree(analyzed.graph()));
             let _ = writeln!(output, "\n== Optimized Physical Unified Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(compiled.admitted.graph()));
+            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }

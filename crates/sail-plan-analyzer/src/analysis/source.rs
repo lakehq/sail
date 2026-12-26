@@ -2761,6 +2761,7 @@ fn import_relation(
                 having: remap_opt_expr(agg.having, expr_map, origin)?,
                 with_grouping_expressions: agg.with_grouping_expressions,
                 mode: agg.mode,
+                slot_mapping: None,
             }),
             origin,
         )),

@@ -210,14 +210,14 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
                 partition_count: 1,
             }),
         };
-        let PlanningProgress::Complete(PlanningOutput::Dispatch(dispatch)) =
+        let PlanningProgress::Complete(PlanningOutput::Physical(physical)) =
             resume(state, vec![response])
         else {
             return Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
             });
         };
-        let graph = dispatch.graph();
+        let graph = physical.graph();
         check_dispatch_constraints(graph)?;
         let has_filter = graph
             .relations()
@@ -518,15 +518,15 @@ fn test_m2_scan_pushdown_fragment_with_mixed_exact_inexact_unsupported_statuses(
             partition_count: 2,
         }),
     };
-    let PlanningProgress::Complete(PlanningOutput::Dispatch(dispatch)) =
+    let PlanningProgress::Complete(PlanningOutput::Physical(physical)) =
         resume(state, vec![read_resp])
     else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         });
     };
-    check_dispatch_constraints(dispatch.graph())?;
-    let pushed_count = dispatch
+    check_dispatch_constraints(physical.graph())?;
+    let pushed_count = physical
         .graph()
         .relations()
         .iter()
@@ -540,7 +540,7 @@ fn test_m2_scan_pushdown_fragment_with_mixed_exact_inexact_unsupported_statuses(
     // Exact and Inexact are pushed to scan (2 pushed), while Inexact and Unsupported remain in Filter.
     assert_eq!(pushed_count, Some((2, 2)));
     assert!(
-        dispatch
+        physical
             .graph()
             .relations()
             .iter()
@@ -1002,8 +1002,8 @@ fn test_m4_observable_steps_match_ordinary_compile_and_expose_readonly_graph()
                     }
                     progress = resume(state, responses);
                 }
-                PlanningProgress::Complete(PlanningOutput::Dispatch(dispatch)) => {
-                    return Ok((dispatch.into_graph(), observed_rules));
+                PlanningProgress::Complete(PlanningOutput::Physical(physical)) => {
+                    return Ok((physical.into_graph(), observed_rules));
                 }
                 PlanningProgress::Failed(err) => return Err(err),
                 _ => return Err(invalid()),

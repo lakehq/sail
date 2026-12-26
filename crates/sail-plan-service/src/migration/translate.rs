@@ -825,6 +825,7 @@ impl SpecTranslator<'_> {
                         having,
                         with_grouping_expressions: agg.with_grouping_expressions,
                         mode: AggregateMode::Single,
+                        slot_mapping: None,
                     }),
                     origin,
                 ))

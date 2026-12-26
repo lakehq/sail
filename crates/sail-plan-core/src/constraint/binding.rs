@@ -79,8 +79,16 @@ fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
             let Some(child_schema) = graph.relation_schema(agg.input) else {
                 return false;
             };
+            let Some(mapping) = &agg.slot_mapping else {
+                return false;
+            };
             are_expression_list_bound(graph, agg.grouping.as_slice(), child_schema)
                 && are_expression_list_bound(graph, agg.aggregates.as_slice(), child_schema)
+                && are_expression_list_bound(
+                    graph,
+                    mapping.flat_group_exprs.as_slice(),
+                    child_schema,
+                )
         }
         RelationKind::Window(window) => {
             let Some(child_schema) = graph.relation_schema(window.input) else {

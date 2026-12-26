@@ -43,7 +43,6 @@ use sail_logical_plan::row_level::{
     StructFieldAlignment, align_row_level_value, evolve_row_level_field, evolved_new_field,
     rebuild_row_level_struct,
 };
-use sail_plan_backend::admission::build_binding_key;
 use sail_plan_backend::arrow::{
     field_to_arrow, relation_schema_to_arrow, require_symbol, typed_value_to_scalar,
 };
@@ -55,7 +54,7 @@ use sail_plan_backend::kernel::{
 };
 use sail_plan_backend::registry::{
     AggregateFunctionKernelContext, FunctionKernels, PinnedPlanBuilder, PinnedScanProvider,
-    ResourceRegistry,
+    ResourceRegistry, build_binding_key,
 };
 use sail_plan_core::graph::{
     AttributeId, BinaryOperator, CommandEffect, CommandId, Deferred, ExpressionId, ExpressionKind,
@@ -1430,7 +1429,7 @@ pub(crate) async fn resolve_row_level_expr(
         &proj_query,
     ))
     .await?;
-    let graph = compiled.admitted.graph();
+    let graph = compiled.graph();
     let PlanRoot::Relation(root) = graph.root() else {
         return Err(PlanServiceError::InvalidInput(
             "Invalid row-level expression".to_string(),
@@ -1464,7 +1463,7 @@ pub(crate) async fn resolve_row_level_expr(
         *expression,
         schema,
         kernels.as_ref(),
-        compiled.admitted.lease(),
+        compiled.lease(),
     )? {
         return Ok(expr);
     }
@@ -3623,7 +3622,9 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             ))
             .await
             .map_err(|e| PlanBackendError::Unsupported(e.to_string()))?;
-            let source_plan = build_execution_plan(&compiled.admitted, state).await?;
+            let source_plan =
+                build_execution_plan(&compiled.plan, compiled.lease(), compiled.kernels(), state)
+                    .await?;
             crate::execute::optimize_physical_plan(source_plan, state)?
         } else {
             return Err(PlanBackendError::Admission(
@@ -5787,7 +5788,7 @@ async fn resolve_merge_source_only_expr(
         &proj_query,
     ))
     .await?;
-    let graph = compiled.admitted.graph();
+    let graph = compiled.graph();
     let PlanRoot::Relation(root) = graph.root() else {
         return Err(PlanServiceError::InvalidInput(
             "Invalid MERGE source expression".to_string(),
@@ -5828,7 +5829,7 @@ async fn resolve_merge_source_only_expr(
         *expression,
         &aliased_schema,
         kernels.as_ref(),
-        compiled.admitted.lease(),
+        compiled.lease(),
     )? {
         return Ok(expr);
     }
@@ -6086,7 +6087,7 @@ pub(crate) async fn resolve_merge_expr(
         &proj_query,
     ))
     .await?;
-    let graph = compiled.admitted.graph();
+    let graph = compiled.graph();
     let PlanRoot::Relation(root) = graph.root() else {
         return Err(PlanServiceError::InvalidInput(
             "Invalid MERGE expression".to_string(),
@@ -6130,7 +6131,7 @@ pub(crate) async fn resolve_merge_expr(
         *expression,
         &combined_schema,
         kernels.as_ref(),
-        compiled.admitted.lease(),
+        compiled.lease(),
     )? {
         return Ok(expr);
     }

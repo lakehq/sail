@@ -1075,6 +1075,7 @@ impl DesugarPlanRelationRewriter {
                     having: None,
                     with_grouping_expressions: true,
                     mode: agg.mode,
+                    slot_mapping: None,
                 }),
                 origin,
             ))?;
@@ -1131,6 +1132,7 @@ impl DesugarPlanRelationRewriter {
                 having: None,
                 with_grouping_expressions: true,
                 mode: agg.mode,
+                slot_mapping: None,
             }),
             origin,
         ))?;
@@ -2254,6 +2256,7 @@ impl DesugarPlanRelationRewriter {
                         having: None,
                         with_grouping_expressions: false,
                         mode: AggregateMode::Single,
+                        slot_mapping: None,
                     }),
                     origin,
                 ))?;
@@ -2300,6 +2303,7 @@ impl DesugarPlanRelationRewriter {
                         having: None,
                         with_grouping_expressions: false,
                         mode: AggregateMode::Single,
+                        slot_mapping: None,
                     }),
                     origin,
                 ))?;
@@ -2798,6 +2802,7 @@ impl DesugarPlanRelationRewriter {
             having: None,
             with_grouping_expressions: false,
             mode: AggregateMode::Single,
+            slot_mapping: None,
         };
         self.desugar_aggregate(graph, synthetic_agg, mapped, origin)
     }
@@ -7907,6 +7912,7 @@ fn extract_global_aggregates_from_project(
             having: None,
             with_grouping_expressions: false,
             mode: AggregateMode::Single,
+            slot_mapping: None,
         }),
         origin,
     ))?;

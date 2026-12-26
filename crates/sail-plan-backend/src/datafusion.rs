@@ -15,12 +15,13 @@ use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceCh
 use datafusion_common::{JoinSide, JoinType, NullEquality};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
+use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot, RelationId, RelationKind};
+use sail_plan_engine::schedule::PhysicalPlan;
 
-use crate::admission::AdmittedPlan;
 use crate::arrow::{
     relabel_schema_timestamps, relation_schema_to_arrow, relation_schema_to_internal_arrow,
-    validate_arrow_schema_match,
+    schema_to_arrow, validate_arrow_schema_match,
 };
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::{
@@ -34,15 +35,85 @@ use crate::kernel::{
     build_spark_partition_id_execution_plan, build_tail_execution_plan,
     build_values_execution_plan, build_window_execution_plan, project_to_schema,
 };
+use crate::registry::{ExecutionLease, FunctionKernels};
 
-/// Assembles a DataFusion `ExecutionPlan` bottom-up from an admitted `AdmittedPlan` and validates
-/// that the resulting plan output schema matches the admitted contract.
+/// Computes the user-facing Arrow output schema for `plan` and verifies command action site
+/// availability in `lease`.
+pub fn compute_plan_output_schema(
+    plan: &PhysicalPlan,
+    lease: &ExecutionLease,
+) -> PlanBackendResult<Arc<arrow_schema::Schema>> {
+    let graph = plan.graph();
+    match graph.root() {
+        PlanRoot::Relation(relation_id) => {
+            let relation = graph.relation(relation_id).ok_or_else(|| {
+                PlanBackendError::Admission(format!("invalid root relation {}", relation_id.0))
+            })?;
+            let Deferred::Ready(relation_schema) = &relation.schema else {
+                return Err(PlanBackendError::Admission(
+                    "root relation schema is not ready".to_string(),
+                ));
+            };
+            let raw_schema =
+                relation_schema_to_arrow(graph.symbols(), graph.data_types(), relation_schema)?;
+            Ok(Arc::new(relabel_schema_timestamps(
+                &raw_schema,
+                &graph.context().semantic.session_timezone,
+            )))
+        }
+        PlanRoot::Command(command_id) => {
+            let command = graph.command(command_id).ok_or_else(|| {
+                PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
+            })?;
+            match &command.kind {
+                CommandKind::ShowString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
+                    arrow_schema::Field::new("show_string", arrow_schema::DataType::Utf8, false),
+                ]))),
+                CommandKind::HtmlString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
+                    arrow_schema::Field::new("html_string", arrow_schema::DataType::Utf8, false),
+                ]))),
+                CommandKind::Action { site, .. } => {
+                    if lease.site_builder(site.0).is_none() {
+                        return Err(PlanBackendError::MissingBinding(format!(
+                            "command action site builder {} missing from execution lease",
+                            site.0
+                        )));
+                    }
+                    match &command.schema {
+                        Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
+                            graph.symbols(),
+                            graph.data_types(),
+                            schema,
+                        )?)),
+                        Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                    }
+                }
+                CommandKind::Explain { .. } | CommandKind::Noop => {
+                    Ok(Arc::new(arrow_schema::Schema::empty()))
+                }
+            }
+        }
+    }
+}
+
+/// Assembles a DataFusion `ExecutionPlan` bottom-up from an opaque `PhysicalPlan`, its
+/// `ExecutionLease`, and `FunctionKernels`, checking exact resource and kernel availability during
+/// construction (D12).
 pub async fn build_execution_plan(
-    admitted: &AdmittedPlan,
+    physical: &PhysicalPlan,
+    lease: &ExecutionLease,
+    kernels: &dyn FunctionKernels,
     state: &SessionState,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let (plan, exit_schema) = build_execution_plan_for_optimization(admitted, state).await?;
-    finalize_execution_plan_output(admitted, plan, exit_schema.as_deref())
+    let expected_output_schema = compute_plan_output_schema(physical, lease)?;
+    let (plan, exit_schema) =
+        build_execution_plan_for_optimization(physical, lease, kernels, state).await?;
+    finalize_execution_plan_output(
+        physical,
+        expected_output_schema.as_ref(),
+        plan,
+        exit_schema.as_deref(),
+    )
 }
 
 /// Assembles a DataFusion `ExecutionPlan` bottom-up keeping internal `#<attribute_id>` column names
@@ -50,10 +121,19 @@ pub async fn build_execution_plan(
 /// the exit projection into leaf scans. Call [`finalize_execution_plan_output`] after physical
 /// optimization to restore user-facing column names and validate the root schema.
 pub async fn build_execution_plan_for_optimization(
-    admitted: &AdmittedPlan,
+    physical: &PhysicalPlan,
+    lease: &ExecutionLease,
+    kernels: &dyn FunctionKernels,
     state: &SessionState,
 ) -> PlanBackendResult<(Arc<dyn ExecutionPlan>, Option<Arc<arrow_schema::Schema>>)> {
-    let graph = admitted.graph();
+    let graph = physical.graph();
+    if !graph.is_valid_storage() {
+        return Err(PlanBackendError::Admission(
+            "graph storage invariants failed at backend construction".to_string(),
+        ));
+    }
+    check_dispatch_constraints(graph)?;
+    let output_schema = compute_plan_output_schema(physical, lease)?;
     let relation_count = graph.relations().len();
     let reachable_relations = graph.reachable_relations();
     let mut built: Vec<Option<Arc<dyn ExecutionPlan>>> = vec![None; relation_count];
@@ -91,25 +171,13 @@ pub async fn build_execution_plan_for_optimization(
 
         let plan: Arc<dyn ExecutionPlan> = match &relation.kind {
             RelationKind::Scan(scan) => {
-                let scan_plan = build_scan_execution_plan(
-                    graph,
-                    scan,
-                    admitted.lease(),
-                    admitted.kernels(),
-                    state,
-                )
-                .await?;
+                let scan_plan =
+                    build_scan_execution_plan(graph, scan, lease, kernels, state).await?;
                 project_to_schema(scan_plan, expected_schema.as_ref())?
             }
             RelationKind::Filter(filter) => {
                 let input = get_child(filter.input, "filter")?;
-                build_filter_execution_plan(
-                    graph,
-                    filter,
-                    input,
-                    admitted.kernels(),
-                    admitted.lease(),
-                )?
+                build_filter_execution_plan(graph, filter, input, kernels, lease)?
             }
             RelationKind::Project(project) => {
                 let input = get_child(project.input, "project")?;
@@ -118,8 +186,8 @@ pub async fn build_execution_plan_for_optimization(
                     project,
                     expected_schema.as_ref(),
                     input,
-                    admitted.kernels(),
-                    admitted.lease(),
+                    kernels,
+                    lease,
                 )?
             }
             RelationKind::Join(join) => {
@@ -131,8 +199,8 @@ pub async fn build_execution_plan_for_optimization(
                     expected_schema.as_ref(),
                     left,
                     right,
-                    admitted.kernels(),
-                    admitted.lease(),
+                    kernels,
+                    lease,
                 )?
             }
             RelationKind::Aggregate(agg) => {
@@ -142,8 +210,8 @@ pub async fn build_execution_plan_for_optimization(
                     agg,
                     expected_schema.as_ref(),
                     input,
-                    admitted.kernels(),
-                    admitted.lease(),
+                    kernels,
+                    lease,
                 )?
             }
             RelationKind::Window(window) => {
@@ -153,13 +221,13 @@ pub async fn build_execution_plan_for_optimization(
                     window,
                     expected_schema.as_ref(),
                     input,
-                    admitted.kernels(),
-                    admitted.lease(),
+                    kernels,
+                    lease,
                 )?
             }
             RelationKind::Sort(sort) => {
                 let input = get_child(sort.input, "sort")?;
-                build_sort_execution_plan(graph, sort, input, admitted.kernels(), admitted.lease())?
+                build_sort_execution_plan(graph, sort, input, kernels, lease)?
             }
             RelationKind::Limit(limit) => {
                 let input = get_child(limit.input, "limit")?;
@@ -172,8 +240,8 @@ pub async fn build_execution_plan_for_optimization(
                     distinct,
                     expected_schema.as_ref(),
                     input,
-                    admitted.kernels(),
-                    admitted.lease(),
+                    kernels,
+                    lease,
                 )?
             }
             RelationKind::SetOperation(op) => {
@@ -185,15 +253,14 @@ pub async fn build_execution_plan_for_optimization(
                 graph,
                 values,
                 Arc::clone(&expected_schema),
-                admitted.kernels(),
-                admitted.lease(),
+                kernels,
+                lease,
             )?,
             RelationKind::Range(range) => {
                 build_range_execution_plan(range, Arc::clone(&expected_schema))?
             }
             RelationKind::LocalRelation(local) => {
-                let local_plan =
-                    build_local_relation_execution_plan(graph, local, admitted.lease())?;
+                let local_plan = build_local_relation_execution_plan(graph, local, lease)?;
                 project_to_schema(local_plan, expected_schema.as_ref())?
             }
             RelationKind::Empty(empty) => {
@@ -206,8 +273,8 @@ pub async fn build_execution_plan_for_optimization(
                     generate,
                     Arc::clone(&expected_schema),
                     input,
-                    admitted.kernels(),
-                    admitted.lease(),
+                    kernels,
+                    lease,
                 )?
             }
             RelationKind::Repartition(rep) => {
@@ -216,8 +283,8 @@ pub async fn build_execution_plan_for_optimization(
                     graph,
                     rep,
                     input,
-                    admitted.kernels(),
-                    admitted.lease(),
+                    kernels,
+                    lease,
                     state.config_options().execution.target_partitions,
                 )?
             }
@@ -264,7 +331,7 @@ pub async fn build_execution_plan_for_optimization(
                         restore_user_facing_schema(graph, id, child)
                     })
                     .collect::<PlanBackendResult<Vec<_>>>()?;
-                let builder = admitted.lease().site_builder(ext.site.0).ok_or_else(|| {
+                let builder = lease.site_builder(ext.site.0).ok_or_else(|| {
                     PlanBackendError::MissingBinding(format!(
                         "missing pinned builder for extension site {}",
                         ext.site.0
@@ -310,7 +377,7 @@ pub async fn build_execution_plan_for_optimization(
                         root_id.0
                     ))
                 })?;
-            (plan, Some(Arc::clone(admitted.output_schema())))
+            (plan, Some(output_schema))
         }
         PlanRoot::Command(command_id) => {
             let command = graph.command(command_id).ok_or_else(|| {
@@ -371,7 +438,7 @@ pub async fn build_execution_plan_for_optimization(
                             restore_user_facing_schema(graph, *id, child)
                         })
                         .collect::<PlanBackendResult<Vec<_>>>()?;
-                    let builder = admitted.lease().site_builder(site.0).ok_or_else(|| {
+                    let builder = lease.site_builder(site.0).ok_or_else(|| {
                         PlanBackendError::MissingBinding(format!(
                             "missing pinned builder for command site {}",
                             site.0
@@ -747,29 +814,32 @@ fn try_reorder_inner_cross_join_tree(
 }
 
 /// Applies the exit-boundary projection (when `exit_schema` is `Some`) after physical optimization
-/// and validates the output schema against `admitted`.
+/// and validates the output schema against `expected_output_schema`.
 pub fn finalize_execution_plan_output(
-    admitted: &AdmittedPlan,
+    physical: &PhysicalPlan,
+    expected_output_schema: &arrow_schema::Schema,
     root_plan: Arc<dyn ExecutionPlan>,
     exit_schema: Option<&arrow_schema::Schema>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let graph = admitted.graph();
+    let graph = physical.graph();
     let root_plan = match exit_schema {
         Some(target) => project_to_schema(root_plan, target)?,
         None => root_plan,
     };
 
-    // Check output schema compatibility against the admitted root schema.
+    // Check output schema compatibility against the expected root schema.
     let actual_schema = root_plan.schema();
-    let expected = admitted.output_schema();
-    if !(matches!(graph.root(), PlanRoot::Command(_)) && expected.fields().is_empty())
-        && let Err(error) = validate_arrow_schema_match(actual_schema.as_ref(), expected.as_ref())
+    if !(matches!(graph.root(), PlanRoot::Command(_)) && expected_output_schema.fields().is_empty())
+        && let Err(error) =
+            validate_arrow_schema_match(actual_schema.as_ref(), expected_output_schema)
     {
-        if actual_schema.fields().len() != expected.fields().len() {
+        if actual_schema.fields().len() != expected_output_schema.fields().len() {
             return Err(error);
         }
-        for (actual_field, expected_field) in
-            actual_schema.fields().iter().zip(expected.fields().iter())
+        for (actual_field, expected_field) in actual_schema
+            .fields()
+            .iter()
+            .zip(expected_output_schema.fields().iter())
         {
             if actual_field.name() != expected_field.name()
                 || actual_field.data_type() != expected_field.data_type()

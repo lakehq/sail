@@ -1113,7 +1113,9 @@ impl SourceResolutionContext<'_> {
             ))
             .await?;
             let state = self.context.state();
-            let physical = build_execution_plan(&compiled.admitted, &state).await?;
+            let physical =
+                build_execution_plan(&compiled.plan, compiled.lease(), compiled.kernels(), &state)
+                    .await?;
             let physical = crate::execute::optimize_physical_plan(physical, &state)?;
             let mut stream = execute_stream(physical, self.context.task_ctx())?;
             let mut result = None;

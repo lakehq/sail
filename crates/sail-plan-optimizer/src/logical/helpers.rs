@@ -55,6 +55,7 @@ pub(crate) fn remap_relation_children(
             having: agg.having,
             with_grouping_expressions: agg.with_grouping_expressions,
             mode: agg.mode,
+            slot_mapping: None,
         }),
         RelationKind::Window(window) => RelationKind::Window(WindowRelation {
             input: require_mapped_relation(mapped, window.input, origin)?,

@@ -120,11 +120,20 @@ pub async fn build_physical_plan_with_operation(
     }
     let compiled = compile_spec_with_operation(op, plan).await?;
     let state = context.state();
-    let (execution_plan, exit_schema) =
-        build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
+    let (execution_plan, exit_schema) = build_execution_plan_for_optimization(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &state,
+    )
+    .await?;
     let execution_plan = optimize_physical_plan(execution_plan, &state)?;
-    let execution_plan =
-        finalize_execution_plan_output(&compiled.admitted, execution_plan, exit_schema.as_deref())?;
+    let execution_plan = finalize_execution_plan_output(
+        &compiled.plan,
+        compiled.output_schema().as_ref(),
+        execution_plan,
+        exit_schema.as_deref(),
+    )?;
     Ok(execution_plan)
 }
 
@@ -185,11 +194,20 @@ pub(crate) async fn execute_graph_with_operation(
     let context = op.context.clone();
     let compiled = compile_graph_with_operation(op, attachments, OriginMap::new(), graph).await?;
     let state = context.state();
-    let (execution_plan, exit_schema) =
-        build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
+    let (execution_plan, exit_schema) = build_execution_plan_for_optimization(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &state,
+    )
+    .await?;
     let execution_plan = optimize_physical_plan(execution_plan, &state)?;
-    let execution_plan =
-        finalize_execution_plan_output(&compiled.admitted, execution_plan, exit_schema.as_deref())?;
+    let execution_plan = finalize_execution_plan_output(
+        &compiled.plan,
+        compiled.output_schema().as_ref(),
+        execution_plan,
+        exit_schema.as_deref(),
+    )?;
     if !is_driver_local_command_plan(&execution_plan)
         && let Ok(job_service) = context.extension::<JobService>()
     {

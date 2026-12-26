@@ -541,7 +541,13 @@ async fn plan_lake_procedure(
                     ))
                     .await?;
                     let state = context.state();
-                    let physical = build_execution_plan(&compiled.admitted, &state).await?;
+                    let physical = build_execution_plan(
+                        &compiled.plan,
+                        compiled.lease(),
+                        compiled.kernels(),
+                        &state,
+                    )
+                    .await?;
                     let physical = crate::execute::optimize_physical_plan(physical, &state)?;
                     let provider = Arc::new(ExecutionPlanTableProvider { plan: physical });
                     let logical =
@@ -721,7 +727,8 @@ async fn evaluate_scalar_expr(
     }));
     let compiled = Box::pin(compile_spec(context, config, kernels, &query)).await?;
     let state = context.state();
-    let physical = build_execution_plan(&compiled.admitted, &state).await?;
+    let physical =
+        build_execution_plan(&compiled.plan, compiled.lease(), compiled.kernels(), &state).await?;
     let physical = crate::execute::optimize_physical_plan(physical, &state)?;
     let mut stream = execute_stream(physical, context.task_ctx())?;
     let mut result = None;

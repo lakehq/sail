@@ -445,6 +445,7 @@ impl PlanGraph {
             RelationKind::SurfaceOp(op) => self.is_valid_surface_op(op),
             RelationKind::Aggregate(agg) => {
                 self.are_optional_symbols_valid(agg.aggregate_aliases.as_slice())
+                    && self.is_valid_aggregate_slot_mapping(agg)
             }
             RelationKind::Filter(_)
             | RelationKind::Sort(_)
@@ -464,6 +465,18 @@ impl PlanGraph {
             | RelationKind::WithRelations(_)
             | RelationKind::PlanIdScope(_) => true,
         }
+    }
+
+    fn is_valid_aggregate_slot_mapping(&self, agg: &crate::graph::Aggregate) -> bool {
+        let Some(mapping) = &agg.slot_mapping else {
+            return true;
+        };
+        if mapping.grouping_fn_arg_slots.len() != agg.aggregates.len() {
+            return false;
+        }
+        let num_groups = mapping.flat_group_exprs.len();
+        are_grouping_masks_valid(mapping.grouping_set_masks.as_slice(), num_groups)
+            && are_grouping_fn_slots_valid(mapping.grouping_fn_arg_slots.as_slice(), num_groups)
     }
 
     pub(crate) fn are_command_edges_valid(
@@ -1187,4 +1200,39 @@ impl PlanGraph {
             PlanRoot::Command(command_id) => (command_id.0 as usize) < self.commands.len(),
         }
     }
+}
+
+fn are_grouping_masks_valid(masks: &[Vec<bool>], num_groups: usize) -> bool {
+    let mut i = 0usize;
+    while i < masks.len() {
+        if masks[i].len() != num_groups {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn are_slot_indices_in_bounds(slots: &[u32], num_groups: usize) -> bool {
+    let mut i = 0usize;
+    while i < slots.len() {
+        if (slots[i] as usize) >= num_groups {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn are_grouping_fn_slots_valid(fn_slots: &[Option<Vec<u32>>], num_groups: usize) -> bool {
+    let mut i = 0usize;
+    while i < fn_slots.len() {
+        if let Some(slots) = &fn_slots[i]
+            && !are_slot_indices_in_bounds(slots.as_slice(), num_groups)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }

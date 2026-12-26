@@ -2,7 +2,7 @@
 
 use core::marker::PhantomData;
 
-use sail_plan_core::boundary::check_input_boundary;
+use sail_plan_core::boundary::{check_dispatch_constraints, check_input_boundary};
 use sail_plan_core::constraint::{
     ColumnSlotsBound, ColumnsResolved, Decorrelated, Desugared, DomainsConsistent, EffectsPlanned,
     ExchangesValid, FunctionsResolved, InputSyntaxValid, PhysicalRequirementsMet,
@@ -40,13 +40,14 @@ impl AnalyzedPlan {
     }
 }
 
-/// Opaque dispatch plan erased only after the schedule discharges all twelve dispatch constraints.
+/// Opaque physical plan erased only after the schedule discharges all twelve dispatch constraints
+/// or after validating an untrusted imported graph at the trust boundary (D12).
 #[derive(Debug, Clone)]
-pub struct DispatchPlan {
+pub struct PhysicalPlan {
     graph: PlanGraph,
 }
 
-impl DispatchPlan {
+impl PhysicalPlan {
     pub(crate) fn from_plan<M>(plan: Plan<M>) -> Self
     where
         M: Satisfies<Desugared>
@@ -65,6 +66,18 @@ impl DispatchPlan {
         Self {
             graph: plan.into_graph(),
         }
+    }
+
+    /// Validates an externally supplied `PlanGraph` at the untrusted import boundary before
+    /// constructing an opaque `PhysicalPlan` (D12).
+    pub fn try_from_imported_graph(graph: PlanGraph) -> PlanResult<Self> {
+        if !graph.is_valid_storage() {
+            return Err(sail_plan_core::error::PlanError::InvalidStorage {
+                origin: sail_plan_core::graph::Origin::none(),
+            });
+        }
+        check_dispatch_constraints(&graph)?;
+        Ok(Self { graph })
     }
 
     pub fn graph(&self) -> &PlanGraph {
@@ -139,6 +152,12 @@ impl Satisfies<Desugared> for AnalyzedMarker {}
 impl Satisfies<ColumnsResolved> for AnalyzedMarker {}
 impl Satisfies<FunctionsResolved> for AnalyzedMarker {}
 impl Satisfies<WellTyped> for AnalyzedMarker {}
+
+pub(crate) struct DecorrelatedPendingFunctionsMarker;
+impl Satisfies<Desugared> for DecorrelatedPendingFunctionsMarker {}
+impl Satisfies<ColumnsResolved> for DecorrelatedPendingFunctionsMarker {}
+impl Satisfies<WellTyped> for DecorrelatedPendingFunctionsMarker {}
+impl Satisfies<Decorrelated> for DecorrelatedPendingFunctionsMarker {}
 
 pub(crate) struct LogicalInvariant;
 impl Satisfies<Desugared> for LogicalInvariant {}
@@ -244,6 +263,18 @@ where
         + Satisfies<ColumnsResolved>
         + Satisfies<FunctionsResolved>
         + Satisfies<WellTyped>,
+{
+    plan.summarize()
+}
+
+pub(crate) fn summarize_decorrelated_pending<M>(
+    plan: Plan<M>,
+) -> Plan<DecorrelatedPendingFunctionsMarker>
+where
+    M: Satisfies<Desugared>
+        + Satisfies<ColumnsResolved>
+        + Satisfies<WellTyped>
+        + Satisfies<Decorrelated>,
 {
     plan.summarize()
 }

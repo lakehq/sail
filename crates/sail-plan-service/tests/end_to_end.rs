@@ -27,9 +27,9 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_data_source::formats::csv::CsvDataSource;
 use sail_data_source::formats::json::JsonDataSource;
 use sail_data_source::formats::parquet::ParquetDataSource;
-use sail_plan_backend::admission::AdmittedPlan;
 use sail_plan_backend::registry::{ExecutionLease, FunctionKernels};
 use sail_plan_core::graph::{Origin, PlanContext, PlanGraph};
+use sail_plan_engine::schedule::PhysicalPlan;
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 use sail_plan_service::config::ServicePlanConfig;
 use sail_plan_service::execute::{analyze_schema, execute_plan};
@@ -478,9 +478,9 @@ async fn test_invalid_plans_and_backend_admission_rejection()
         .ok_or("expected error for non-boolean filter")?;
     assert!(error.to_string().contains("BOOLEAN"));
 
-    // Backend admission rejects a raw unanalyzed graph.
+    // PhysicalPlan trust boundary rejects a raw unanalyzed graph (D12).
     let raw_graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
-    assert!(AdmittedPlan::try_new(raw_graph, ExecutionLease::empty(), kernels).is_err());
+    assert!(PhysicalPlan::try_from_imported_graph(raw_graph).is_err());
 
     Ok(())
 }
@@ -617,14 +617,20 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
     // Interleave compiling both plans before executing either.
     let compiled_a = compile_spec(&session_a, &config, Arc::clone(&kernels_a), &plan).await?;
     let compiled_b = compile_spec(&session_b, &config_b, Arc::clone(&kernels_b), &plan).await?;
-    assert_eq!(compiled_a.admitted.lease().bound_function_count(), 1);
-    assert_eq!(compiled_b.admitted.lease().bound_function_count(), 1);
+    assert_eq!(compiled_a.lease().bound_function_count(), 1);
+    assert_eq!(compiled_b.lease().bound_function_count(), 1);
 
     // Re-register `add_offset` in session A AFTER plan A is compiled.
     session_a.register_udf(ScalarUDF::from(OffsetScalarUdf::new("add_offset", 999)));
 
     // Execute the already-bound plan A: it MUST still execute the +10 implementation.
-    let exec_a = build_execution_plan(&compiled_a.admitted, &session_a.state()).await?;
+    let exec_a = build_execution_plan(
+        &compiled_a.plan,
+        compiled_a.lease(),
+        compiled_a.kernels(),
+        &session_a.state(),
+    )
+    .await?;
     let batches_a: Vec<RecordBatch> = execute_stream(exec_a, session_a.task_ctx())?
         .try_collect()
         .await?;
@@ -637,7 +643,13 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
     assert_eq!(val_a, 15);
 
     // Execute plan B: it MUST execute the +100 implementation.
-    let exec_b = build_execution_plan(&compiled_b.admitted, &session_b.state()).await?;
+    let exec_b = build_execution_plan(
+        &compiled_b.plan,
+        compiled_b.lease(),
+        compiled_b.kernels(),
+        &session_b.state(),
+    )
+    .await?;
     let batches_b: Vec<RecordBatch> = execute_stream(exec_b, session_b.task_ctx())?
         .try_collect()
         .await?;
@@ -663,10 +675,16 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
         .value(0);
     assert_eq!(val_a2, 1004);
 
-    // Verify missing leased function fails backend admission.
-    let graph_a = compiled_a.admitted.graph().clone();
+    // Verify missing leased function fails backend construction directly (D12).
     assert!(
-        AdmittedPlan::try_new(graph_a, ExecutionLease::empty(), Arc::clone(&kernels_a)).is_err()
+        build_execution_plan(
+            &compiled_a.plan,
+            &ExecutionLease::empty(),
+            kernels_a.as_ref(),
+            &session_a.state(),
+        )
+        .await
+        .is_err()
     );
 
     // Verify polymorphic calls with different bound signatures do not collide.
@@ -678,10 +696,16 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
     let poly_plan = parse_sql("SELECT echo_any(CAST(7 AS BIGINT)) AS a, echo_any('hi') AS b")?;
     let poly_compiled =
         compile_spec(&session_a, &config, Arc::clone(&kernels_a), &poly_plan).await?;
-    assert_eq!(poly_compiled.admitted.lease().bound_function_count(), 2);
+    assert_eq!(poly_compiled.lease().bound_function_count(), 2);
     assert_eq!(poly_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    let poly_exec = build_execution_plan(&poly_compiled.admitted, &session_a.state()).await?;
+    let poly_exec = build_execution_plan(
+        &poly_compiled.plan,
+        poly_compiled.lease(),
+        poly_compiled.kernels(),
+        &session_a.state(),
+    )
+    .await?;
     let poly_batches: Vec<RecordBatch> = execute_stream(poly_exec, session_a.task_ctx())?
         .try_collect()
         .await?;
@@ -872,9 +896,13 @@ async fn test_m1_operation_timestamp_unix_epoch_and_database_snapshot()
 
     let query = parse_sql("SELECT v, current_database() AS db FROM items")?;
     let compiled = compile_spec_with_operation(op, &query).await?;
-    let exec =
-        sail_plan_backend::datafusion::build_execution_plan(&compiled.admitted, &context.state())
-            .await?;
+    let exec = sail_plan_backend::datafusion::build_execution_plan(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &context.state(),
+    )
+    .await?;
     let out_batches: Vec<RecordBatch> =
         datafusion::physical_plan::execute_stream(exec, context.task_ctx())?
             .try_collect()
@@ -933,7 +961,13 @@ async fn test_m3_rust_alias_discovery_public_listing_and_system_namespace_isolat
     let alias_plan =
         parse_sql("SELECT sail_m3_total_alias(v) AS total FROM VALUES (10), (20), (30) AS t(v)")?;
     let compiled = compile_spec(&session, &config, Arc::clone(&kernels), &alias_plan).await?;
-    let exec = build_execution_plan(&compiled.admitted, &session.state()).await?;
+    let exec = build_execution_plan(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &session.state(),
+    )
+    .await?;
     let batches: Vec<RecordBatch> = execute_stream(exec, session.task_ctx())?
         .try_collect()
         .await?;
@@ -953,7 +987,13 @@ async fn test_m3_rust_alias_discovery_public_listing_and_system_namespace_isolat
         "SELECT system.builtin.count(v) AS c1, builtin.count(v) AS c2 FROM VALUES (1), (2), (3) AS t(v)",
     )?;
     let compiled_sys = compile_spec(&session, &config, Arc::clone(&kernels), &sys_plan).await?;
-    let exec_sys = build_execution_plan(&compiled_sys.admitted, &session.state()).await?;
+    let exec_sys = build_execution_plan(
+        &compiled_sys.plan,
+        compiled_sys.lease(),
+        compiled_sys.kernels(),
+        &session.state(),
+    )
+    .await?;
     let sys_batches: Vec<RecordBatch> = execute_stream(exec_sys, session.task_ctx())?
         .try_collect()
         .await?;
@@ -1050,7 +1090,13 @@ async fn test_m5_portable_expansion_metadata_and_safe_explain()
          FROM VALUES (1, 1) AS t(a, b)",
     )?;
     let compiled = compile_spec(&session, &config, Arc::clone(&kernels), &lazy_plan).await?;
-    let exec = build_execution_plan(&compiled.admitted, &session.state()).await?;
+    let exec = build_execution_plan(
+        &compiled.plan,
+        compiled.lease(),
+        compiled.kernels(),
+        &session.state(),
+    )
+    .await?;
     let batches: Vec<RecordBatch> = execute_stream(exec, session.task_ctx())?
         .try_collect()
         .await?;
@@ -1126,6 +1172,146 @@ async fn test_m5_portable_expansion_metadata_and_safe_explain()
     .await?;
     assert!(!explained.is_empty());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_m6_optimizer_system_binding_shadowing_and_trust_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_plan::execute_stream;
+    use datafusion_expr::ScalarUDF;
+    use sail_plan_backend::datafusion::build_execution_plan;
+    use sail_plan_core::graph::{FunctionPrimitiveKey, RelationKind};
+    use sail_plan_service::compile::compile_spec;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // Register user-defined UDFs shadowing ALL THREE optimizer-generated names (`count`,
+    // `grouping_id`, `row_number`). Optimizer rewrites MUST bind them through the system
+    // namespace so user shadowing cannot hijack subquery decorrelation (D08).
+    session.register_udf(ScalarUDF::from(OffsetScalarUdf::new("count", 9001)));
+    session.register_udf(ScalarUDF::from(OffsetScalarUdf::new("grouping_id", 9002)));
+    session.register_udf(ScalarUDF::from(OffsetScalarUdf::new("row_number", 9003)));
+
+    // 1. Correlated EXISTS inside projection (triggers `lower_exists_via_left_join_agg` -> `count`).
+    let exists_plan = parse_sql(
+        "SELECT t1.a, EXISTS(SELECT 1 FROM VALUES (1), (2) AS t2(b) WHERE t2.b = t1.a) AS matched \
+         FROM VALUES (1), (3) AS t1(a) ORDER BY t1.a",
+    )?;
+    let exists_batches: Vec<RecordBatch> =
+        execute_plan(&session, &config, Arc::clone(&kernels), &exists_plan)
+            .await?
+            .try_collect()
+            .await?;
+    let total_rows: usize = exists_batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 2);
+
+    // 2. Correlated scalar subquery with ORDER BY + LIMIT 1 (triggers `build_row_number_window_relation` -> `row_number`).
+    let corr_limit_plan = parse_sql(
+        "SELECT t1.a, \
+         (SELECT t2.v FROM VALUES (1, 10), (1, 20), (2, 30) AS t2(k, v) \
+          WHERE t2.k = t1.a ORDER BY t2.v DESC LIMIT 1) AS top_v \
+         FROM VALUES (1), (2) AS t1(a) ORDER BY t1.a",
+    )?;
+    let corr_batches: Vec<RecordBatch> =
+        execute_plan(&session, &config, Arc::clone(&kernels), &corr_limit_plan)
+            .await?
+            .try_collect()
+            .await?;
+    let mut vals = Vec::new();
+    for batch in &corr_batches {
+        let col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or("expected Int32Array")?;
+        for row in 0..batch.num_rows() {
+            vals.push(col.value(row));
+        }
+    }
+    assert_eq!(vals, vec![20, 30]);
+
+    // 3. Grouping sets with `grouping()` and `grouping_id()` execute via explicit portable
+    //    `AggregateSlotMapping` without semantic matching in the backend (D13).
+    let gsets_plan = parse_sql(
+        "SELECT a, b, grouping(a) AS ga, grouping_id(a, b) AS gid, sum(v) AS s \
+         FROM VALUES (1, 10, 5), (1, 20, 7) AS t(a, b, v) \
+         GROUP BY GROUPING SETS ((a, b), (a), ()) \
+         ORDER BY gid, a, b",
+    )?;
+    let compiled_gsets = compile_spec(&session, &config, Arc::clone(&kernels), &gsets_plan).await?;
+    let has_slot_mapping = compiled_gsets
+        .graph()
+        .relations()
+        .iter()
+        .any(|r| matches!(&r.kind, RelationKind::Aggregate(agg) if agg.slot_mapping.is_some()));
+    assert!(has_slot_mapping);
+    let gsets_exec = build_execution_plan(
+        &compiled_gsets.plan,
+        compiled_gsets.lease(),
+        compiled_gsets.kernels(),
+        &session.state(),
+    )
+    .await?;
+    let gsets_batches: Vec<RecordBatch> = execute_stream(gsets_exec, session.task_ctx())?
+        .try_collect()
+        .await?;
+    let gsets_rows: usize = gsets_batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(gsets_rows, 4);
+
+    // 4. Backend construction rejects tampered primitive versions on an imported `PhysicalPlan` (D12).
+    let simple_plan = parse_sql("SELECT abs(a) AS v FROM VALUES (-5) AS t(a)")?;
+    let compiled_simple =
+        compile_spec(&session, &config, Arc::clone(&kernels), &simple_plan).await?;
+    let mut bad_graph = compiled_simple.graph().clone();
+    let orig_def = bad_graph
+        .resources()
+        .functions
+        .first()
+        .cloned()
+        .ok_or("expected bound function definition")?;
+    let mut bad_def = orig_def;
+    bad_def.key.version = 999;
+    bad_def.primitive = FunctionPrimitiveKey {
+        name: bad_def.primitive.name,
+        version: 999,
+    };
+    let bad_fn_id = bad_graph
+        .resources_mut()
+        .add_function(bad_def)
+        .map_err(|e| format!("{e:?}"))?;
+    let call_expr_id = bad_graph
+        .expressions()
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| {
+            matches!(
+                e.kind,
+                sail_plan_core::graph::ExpressionKind::FunctionCall(_)
+            )
+            .then_some(sail_plan_core::graph::ExpressionId(i as u32))
+        })
+        .ok_or("expected FunctionCall expression")?;
+    if let Some(expr) = bad_graph.expression_mut(call_expr_id)
+        && let sail_plan_core::graph::ExpressionKind::FunctionCall(call) = &mut expr.kind
+    {
+        call.function = sail_plan_core::graph::Deferred::Ready(bad_fn_id);
+    }
+    let imported =
+        PhysicalPlan::try_from_imported_graph(bad_graph).map_err(|e| format!("{e:?}"))?;
+    assert!(
+        build_execution_plan(
+            &imported,
+            compiled_simple.lease(),
+            compiled_simple.kernels(),
+            &session.state(),
+        )
+        .await
+        .is_err()
+    );
 
     Ok(())
 }

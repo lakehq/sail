@@ -12,9 +12,7 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
-use sail_plan_core::graph::{
-    Aggregate, Deferred, ExpressionId, ExpressionKind, GroupingSetExpr, PlanGraph,
-};
+use sail_plan_core::graph::{Aggregate, Deferred, ExpressionKind, FunctionKind, PlanGraph};
 
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -56,15 +54,22 @@ pub fn build_aggregate_execution_plan(
         input
     };
     let input_schema = input.schema();
-    let (group_expr, group_expr_ids, groups, has_grouping_set_expr) = build_group_by(
+    let slot_mapping = agg.slot_mapping.as_ref().ok_or_else(|| {
+        PlanBackendError::Admission(
+            "missing portable aggregate slot mapping at backend construction".to_string(),
+        )
+    })?;
+    let group_expr = build_named_group_list(
         graph,
-        &agg.grouping,
+        slot_mapping.flat_group_exprs.as_slice(),
         expected_schema,
         agg.with_grouping_expressions,
         &input_schema,
         kernels,
         bound_functions,
     )?;
+    let groups = slot_mapping.grouping_set_masks.clone();
+    let has_grouping_sets = slot_mapping.has_grouping_sets;
     let (mut input, group_expr) = {
         let (raw_exprs, names): (Vec<_>, Vec<_>) = group_expr.into_iter().unzip();
         let (new_input, rewritten) = extract_async_exprs(input, raw_exprs)?;
@@ -77,7 +82,6 @@ pub fn build_aggregate_execution_plan(
     };
     let mut input_schema = input.schema();
     let num_groups = group_expr.len();
-    let has_grouping_sets = has_grouping_set_expr || groups.len() > 1;
     let duplicate_sets = has_duplicate_grouping_sets(&groups);
     let max_duplicate_multiplicity = max_grouping_set_multiplicity(&groups);
     let duplicate_ordinal_bits = if max_duplicate_multiplicity > 1 {
@@ -135,6 +139,12 @@ pub fn build_aggregate_execution_plan(
         let definition = graph.resources().function(function_id).ok_or_else(|| {
             PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
         })?;
+        if definition.kind != FunctionKind::Aggregate {
+            return Err(PlanBackendError::Admission(format!(
+                "expected aggregate function kind, got {:?}",
+                definition.kind
+            )));
+        }
         let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
         if primitive_name == "spark.agg.grouping" || primitive_name == "spark.agg.grouping_id" {
             let is_grouping_id = primitive_name == "spark.agg.grouping_id";
@@ -157,18 +167,18 @@ pub fn build_aggregate_execution_plan(
                     }
                 )));
             }
-            let mut arg_positions = Vec::with_capacity(call.arguments.len());
-            for a in &call.arguments {
-                let pos = group_expr_ids
-                    .iter()
-                    .rposition(|&gid| exprs_structurally_equal(graph, gid, a.expression))
-                    .ok_or_else(|| {
-                        PlanBackendError::Admission(
-                            "grouping column is not in grouping columns".to_string(),
-                        )
-                    })?;
-                arg_positions.push(pos);
-            }
+            let arg_positions: Vec<usize> = slot_mapping
+                .grouping_fn_arg_slots
+                .get(idx)
+                .and_then(|slots| slots.as_ref())
+                .ok_or_else(|| {
+                    PlanBackendError::Admission(
+                        "grouping column is not in grouping columns".to_string(),
+                    )
+                })?
+                .iter()
+                .map(|&pos| pos as usize)
+                .collect();
             if !is_grouping_id && arg_positions.len() != 1 {
                 return Err(PlanBackendError::Admission(
                     "grouping requires exactly one argument".to_string(),
@@ -524,13 +534,6 @@ fn substitute_slot_column(
     Ok(transformed.data)
 }
 
-type GroupBySpecs = (
-    Vec<(Arc<dyn PhysicalExpr>, String)>,
-    Vec<ExpressionId>,
-    Vec<Vec<bool>>,
-    bool,
-);
-
 fn has_duplicate_grouping_sets(groups: &[Vec<bool>]) -> bool {
     for i in 0..groups.len() {
         for j in (i + 1)..groups.len() {
@@ -655,222 +658,6 @@ fn build_grouping_bitmask_expr(
         acc.unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::UInt64(Some(0)))))
     };
     Ok(Arc::new(CastExpr::new(expr_u64, target_type.clone(), None)))
-}
-
-fn build_group_by(
-    graph: &PlanGraph,
-    grouping: &[ExpressionId],
-    expected_schema: &arrow_schema::Schema,
-    with_grouping_expressions: bool,
-    input_schema: &Arc<arrow_schema::Schema>,
-    kernels: &dyn FunctionKernels,
-    bound_functions: &dyn BoundFunctionLookup,
-) -> PlanBackendResult<GroupBySpecs> {
-    let mut flat_ids: Vec<ExpressionId> = Vec::new();
-    let mut current_masks: Vec<Vec<bool>> = vec![Vec::new()];
-    let mut has_grouping_set_expr = false;
-
-    for &expr_id in grouping {
-        let expr_node = graph.expression(expr_id).ok_or_else(|| {
-            PlanBackendError::Admission(format!("invalid grouping expr {}", expr_id.0))
-        })?;
-        match &expr_node.kind {
-            ExpressionKind::GroupingSet(gs) => {
-                has_grouping_set_expr = true;
-                let (sub_ids, sub_masks) = expand_grouping_set_masks(graph, gs);
-                let mut next_masks = Vec::with_capacity(current_masks.len() * sub_masks.len());
-                for base in &current_masks {
-                    for sub in &sub_masks {
-                        let mut combined = Vec::with_capacity(base.len() + sub.len());
-                        combined.extend_from_slice(base);
-                        combined.extend_from_slice(sub);
-                        next_masks.push(combined);
-                    }
-                }
-                flat_ids.extend(sub_ids);
-                current_masks = next_masks;
-            }
-            _ => {
-                flat_ids.push(expr_id);
-                for mask in &mut current_masks {
-                    mask.push(false);
-                }
-            }
-        }
-    }
-
-    let group_exprs = build_named_group_list(
-        graph,
-        &flat_ids,
-        expected_schema,
-        with_grouping_expressions,
-        input_schema,
-        kernels,
-        bound_functions,
-    )?;
-    if current_masks.is_empty() {
-        current_masks.push(vec![false; flat_ids.len()]);
-    }
-    Ok((group_exprs, flat_ids, current_masks, has_grouping_set_expr))
-}
-
-fn expand_grouping_set_masks(
-    graph: &PlanGraph,
-    gs: &GroupingSetExpr,
-) -> (Vec<ExpressionId>, Vec<Vec<bool>>) {
-    match gs {
-        GroupingSetExpr::Rollup(items) => {
-            let n = items.len();
-            let mut masks = Vec::with_capacity(n + 1);
-            for k in (0..=n).rev() {
-                let mut mask = vec![true; n];
-                for m in mask.iter_mut().take(k) {
-                    *m = false;
-                }
-                masks.push(mask);
-            }
-            (items.clone(), masks)
-        }
-        GroupingSetExpr::Cube(items) => {
-            let n = items.len();
-            let total = 1usize << n;
-            let mut masks = Vec::with_capacity(total);
-            for bits in 0..total {
-                let mut mask = Vec::with_capacity(n);
-                for bit in 0..n {
-                    mask.push(((bits >> bit) & 1) == 1);
-                }
-                masks.push(mask);
-            }
-            (items.clone(), masks)
-        }
-        GroupingSetExpr::GroupingSets(sets) => {
-            let mut unique_ids: Vec<ExpressionId> = Vec::new();
-            for set in sets {
-                for &id in set {
-                    if !unique_ids
-                        .iter()
-                        .any(|&u| exprs_structurally_equal(graph, u, id))
-                    {
-                        unique_ids.push(id);
-                    }
-                }
-            }
-            let mut masks = Vec::with_capacity(sets.len());
-            for set in sets {
-                let mut mask = vec![true; unique_ids.len()];
-                for &id in set {
-                    if let Some(pos) = unique_ids
-                        .iter()
-                        .position(|&u| exprs_structurally_equal(graph, u, id))
-                    {
-                        mask[pos] = false;
-                    }
-                }
-                masks.push(mask);
-            }
-            (unique_ids, masks)
-        }
-    }
-}
-
-fn exprs_structurally_equal(graph: &PlanGraph, left: ExpressionId, right: ExpressionId) -> bool {
-    if left == right {
-        return true;
-    }
-    let mut stack = vec![(left, right)];
-    let mut steps = 0usize;
-    while let Some((a_id, b_id)) = stack.pop() {
-        if a_id == b_id {
-            continue;
-        }
-        if steps >= 128 {
-            return false;
-        }
-        steps += 1;
-        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
-            return false;
-        };
-        match (&a.kind, &b.kind) {
-            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
-                if ca != cb {
-                    return false;
-                }
-            }
-            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
-                if la.data_type != lb.data_type {
-                    return false;
-                }
-                match (la.value, lb.value) {
-                    (None, None) => {}
-                    (Some(va), Some(vb)) => {
-                        if graph.value(va) != graph.value(vb) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            (
-                ExpressionKind::Unary {
-                    operator: oa,
-                    expression: ea,
-                },
-                ExpressionKind::Unary {
-                    operator: ob,
-                    expression: eb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ea, *eb));
-            }
-            (
-                ExpressionKind::Binary {
-                    operator: oa,
-                    left: la,
-                    right: ra,
-                },
-                ExpressionKind::Binary {
-                    operator: ob,
-                    left: lb,
-                    right: rb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ra, *rb));
-                stack.push((*la, *lb));
-            }
-            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
-                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
-                    return false;
-                }
-                stack.push((ca.expression, cb.expression));
-            }
-            (ExpressionKind::GetStructField(ga), ExpressionKind::GetStructField(gb)) => {
-                if ga.field_name != gb.field_name {
-                    return false;
-                }
-                stack.push((ga.expression, gb.expression));
-            }
-            (ExpressionKind::FunctionCall(fa), ExpressionKind::FunctionCall(fb)) => {
-                if fa.function != fb.function
-                    || fa.is_distinct != fb.is_distinct
-                    || fa.arguments.len() != fb.arguments.len()
-                {
-                    return false;
-                }
-                for (aa, ab) in fa.arguments.iter().zip(fb.arguments.iter()) {
-                    stack.push((aa.expression, ab.expression));
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn build_named_group_list(

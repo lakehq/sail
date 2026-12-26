@@ -12,6 +12,21 @@ pub enum AggregateMode {
     Final,
 }
 
+/// Explicit grouping layout and aggregate slot mappings computed during portable column binding
+/// so the backend consumes slot indices directly without semantic expression matching (D13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateSlotMapping {
+    /// Flat ordered list of unique physical grouping expressions.
+    pub flat_group_exprs: Vec<ExpressionId>,
+    /// Per-grouping-set nullability bitmask (`true` means the grouping column is nulled out).
+    pub grouping_set_masks: Vec<Vec<bool>>,
+    /// Whether the aggregate uses grouping sets, rollup, or cube semantics.
+    pub has_grouping_sets: bool,
+    /// Explicit grouping argument slot positions for each aggregate expression that is a
+    /// `grouping(...)` or `grouping_id(...)` call (indexed parallel to `Aggregate::aggregates`).
+    pub grouping_fn_arg_slots: Vec<Option<Vec<u32>>>,
+}
+
 /// Aggregate relation operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aggregate {
@@ -22,6 +37,7 @@ pub struct Aggregate {
     pub having: Option<ExpressionId>,
     pub with_grouping_expressions: bool,
     pub mode: AggregateMode,
+    pub slot_mapping: Option<AggregateSlotMapping>,
 }
 
 /// Distinct / deduplicate operator on all columns or a specified key expression list.

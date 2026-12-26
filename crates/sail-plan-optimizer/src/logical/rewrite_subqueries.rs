@@ -8,12 +8,11 @@ use sail_plan_core::graph::{
     Aggregate, AggregateMode, Attribute, AttributeId, BinaryOperator, CallArgument, CaseExpression,
     CastExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct,
     Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, FunctionCall,
-    FunctionDefinition, FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey, Generate,
-    GroupingSetExpr, Join, JoinCondition, JoinKeyPair, JoinKind, Limit, MonotonicId, Origin,
-    PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema, Repartition,
-    SeededRandom, SelectItem, Sort, SortOrderExpr, SparkPartitionId, SubqueryAlias, SymbolId,
-    TimeUnit, TimestampZone, TypedValue, UnaryOperator, Value, WindowExpression, WindowItem,
-    WindowRelation, WindowSpec,
+    FunctionInvocationCapabilities, FunctionSyntax, Generate, GroupingSetExpr, Join, JoinCondition,
+    JoinKeyPair, JoinKind, Limit, MonotonicId, Origin, PlanGraph, Project, Relation, RelationId,
+    RelationKind, RelationSchema, Repartition, SeededRandom, SelectItem, Sort, SortOrderExpr,
+    SparkPartitionId, SubqueryAlias, SymbolId, TimeUnit, TimestampZone, TypedValue, UnaryOperator,
+    Value, WindowExpression, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, combine_conjuncts, require_mapped_relation,
@@ -28,7 +27,7 @@ use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_childr
 #[rule(
     method = run,
     requires(Desugared, ColumnsResolved, FunctionsResolved, WellTyped),
-    ensures(Desugared, ColumnsResolved, FunctionsResolved, WellTyped, Decorrelated),
+    ensures(Desugared, ColumnsResolved, WellTyped, Decorrelated),
     preserves(),
 )]
 pub struct RewriteSubqueries;
@@ -3818,20 +3817,6 @@ fn lower_value_exists_with_offset(
         &mut agg_attrs,
     )?;
 
-    let count_name = graph.intern_symbol("count")?;
-    let count_prim = graph.intern_symbol("spark.agg.count")?;
-    let count_fn_id = graph.resources_mut().add_function(FunctionDefinition {
-        key: FunctionKey {
-            name: count_name,
-            version: 2,
-        },
-        primitive: FunctionPrimitiveKey {
-            name: count_prim,
-            version: 1,
-        },
-        kind: FunctionKind::Aggregate,
-        options: FunctionOptions::pure_total(),
-    })?;
     let hit_col = graph.add_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Resolved(hit_attr.id)),
         field: Deferred::Ready(Field::new(hit_name, boolean_type, true)),
@@ -3839,24 +3824,18 @@ fn lower_value_exists_with_offset(
         origin,
     })?;
     let cnt_name = graph.intern_symbol("__sail_exists_cnt")?;
-    let cnt_site = graph.allocate_site_id()?;
-    let count_call = graph.add_expression(Expression {
-        kind: ExpressionKind::FunctionCall(FunctionCall {
-            site: cnt_site,
-            function: Deferred::Ready(count_fn_id),
-            arguments: vec![CallArgument {
-                name: None,
-                expression: hit_col,
-            }],
-            is_distinct: false,
-            ignore_nulls: None,
-            filter: None,
-            order_by: Vec::new(),
-        }),
-        field: Deferred::Ready(Field::new(cnt_name, int64_type, false)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+    let count_call = add_pending_system_call(
+        graph,
+        "count",
+        vec![CallArgument {
+            name: None,
+            expression: hit_col,
+        }],
+        cnt_name,
+        int64_type,
+        false,
         origin,
-    })?;
+    )?;
     let cnt_attr_id = graph.allocate_attribute_id()?;
     let cnt_attr = Attribute {
         id: cnt_attr_id,
@@ -3873,6 +3852,7 @@ fn lower_value_exists_with_offset(
             having: None,
             with_grouping_expressions: true,
             mode: AggregateMode::Single,
+            slot_mapping: None,
         }),
         schema: Deferred::Ready(agg_schema),
         origin,
@@ -4027,20 +4007,6 @@ fn lower_exists_with_offset(
         &mut agg_attrs,
     )?;
 
-    let count_name = graph.intern_symbol("count")?;
-    let count_prim = graph.intern_symbol("spark.agg.count")?;
-    let count_fn_id = graph.resources_mut().add_function(FunctionDefinition {
-        key: FunctionKey {
-            name: count_name,
-            version: 2,
-        },
-        primitive: FunctionPrimitiveKey {
-            name: count_prim,
-            version: 1,
-        },
-        kind: FunctionKind::Aggregate,
-        options: FunctionOptions::pure_total(),
-    })?;
     let hit_col = graph.add_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Resolved(hit_attr.id)),
         field: Deferred::Ready(Field::new(hit_name, boolean_type, true)),
@@ -4048,24 +4014,18 @@ fn lower_exists_with_offset(
         origin,
     })?;
     let cnt_name = graph.intern_symbol("__sail_exists_cnt")?;
-    let cnt_site = graph.allocate_site_id()?;
-    let count_call = graph.add_expression(Expression {
-        kind: ExpressionKind::FunctionCall(FunctionCall {
-            site: cnt_site,
-            function: Deferred::Ready(count_fn_id),
-            arguments: vec![CallArgument {
-                name: None,
-                expression: hit_col,
-            }],
-            is_distinct: false,
-            ignore_nulls: None,
-            filter: None,
-            order_by: Vec::new(),
-        }),
-        field: Deferred::Ready(Field::new(cnt_name, int64_type, false)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+    let count_call = add_pending_system_call(
+        graph,
+        "count",
+        vec![CallArgument {
+            name: None,
+            expression: hit_col,
+        }],
+        cnt_name,
+        int64_type,
+        false,
         origin,
-    })?;
+    )?;
     let cnt_attr_id = graph.allocate_attribute_id()?;
     let cnt_attr = Attribute {
         id: cnt_attr_id,
@@ -4082,6 +4042,7 @@ fn lower_exists_with_offset(
             having: None,
             with_grouping_expressions: true,
             mode: AggregateMode::Single,
+            slot_mapping: None,
         }),
         schema: Deferred::Ready(agg_schema.clone()),
         origin,
@@ -6491,79 +6452,77 @@ fn build_present_count_and_gid_exprs(
     origin: Origin,
 ) -> PlanResult<(ExpressionId, Attribute, ExpressionId, Attribute)> {
     let int64_type = graph.add_data_type(DataType::Int64)?;
-    let count_name = graph.intern_symbol("count")?;
-    let count_prim = graph.intern_symbol("spark.agg.count")?;
-    let count_fn_id = graph.resources_mut().add_function(FunctionDefinition {
-        key: FunctionKey {
-            name: count_name,
-            version: 2,
-        },
-        primitive: FunctionPrimitiveKey {
-            name: count_prim,
-            version: 1,
-        },
-        kind: FunctionKind::Aggregate,
-        options: FunctionOptions::pure_total(),
-    })?;
     let cnt_sym = graph.intern_symbol("__sail_domain_present_cnt")?;
-    let cnt_site = graph.allocate_site_id()?;
-    let cnt_expr = graph.add_expression(Expression {
-        kind: ExpressionKind::FunctionCall(FunctionCall {
-            site: cnt_site,
-            function: Deferred::Ready(count_fn_id),
-            arguments: vec![CallArgument {
-                name: None,
-                expression: present_col,
-            }],
-            is_distinct: false,
-            ignore_nulls: None,
-            filter: None,
-            order_by: Vec::new(),
-        }),
-        field: Deferred::Ready(Field::new(cnt_sym, int64_type, false)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+    let cnt_expr = add_pending_system_call(
+        graph,
+        "count",
+        vec![CallArgument {
+            name: None,
+            expression: present_col,
+        }],
+        cnt_sym,
+        int64_type,
+        false,
         origin,
-    })?;
+    )?;
     let cnt_attr = Attribute {
         id: graph.allocate_attribute_id()?,
         field: Field::new(cnt_sym, int64_type, false),
     };
 
-    let gid_name = graph.intern_symbol("grouping_id")?;
-    let gid_prim = graph.intern_symbol("spark.agg.grouping_id")?;
-    let gid_fn_id = graph.resources_mut().add_function(FunctionDefinition {
-        key: FunctionKey {
-            name: gid_name,
-            version: 2,
-        },
-        primitive: FunctionPrimitiveKey {
-            name: gid_prim,
-            version: 1,
-        },
-        kind: FunctionKind::Aggregate,
-        options: FunctionOptions::pure_total(),
-    })?;
     let gid_sym = graph.intern_symbol("__sail_domain_empty_gid")?;
-    let gid_site = graph.allocate_site_id()?;
-    let gid_expr = graph.add_expression(Expression {
-        kind: ExpressionKind::FunctionCall(FunctionCall {
-            site: gid_site,
-            function: Deferred::Ready(gid_fn_id),
-            arguments: Vec::new(),
-            is_distinct: false,
-            ignore_nulls: None,
-            filter: None,
-            order_by: Vec::new(),
-        }),
-        field: Deferred::Ready(Field::new(gid_sym, int64_type, false)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+    let gid_expr = add_pending_system_call(
+        graph,
+        "grouping_id",
+        Vec::new(),
+        gid_sym,
+        int64_type,
+        false,
         origin,
-    })?;
+    )?;
     let gid_attr = Attribute {
         id: graph.allocate_attribute_id()?,
         field: Field::new(gid_sym, int64_type, false),
     };
     Ok((cnt_expr, cnt_attr, gid_expr, gid_attr))
+}
+
+fn add_pending_system_call(
+    graph: &mut PlanGraph,
+    name: &str,
+    arguments: Vec<CallArgument>,
+    field_name: SymbolId,
+    field_type: DataTypeId,
+    nullable: bool,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let fn_sym = graph.intern_symbol(name)?;
+    let site = graph.allocate_site_id()?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::FunctionCall(FunctionCall {
+            site,
+            function: Deferred::Pending(FunctionSyntax {
+                name: vec![fn_sym],
+                inline_id: None,
+                inline_is_aggregate: false,
+                is_distinct: false,
+                is_user_defined: false,
+                is_internal: Some(true),
+                ignore_nulls: None,
+                filter: None,
+                order_by: Vec::new(),
+                capabilities: Deferred::Ready(FunctionInvocationCapabilities::unknown()),
+            }),
+            arguments,
+            is_distinct: false,
+            ignore_nulls: None,
+            filter: None,
+            order_by: Vec::new(),
+        }),
+        field: Deferred::Ready(Field::new(field_name, field_type, nullable)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
 }
 
 struct RefreshColumnNullabilityRewriter<'a> {
@@ -7881,36 +7840,16 @@ fn build_row_number_window_relation(
     origin: Origin,
 ) -> PlanResult<(RelationId, Attribute)> {
     let int32_type = graph.add_data_type(DataType::Int32)?;
-    let rn_fn_name = graph.intern_symbol("row_number")?;
-    let rn_prim_name = graph.intern_symbol("spark.win.row_number")?;
     let rn_col_name = graph.intern_symbol("__sail_corr_rn")?;
-    let fn_id = graph.resources_mut().add_function(FunctionDefinition {
-        key: FunctionKey {
-            name: rn_fn_name,
-            version: 3,
-        },
-        primitive: FunctionPrimitiveKey {
-            name: rn_prim_name,
-            version: 1,
-        },
-        kind: FunctionKind::Window,
-        options: FunctionOptions::pure_total(),
-    })?;
-    let site = graph.allocate_site_id()?;
-    let call_expr = graph.add_expression(Expression {
-        kind: ExpressionKind::FunctionCall(FunctionCall {
-            site,
-            function: Deferred::Ready(fn_id),
-            arguments: Vec::new(),
-            is_distinct: false,
-            ignore_nulls: None,
-            filter: None,
-            order_by: Vec::new(),
-        }),
-        field: Deferred::Ready(Field::new(rn_col_name, int32_type, false)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+    let call_expr = add_pending_system_call(
+        graph,
+        "row_number",
+        Vec::new(),
+        rn_col_name,
+        int32_type,
+        false,
         origin,
-    })?;
+    )?;
     let win_expr = graph.add_expression(Expression {
         kind: ExpressionKind::Window(WindowExpression {
             function: call_expr,
@@ -8444,6 +8383,7 @@ fn build_inequality_joined_agg(
             having: None,
             with_grouping_expressions: true,
             mode: agg.mode,
+            slot_mapping: None,
         }),
         schema: Deferred::Ready(RelationSchema::new(new_agg_attrs)),
         origin: agg_origin,

@@ -19,7 +19,9 @@ use crate::graph::deferred::Deferred;
 use crate::graph::expression::{SelectItem, push_window_spec_children};
 use crate::graph::id::{ExpressionId, FragmentInputId, RelationId, SymbolId};
 use crate::graph::origin::Origin;
-pub use crate::graph::relation::aggregate::{Aggregate, AggregateMode, Distinct};
+pub use crate::graph::relation::aggregate::{
+    Aggregate, AggregateMode, AggregateSlotMapping, Distinct,
+};
 pub use crate::graph::relation::exchange::{
     ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite,
     TaskPlacement,
@@ -285,6 +287,11 @@ impl RelationKind {
                 }
                 if let Some(having) = agg.having {
                     stack.push(having);
+                }
+                if let Some(mapping) = &agg.slot_mapping {
+                    for &expr in &mapping.flat_group_exprs {
+                        stack.push(expr);
+                    }
                 }
             }
             Self::Window(window) => {

@@ -691,6 +691,21 @@ fn remap_optional_expression(
     }
 }
 
+fn remap_aggregate_slot_mapping(
+    mapping: &Option<crate::graph::AggregateSlotMapping>,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Option<crate::graph::AggregateSlotMapping>> {
+    match mapping {
+        Some(m) => Ok(Some(crate::graph::AggregateSlotMapping {
+            flat_group_exprs: remap_expression_list(m.flat_group_exprs.as_slice(), expression_map)?,
+            grouping_set_masks: m.grouping_set_masks.clone(),
+            has_grouping_sets: m.has_grouping_sets,
+            grouping_fn_arg_slots: m.grouping_fn_arg_slots.clone(),
+        })),
+        None => Ok(None),
+    }
+}
+
 fn remap_expression_list(
     keys: &[ExpressionId],
     expression_map: &[Option<ExpressionId>],
@@ -1435,6 +1450,7 @@ fn remap_relation(
             having: remap_optional_expression(agg.having, expression_map)?,
             with_grouping_expressions: agg.with_grouping_expressions,
             mode: agg.mode,
+            slot_mapping: remap_aggregate_slot_mapping(&agg.slot_mapping, expression_map)?,
         }),
         RelationKind::Window(window) => RelationKind::Window(WindowRelation {
             input: require_mapped_relation(relation_map, window.input, origin)?,

@@ -7850,6 +7850,7 @@ dependencies = [
  "sail-logical-plan",
  "sail-physical-plan",
  "sail-plan-core",
+ "sail-plan-engine",
  "sail-python-udf",
  "thiserror",
 ]

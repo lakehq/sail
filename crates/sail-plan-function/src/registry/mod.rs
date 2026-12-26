@@ -193,25 +193,6 @@ fn try_materialize_query_stable_literal(
 }
 
 impl FunctionKernels for FunctionPrimitiveRegistry {
-    fn supports_primitive(&self, name: &str, version: u32) -> bool {
-        if version != BUILTIN_PRIMITIVE_VERSION {
-            return false;
-        }
-        if let Some(scalar) = name.strip_prefix(SPARK_SCALAR_PREFIX) {
-            return BUILT_IN_SCALAR_FUNCTIONS.contains_key(scalar);
-        }
-        if let Some(agg) = name.strip_prefix(SPARK_AGG_PREFIX) {
-            return get_built_in_aggregate_function(agg).is_ok();
-        }
-        if let Some(win) = name.strip_prefix(SPARK_WIN_PREFIX) {
-            return get_built_in_window_function(win).is_ok();
-        }
-        if let Some(gen_name) = name.strip_prefix(SPARK_GEN_PREFIX) {
-            return BUILT_IN_GENERATOR_FUNCTIONS.contains_key(gen_name);
-        }
-        false
-    }
-
     fn discover_function(
         &self,
         name: &[String],

@@ -894,6 +894,16 @@ fn build_physical_expression_inner(
             let definition = graph.resources().function(function_id).ok_or_else(|| {
                 PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
             })?;
+            if !matches!(
+                definition.kind,
+                sail_plan_core::graph::FunctionKind::Scalar
+                    | sail_plan_core::graph::FunctionKind::Generator
+            ) {
+                return Err(PlanBackendError::Admission(format!(
+                    "expected scalar or generator function kind, got {:?}",
+                    definition.kind
+                )));
+            }
             let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
             let Deferred::Ready(return_field) = &expression.field else {
                 return Err(PlanBackendError::Admission(

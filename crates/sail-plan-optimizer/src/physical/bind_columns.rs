@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, ColumnReference, Deferred, Distinct, ExchangeDistribution, ExchangeRead,
-    ExchangeWrite, Expression, ExpressionId, ExpressionKind, Filter, Generate, InputIndex,
-    InputSlot, Join, JoinCondition, JoinKeyPair, Origin, PlanGraph, Project, PushedFilter,
-    Relation, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Scan,
-    ScanRead, Schema, SelectItem, Sort, SortOrderExpr, Values, WindowItem, WindowRelation,
+    Aggregate, AggregateSlotMapping, ColumnReference, Deferred, Distinct, ExchangeDistribution,
+    ExchangeRead, ExchangeWrite, Expression, ExpressionId, ExpressionKind, Filter, FunctionKind,
+    Generate, GroupingSetExpr, InputIndex, InputSlot, Join, JoinCondition, JoinKeyPair, Origin,
+    PlanGraph, Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema,
+    Repartition, RepartitionKind, Scan, ScanRead, Schema, SelectItem, Sort, SortOrderExpr, Values,
+    WindowItem, WindowRelation, exprs_equal_bound,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_relation, rewrite_expression,
@@ -170,6 +172,8 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                 let grouping = bind_key_expressions(graph, agg.grouping.as_slice(), &child_schema)?;
                 let aggregates =
                     bind_key_expressions(graph, agg.aggregates.as_slice(), &child_schema)?;
+                let slot_mapping =
+                    build_aggregate_slot_mapping(graph, grouping.as_slice(), aggregates.as_slice());
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Aggregate(Aggregate {
                         input: mapped_input,
@@ -179,6 +183,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                         having: None,
                         with_grouping_expressions: agg.with_grouping_expressions,
                         mode: agg.mode,
+                        slot_mapping: Some(slot_mapping),
                     }),
                     schema: relation.schema,
                     origin,
@@ -602,4 +607,347 @@ fn verify_source_bound_node(
             Ok(())
         }
     }
+}
+
+fn build_aggregate_slot_mapping(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+    aggregates: &[ExpressionId],
+) -> AggregateSlotMapping {
+    let mut flat_group_exprs: Vec<ExpressionId> = Vec::new();
+    let mut current_masks: Vec<Vec<bool>> = vec![Vec::new()];
+    let mut has_grouping_set_expr = false;
+
+    let mut i = 0usize;
+    while i < grouping.len() {
+        let expr_id = grouping[i];
+        step_group_expr(
+            graph,
+            expr_id,
+            &mut flat_group_exprs,
+            &mut current_masks,
+            &mut has_grouping_set_expr,
+        );
+        i += 1;
+    }
+
+    if current_masks.is_empty() {
+        current_masks.push(vec![false; flat_group_exprs.len()]);
+    }
+    if current_masks.len() > 1 {
+        has_grouping_set_expr = true;
+    }
+    let has_grouping_sets = has_grouping_set_expr;
+    let grouping_fn_arg_slots = resolve_grouping_fn_arg_slots(
+        graph,
+        aggregates,
+        flat_group_exprs.as_slice(),
+        has_grouping_sets,
+    );
+
+    AggregateSlotMapping {
+        flat_group_exprs,
+        grouping_set_masks: current_masks,
+        has_grouping_sets,
+        grouping_fn_arg_slots,
+    }
+}
+
+fn step_group_expr(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    flat_group_exprs: &mut Vec<ExpressionId>,
+    current_masks: &mut Vec<Vec<bool>>,
+    has_grouping_set_expr: &mut bool,
+) {
+    let Some(expr) = graph.expression(expr_id) else {
+        flat_group_exprs.push(expr_id);
+        append_false_to_masks(current_masks);
+        return;
+    };
+    if let ExpressionKind::GroupingSet(gs) = &expr.kind {
+        *has_grouping_set_expr = true;
+        let (sub_ids, sub_masks) = expand_grouping_set_masks(graph, gs);
+        *current_masks = cross_product_masks(current_masks.as_slice(), sub_masks.as_slice());
+        append_expr_ids(flat_group_exprs, sub_ids.as_slice());
+    } else {
+        flat_group_exprs.push(expr_id);
+        append_false_to_masks(current_masks);
+    }
+}
+
+fn append_expr_ids(dst: &mut Vec<ExpressionId>, src: &[ExpressionId]) {
+    let mut i = 0usize;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+fn append_false_to_masks(masks: &mut [Vec<bool>]) {
+    let mut i = 0usize;
+    while i < masks.len() {
+        masks[i].push(false);
+        i += 1;
+    }
+}
+
+fn cross_product_masks(left: &[Vec<bool>], right: &[Vec<bool>]) -> Vec<Vec<bool>> {
+    let mut out = Vec::with_capacity(left.len().saturating_mul(right.len()));
+    let mut i = 0usize;
+    while i < left.len() {
+        append_combined_masks(&mut out, left[i].as_slice(), right);
+        i += 1;
+    }
+    out
+}
+
+fn append_combined_masks(out: &mut Vec<Vec<bool>>, base: &[bool], right: &[Vec<bool>]) {
+    let mut j = 0usize;
+    while j < right.len() {
+        let mut combined = Vec::with_capacity(base.len() + right[j].len());
+        append_bools(&mut combined, base);
+        append_bools(&mut combined, right[j].as_slice());
+        out.push(combined);
+        j += 1;
+    }
+}
+
+fn append_bools(dst: &mut Vec<bool>, src: &[bool]) {
+    let mut i = 0usize;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+fn expand_grouping_set_masks(
+    graph: &PlanGraph,
+    gs: &GroupingSetExpr,
+) -> (Vec<ExpressionId>, Vec<Vec<bool>>) {
+    match gs {
+        GroupingSetExpr::Rollup(items) => {
+            let n = items.len();
+            let mut masks = Vec::with_capacity(n + 1);
+            let mut step = 0usize;
+            while step <= n {
+                let keep = n - step;
+                masks.push(build_prefix_mask(n, keep));
+                step += 1;
+            }
+            (items.clone(), masks)
+        }
+        GroupingSetExpr::Cube(items) => {
+            let n = items.len();
+            let total = 1usize << n;
+            let mut masks = Vec::with_capacity(total);
+            let mut bits = 0usize;
+            while bits < total {
+                masks.push(build_cube_mask(n, bits));
+                bits += 1;
+            }
+            (items.clone(), masks)
+        }
+        GroupingSetExpr::GroupingSets(sets) => {
+            let mut unique_ids: Vec<ExpressionId> = Vec::new();
+            let mut s = 0usize;
+            while s < sets.len() {
+                collect_unique_grouping_exprs(graph, sets[s].as_slice(), &mut unique_ids);
+                s += 1;
+            }
+            let mut masks = Vec::with_capacity(sets.len());
+            let mut m = 0usize;
+            while m < sets.len() {
+                masks.push(build_set_mask(
+                    graph,
+                    unique_ids.as_slice(),
+                    sets[m].as_slice(),
+                ));
+                m += 1;
+            }
+            (unique_ids, masks)
+        }
+    }
+}
+
+fn build_prefix_mask(n: usize, keep: usize) -> Vec<bool> {
+    let mut mask = vec![true; n];
+    let mut i = 0usize;
+    while i < keep && i < n {
+        mask[i] = false;
+        i += 1;
+    }
+    mask
+}
+
+fn build_cube_mask(n: usize, bits: usize) -> Vec<bool> {
+    let mut mask = Vec::with_capacity(n);
+    let mut bit = 0usize;
+    while bit < n {
+        mask.push(((bits >> bit) & 1) == 1);
+        bit += 1;
+    }
+    mask
+}
+
+fn is_expr_volatile(graph: &PlanGraph, id: ExpressionId) -> bool {
+    match graph.expression(id) {
+        Some(expr) => match expr.properties {
+            Deferred::Ready(props) => props.volatile,
+            Deferred::Pending(_) => true,
+        },
+        None => true,
+    }
+}
+
+fn find_first_bound_expr_pos(
+    graph: &PlanGraph,
+    haystack: &[ExpressionId],
+    needle: ExpressionId,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < haystack.len() {
+        if exprs_equal_bound(graph, haystack[i], needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_last_bound_expr_pos(
+    graph: &PlanGraph,
+    haystack: &[ExpressionId],
+    needle: ExpressionId,
+) -> Option<usize> {
+    let mut i = haystack.len();
+    while i > 0 {
+        i -= 1;
+        if exprs_equal_bound(graph, haystack[i], needle) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn collect_unique_grouping_exprs(
+    graph: &PlanGraph,
+    set: &[ExpressionId],
+    unique_ids: &mut Vec<ExpressionId>,
+) {
+    let mut i = 0usize;
+    while i < set.len() {
+        let id = set[i];
+        let dedup = !is_expr_volatile(graph, id)
+            && find_first_bound_expr_pos(graph, unique_ids.as_slice(), id).is_some();
+        if !dedup {
+            unique_ids.push(id);
+        }
+        i += 1;
+    }
+}
+
+fn build_set_mask(
+    graph: &PlanGraph,
+    unique_ids: &[ExpressionId],
+    set: &[ExpressionId],
+) -> Vec<bool> {
+    let mut mask = vec![true; unique_ids.len()];
+    let mut i = 0usize;
+    while i < set.len() {
+        if let Some(pos) = find_first_bound_expr_pos(graph, unique_ids, set[i]) {
+            mask[pos] = false;
+        }
+        i += 1;
+    }
+    mask
+}
+
+fn resolve_grouping_fn_arg_slots(
+    graph: &PlanGraph,
+    aggregates: &[ExpressionId],
+    flat_group_exprs: &[ExpressionId],
+    has_grouping_sets: bool,
+) -> Vec<Option<Vec<u32>>> {
+    let mut out = Vec::with_capacity(aggregates.len());
+    let mut i = 0usize;
+    while i < aggregates.len() {
+        let entry = if has_grouping_sets {
+            resolve_one_grouping_fn_slots(graph, aggregates[i], flat_group_exprs)
+        } else {
+            None
+        };
+        out.push(entry);
+        i += 1;
+    }
+    out
+}
+
+fn resolve_one_grouping_fn_slots(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    flat_group_exprs: &[ExpressionId],
+) -> Option<Vec<u32>> {
+    let arg_ids = extract_grouping_fn_arg_ids(graph, expr_id)?;
+    resolve_arg_ids_to_group_slots(graph, arg_ids.as_slice(), flat_group_exprs)
+}
+
+fn extract_grouping_fn_arg_ids(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<Vec<ExpressionId>> {
+    let (fn_id, arg_ids) = extract_ready_call_fn_and_args(graph, expr_id)?;
+    if is_grouping_fn_id(graph, fn_id) {
+        Some(arg_ids)
+    } else {
+        None
+    }
+}
+
+fn extract_ready_call_fn_and_args(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<(sail_plan_core::graph::FunctionId, Vec<ExpressionId>)> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return None;
+    };
+    let Deferred::Ready(fn_id) = call.function else {
+        return None;
+    };
+    let mut arg_ids = Vec::with_capacity(call.arguments.len());
+    let mut j = 0usize;
+    while j < call.arguments.len() {
+        arg_ids.push(call.arguments[j].expression);
+        j += 1;
+    }
+    Some((fn_id, arg_ids))
+}
+
+fn is_grouping_fn_id(graph: &PlanGraph, fn_id: sail_plan_core::graph::FunctionId) -> bool {
+    let Some(def) = graph.resources().function(fn_id) else {
+        return false;
+    };
+    if def.kind != FunctionKind::Aggregate {
+        return false;
+    }
+    let Some(name) = graph.symbols().get(def.key.name) else {
+        return false;
+    };
+    name == "grouping" || name == "grouping_id"
+}
+
+fn resolve_arg_ids_to_group_slots(
+    graph: &PlanGraph,
+    arg_ids: &[ExpressionId],
+    flat_group_exprs: &[ExpressionId],
+) -> Option<Vec<u32>> {
+    let mut slots = Vec::with_capacity(arg_ids.len());
+    let mut j = 0usize;
+    while j < arg_ids.len() {
+        let pos = find_last_bound_expr_pos(graph, flat_group_exprs, arg_ids[j])?;
+        slots.push(pos as u32);
+        j += 1;
+    }
+    Some(slots)
 }

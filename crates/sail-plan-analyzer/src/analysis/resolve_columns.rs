@@ -1026,6 +1026,7 @@ impl ResolveColumnsRelationRewriter {
                 having: None,
                 with_grouping_expressions: agg.with_grouping_expressions,
                 mode: agg.mode,
+                slot_mapping: None,
             }),
             schema: Deferred::Ready(RelationSchema::new(attributes)),
             origin,

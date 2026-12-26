@@ -28,10 +28,11 @@ use crate::runtime::{
     ResponsePayload, ScopeId,
 };
 use crate::schedule::markers::{
-    AnalyzedMarker, AnalyzedPlan, ColumnsResolvedMarker, DesugaredMarker, DispatchPlan,
-    DomainsConsistentMarker, EffectsPlannedMarker, ExchangesValidMarker, FunctionsResolvedMarker,
-    InputValidatedMarker, LogicalInvariant, Plan, RequirementsMetMarker, SourcesPreparedMarker,
-    StrategiesSelectedMarker, summarize_analyzed, summarize_columns_resolved, summarize_desugared,
+    AnalyzedMarker, AnalyzedPlan, ColumnsResolvedMarker, DecorrelatedPendingFunctionsMarker,
+    DesugaredMarker, DomainsConsistentMarker, EffectsPlannedMarker, ExchangesValidMarker,
+    FunctionsResolvedMarker, InputValidatedMarker, LogicalInvariant, PhysicalPlan, Plan,
+    RequirementsMetMarker, SourcesPreparedMarker, StrategiesSelectedMarker, summarize_analyzed,
+    summarize_columns_resolved, summarize_decorrelated_pending, summarize_desugared,
     summarize_domains_consistent, summarize_effects_planned, summarize_exchanges_valid,
     summarize_functions_resolved, summarize_input_validated, summarize_logical_invariant,
     summarize_requirements_met, summarize_sources_prepared, summarize_strategies_selected,
@@ -52,7 +53,7 @@ pub enum ScheduleMode {
 #[derive(Debug, Clone)]
 pub enum PlanningOutput {
     Analyzed(AnalyzedPlan),
-    Dispatch(DispatchPlan),
+    Physical(PhysicalPlan),
 }
 
 /// Descriptor emitted for each completed transformation at an observable inspection boundary (D16).
@@ -168,6 +169,13 @@ enum EngineStage {
     ResolveFunctions(Plan<ColumnsResolvedMarker>),
     CheckTypes(Plan<FunctionsResolvedMarker>),
     FinishOrOptimize(Plan<AnalyzedMarker>),
+    CollectOptimizerFunctions {
+        plan: Plan<DecorrelatedPendingFunctionsMarker>,
+    },
+    WaitOptimizerFunctions {
+        plan: Plan<DecorrelatedPendingFunctionsMarker>,
+        waits: Vec<PendingFunctionWait>,
+    },
     LogicalSimplify {
         plan: Plan<LogicalInvariant>,
         round_before: PlanGraph,
@@ -214,6 +222,8 @@ impl EngineStage {
             | Self::ResolveFunctions(p) => p.graph(),
             Self::CheckTypes(p) => p.graph(),
             Self::FinishOrOptimize(p) => p.graph(),
+            Self::CollectOptimizerFunctions { plan: p }
+            | Self::WaitOptimizerFunctions { plan: p, .. } => p.graph(),
             Self::LogicalSimplify { plan: p, .. }
             | Self::LogicalPushDown { plan: p, .. }
             | Self::LogicalOptimizeProjections { plan: p, .. }
@@ -371,6 +381,7 @@ fn step_once(mut state: PlanningState) -> PlanResult<StepOutcome> {
         | EngineStage::WaitDiscoveries { .. }
         | EngineStage::WaitPivots { .. }
         | EngineStage::WaitFunctions { .. }
+        | EngineStage::WaitOptimizerFunctions { .. }
         | EngineStage::WaitScanReads { .. } => Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         }),
@@ -469,7 +480,18 @@ fn step_once(mut state: PlanningState) -> PlanResult<StepOutcome> {
                 )))
             }
             ScheduleMode::Compile => {
-                let plan = summarize_logical_invariant(plan.apply(&RewriteSubqueries)?);
+                let plan = summarize_decorrelated_pending(plan.apply(&RewriteSubqueries)?);
+                state.stage = EngineStage::CollectOptimizerFunctions { plan };
+                Ok(StepOutcome::Advanced {
+                    state,
+                    rule: String::from("RewriteSubqueries"),
+                })
+            }
+        },
+        EngineStage::CollectOptimizerFunctions { plan } => {
+            let items = collect_pending_functions(plan.graph())?;
+            if items.is_empty() {
+                let plan = summarize_logical_invariant(plan.apply(&ResolveFunctions)?);
                 let rounds_remaining = state.max_optimization_rounds;
                 if rounds_remaining == 0 {
                     state.stage = EngineStage::CollectScanReads(plan);
@@ -481,12 +503,14 @@ fn step_once(mut state: PlanningState) -> PlanResult<StepOutcome> {
                         rounds_remaining,
                     };
                 }
-                Ok(StepOutcome::Advanced {
-                    state,
-                    rule: String::from("RewriteSubqueries"),
-                })
+                Ok(StepOutcome::Continue(state))
+            } else {
+                let pairs = build_function_requests(plan.graph(), items)?;
+                let waits = enqueue_function_requests(&mut state.runtime, pairs)?;
+                state.stage = EngineStage::WaitOptimizerFunctions { plan, waits };
+                Ok(StepOutcome::Suspended(state))
             }
-        },
+        }
         EngineStage::LogicalSimplify {
             plan,
             round_before,
@@ -642,8 +666,8 @@ fn step_once(mut state: PlanningState) -> PlanResult<StepOutcome> {
                     origin: Origin::none(),
                 });
             }
-            Ok(StepOutcome::Complete(PlanningOutput::Dispatch(
-                DispatchPlan::from_plan(plan),
+            Ok(StepOutcome::Complete(PlanningOutput::Physical(
+                PhysicalPlan::from_plan(plan),
             )))
         }
     }
@@ -700,6 +724,15 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             let bound = decode_function_responses(waits, batch)?;
             let plan = summarize_columns_resolved(plan.apply(&ImportBoundFunctions { bound })?);
             state.stage = EngineStage::PropagateAndCollectFunctions { plan };
+            Ok(StepOutcome::Advanced {
+                state,
+                rule: String::from("ImportBoundFunctions"),
+            })
+        }
+        EngineStage::WaitOptimizerFunctions { plan, waits } => {
+            let bound = decode_function_responses(waits, batch)?;
+            let plan = summarize_decorrelated_pending(plan.apply(&ImportBoundFunctions { bound })?);
+            state.stage = EngineStage::CollectOptimizerFunctions { plan };
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("ImportBoundFunctions"),
