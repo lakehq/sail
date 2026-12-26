@@ -116,7 +116,11 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
         Ok(arguments.one()?)
     } else {
         let ctx = function_context.type_ctx;
-        let (left, right) = arguments.two()?;
+        let (left, right) = crate::catalog::common::coerce_ansi_integral_float_values(
+            arguments,
+            &function_context,
+        )?
+        .two()?;
         let (left_type, right_type) = (left.data_type(ctx), right.data_type(ctx));
         if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
             && let Some(expr) = session_timestamp_interval_arithmetic(
@@ -183,7 +187,11 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
             ctx,
         ))
     } else {
-        let (left, right) = arguments.two()?;
+        let (left, right) = crate::catalog::common::coerce_ansi_integral_float_values(
+            arguments,
+            &function_context,
+        )?
+        .two()?;
         let (left_type, right_type) = (left.data_type(ctx), right.data_type(ctx));
         if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
             && let Some(expr) = session_timestamp_interval_arithmetic(
@@ -228,7 +236,9 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     } = input;
     let ctx = function_context.type_ctx;
 
-    let (left, right) = arguments.two()?;
+    let (left, right) =
+        crate::catalog::common::coerce_ansi_integral_float_values(arguments, &function_context)?
+            .two()?;
     let (left_type, right_type) = (left.data_type(ctx), right.data_type(ctx));
     Ok(match (left_type, right_type) {
         (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => cast(
@@ -302,7 +312,9 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     } = input;
     let ctx = function_context.type_ctx;
 
-    let (dividend, divisor) = arguments.two()?;
+    let (dividend, divisor) =
+        crate::catalog::common::coerce_ansi_integral_float_values(arguments, &function_context)?
+            .two()?;
 
     if is_zero_literal(&divisor, ctx) {
         if function_context.plan_config.ansi_mode {
@@ -349,7 +361,9 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     } = input;
     let ctx = function_context.type_ctx;
 
-    let (dividend, divisor) = arguments.two()?;
+    let (dividend, divisor) =
+        crate::catalog::common::coerce_ansi_integral_float_values(arguments, &function_context)?
+            .two()?;
 
     if is_zero_literal(&divisor, ctx) {
         if function_context.plan_config.ansi_mode {
@@ -508,7 +522,9 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     } = input;
     let ctx = function_context.type_ctx;
 
-    let (dividend, divisor) = arguments.two()?;
+    let (dividend, divisor) =
+        crate::catalog::common::coerce_ansi_integral_float_values(arguments, &function_context)?
+            .two()?;
 
     if is_zero_literal(&divisor, ctx) {
         if function_context.plan_config.ansi_mode {
@@ -552,10 +568,11 @@ fn spark_bin(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
 
 fn spark_pmod(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ansi_mode = input.function_context.plan_config.ansi_mode;
-    Ok(call_udf(
-        ScalarUDF::from(Pmod::new(ansi_mode)),
+    let arguments = crate::catalog::common::coerce_ansi_integral_float_values(
         input.arguments,
-    ))
+        &input.function_context,
+    )?;
+    Ok(call_udf(ScalarUDF::from(Pmod::new(ansi_mode)), arguments))
 }
 
 fn negate_literal(arg: &FunctionExpr, ctx: &TypeEvalContext<'_>) -> Option<FunctionExpr> {

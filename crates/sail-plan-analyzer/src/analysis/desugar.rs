@@ -3277,12 +3277,22 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                             graph,
                             &mut arguments,
                             self.scope,
+                            self.recovered_start,
                             self.case_sensitive,
                             origin,
                         )?;
                     } else {
                         replace_count_star_args(graph, &mut arguments, origin)?;
                     }
+                } else {
+                    expand_function_call_wildcard_args(
+                        graph,
+                        &mut arguments,
+                        self.scope,
+                        self.recovered_start,
+                        self.case_sensitive,
+                        origin,
+                    )?;
                 }
                 let function = match call.function {
                     Deferred::Ready(id) => Deferred::Ready(id),
@@ -10663,6 +10673,7 @@ fn expand_count_distinct_star_args(
     graph: &mut PlanGraph,
     arguments: &mut Vec<CallArgument>,
     scope: &ScopeInfo,
+    recovered_start: Option<usize>,
     case_sensitive: bool,
     origin: Origin,
 ) -> PlanResult<()> {
@@ -10672,9 +10683,13 @@ fn expand_count_distinct_star_args(
     let Some(qualifier) = extract_wildcard_qualifier(graph, arguments[0].expression) else {
         return Ok(());
     };
+    let visible_len = match recovered_start {
+        Some(limit) if limit < scope.columns.len() => limit,
+        _ => scope.columns.len(),
+    };
     let mut expanded: Vec<CallArgument> = Vec::new();
     let mut i = 0usize;
-    while i < scope.columns.len() {
+    while i < visible_len {
         let col = &scope.columns[i];
         if !col.hidden_metadata
             && column_matches_target(graph, col, qualifier.as_slice(), None, case_sensitive)
@@ -10699,6 +10714,179 @@ fn expand_count_distinct_star_args(
     if !expanded.is_empty() {
         *arguments = expanded;
     }
+    Ok(())
+}
+
+fn call_args_have_wildcard(graph: &PlanGraph, arguments: &[CallArgument]) -> bool {
+    let mut i = 0usize;
+    while i < arguments.len() {
+        if extract_wildcard_qualifier(graph, arguments[i].expression).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn append_visible_scope_wildcard_call_args(
+    graph: &mut PlanGraph,
+    qualifier: &[SymbolId],
+    scope: &ScopeInfo,
+    visible_len: usize,
+    case_sensitive: bool,
+    origin: Origin,
+    out: &mut Vec<CallArgument>,
+) -> PlanResult<bool> {
+    let before = out.len();
+    let mut i = 0usize;
+    while i < visible_len {
+        let col = &scope.columns[i];
+        if !col.hidden_metadata
+            && column_matches_target(graph, col, qualifier, None, case_sensitive)
+        {
+            let col_expr = graph.add_expression(Expression::new(
+                ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
+                    qualifier: Vec::new(),
+                    name: col.name,
+                    plan_id: None,
+                    is_metadata_column: false,
+                    resolved_index: Some(i),
+                })),
+                origin,
+            ))?;
+            out.push(CallArgument {
+                name: None,
+                expression: col_expr,
+            });
+        }
+        i += 1;
+    }
+    Ok(out.len() > before)
+}
+
+fn append_visible_struct_wildcard_call_args(
+    graph: &mut PlanGraph,
+    qualifier: &[SymbolId],
+    scope: &ScopeInfo,
+    visible_len: usize,
+    recovered_start: Option<usize>,
+    case_sensitive: bool,
+    origin: Origin,
+    out: &mut Vec<CallArgument>,
+) -> PlanResult<bool> {
+    if qualifier.is_empty() {
+        return Ok(false);
+    }
+    let visible_scope = ScopeInfo {
+        columns: scope.columns[..visible_len].to_vec(),
+        transparent_parent: None,
+    };
+    let Some(field_names) =
+        find_struct_wildcard_fields(graph, qualifier, None, &visible_scope, case_sensitive)
+    else {
+        return Ok(false);
+    };
+    let before = out.len();
+    let mut j = 0usize;
+    while j < field_names.len() {
+        let field_name = field_names[j];
+        let expr = desugar_column_expression(
+            graph,
+            &visible_scope,
+            ColumnReference::Unresolved(UnresolvedColumn {
+                qualifier: qualifier.to_vec(),
+                name: field_name,
+                plan_id: None,
+                is_metadata_column: false,
+                resolved_index: None,
+            }),
+            case_sensitive,
+            recovered_start,
+            origin,
+        )?;
+        out.push(CallArgument {
+            name: None,
+            expression: expr,
+        });
+        j += 1;
+    }
+    Ok(out.len() > before)
+}
+
+fn append_visible_wildcard_call_args(
+    graph: &mut PlanGraph,
+    qualifier: &[SymbolId],
+    scope: &ScopeInfo,
+    visible_len: usize,
+    recovered_start: Option<usize>,
+    case_sensitive: bool,
+    origin: Origin,
+    out: &mut Vec<CallArgument>,
+) -> PlanResult<bool> {
+    let matched_scope = append_visible_scope_wildcard_call_args(
+        graph,
+        qualifier,
+        scope,
+        visible_len,
+        case_sensitive,
+        origin,
+        out,
+    )?;
+    if matched_scope {
+        Ok(true)
+    } else {
+        append_visible_struct_wildcard_call_args(
+            graph,
+            qualifier,
+            scope,
+            visible_len,
+            recovered_start,
+            case_sensitive,
+            origin,
+            out,
+        )
+    }
+}
+
+fn expand_function_call_wildcard_args(
+    graph: &mut PlanGraph,
+    arguments: &mut Vec<CallArgument>,
+    scope: &ScopeInfo,
+    recovered_start: Option<usize>,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<()> {
+    if !call_args_have_wildcard(graph, arguments.as_slice()) {
+        return Ok(());
+    }
+    let visible_len = match recovered_start {
+        Some(limit) if limit < scope.columns.len() => limit,
+        _ => scope.columns.len(),
+    };
+    let mut expanded: Vec<CallArgument> = Vec::with_capacity(arguments.len());
+    let mut i = 0usize;
+    while i < arguments.len() {
+        let arg = &arguments[i];
+        if let Some(qualifier) = extract_wildcard_qualifier(graph, arg.expression) {
+            let matched = append_visible_wildcard_call_args(
+                graph,
+                qualifier.as_slice(),
+                scope,
+                visible_len,
+                recovered_start,
+                case_sensitive,
+                origin,
+                &mut expanded,
+            )?;
+            if !matched {
+                expanded.push(arg.clone());
+            }
+        } else {
+            expanded.push(arg.clone());
+        }
+        i += 1;
+    }
+    *arguments = expanded;
     Ok(())
 }
 

@@ -344,6 +344,51 @@ pub(crate) fn normalize_distinct_floats(
     }
 }
 
+pub(crate) fn coerce_ansi_integral_float_values(
+    values: Vec<FunctionExpr>,
+    function_context: &FunctionContextInput<'_>,
+) -> PlanResult<Vec<FunctionExpr>> {
+    if !function_context.plan_config.ansi_mode {
+        return Ok(values);
+    }
+    let data_types = values
+        .iter()
+        .map(|value| value.data_type(function_context.type_ctx))
+        .collect::<PlanResult<Vec<_>>>()?;
+    let is_integral = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+        )
+    };
+    let should_widen = data_types.iter().any(|dt| matches!(dt, DataType::Float32))
+        && data_types.iter().any(is_integral)
+        && data_types.iter().all(|dt| {
+            matches!(dt, DataType::Null | DataType::Float32 | DataType::Float64) || is_integral(dt)
+        });
+    if !should_widen {
+        return Ok(values);
+    }
+    Ok(values
+        .into_iter()
+        .zip(data_types)
+        .map(|(value, dt)| {
+            if matches!(dt, DataType::Null | DataType::Float64) {
+                value
+            } else {
+                cast(value, DataType::Float64)
+            }
+        })
+        .collect())
+}
+
 pub(crate) fn get_arguments_and_ignore_nulls(
     args: Vec<FunctionExpr>,
     ignore_nulls: Option<bool>,

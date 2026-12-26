@@ -60,6 +60,8 @@ fn if_expr(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     } = input;
     let (when_expr, then_expr, else_expr) = arguments.three()?;
     let values = coerce_date_timestamp_values(vec![then_expr, else_expr], &function_context)?;
+    let values =
+        crate::catalog::common::coerce_ansi_integral_float_values(values, &function_context)?;
     let (then_expr, else_expr) = coerce_string_temporal_values(values, &function_context)?.two()?;
     Ok(FunctionExpr::Case {
         expr: None,
@@ -85,6 +87,8 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
             .collect()
     };
     let arguments = coerce_date_timestamp_values(arguments, &function_context)?;
+    let arguments =
+        crate::catalog::common::coerce_ansi_integral_float_values(arguments, &function_context)?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
     if arguments.len() > 1 && !arguments.iter().any(FunctionExpr::contains_python_udf) {
         let arg_fields = arguments

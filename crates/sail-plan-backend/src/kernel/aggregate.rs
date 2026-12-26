@@ -26,7 +26,7 @@ use crate::registry::{AggregateFunctionKernelContext, FunctionKernels};
 
 enum AggOutputSlot {
     Aggregate {
-        agg_col_idx: usize,
+        agg_idx: usize,
         post_expr: Option<Arc<dyn PhysicalExpr>>,
     },
     Constant(Arc<dyn PhysicalExpr>),
@@ -80,7 +80,10 @@ pub fn build_aggregate_execution_plan(
     } else {
         0
     };
-    let split_duplicate_layers = duplicate_sets && (num_groups + duplicate_ordinal_bits > 64);
+    let split_single_sets = has_grouping_sets
+        && (num_groups >= 64 || (duplicate_sets && num_groups + duplicate_ordinal_bits >= 64));
+    let split_duplicate_layers =
+        !split_single_sets && duplicate_sets && (num_groups + duplicate_ordinal_bits > 64);
     let agg_col_base = num_groups + usize::from(has_grouping_sets);
     let null_expr = if has_grouping_sets {
         group_expr
@@ -95,12 +98,14 @@ pub fn build_aggregate_execution_plan(
     } else {
         Vec::new()
     };
-    let group_layers = if split_duplicate_layers {
+    let group_layers = if split_single_sets {
+        groups.into_iter().map(|g| vec![g]).collect()
+    } else if split_duplicate_layers {
         partition_duplicate_grouping_sets(&groups)
     } else {
         vec![groups]
     };
-    let effective_duplicate_sets = duplicate_sets && !split_duplicate_layers;
+    let effective_duplicate_sets = duplicate_sets && !split_duplicate_layers && !split_single_sets;
 
     let mut aggr_exprs = Vec::with_capacity(agg.aggregates.len());
     let mut filter_exprs = Vec::with_capacity(agg.aggregates.len());
@@ -259,11 +264,11 @@ pub fn build_aggregate_execution_plan(
         )?;
         match kernel.aggregate {
             Some(aggregate) => {
-                let agg_col_idx = agg_col_base + aggr_exprs.len();
+                let agg_idx = aggr_exprs.len();
                 aggr_exprs.push(aggregate);
                 filter_exprs.push(kernel.filter);
                 output_slots.push(AggOutputSlot::Aggregate {
-                    agg_col_idx,
+                    agg_idx,
                     post_expr: kernel.post_expr,
                 });
             }
@@ -292,6 +297,106 @@ pub fn build_aggregate_execution_plan(
 
     let mut layer_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(group_layers.len());
     for layer_groups in group_layers {
+        if split_single_sets {
+            let mask = &layer_groups[0];
+            let mut active_group_exprs = Vec::new();
+            let mut active_indices: Vec<Option<usize>> = Vec::with_capacity(num_groups);
+            for (g, pair) in group_expr.iter().enumerate() {
+                if !mask[g] {
+                    active_indices.push(Some(active_group_exprs.len()));
+                    active_group_exprs.push(pair.clone());
+                } else {
+                    active_indices.push(None);
+                }
+            }
+            let active_num_groups = active_group_exprs.len();
+            let mut layer_aggr_exprs = aggr_exprs.clone();
+            let mut layer_filter_exprs = filter_exprs.clone();
+            if layer_aggr_exprs.is_empty() && active_num_groups == 0 {
+                let dummy = AggregateExprBuilder::new(
+                    datafusion::functions_aggregate::count::count_udaf(),
+                    vec![Arc::new(Literal::new(ScalarValue::Int64(Some(1))))],
+                )
+                .schema(Arc::clone(&input_schema))
+                .alias("__dummy_count")
+                .build()?;
+                layer_aggr_exprs.push(Arc::new(dummy));
+                layer_filter_exprs.push(None);
+            }
+            let group_by = PhysicalGroupBy::new_single(active_group_exprs);
+            let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by,
+                layer_aggr_exprs,
+                layer_filter_exprs,
+                Arc::clone(&input),
+                Arc::clone(&input_schema),
+            )?);
+
+            let agg_schema = agg_exec.schema();
+            let mut proj_exprs = Vec::with_capacity(expected_schema.fields().len());
+            let mut out_i = 0usize;
+            if agg.with_grouping_expressions {
+                for g in 0..num_groups {
+                    let expected_field = expected_schema.field(out_i);
+                    let phys: Arc<dyn PhysicalExpr> = match active_indices[g] {
+                        Some(active_pos) => {
+                            let src_field = agg_schema.field(active_pos);
+                            Arc::new(Column::new(src_field.name(), active_pos))
+                        }
+                        None => Arc::clone(&null_expr[g].0),
+                    };
+                    proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
+                    out_i += 1;
+                }
+            }
+            for slot in &output_slots {
+                let expected_field = expected_schema.field(out_i);
+                let phys = match slot {
+                    AggOutputSlot::Aggregate { agg_idx, post_expr } => {
+                        let col_idx = active_num_groups + *agg_idx;
+                        let src_field = agg_schema.field(col_idx);
+                        let col: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new(src_field.name(), col_idx));
+                        match post_expr {
+                            Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
+                            None => col,
+                        }
+                    }
+                    AggOutputSlot::Constant(expr) => Arc::clone(expr),
+                    AggOutputSlot::Grouping {
+                        arg_positions,
+                        is_grouping_id,
+                        ..
+                    } => {
+                        let val: u64 = if !is_grouping_id {
+                            u64::from(mask[arg_positions[0]])
+                        } else if arg_positions.is_empty() {
+                            mask.iter()
+                                .fold(0u64, |acc, &b| (acc.wrapping_shl(1)) | u64::from(b))
+                        } else {
+                            arg_positions.iter().fold(0u64, |acc, &pos| {
+                                (acc.wrapping_shl(1)) | u64::from(mask[pos])
+                            })
+                        };
+                        Arc::new(CastExpr::new(
+                            Arc::new(Literal::new(ScalarValue::UInt64(Some(val)))),
+                            expected_field.data_type().clone(),
+                            None,
+                        ))
+                    }
+                };
+                proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
+                out_i += 1;
+            }
+            let proj = ProjectionExec::try_new_with_schema_metadata(
+                proj_exprs,
+                agg_exec,
+                expected_schema,
+            )?;
+            layer_plans.push(Arc::new(proj));
+            continue;
+        }
         let group_by = PhysicalGroupBy::new(
             group_expr.clone(),
             null_expr.clone(),
@@ -323,13 +428,11 @@ pub fn build_aggregate_execution_plan(
         for slot in &output_slots {
             let expected_field = expected_schema.field(out_i);
             let phys = match slot {
-                AggOutputSlot::Aggregate {
-                    agg_col_idx,
-                    post_expr,
-                } => {
-                    let src_field = agg_schema.field(*agg_col_idx);
+                AggOutputSlot::Aggregate { agg_idx, post_expr } => {
+                    let agg_col_idx = agg_col_base + *agg_idx;
+                    let src_field = agg_schema.field(agg_col_idx);
                     let col: Arc<dyn PhysicalExpr> =
-                        Arc::new(Column::new(src_field.name(), *agg_col_idx));
+                        Arc::new(Column::new(src_field.name(), agg_col_idx));
                     match post_expr {
                         Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
                         None => col,

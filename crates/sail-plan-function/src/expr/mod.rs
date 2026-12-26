@@ -1403,7 +1403,37 @@ impl FunctionExpr {
             Self::HigherOrderUdf { udf, args } => {
                 let (coerced_fields, lambda_param_lists) =
                     resolve_higher_order_args(udf, args, &type_ctx)?;
-                let mut lambda_iter = lambda_param_lists.into_iter();
+                let mut value_phys_args: Vec<Option<Arc<dyn PhysicalExpr>>> =
+                    Vec::with_capacity(args.len());
+                let mut actual_progress_fields: Vec<ValueOrLambda<FieldRef, Option<FieldRef>>> =
+                    Vec::with_capacity(args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    match arg {
+                        Self::Lambda { .. } => {
+                            value_phys_args.push(None);
+                            actual_progress_fields.push(ValueOrLambda::Lambda(None));
+                        }
+                        _ => {
+                            let raw_field = arg.infer_field(&type_ctx)?;
+                            let phys = arg.to_physical_expr(ctx)?;
+                            let target_dt = match &coerced_fields[idx] {
+                                ValueOrLambda::Value(f) => f.data_type(),
+                                ValueOrLambda::Lambda(f) => f.data_type(),
+                            };
+                            let phys =
+                                cast_physical_if_needed(phys, raw_field.data_type(), target_dt);
+                            let actual_field = phys.return_field(ctx.input_schema)?;
+                            actual_progress_fields.push(ValueOrLambda::Value(actual_field));
+                            value_phys_args.push(Some(phys));
+                        }
+                    }
+                }
+                let actual_param_lists =
+                    match udf.lambda_parameters(0, &actual_progress_fields) {
+                        Ok(LambdaParametersProgress::Complete(lists)) => lists,
+                        _ => lambda_param_lists,
+                    };
+                let mut lambda_iter = actual_param_lists.into_iter();
                 let mut phys_args = Vec::with_capacity(args.len());
                 for (idx, arg) in args.iter().enumerate() {
                     match arg {
@@ -1454,17 +1484,13 @@ impl FunctionExpr {
                             phys_args.push(physical_lambda(effective_params, body_phys)?);
                         }
                         _ => {
-                            let raw_field = arg.infer_field(&type_ctx)?;
-                            let phys = arg.to_physical_expr(ctx)?;
-                            let target_dt = match &coerced_fields[idx] {
-                                ValueOrLambda::Value(f) => f.data_type(),
-                                ValueOrLambda::Lambda(f) => f.data_type(),
-                            };
-                            phys_args.push(cast_physical_if_needed(
-                                phys,
-                                raw_field.data_type(),
-                                target_dt,
-                            ));
+                            let phys = value_phys_args[idx].take().ok_or_else(|| {
+                                PlanBackendError::Admission(format!(
+                                    "{} missing physical argument at index {idx}",
+                                    udf.name()
+                                ))
+                            })?;
+                            phys_args.push(phys);
                         }
                     }
                 }

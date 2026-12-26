@@ -269,6 +269,10 @@ where
               arguments,
               function_context,
           }| {
+        let arguments = crate::catalog::common::coerce_ansi_integral_float_values(
+            arguments,
+            &function_context,
+        )?;
         Ok(f(coerce_timestamp_ntz_values(
             arguments,
             function_context.type_ctx,

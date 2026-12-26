@@ -9,9 +9,10 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+use datafusion_expr::{ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits};
 use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
+use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_plan_core::graph::{
     Deferred, ExpressionKind, PlanGraph, WindowFrameBoundary, WindowFrameKind, WindowRelation,
     WindowSpec,
@@ -88,13 +89,20 @@ pub fn build_window_execution_plan(
         let (staged_input, combined) = stage_input_file_metadata(current, combined)?;
         let (staged_input, mut combined) = stage_seeded_random_calls(staged_input, combined)?;
         current = staged_input;
+        let staged_schema = current.schema();
         let argument_expressions: Vec<_> = combined.drain(part_len + sort_len..).collect();
         let sort_exprs: Vec<PhysicalSortExpr> = combined
             .drain(part_len..)
             .zip(sort_options)
-            .map(|(expr, options)| PhysicalSortExpr { expr, options })
-            .collect();
-        let part_exprs = combined;
+            .map(|(expr, options)| {
+                let expr = normalize_float_window_key(expr, &staged_schema)?;
+                Ok(PhysicalSortExpr { expr, options })
+            })
+            .collect::<PlanBackendResult<Vec<_>>>()?;
+        let part_exprs: Vec<Arc<dyn PhysicalExpr>> = combined
+            .into_iter()
+            .map(|expr| normalize_float_window_key(expr, &staged_schema))
+            .collect::<PlanBackendResult<Vec<_>>>()?;
 
         // Sort input by partition keys + order keys so WindowAggExec receives contiguous partitions.
         let mut required_sort = Vec::with_capacity(part_exprs.len() + sort_exprs.len());
@@ -419,4 +427,28 @@ fn extract_raw_scalar(
             "non-literal window frame boundary".to_string(),
         )),
     }
+}
+
+fn normalize_float_window_key(
+    expr: Arc<dyn PhysicalExpr>,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let data_type = expr.data_type(schema)?;
+    if !NormalizeFloatKeys::has_float(&data_type) {
+        return Ok(expr);
+    }
+    let nullable = expr.nullable(schema)?;
+    let return_field = Arc::new(arrow_schema::Field::new(
+        "normalize_float_keys",
+        data_type,
+        nullable,
+    ));
+    let udf = Arc::new(ScalarUDF::from(NormalizeFloatKeys::new()));
+    Ok(Arc::new(ScalarFunctionExpr::new(
+        "normalize_float_keys",
+        udf,
+        vec![expr],
+        return_field,
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    )))
 }

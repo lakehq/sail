@@ -724,6 +724,19 @@ impl ExpressionRewriter for ScalarSubqueryExtractor<'_> {
                     return Ok(col_expr);
                 }
                 let effective_sub = effective_subquery_after_top_sort(subquery, &top);
+                if let Some((next_current, col_expr)) = try_lower_inequality_scalar_aggregate(
+                    graph,
+                    self.current,
+                    &left_schema,
+                    effective_sub,
+                    orig_nullable,
+                    self.boolean_type,
+                    self.and_name,
+                    origin,
+                )? {
+                    self.current = next_current;
+                    return Ok(col_expr);
+                }
                 let (clean_sub, corr_filter) = strip_outer_filter(
                     graph,
                     effective_sub,
@@ -1908,10 +1921,14 @@ fn common_in_subquery_scalar_type(
         (DataType::Int8 | DataType::Int16, DataType::Int16) | (DataType::Int16, DataType::Int8) => {
             Some(DataType::Int16)
         }
-        (DataType::Int8 | DataType::Int16, DataType::Float32)
-        | (DataType::Float32, DataType::Int8 | DataType::Int16) => Some(DataType::Float32),
-        (DataType::Int32 | DataType::Int64, DataType::Float32)
-        | (DataType::Float32, DataType::Int32 | DataType::Int64) => {
+        (
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+            DataType::Float32,
+        )
+        | (
+            DataType::Float32,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
+        ) => {
             if ansi_mode {
                 Some(DataType::Float64)
             } else {
@@ -3067,11 +3084,88 @@ fn is_bare_resolved_column(graph: &PlanGraph, id: ExpressionId) -> bool {
     }
 }
 
+fn normalize_float_to_string_cast_expr(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    boolean_type: DataTypeId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let Some(expr) = graph.expression(expr_id).cloned() else {
+        return Ok(expr_id);
+    };
+    let ExpressionKind::Cast(cast) = expr.kind else {
+        return Ok(expr_id);
+    };
+    let Some(target_dt) = graph.data_type(cast.target_type) else {
+        return Ok(expr_id);
+    };
+    if !matches!(
+        target_dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        return Ok(expr_id);
+    }
+    let Some(src_field) = graph.expression_field(cast.expression).cloned() else {
+        return Ok(expr_id);
+    };
+    let Some(src_dt) = graph.data_type(src_field.data_type).cloned() else {
+        return Ok(expr_id);
+    };
+    let zero_val = match src_dt {
+        DataType::Float32 => Value::Float32Bits(0),
+        DataType::Float64 => Value::Float64Bits(0),
+        _ => return Ok(expr_id),
+    };
+    let zero_sym = graph.intern_symbol("__sail_zero")?;
+    let zero_val_id = graph.add_value(zero_val)?;
+    let zero_lit = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: src_field.data_type,
+            value: Some(zero_val_id),
+        }),
+        field: Deferred::Ready(Field::new(zero_sym, src_field.data_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        origin,
+    })?;
+    let is_zero = graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::Equal,
+            left: cast.expression,
+            right: zero_lit,
+        },
+        field: Deferred::Ready(Field::new(zero_sym, boolean_type, src_field.nullable)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    let normalized = graph.add_expression(Expression {
+        kind: ExpressionKind::Case(CaseExpression {
+            operand: None,
+            when_then: vec![(is_zero, zero_lit)],
+            else_expr: Some(cast.expression),
+        }),
+        field: Deferred::Ready(src_field),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Cast(CastExpression {
+            expression: normalized,
+            target_type: cast.target_type,
+            naming: cast.naming,
+            is_try: cast.is_try,
+        }),
+        field: expr.field,
+        properties: expr.properties,
+        origin: expr.origin,
+    })
+}
+
 fn materialize_complex_corr_keys(
     graph: &mut PlanGraph,
     mut base_rel: RelationId,
     mut base_schema: RelationSchema,
     outer_conjuncts: &[ExpressionId],
+    boolean_type: DataTypeId,
     origin: Origin,
 ) -> PlanResult<(RelationId, RelationSchema, Vec<ExpressionId>)> {
     let mut extra_exprs: Vec<(ExpressionId, Attribute)> = Vec::new();
@@ -3085,6 +3179,8 @@ fn materialize_complex_corr_keys(
             && let Some(inner_field) = graph.expression_field(inner_expr).cloned()
             && let Some(orig_expr) = graph.expression(c).cloned()
         {
+            let materialized_expr =
+                normalize_float_to_string_cast_expr(graph, inner_expr, boolean_type, origin)?;
             let attr_id = graph.allocate_attribute_id()?;
             let key_name = graph.intern_symbol("__sail_corr_key")?;
             let key_field = Field {
@@ -3097,7 +3193,7 @@ fn materialize_complex_corr_keys(
                 id: attr_id,
                 field: key_field.clone(),
             };
-            extra_exprs.push((inner_expr, key_attr));
+            extra_exprs.push((materialized_expr, key_attr));
             let key_col = graph.add_expression(Expression {
                 kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
                 field: Deferred::Ready(key_field),
@@ -3171,7 +3267,14 @@ fn rebuild_from_outer_conjuncts(
 ) -> PlanResult<(RelationId, Option<ExpressionId>)> {
     let (base_rel, base_schema, effective_outer) =
         if wrappers_have_agg_or_window(wrappers.as_slice()) {
-            materialize_complex_corr_keys(graph, base_rel, base_schema, outer, origin)?
+            materialize_complex_corr_keys(
+                graph,
+                base_rel,
+                base_schema,
+                outer,
+                boolean_type,
+                origin,
+            )?
         } else {
             (base_rel, base_schema, outer.to_vec())
         };
@@ -5683,17 +5786,48 @@ fn wrappers_have_generate(wrappers: &[OuterFilterWrapper]) -> bool {
     false
 }
 
-fn expr_is_direct_column_or_outer_ref(graph: &PlanGraph, id: ExpressionId) -> bool {
-    match graph.expression(id) {
-        Some(e) => matches!(
-            e.kind,
-            ExpressionKind::Column(_) | ExpressionKind::OuterReference { .. }
-        ),
-        None => false,
+#[expect(clippy::match_like_matches_macro)]
+fn is_utf8_type_id(graph: &PlanGraph, dt_id: DataTypeId) -> bool {
+    match graph.data_type(dt_id) {
+        Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => true,
+        _ => false,
     }
 }
 
-fn outer_conj_has_direct_column_eq(graph: &PlanGraph, outer_conj: &[ExpressionId]) -> bool {
+#[expect(clippy::match_like_matches_macro)]
+fn is_int_or_bool_type_id(graph: &PlanGraph, dt_id: DataTypeId) -> bool {
+    match graph.data_type(dt_id) {
+        Some(
+            DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64,
+        ) => true,
+        _ => false,
+    }
+}
+
+fn expr_is_direct_or_injective_cast_to_string(graph: &PlanGraph, id: ExpressionId) -> bool {
+    let Some(e) = graph.expression(id) else {
+        return false;
+    };
+    match &e.kind {
+        ExpressionKind::Column(_) | ExpressionKind::OuterReference { .. } => true,
+        ExpressionKind::Cast(cast) => {
+            if !is_utf8_type_id(graph, cast.target_type) {
+                return false;
+            }
+            match graph.expression_field(cast.expression) {
+                Some(f) => is_int_or_bool_type_id(graph, f.data_type),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn outer_conj_has_direct_or_injective_eq(graph: &PlanGraph, outer_conj: &[ExpressionId]) -> bool {
     let mut i = 0usize;
     while i < outer_conj.len() {
         if let Some(expr) = graph.expression(outer_conj[i])
@@ -5702,8 +5836,8 @@ fn outer_conj_has_direct_column_eq(graph: &PlanGraph, outer_conj: &[ExpressionId
                 left,
                 right,
             } = expr.kind
-            && expr_is_direct_column_or_outer_ref(graph, left)
-            && expr_is_direct_column_or_outer_ref(graph, right)
+            && expr_is_direct_or_injective_cast_to_string(graph, left)
+            && expr_is_direct_or_injective_cast_to_string(graph, right)
         {
             return true;
         }
@@ -6416,7 +6550,7 @@ fn try_lower_empty_grouping_set_scalar_subquery(
         return Ok(None);
     }
     if !wrappers_have_generate(wrappers.as_slice())
-        && !outer_conj_has_direct_column_eq(graph, outer_conj.as_slice())
+        && !outer_conj_has_direct_or_injective_eq(graph, outer_conj.as_slice())
     {
         return Ok(None);
     }
@@ -7409,4 +7543,617 @@ fn build_rn_range_filter(
         schema: Deferred::Ready(in_schema),
         origin,
     })
+}
+
+struct InequalityScalarAggSpec {
+    top_proj_expr: Option<ExpressionId>,
+    top_proj_attr: Option<Attribute>,
+    having_pred: Option<ExpressionId>,
+    agg: Aggregate,
+    agg_schema: RelationSchema,
+    agg_origin: Origin,
+}
+
+fn skip_subquery_alias_and_sort(graph: &PlanGraph, start: RelationId) -> RelationId {
+    let mut cur = start;
+    let mut depth = 0usize;
+    let mut keep_going = true;
+    while depth < 8 && keep_going {
+        depth += 1;
+        match graph.relation(cur) {
+            Some(rel) => match &rel.kind {
+                RelationKind::SubqueryAlias(alias) => {
+                    cur = alias.input;
+                }
+                RelationKind::Sort(sort) => {
+                    cur = sort.input;
+                }
+                _ => {
+                    keep_going = false;
+                }
+            },
+            None => {
+                keep_going = false;
+            }
+        }
+    }
+    cur
+}
+
+fn extract_single_project_expr(items: &[SelectItem]) -> Option<ExpressionId> {
+    if items.len() != 1 {
+        return None;
+    }
+    match &items[0] {
+        SelectItem::Expression { expression, .. } => Some(*expression),
+        _ => None,
+    }
+}
+
+fn unwrap_inequality_scalar_agg(
+    graph: &PlanGraph,
+    subquery: RelationId,
+) -> Option<InequalityScalarAggSpec> {
+    let mut cur = skip_subquery_alias_and_sort(graph, subquery);
+    let mut top_proj_expr: Option<ExpressionId> = None;
+    let mut top_proj_attr: Option<Attribute> = None;
+    if let Some(rel) = graph.relation(cur)
+        && let RelationKind::Project(proj) = &rel.kind
+        && let Deferred::Ready(proj_schema) = &rel.schema
+        && proj_schema.attributes.len() == 1
+        && let Some(expr_id) = extract_single_project_expr(proj.items.as_slice())
+    {
+        top_proj_expr = Some(expr_id);
+        top_proj_attr = Some(proj_schema.attributes[0].clone());
+        cur = skip_subquery_alias_and_sort(graph, proj.input);
+    }
+    let mut having_pred: Option<ExpressionId> = None;
+    if let Some(rel) = graph.relation(cur)
+        && let RelationKind::Filter(filter) = &rel.kind
+    {
+        having_pred = Some(filter.predicate);
+        cur = skip_subquery_alias_and_sort(graph, filter.input);
+    }
+    let agg_rel = graph.relation(cur)?;
+    let RelationKind::Aggregate(agg) = &agg_rel.kind else {
+        return None;
+    };
+    let Deferred::Ready(agg_schema) = &agg_rel.schema else {
+        return None;
+    };
+    if !agg.grouping.is_empty()
+        || agg.aggregates.is_empty()
+        || agg_schema.attributes.len() != agg.aggregates.len()
+    {
+        return None;
+    }
+    Some(InequalityScalarAggSpec {
+        top_proj_expr,
+        top_proj_attr,
+        having_pred,
+        agg: agg.clone(),
+        agg_schema: agg_schema.clone(),
+        agg_origin: agg_rel.origin,
+    })
+}
+
+fn schema_contains_map(graph: &PlanGraph, schema: &RelationSchema) -> bool {
+    let mut i = 0usize;
+    while i < schema.attributes.len() {
+        if data_type_contains_map(graph, schema.attributes[i].field.data_type) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+struct RefreshExprColumnsFromSchema<'a> {
+    schema: &'a RelationSchema,
+}
+
+impl ExpressionRewriter for RefreshExprColumnsFromSchema<'_> {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        _id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        match expression.kind {
+            ExpressionKind::Column(ColumnReference::Resolved(attr_id)) => {
+                if let Some(attr) = self.schema.find_attribute(attr_id) {
+                    graph.add_expression(Expression {
+                        kind: ExpressionKind::Column(ColumnReference::Resolved(attr_id)),
+                        field: Deferred::Ready(attr.field.clone()),
+                        properties: expression.properties,
+                        origin,
+                    })
+                } else {
+                    graph.add_expression(expression)
+                }
+            }
+            _ => rebuild_analyzed_expression(graph, expression, mapped),
+        }
+    }
+}
+
+fn refresh_expr_columns_from_schema(
+    graph: &mut PlanGraph,
+    root: ExpressionId,
+    schema: &RelationSchema,
+) -> PlanResult<ExpressionId> {
+    let mut rewriter = RefreshExprColumnsFromSchema { schema };
+    rewrite_expression(graph, root, false, &mut rewriter)
+}
+
+fn attach_filter_to_agg_expr(
+    graph: &mut PlanGraph,
+    agg_expr_id: ExpressionId,
+    filter_pred: ExpressionId,
+    joined_schema: &RelationSchema,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<ExpressionId>> {
+    let refreshed_id = refresh_expr_columns_from_schema(graph, agg_expr_id, joined_schema)?;
+    let Some(expr) = graph.expression(refreshed_id).cloned() else {
+        return Ok(None);
+    };
+    let ExpressionKind::FunctionCall(mut call) = expr.kind else {
+        return Ok(None);
+    };
+    let next_filter = match call.filter {
+        Some(existing) => graph.add_expression(Expression {
+            kind: ExpressionKind::Binary {
+                operator: BinaryOperator::And,
+                left: existing,
+                right: filter_pred,
+            },
+            field: Deferred::Ready(Field::new(and_name, boolean_type, true)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })?,
+        None => filter_pred,
+    };
+    call.filter = Some(next_filter);
+    let updated = graph.add_expression(Expression {
+        kind: ExpressionKind::FunctionCall(call),
+        field: expr.field,
+        properties: expr.properties,
+        origin: expr.origin,
+    })?;
+    Ok(Some(updated))
+}
+
+fn attach_filter_to_all_agg_exprs(
+    graph: &mut PlanGraph,
+    aggregates: &[ExpressionId],
+    filter_pred: ExpressionId,
+    joined_schema: &RelationSchema,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<Vec<ExpressionId>>> {
+    let mut out = Vec::with_capacity(aggregates.len());
+    let mut i = 0usize;
+    while i < aggregates.len() {
+        let Some(updated) = attach_filter_to_agg_expr(
+            graph,
+            aggregates[i],
+            filter_pred,
+            joined_schema,
+            boolean_type,
+            and_name,
+            origin,
+        )?
+        else {
+            return Ok(None);
+        };
+        out.push(updated);
+        i += 1;
+    }
+    Ok(Some(out))
+}
+
+fn convert_optional_outer_expr(
+    graph: &mut PlanGraph,
+    expr_opt: Option<ExpressionId>,
+    left_schema: &RelationSchema,
+) -> PlanResult<(bool, Option<ExpressionId>)> {
+    match expr_opt {
+        Some(expr_id) => {
+            if expression_has_outer_ref(graph, expr_id) {
+                let converted = convert_outer_refs_in_schema(graph, expr_id, left_schema)?;
+                if expression_has_outer_ref(graph, converted) {
+                    Ok((false, None))
+                } else {
+                    Ok((true, Some(converted)))
+                }
+            } else {
+                Ok((true, Some(expr_id)))
+            }
+        }
+        None => Ok((true, None)),
+    }
+}
+
+fn append_present_marker_project(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    input_schema: &RelationSchema,
+    boolean_type: DataTypeId,
+    origin: Origin,
+) -> PlanResult<(RelationId, RelationSchema, Attribute)> {
+    let present_name = graph.intern_symbol("__sail_corr_present")?;
+    let present_val = graph.add_value(Value::Boolean(true))?;
+    let present_lit = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: boolean_type,
+            value: Some(present_val),
+        }),
+        field: Deferred::Ready(Field::new(present_name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        origin,
+    })?;
+    let present_attr_id = graph.allocate_attribute_id()?;
+    let present_attr = Attribute {
+        id: present_attr_id,
+        field: Field::new(present_name, boolean_type, false),
+    };
+    let mut items = Vec::with_capacity(input_schema.attributes.len() + 1);
+    let mut attrs = Vec::with_capacity(input_schema.attributes.len() + 1);
+    append_passthrough_select_items(
+        graph,
+        input_schema.attributes.as_slice(),
+        origin,
+        &mut items,
+        &mut attrs,
+    )?;
+    items.push(SelectItem::Expression {
+        expression: present_lit,
+        alias: Some(present_name),
+        metadata: None,
+    });
+    attrs.push(present_attr.clone());
+    let marked_schema = RelationSchema::new(attrs);
+    let marked_rel = graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project { input, items }),
+        schema: Deferred::Ready(marked_schema.clone()),
+        origin,
+    })?;
+    Ok((marked_rel, marked_schema, present_attr))
+}
+
+fn build_inequality_outer_with_rid(
+    graph: &mut PlanGraph,
+    current_left: RelationId,
+    left_schema: &RelationSchema,
+    origin: Origin,
+) -> PlanResult<(RelationId, RelationSchema)> {
+    let int64_type = graph.add_data_type(DataType::Int64)?;
+    let rid_name = graph.intern_symbol("__sail_corr_rid")?;
+    let rid_attr_id = graph.allocate_attribute_id()?;
+    let rid_attr = Attribute {
+        id: rid_attr_id,
+        field: Field::new(rid_name, int64_type, false),
+    };
+    let mut outer_rid_attrs = left_schema.attributes.clone();
+    outer_rid_attrs.push(rid_attr);
+    let outer_rid_schema = RelationSchema::new(outer_rid_attrs);
+    let outer_with_rid = graph.add_relation_detached(Relation {
+        kind: RelationKind::MonotonicId(MonotonicId {
+            input: current_left,
+            column_name: rid_name,
+        }),
+        schema: Deferred::Ready(outer_rid_schema.clone()),
+        origin,
+    })?;
+    Ok((outer_with_rid, outer_rid_schema))
+}
+
+fn build_inequality_present_not_null(
+    graph: &mut PlanGraph,
+    present_attr: &Attribute,
+    boolean_type: DataTypeId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let present_col = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(present_attr.id)),
+        field: Deferred::Ready(Field::new(present_attr.field.name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Unary {
+            operator: UnaryOperator::IsNotNull,
+            expression: present_col,
+        },
+        field: Deferred::Ready(Field::new(present_attr.field.name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_inequality_joined_agg(
+    graph: &mut PlanGraph,
+    outer_with_rid: RelationId,
+    outer_rid_schema: &RelationSchema,
+    clean_input: RelationId,
+    clean_input_schema: &RelationSchema,
+    equi_keys: Vec<JoinKeyPair>,
+    residual_filter: Option<ExpressionId>,
+    agg: Aggregate,
+    agg_schema: &RelationSchema,
+    agg_origin: Origin,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<RelationId>> {
+    let (marked_inner, marked_inner_schema, present_attr) = append_present_marker_project(
+        graph,
+        clean_input,
+        clean_input_schema,
+        boolean_type,
+        origin,
+    )?;
+    let joined_schema =
+        build_join_schema(JoinKind::LeftOuter, outer_rid_schema, &marked_inner_schema);
+    let joined = graph.add_relation_detached(Relation {
+        kind: RelationKind::Join(Join {
+            left: outer_with_rid,
+            right: marked_inner,
+            kind: JoinKind::LeftOuter,
+            condition: Deferred::Ready(JoinCondition {
+                equi_keys,
+                filter: residual_filter,
+                null_aware: false,
+            }),
+            join_data_type: None,
+            strategy: Deferred::pending(),
+        }),
+        schema: Deferred::Ready(joined_schema.clone()),
+        origin,
+    })?;
+    let present_not_null =
+        build_inequality_present_not_null(graph, &present_attr, boolean_type, origin)?;
+    let Some(filtered_aggs) = attach_filter_to_all_agg_exprs(
+        graph,
+        agg.aggregates.as_slice(),
+        present_not_null,
+        &joined_schema,
+        boolean_type,
+        and_name,
+        origin,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut grouping = Vec::with_capacity(outer_rid_schema.attributes.len());
+    let mut new_agg_attrs =
+        Vec::with_capacity(outer_rid_schema.attributes.len() + agg_schema.attributes.len());
+    append_grouping_col_exprs(
+        graph,
+        outer_rid_schema.attributes.as_slice(),
+        origin,
+        &mut grouping,
+        &mut new_agg_attrs,
+    )?;
+    append_attrs_to_vec(&mut new_agg_attrs, agg_schema.attributes.as_slice());
+    let grouped = graph.add_relation_detached(Relation {
+        kind: RelationKind::Aggregate(Aggregate {
+            input: joined,
+            grouping,
+            aggregates: filtered_aggs,
+            aggregate_aliases: agg.aggregate_aliases,
+            having: None,
+            with_grouping_expressions: true,
+            mode: agg.mode,
+        }),
+        schema: Deferred::Ready(RelationSchema::new(new_agg_attrs)),
+        origin: agg_origin,
+    })?;
+    Ok(Some(grouped))
+}
+
+fn build_inequality_scalar_val_expr(
+    graph: &mut PlanGraph,
+    agg_schema: &RelationSchema,
+    top_proj_expr: Option<ExpressionId>,
+    top_proj_attr: Option<Attribute>,
+    having_pred: Option<ExpressionId>,
+    orig_nullable: bool,
+    origin: Origin,
+) -> PlanResult<(ExpressionId, Field)> {
+    let (base_val_expr, base_attr) = match (top_proj_expr, top_proj_attr) {
+        (Some(expr_id), Some(attr)) => (expr_id, attr),
+        _ => {
+            let first = agg_schema.attributes[0].clone();
+            let col = graph.add_expression(Expression {
+                kind: ExpressionKind::Column(ColumnReference::Resolved(first.id)),
+                field: Deferred::Ready(first.field.clone()),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            })?;
+            (col, first)
+        }
+    };
+    let mut out_field = base_attr.field;
+    match having_pred {
+        Some(pred) => {
+            out_field.nullable = true;
+            let null_lit = graph.add_expression(Expression {
+                kind: ExpressionKind::Literal(TypedValue {
+                    data_type: out_field.data_type,
+                    value: None,
+                }),
+                field: Deferred::Ready(out_field.clone()),
+                properties: Deferred::Ready(ExpressionProperties::constant_total()),
+                origin,
+            })?;
+            let gated = graph.add_expression(Expression {
+                kind: ExpressionKind::Case(CaseExpression {
+                    operand: None,
+                    when_then: vec![(pred, base_val_expr)],
+                    else_expr: Some(null_lit),
+                }),
+                field: Deferred::Ready(out_field.clone()),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            })?;
+            Ok((gated, out_field))
+        }
+        None => {
+            if orig_nullable && !out_field.nullable {
+                out_field.nullable = true;
+                let wrapped = graph.add_expression(Expression {
+                    kind: ExpressionKind::Cast(CastExpression {
+                        expression: base_val_expr,
+                        target_type: out_field.data_type,
+                        naming: CastNaming::Cast,
+                        is_try: false,
+                    }),
+                    field: Deferred::Ready(out_field.clone()),
+                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    origin,
+                })?;
+                Ok((wrapped, out_field))
+            } else {
+                Ok((base_val_expr, out_field))
+            }
+        }
+    }
+}
+
+fn build_inequality_scalar_final_project(
+    graph: &mut PlanGraph,
+    grouped: RelationId,
+    left_schema: &RelationSchema,
+    val_expr: ExpressionId,
+    out_field: Field,
+    origin: Origin,
+) -> PlanResult<(RelationId, ExpressionId)> {
+    let out_attr_id = graph.allocate_attribute_id()?;
+    let out_attr = Attribute {
+        id: out_attr_id,
+        field: out_field.clone(),
+    };
+    let mut proj_items = Vec::with_capacity(left_schema.attributes.len() + 1);
+    let mut proj_attrs = Vec::with_capacity(left_schema.attributes.len() + 1);
+    append_passthrough_select_items(
+        graph,
+        left_schema.attributes.as_slice(),
+        origin,
+        &mut proj_items,
+        &mut proj_attrs,
+    )?;
+    proj_items.push(SelectItem::Expression {
+        expression: val_expr,
+        alias: Some(out_field.name),
+        metadata: None,
+    });
+    proj_attrs.push(out_attr);
+    let final_proj = graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project {
+            input: grouped,
+            items: proj_items,
+        }),
+        schema: Deferred::Ready(RelationSchema::new(proj_attrs)),
+        origin,
+    })?;
+    let col_expr = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(out_attr_id)),
+        field: Deferred::Ready(out_field),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })?;
+    Ok((final_proj, col_expr))
+}
+
+fn try_lower_inequality_scalar_aggregate(
+    graph: &mut PlanGraph,
+    current_left: RelationId,
+    left_schema: &RelationSchema,
+    subquery: RelationId,
+    orig_nullable: bool,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Option<(RelationId, ExpressionId)>> {
+    let Some(spec) = unwrap_inequality_scalar_agg(graph, subquery) else {
+        return Ok(None);
+    };
+    if schema_contains_map(graph, left_schema)
+        || !relation_contains_outer_ref(graph, spec.agg.input)
+    {
+        return Ok(None);
+    }
+    let (having_ok, having_pred) =
+        convert_optional_outer_expr(graph, spec.having_pred, left_schema)?;
+    if !having_ok {
+        return Ok(None);
+    }
+    let (proj_ok, top_proj_expr) =
+        convert_optional_outer_expr(graph, spec.top_proj_expr, left_schema)?;
+    if !proj_ok {
+        return Ok(None);
+    }
+    let (clean_input, corr_filter) =
+        strip_outer_filter(graph, spec.agg.input, boolean_type, and_name, origin)?;
+    if corr_filter.is_none() || relation_contains_outer_ref(graph, clean_input) {
+        return Ok(None);
+    }
+    let clean_input_schema = graph.require_relation_schema(clean_input, origin)?.clone();
+    let (equi_keys, residual_filter) = split_join_equi_keys(
+        graph,
+        corr_filter,
+        left_schema,
+        &clean_input_schema,
+        boolean_type,
+        and_name,
+        origin,
+    )?;
+    if residual_filter.is_none() {
+        return Ok(None);
+    }
+    let (outer_with_rid, outer_rid_schema) =
+        build_inequality_outer_with_rid(graph, current_left, left_schema, origin)?;
+    let Some(grouped) = build_inequality_joined_agg(
+        graph,
+        outer_with_rid,
+        &outer_rid_schema,
+        clean_input,
+        &clean_input_schema,
+        equi_keys,
+        residual_filter,
+        spec.agg,
+        &spec.agg_schema,
+        spec.agg_origin,
+        boolean_type,
+        and_name,
+        origin,
+    )?
+    else {
+        return Ok(None);
+    };
+    let (val_expr, out_field) = build_inequality_scalar_val_expr(
+        graph,
+        &spec.agg_schema,
+        top_proj_expr,
+        spec.top_proj_attr,
+        having_pred,
+        orig_nullable,
+        origin,
+    )?;
+    let result = build_inequality_scalar_final_project(
+        graph,
+        grouped,
+        left_schema,
+        val_expr,
+        out_field,
+        origin,
+    )?;
+    Ok(Some(result))
 }

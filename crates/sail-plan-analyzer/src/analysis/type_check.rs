@@ -1023,7 +1023,7 @@ impl TypeCheckRelationRewriter {
         if l_dt == r_dt {
             return Ok((left, right));
         }
-        let Some(common) = find_common_type(graph, l_dt, r_dt)? else {
+        let Some(common) = find_comparison_type(graph, l_dt, r_dt)? else {
             return Err(PlanError::TypeMismatch { origin });
         };
         let left = wrap_cast(graph, left, common, self.default_name, origin)?;
@@ -1091,6 +1091,8 @@ impl TypeCheckRelationRewriter {
             compute_value_row_column_types(graph, rows.as_slice(), existing_attrs)?;
         let coerced_rows = self.coerce_all_value_rows(graph, rows, col_types.as_slice(), origin)?;
         let attrs = build_value_row_attributes(
+            graph,
+            coerced_rows.as_slice(),
             existing_attrs,
             col_types.as_slice(),
             col_nullable.as_slice(),
@@ -1189,7 +1191,7 @@ impl TypeCheckRelationRewriter {
             Some(a) => a.id,
             None => graph.allocate_attribute_id()?,
         };
-        let (dt, nullable) = window_item_type(graph, expr, existing, self.int64_type);
+        let (dt, nullable, metadata) = window_item_type(graph, expr, existing, self.int64_type);
         Ok((
             WindowItem {
                 expression: expr,
@@ -1197,7 +1199,7 @@ impl TypeCheckRelationRewriter {
             },
             Attribute {
                 id,
-                field: Field::new(item.alias, dt, nullable),
+                field: Field::new(item.alias, dt, nullable).with_metadata(metadata),
             },
         ))
     }
@@ -1671,7 +1673,7 @@ impl TypeCheckRelationRewriter {
                 )
             }
             BinaryOperatorKind::Comparison => {
-                let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
+                let Some(common) = find_comparison_type(graph, left_type_id, right_type_id)? else {
                     return Err(PlanError::TypeMismatch { origin });
                 };
                 let left = wrap_cast(graph, left, common, self.default_name, origin)?;
@@ -1685,7 +1687,7 @@ impl TypeCheckRelationRewriter {
                 )
             }
             BinaryOperatorKind::NullSafeComparison => {
-                let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
+                let Some(common) = find_comparison_type(graph, left_type_id, right_type_id)? else {
                     return Err(PlanError::TypeMismatch { origin });
                 };
                 let left = wrap_cast(graph, left, common, self.default_name, origin)?;
@@ -2179,6 +2181,16 @@ impl TypeCheckRelationRewriter {
         }
         let Some(DataType::Struct { fields }) = graph.data_type(struct_field.data_type).cloned()
         else {
+            if !self.strict {
+                return graph.add_expression(Expression::new(
+                    ExpressionKind::UpdateFields(UpdateFields {
+                        struct_expr,
+                        field_path: update.field_path,
+                        value_expr,
+                    }),
+                    origin,
+                ));
+            }
             return Err(PlanError::TypeMismatch { origin });
         };
         let case_sensitive = graph.context().semantic.case_sensitive;
@@ -2512,24 +2524,123 @@ fn step_value_column_type(
     Ok((next_common, next_null))
 }
 
+fn build_single_value_row_attribute(
+    graph: &PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    existing: &Attribute,
+    col_idx: usize,
+    data_type: DataTypeId,
+    nullable: bool,
+) -> Attribute {
+    let metadata = if existing.field.metadata.entries.is_empty() {
+        common_value_column_type_metadata(graph, rows, col_idx)
+    } else {
+        existing.field.metadata.clone()
+    };
+    Attribute {
+        id: existing.id,
+        field: Field {
+            name: existing.field.name,
+            data_type,
+            nullable,
+            metadata,
+        },
+    }
+}
+
 fn build_value_row_attributes(
+    graph: &PlanGraph,
+    rows: &[Vec<ExpressionId>],
     existing_attrs: &[Attribute],
     col_types: &[DataTypeId],
     col_nullable: &[bool],
 ) -> Vec<Attribute> {
     let mut attrs = Vec::with_capacity(existing_attrs.len());
-    for c in 0..existing_attrs.len() {
-        attrs.push(Attribute {
-            id: existing_attrs[c].id,
-            field: Field {
-                name: existing_attrs[c].field.name,
-                data_type: col_types[c],
-                nullable: col_nullable[c],
-                metadata: existing_attrs[c].field.metadata.clone(),
-            },
-        });
+    let mut c = 0usize;
+    while c < existing_attrs.len() {
+        attrs.push(build_single_value_row_attribute(
+            graph,
+            rows,
+            &existing_attrs[c],
+            c,
+            col_types[c],
+            col_nullable[c],
+        ));
+        c += 1;
     }
     attrs
+}
+
+fn metadata_entries_equal(a: &Metadata, b: &Metadata) -> bool {
+    if a.entries.len() != b.entries.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.entries.len() {
+        if a.entries[i].key != b.entries[i].key || a.entries[i].value != b.entries[i].value {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn value_cell_type_metadata(
+    graph: &PlanGraph,
+    row: &[ExpressionId],
+    col_idx: usize,
+) -> Option<Metadata> {
+    let expr_id = *row.get(col_idx)?;
+    let field = graph.expression_field(expr_id)?;
+    let dt = graph.data_type(field.data_type)?;
+    if *dt == DataType::Null {
+        None
+    } else {
+        Some(strip_column_metadata(graph, &field.metadata))
+    }
+}
+
+fn step_value_column_type_metadata(
+    candidate: Option<Metadata>,
+    conflict: bool,
+    next: Option<Metadata>,
+) -> (Option<Metadata>, bool) {
+    let Some(meta) = next else {
+        return (candidate, conflict);
+    };
+    match candidate {
+        None => (Some(meta), conflict),
+        Some(prev) => {
+            let next_conflict = conflict || !metadata_entries_equal(&prev, &meta);
+            (Some(prev), next_conflict)
+        }
+    }
+}
+
+fn common_value_column_type_metadata(
+    graph: &PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    col_idx: usize,
+) -> Metadata {
+    let mut candidate: Option<Metadata> = None;
+    let mut conflict = false;
+    let mut r = 0usize;
+    while r < rows.len() && !conflict {
+        let next = value_cell_type_metadata(graph, rows[r].as_slice(), col_idx);
+        let (next_candidate, next_conflict) =
+            step_value_column_type_metadata(candidate, conflict, next);
+        candidate = next_candidate;
+        conflict = next_conflict;
+        r += 1;
+    }
+    if conflict {
+        Metadata::empty()
+    } else {
+        match candidate {
+            Some(meta) => meta,
+            None => Metadata::empty(),
+        }
+    }
 }
 
 fn compute_case_then_common_type(
@@ -2592,7 +2703,7 @@ fn step_in_list_common_type(
     let (f, _) = graph.require_expression_field_and_properties(item, origin)?;
     let dt = f.data_type;
     let next_null = nullable || f.nullable;
-    let Some(next_common) = find_common_type(graph, common, dt)? else {
+    let Some(next_common) = find_comparison_type(graph, common, dt)? else {
         return Err(PlanError::TypeMismatch { origin });
     };
     Ok((next_common, next_null))
@@ -2855,14 +2966,19 @@ fn window_item_type(
     expr: ExpressionId,
     existing: Option<&Attribute>,
     fallback: DataTypeId,
-) -> (DataTypeId, bool) {
+) -> (DataTypeId, bool, Metadata) {
     if let Some(f) = graph.expression_field(expr) {
-        return (f.data_type, f.nullable);
+        let meta = strip_column_metadata(graph, &f.metadata);
+        return (f.data_type, f.nullable, meta);
     }
     if let Some(a) = existing {
-        return (a.field.data_type, a.field.nullable);
+        return (
+            a.field.data_type,
+            a.field.nullable,
+            a.field.metadata.clone(),
+        );
     }
-    (fallback, true)
+    (fallback, true, Metadata::empty())
 }
 
 fn find_struct_member_by_extraction(
@@ -3195,8 +3311,10 @@ fn update_aggregate_schema(
     existing: &[Attribute],
 ) -> Vec<Attribute> {
     let mut exprs: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut grouping_len = 0usize;
     if with_grouping {
         let flat = flatten_typed_grouping(graph, grouping);
+        grouping_len = flat.len();
         let mut j = 0usize;
         while j < flat.len() {
             exprs.push(flat[j]);
@@ -3213,7 +3331,9 @@ fn update_aggregate_schema(
     while i < existing.len() {
         let updated = if i < exprs.len() {
             let (expr_id, force_nullable) = exprs[i];
-            let mut attr = update_attr_from_expr_opt(graph, &existing[i], Some(expr_id));
+            let is_grouping = i < grouping_len;
+            let mut attr =
+                update_attr_from_expr_opt(graph, &existing[i], Some(expr_id), is_grouping);
             if force_nullable {
                 attr.field.nullable = true;
             }
@@ -3231,6 +3351,7 @@ fn update_attr_from_expr_opt(
     graph: &PlanGraph,
     attr: &Attribute,
     expr_opt: Option<ExpressionId>,
+    is_grouping: bool,
 ) -> Attribute {
     let Some(id) = expr_opt else {
         return attr.clone();
@@ -3238,13 +3359,22 @@ fn update_attr_from_expr_opt(
     let Some(f) = graph.expression_field(id) else {
         return attr.clone();
     };
+    let metadata = if attr.field.metadata.entries.is_empty() {
+        if is_grouping {
+            f.metadata.clone()
+        } else {
+            strip_column_metadata(graph, &f.metadata)
+        }
+    } else {
+        attr.field.metadata.clone()
+    };
     Attribute {
         id: attr.id,
         field: Field {
             name: attr.field.name,
             data_type: f.data_type,
             nullable: f.nullable,
-            metadata: attr.field.metadata.clone(),
+            metadata,
         },
     }
 }
@@ -3274,7 +3404,7 @@ fn update_generate_schema(
                 },
             }
         } else {
-            update_attr_from_expr_opt(graph, &existing[i], Some(generator))
+            update_attr_from_expr_opt(graph, &existing[i], Some(generator), false)
         };
         attrs.push(attr);
         i += 1;
@@ -3619,10 +3749,11 @@ fn is_temporal_or_interval(dt: &DataType) -> bool {
     )
 }
 
-fn find_common_scalar_type(
+fn find_common_scalar_type_with_mode(
     graph: &mut PlanGraph,
     left: DataTypeId,
     right: DataTypeId,
+    comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
     if left == right {
         return Ok(Some(left));
@@ -3642,9 +3773,15 @@ fn find_common_scalar_type(
     let ansi_mode = graph.context().semantic.ansi_mode;
     let common = match widen_string(&left_data_type, &right_data_type) {
         Some(data_type) => Some(data_type),
-        None => match widen_numeric(&left_data_type, &right_data_type) {
+        None => match widen_numeric(&left_data_type, &right_data_type, ansi_mode) {
             Some(data_type) => Some(data_type),
-            None => widen_spark_compatible(&left_data_type, &right_data_type, ansi_mode),
+            None => {
+                if comparison {
+                    widen_comparison_spark_compatible(&left_data_type, &right_data_type, ansi_mode)
+                } else {
+                    widen_spark_compatible(&left_data_type, &right_data_type, ansi_mode)
+                }
+            }
         },
     };
     match common {
@@ -3658,7 +3795,24 @@ fn find_common_type(
     left: DataTypeId,
     right: DataTypeId,
 ) -> PlanResult<Option<DataTypeId>> {
-    if let Some(scalar) = find_common_scalar_type(graph, left, right)? {
+    find_common_type_with_mode(graph, left, right, false)
+}
+
+fn find_comparison_type(
+    graph: &mut PlanGraph,
+    left: DataTypeId,
+    right: DataTypeId,
+) -> PlanResult<Option<DataTypeId>> {
+    find_common_type_with_mode(graph, left, right, true)
+}
+
+fn find_common_type_with_mode(
+    graph: &mut PlanGraph,
+    left: DataTypeId,
+    right: DataTypeId,
+    comparison: bool,
+) -> PlanResult<Option<DataTypeId>> {
+    if let Some(scalar) = find_common_scalar_type_with_mode(graph, left, right, comparison)? {
         return Ok(Some(scalar));
     }
     let Some(left_data_type) = graph.data_type(left).cloned() else {
@@ -3667,17 +3821,18 @@ fn find_common_type(
     let Some(right_data_type) = graph.data_type(right).cloned() else {
         return Ok(None);
     };
-    widen_container_l1(graph, &left_data_type, &right_data_type)
+    widen_container_l1(graph, &left_data_type, &right_data_type, comparison)
 }
 
 fn widen_container_l1(
     graph: &mut PlanGraph,
     left: &DataType,
     right: &DataType,
+    comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
     match (left, right) {
         (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_l2(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(
@@ -3685,7 +3840,7 @@ fn widen_container_l1(
             ))
         }
         (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_l2(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(graph.add_data_type(DataType::LargeList {
@@ -3696,8 +3851,12 @@ fn widen_container_l1(
             if l_fields.len() != r_fields.len() {
                 return Ok(None);
             }
-            let Some(merged) =
-                widen_struct_fields_l2(graph, l_fields.as_slice(), r_fields.as_slice())?
+            let Some(merged) = widen_struct_fields_l2(
+                graph,
+                l_fields.as_slice(),
+                r_fields.as_slice(),
+                comparison,
+            )?
             else {
                 return Ok(None);
             };
@@ -3719,10 +3878,10 @@ fn widen_container_l1(
                 ..
             },
         ) => {
-            let Some(common_key) = widen_field_l2(graph, l_key, r_key)? else {
+            let Some(common_key) = widen_field_l2(graph, l_key, r_key, comparison)? else {
                 return Ok(None);
             };
-            let Some(common_val) = widen_field_l2(graph, l_val, r_val)? else {
+            let Some(common_val) = widen_field_l2(graph, l_val, r_val, comparison)? else {
                 return Ok(None);
             };
             let keys_sorted = *l_sorted && *r_sorted;
@@ -3737,14 +3896,24 @@ fn widen_container_l1(
     }
 }
 
-fn widen_field_l2(graph: &mut PlanGraph, left: &Field, right: &Field) -> PlanResult<Option<Field>> {
-    let dt = match find_common_scalar_type(graph, left.data_type, right.data_type)? {
+fn widen_field_l2(
+    graph: &mut PlanGraph,
+    left: &Field,
+    right: &Field,
+    comparison: bool,
+) -> PlanResult<Option<Field>> {
+    let dt = match find_common_scalar_type_with_mode(
+        graph,
+        left.data_type,
+        right.data_type,
+        comparison,
+    )? {
         Some(scalar) => Some(scalar),
         None => {
             let l_dt = graph.data_type(left.data_type).cloned();
             let r_dt = graph.data_type(right.data_type).cloned();
             match (l_dt, r_dt) {
-                (Some(l), Some(r)) => widen_container_l2(graph, &l, &r)?,
+                (Some(l), Some(r)) => widen_container_l2(graph, &l, &r, comparison)?,
                 _ => None,
             }
         }
@@ -3765,11 +3934,12 @@ fn widen_struct_fields_l2(
     graph: &mut PlanGraph,
     left: &[Field],
     right: &[Field],
+    comparison: bool,
 ) -> PlanResult<Option<Vec<Field>>> {
     let mut out = Vec::with_capacity(left.len());
     let mut i = 0;
     while i < left.len() {
-        let Some(merged) = widen_field_l2(graph, &left[i], &right[i])? else {
+        let Some(merged) = widen_field_l2(graph, &left[i], &right[i], comparison)? else {
             return Ok(None);
         };
         out.push(merged);
@@ -3782,10 +3952,11 @@ fn widen_container_l2(
     graph: &mut PlanGraph,
     left: &DataType,
     right: &DataType,
+    comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
     match (left, right) {
         (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_l3(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(
@@ -3793,7 +3964,7 @@ fn widen_container_l2(
             ))
         }
         (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_l3(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(graph.add_data_type(DataType::LargeList {
@@ -3804,8 +3975,12 @@ fn widen_container_l2(
             if l_fields.len() != r_fields.len() {
                 return Ok(None);
             }
-            let Some(merged) =
-                widen_struct_fields_l3(graph, l_fields.as_slice(), r_fields.as_slice())?
+            let Some(merged) = widen_struct_fields_l3(
+                graph,
+                l_fields.as_slice(),
+                r_fields.as_slice(),
+                comparison,
+            )?
             else {
                 return Ok(None);
             };
@@ -3827,10 +4002,10 @@ fn widen_container_l2(
                 ..
             },
         ) => {
-            let Some(common_key) = widen_field_l3(graph, l_key, r_key)? else {
+            let Some(common_key) = widen_field_l3(graph, l_key, r_key, comparison)? else {
                 return Ok(None);
             };
-            let Some(common_val) = widen_field_l3(graph, l_val, r_val)? else {
+            let Some(common_val) = widen_field_l3(graph, l_val, r_val, comparison)? else {
                 return Ok(None);
             };
             let keys_sorted = *l_sorted && *r_sorted;
@@ -3845,14 +4020,24 @@ fn widen_container_l2(
     }
 }
 
-fn widen_field_l3(graph: &mut PlanGraph, left: &Field, right: &Field) -> PlanResult<Option<Field>> {
-    let dt = match find_common_scalar_type(graph, left.data_type, right.data_type)? {
+fn widen_field_l3(
+    graph: &mut PlanGraph,
+    left: &Field,
+    right: &Field,
+    comparison: bool,
+) -> PlanResult<Option<Field>> {
+    let dt = match find_common_scalar_type_with_mode(
+        graph,
+        left.data_type,
+        right.data_type,
+        comparison,
+    )? {
         Some(scalar) => Some(scalar),
         None => {
             let l_dt = graph.data_type(left.data_type).cloned();
             let r_dt = graph.data_type(right.data_type).cloned();
             match (l_dt, r_dt) {
-                (Some(l), Some(r)) => widen_container_l3(graph, &l, &r)?,
+                (Some(l), Some(r)) => widen_container_l3(graph, &l, &r, comparison)?,
                 _ => None,
             }
         }
@@ -3873,11 +4058,12 @@ fn widen_struct_fields_l3(
     graph: &mut PlanGraph,
     left: &[Field],
     right: &[Field],
+    comparison: bool,
 ) -> PlanResult<Option<Vec<Field>>> {
     let mut out = Vec::with_capacity(left.len());
     let mut i = 0;
     while i < left.len() {
-        let Some(merged) = widen_field_l3(graph, &left[i], &right[i])? else {
+        let Some(merged) = widen_field_l3(graph, &left[i], &right[i], comparison)? else {
             return Ok(None);
         };
         out.push(merged);
@@ -3890,10 +4076,11 @@ fn widen_container_l3(
     graph: &mut PlanGraph,
     left: &DataType,
     right: &DataType,
+    comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
     match (left, right) {
         (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_l4(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(
@@ -3901,7 +4088,7 @@ fn widen_container_l3(
             ))
         }
         (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_l4(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(graph.add_data_type(DataType::LargeList {
@@ -3912,8 +4099,12 @@ fn widen_container_l3(
             if l_fields.len() != r_fields.len() {
                 return Ok(None);
             }
-            let Some(merged) =
-                widen_struct_fields_l4(graph, l_fields.as_slice(), r_fields.as_slice())?
+            let Some(merged) = widen_struct_fields_l4(
+                graph,
+                l_fields.as_slice(),
+                r_fields.as_slice(),
+                comparison,
+            )?
             else {
                 return Ok(None);
             };
@@ -3935,10 +4126,10 @@ fn widen_container_l3(
                 ..
             },
         ) => {
-            let Some(common_key) = widen_field_l4(graph, l_key, r_key)? else {
+            let Some(common_key) = widen_field_l4(graph, l_key, r_key, comparison)? else {
                 return Ok(None);
             };
-            let Some(common_val) = widen_field_l4(graph, l_val, r_val)? else {
+            let Some(common_val) = widen_field_l4(graph, l_val, r_val, comparison)? else {
                 return Ok(None);
             };
             let keys_sorted = *l_sorted && *r_sorted;
@@ -3953,14 +4144,24 @@ fn widen_container_l3(
     }
 }
 
-fn widen_field_l4(graph: &mut PlanGraph, left: &Field, right: &Field) -> PlanResult<Option<Field>> {
-    let dt = match find_common_scalar_type(graph, left.data_type, right.data_type)? {
+fn widen_field_l4(
+    graph: &mut PlanGraph,
+    left: &Field,
+    right: &Field,
+    comparison: bool,
+) -> PlanResult<Option<Field>> {
+    let dt = match find_common_scalar_type_with_mode(
+        graph,
+        left.data_type,
+        right.data_type,
+        comparison,
+    )? {
         Some(scalar) => Some(scalar),
         None => {
             let l_dt = graph.data_type(left.data_type).cloned();
             let r_dt = graph.data_type(right.data_type).cloned();
             match (l_dt, r_dt) {
-                (Some(l), Some(r)) => widen_container_l4(graph, &l, &r)?,
+                (Some(l), Some(r)) => widen_container_l4(graph, &l, &r, comparison)?,
                 _ => None,
             }
         }
@@ -3981,11 +4182,12 @@ fn widen_struct_fields_l4(
     graph: &mut PlanGraph,
     left: &[Field],
     right: &[Field],
+    comparison: bool,
 ) -> PlanResult<Option<Vec<Field>>> {
     let mut out = Vec::with_capacity(left.len());
     let mut i = 0;
     while i < left.len() {
-        let Some(merged) = widen_field_l4(graph, &left[i], &right[i])? else {
+        let Some(merged) = widen_field_l4(graph, &left[i], &right[i], comparison)? else {
             return Ok(None);
         };
         out.push(merged);
@@ -3998,10 +4200,11 @@ fn widen_container_l4(
     graph: &mut PlanGraph,
     left: &DataType,
     right: &DataType,
+    comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
     match (left, right) {
         (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(
@@ -4009,7 +4212,7 @@ fn widen_container_l4(
             ))
         }
         (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item)? else {
+            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
                 return Ok(None);
             };
             Ok(Some(graph.add_data_type(DataType::LargeList {
@@ -4020,8 +4223,12 @@ fn widen_container_l4(
             if l_fields.len() != r_fields.len() {
                 return Ok(None);
             }
-            let Some(merged) =
-                widen_struct_fields_scalar(graph, l_fields.as_slice(), r_fields.as_slice())?
+            let Some(merged) = widen_struct_fields_scalar(
+                graph,
+                l_fields.as_slice(),
+                r_fields.as_slice(),
+                comparison,
+            )?
             else {
                 return Ok(None);
             };
@@ -4043,10 +4250,10 @@ fn widen_container_l4(
                 ..
             },
         ) => {
-            let Some(common_key) = widen_field_scalar(graph, l_key, r_key)? else {
+            let Some(common_key) = widen_field_scalar(graph, l_key, r_key, comparison)? else {
                 return Ok(None);
             };
-            let Some(common_val) = widen_field_scalar(graph, l_val, r_val)? else {
+            let Some(common_val) = widen_field_scalar(graph, l_val, r_val, comparison)? else {
                 return Ok(None);
             };
             let keys_sorted = *l_sorted && *r_sorted;
@@ -4065,8 +4272,11 @@ fn widen_field_scalar(
     graph: &mut PlanGraph,
     left: &Field,
     right: &Field,
+    comparison: bool,
 ) -> PlanResult<Option<Field>> {
-    let Some(dt) = find_common_scalar_type(graph, left.data_type, right.data_type)? else {
+    let Some(dt) =
+        find_common_scalar_type_with_mode(graph, left.data_type, right.data_type, comparison)?
+    else {
         return Ok(None);
     };
     let nullable = left.nullable || right.nullable;
@@ -4082,11 +4292,12 @@ fn widen_struct_fields_scalar(
     graph: &mut PlanGraph,
     left: &[Field],
     right: &[Field],
+    comparison: bool,
 ) -> PlanResult<Option<Vec<Field>>> {
     let mut out = Vec::with_capacity(left.len());
     let mut i = 0;
     while i < left.len() {
-        let Some(merged) = widen_field_scalar(graph, &left[i], &right[i])? else {
+        let Some(merged) = widen_field_scalar(graph, &left[i], &right[i], comparison)? else {
             return Ok(None);
         };
         out.push(merged);
@@ -4201,7 +4412,7 @@ fn is_float_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Float32 | DataType::Float64)
 }
 
-fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
+fn widen_numeric(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
     let left_dec = decimal_precision_scale(left);
     let right_dec = decimal_precision_scale(right);
     if let (Some((p1, s1, w1)), Some((p2, s2, w2))) = (left_dec, right_dec) {
@@ -4225,6 +4436,12 @@ fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
             precision: 38,
             scale: 10,
         });
+    }
+    if ansi_mode
+        && ((is_integer_data_type(left) && *right == DataType::Float32)
+            || (is_integer_data_type(right) && *left == DataType::Float32))
+    {
+        return Some(DataType::Float64);
     }
     let l = left_rank?;
     let r = right_rank?;
@@ -4281,6 +4498,24 @@ fn is_numeric_data_type(dt: &DataType) -> bool {
                 | DataType::Decimal128 { .. }
                 | DataType::Decimal256 { .. }
         )
+}
+
+fn widen_comparison_spark_compatible(
+    left: &DataType,
+    right: &DataType,
+    ansi_mode: bool,
+) -> Option<DataType> {
+    match (left, right) {
+        (
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            DataType::Date32 | DataType::Date64,
+        )
+        | (
+            DataType::Date32 | DataType::Date64,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => Some(DataType::Date32),
+        _ => widen_spark_compatible(left, right, ansi_mode),
+    }
 }
 
 fn widen_spark_compatible(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
