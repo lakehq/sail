@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use arrow_schema::{Field, FieldRef, Schema as ArrowSchema};
 use datafusion::config::ConfigOptions;
-use datafusion::execution::FunctionRegistry;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -15,9 +14,9 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::{AggregateUDF, Operator, ScalarUDF, WindowFunctionDefinition};
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{
-    AggregateFunctionKernel, AggregateFunctionKernelContext, FunctionBindInput, FunctionBindOutput,
-    FunctionKernels, ScalarFunctionKernel, ScalarFunctionKernelContext, WindowFunctionKernel,
-    WindowFunctionKernelContext,
+    AggregateFunctionKernel, AggregateFunctionKernelContext, BoundFunctionImplementation,
+    FunctionBindInput, FunctionBindOutput, FunctionKernels, ScalarFunctionKernel,
+    ScalarFunctionKernelContext, WindowFunctionKernel, WindowFunctionKernelContext,
 };
 use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::error::PlanResult;
@@ -41,12 +40,9 @@ use crate::expr::{
 use crate::scalar::register_builtin_scalars;
 
 const SPARK_SCALAR_PREFIX: &str = "spark.scalar.";
-const SPARK_CONST_UTF8_PREFIX: &str = "spark.const.utf8.";
 const SPARK_AGG_PREFIX: &str = "spark.agg.";
 const SPARK_WIN_PREFIX: &str = "spark.win.";
 const SPARK_GEN_PREFIX: &str = "spark.gen.";
-const SPARK_UDF_PREFIX: &str = "spark.udf.";
-const SPARK_UDAF_PREFIX: &str = "spark.udaf.";
 
 /// Planning contract and execution kernel factory for one versioned scalar function primitive.
 pub trait ScalarFunctionPrimitive: Send + Sync {
@@ -68,8 +64,6 @@ pub trait ScalarFunctionPrimitive: Send + Sync {
 /// function catalog (`sail-function` + DataFusion + `datafusion-spark`).
 pub struct FunctionPrimitiveRegistry {
     scalars: Arc<HashMap<(String, u32), Arc<dyn ScalarFunctionPrimitive>>>,
-    udfs: Arc<RwLock<HashMap<String, Arc<ScalarUDF>>>>,
-    udafs: Arc<RwLock<HashMap<String, Arc<AggregateUDF>>>>,
     map_key_dedup_policy_last_win: bool,
     legacy_size_of_null: bool,
     json_generator_ignore_null_fields: bool,
@@ -80,8 +74,6 @@ impl FunctionPrimitiveRegistry {
     pub fn empty() -> Self {
         Self {
             scalars: Arc::new(HashMap::new()),
-            udfs: Arc::new(RwLock::new(HashMap::new())),
-            udafs: Arc::new(RwLock::new(HashMap::new())),
             map_key_dedup_policy_last_win: false,
             legacy_size_of_null: true,
             json_generator_ignore_null_fields: true,
@@ -104,8 +96,6 @@ impl FunctionPrimitiveRegistry {
     ) -> Self {
         Self {
             scalars: Arc::clone(&self.scalars),
-            udfs: Arc::clone(&self.udfs),
-            udafs: Arc::clone(&self.udafs),
             map_key_dedup_policy_last_win,
             legacy_size_of_null,
             json_generator_ignore_null_fields,
@@ -126,9 +116,15 @@ impl FunctionPrimitiveRegistry {
         self.scalars.get(&(name.to_string(), version))
     }
 
-    fn build_plan_config(&self, ansi_mode: bool, session_timezone: &str) -> PlanConfig {
+    fn build_plan_config(
+        &self,
+        ansi_mode: bool,
+        session_timezone: &str,
+        session_user_id: &str,
+    ) -> PlanConfig {
         let mut cfg = PlanConfig {
             ansi_mode,
+            session_user_id: session_user_id.to_string(),
             map_key_dedup_policy: if self.map_key_dedup_policy_last_win {
                 crate::catalog::config::MapKeyDedupPolicy::LastWin
             } else {
@@ -158,12 +154,41 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             return true;
         }
         name.starts_with(SPARK_SCALAR_PREFIX)
-            || name.starts_with(SPARK_CONST_UTF8_PREFIX)
             || name.starts_with(SPARK_AGG_PREFIX)
             || name.starts_with(SPARK_WIN_PREFIX)
             || name.starts_with(SPARK_GEN_PREFIX)
-            || name.starts_with(SPARK_UDF_PREFIX)
-            || name.starts_with(SPARK_UDAF_PREFIX)
+    }
+
+    fn infer_scalar_udf_field(
+        &self,
+        udf: Arc<ScalarUDF>,
+        input: &FunctionBindInput<'_>,
+    ) -> PlanBackendResult<arrow_schema::Field> {
+        let plan_config = Arc::new(self.build_plan_config(
+            input.ansi_mode,
+            &input.session_timezone,
+            &input.session_user_id,
+        ));
+        let arg_exprs: Vec<FunctionExpr> = (0..input.argument_fields.len())
+            .map(
+                |i| match input.argument_lambdas.get(i).and_then(|l| l.as_ref()) {
+                    Some(params) => FunctionExpr::Lambda {
+                        params: params.clone(),
+                        body: Box::new(FunctionExpr::Arg(i)),
+                    },
+                    None => FunctionExpr::Arg(i),
+                },
+            )
+            .collect();
+        let type_ctx = TypeEvalContext::new(
+            &input.argument_fields,
+            &input.argument_constants,
+            &input.argument_aliases,
+            &plan_config.session_timezone,
+        );
+        let expr = call_udf(udf, arg_exprs);
+        let field = expr.infer_field(&type_ctx)?;
+        Ok(field.as_ref().clone())
     }
 
     fn bind_function(
@@ -175,8 +200,11 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             .last()
             .ok_or_else(|| PlanBackendError::Unsupported("empty function name".to_string()))?;
         let canonical = raw_name.to_ascii_lowercase();
-        let plan_config =
-            Arc::new(self.build_plan_config(input.ansi_mode, &input.session_timezone));
+        let plan_config = Arc::new(self.build_plan_config(
+            input.ansi_mode,
+            &input.session_timezone,
+            &input.session_user_id,
+        ));
 
         let mut all_fields = input.argument_fields.clone();
         let mut all_constants = input.argument_constants.clone();
@@ -213,80 +241,9 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             plan_config: &plan_config,
             type_ctx: &type_ctx,
             session_context: Some(input.session),
+            default_catalog: input.default_catalog.as_deref(),
+            default_database: input.default_database.as_deref(),
         };
-
-        // 0. User-defined / catalog-registered UDFs and UDAFs take precedence over built-ins.
-        if input.is_user_defined && !input.is_generator {
-            if let Ok(udaf) = input
-                .session
-                .udaf(raw_name)
-                .or_else(|_| input.session.udaf(&canonical))
-            {
-                if let Ok(mut guard) = self.udafs.write() {
-                    guard.insert(raw_name.clone(), Arc::clone(&udaf));
-                }
-                let field_args: Vec<FieldRef> = if input.argument_fields.is_empty() {
-                    vec![Arc::new(Field::new(
-                        "arg0",
-                        arrow_schema::DataType::Int64,
-                        false,
-                    ))]
-                } else {
-                    input.argument_fields.clone()
-                };
-                let field = udaf.return_field(&field_args)?;
-                return Ok(FunctionBindOutput {
-                    key_name: raw_name.clone(),
-                    key_version: BUILTIN_PRIMITIVE_VERSION,
-                    primitive_name: format!("{SPARK_UDAF_PREFIX}{raw_name}"),
-                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
-                    kind: FunctionKind::Aggregate,
-                    options: FunctionOptions {
-                        deterministic: true,
-                        strict: false,
-                        fallible: true,
-                    },
-                    coercions: vec![None; input.argument_fields.len()],
-                    return_field: field.as_ref().clone(),
-                    properties: ExpressionProperties {
-                        volatile: false,
-                        fallible: true,
-                        constant: false,
-                    },
-                });
-            }
-            if !input.is_window
-                && let Ok(udf) = input
-                    .session
-                    .udf(raw_name)
-                    .or_else(|_| input.session.udf(&canonical))
-            {
-                if let Ok(mut guard) = self.udfs.write() {
-                    guard.insert(raw_name.clone(), Arc::clone(&udf));
-                }
-                let expr = call_udf(udf, arg_exprs);
-                let field = expr.infer_field(&type_ctx)?;
-                return Ok(FunctionBindOutput {
-                    key_name: raw_name.clone(),
-                    key_version: BUILTIN_PRIMITIVE_VERSION,
-                    primitive_name: format!("{SPARK_UDF_PREFIX}{raw_name}"),
-                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
-                    kind: FunctionKind::Scalar,
-                    options: FunctionOptions {
-                        deterministic: true,
-                        strict: false,
-                        fallible: true,
-                    },
-                    coercions: vec![None; input.argument_fields.len()],
-                    return_field: field.as_ref().clone(),
-                    properties: ExpressionProperties {
-                        volatile: false,
-                        fallible: true,
-                        constant: false,
-                    },
-                });
-            }
-        }
 
         // 1. Window function binding.
         if input.is_window {
@@ -308,36 +265,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     coercions: vec![None; input.argument_fields.len()],
                     return_field: field.as_ref().clone(),
                     properties: ExpressionProperties::pure_total(),
-                });
-            }
-            if let Ok(udaf) = input
-                .session
-                .udaf(raw_name)
-                .or_else(|_| input.session.udaf(&canonical))
-            {
-                if let Ok(mut guard) = self.udafs.write() {
-                    guard.insert(raw_name.clone(), Arc::clone(&udaf));
-                }
-                let field_args: Vec<FieldRef> = if input.argument_fields.is_empty() {
-                    vec![Arc::new(Field::new(
-                        "arg0",
-                        arrow_schema::DataType::Int64,
-                        false,
-                    ))]
-                } else {
-                    input.argument_fields.clone()
-                };
-                let field = udaf.return_field(&field_args)?;
-                return Ok(FunctionBindOutput {
-                    key_name: raw_name.clone(),
-                    key_version: 3,
-                    primitive_name: format!("{SPARK_UDAF_PREFIX}{raw_name}"),
-                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
-                    kind: FunctionKind::Window,
-                    options: FunctionOptions::pure_total(),
-                    coercions: vec![None; input.argument_fields.len()],
-                    return_field: field.as_ref().clone(),
-                    properties: ExpressionProperties::pure_total(),
+                    folded_literal: None,
                 });
             }
             return Err(PlanBackendError::Unsupported(format!(
@@ -367,6 +295,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 coercions: vec![None; input.argument_fields.len()],
                 return_field: field.as_ref().clone(),
                 properties: ExpressionProperties::pure_total(),
+                folded_literal: None,
             });
         }
 
@@ -401,6 +330,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 coercions: vec![None; input.argument_fields.len()],
                 return_field,
                 properties: ExpressionProperties::pure_total(),
+                folded_literal: None,
             });
         }
 
@@ -411,111 +341,46 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 function_context: func_ctx,
             })?;
             let field = expr.infer_field(&type_ctx)?;
-            let deterministic = !is_volatile_spark_function(&canonical);
-            let options = FunctionOptions {
-                deterministic,
-                strict: false,
-                fallible: input.ansi_mode,
-            };
-            let properties = ExpressionProperties {
-                volatile: !deterministic,
-                fallible: input.ansi_mode,
-                constant: deterministic && input.argument_constants.iter().all(Option::is_some),
-            };
-            let primitive_name = if input.argument_fields.is_empty()
-                && let FunctionExpr::Literal(ScalarValue::Utf8(Some(val))) = &expr
-                && matches!(
-                    canonical.as_str(),
-                    "current_database"
-                        | "current_schema"
-                        | "current_catalog"
-                        | "current_user"
-                        | "user"
-                ) {
-                format!("{SPARK_CONST_UTF8_PREFIX}{val}")
+            let folded_literal = try_materialize_query_stable_literal(
+                &canonical,
+                &expr,
+                field.as_ref(),
+                &all_fields,
+                &all_constants,
+                &all_aliases,
+                &plan_config.session_timezone,
+                input.operation_timestamp_microseconds,
+            );
+            let (options, properties) = if folded_literal.is_some() {
+                (
+                    FunctionOptions::pure_total(),
+                    ExpressionProperties::constant_total(),
+                )
             } else {
-                format!("{SPARK_SCALAR_PREFIX}{canonical}")
+                let deterministic = !is_volatile_spark_function(&canonical);
+                let options = FunctionOptions {
+                    deterministic,
+                    strict: false,
+                    fallible: input.ansi_mode,
+                };
+                let properties = ExpressionProperties {
+                    volatile: !deterministic,
+                    fallible: input.ansi_mode,
+                    constant: deterministic && input.argument_constants.iter().all(Option::is_some),
+                };
+                (options, properties)
             };
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: BUILTIN_PRIMITIVE_VERSION,
-                primitive_name,
+                primitive_name: format!("{SPARK_SCALAR_PREFIX}{canonical}"),
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Scalar,
                 options,
                 coercions: vec![None; input.argument_fields.len()],
                 return_field: field.as_ref().clone(),
                 properties,
-            });
-        }
-
-        // 5. Registered session UDF / UDAF lookup (including Python UDFs and UDAFs).
-        if let Ok(udaf) = input
-            .session
-            .udaf(raw_name)
-            .or_else(|_| input.session.udaf(&canonical))
-        {
-            if let Ok(mut guard) = self.udafs.write() {
-                guard.insert(raw_name.clone(), Arc::clone(&udaf));
-            }
-            let field_args: Vec<FieldRef> = if input.argument_fields.is_empty() {
-                vec![Arc::new(Field::new(
-                    "arg0",
-                    arrow_schema::DataType::Int64,
-                    false,
-                ))]
-            } else {
-                input.argument_fields.clone()
-            };
-            let field = udaf.return_field(&field_args)?;
-            return Ok(FunctionBindOutput {
-                key_name: raw_name.clone(),
-                key_version: BUILTIN_PRIMITIVE_VERSION,
-                primitive_name: format!("{SPARK_UDAF_PREFIX}{raw_name}"),
-                primitive_version: BUILTIN_PRIMITIVE_VERSION,
-                kind: FunctionKind::Aggregate,
-                options: FunctionOptions {
-                    deterministic: true,
-                    strict: false,
-                    fallible: true,
-                },
-                coercions: vec![None; input.argument_fields.len()],
-                return_field: field.as_ref().clone(),
-                properties: ExpressionProperties {
-                    volatile: false,
-                    fallible: true,
-                    constant: false,
-                },
-            });
-        }
-        if let Ok(udf) = input
-            .session
-            .udf(raw_name)
-            .or_else(|_| input.session.udf(&canonical))
-        {
-            if let Ok(mut guard) = self.udfs.write() {
-                guard.insert(raw_name.clone(), Arc::clone(&udf));
-            }
-            let expr = call_udf(udf, arg_exprs);
-            let field = expr.infer_field(&type_ctx)?;
-            return Ok(FunctionBindOutput {
-                key_name: raw_name.clone(),
-                key_version: BUILTIN_PRIMITIVE_VERSION,
-                primitive_name: format!("{SPARK_UDF_PREFIX}{raw_name}"),
-                primitive_version: BUILTIN_PRIMITIVE_VERSION,
-                kind: FunctionKind::Scalar,
-                options: FunctionOptions {
-                    deterministic: true,
-                    strict: false,
-                    fallible: true,
-                },
-                coercions: vec![None; input.argument_fields.len()],
-                return_field: field.as_ref().clone(),
-                properties: ExpressionProperties {
-                    volatile: false,
-                    fallible: true,
-                    constant: false,
-                },
+                folded_literal,
             });
         }
 
@@ -535,14 +400,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             return primitive.build(definition, context);
         }
 
-        if let Some(const_val) = primitive_name.strip_prefix(SPARK_CONST_UTF8_PREFIX) {
-            let expression: Arc<dyn PhysicalExpr> =
-                Arc::new(Literal::new(ScalarValue::Utf8(Some(const_val.to_string()))));
-            return Ok(ScalarFunctionKernel { expression });
-        }
-
         let plan_config =
-            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone));
+            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone, ""));
         let arg_exprs: Vec<FunctionExpr> = (0..context.argument_fields.len())
             .map(
                 |i| match context.argument_lambdas.get(i).and_then(|l| l.as_ref()) {
@@ -565,9 +424,14 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             plan_config: &plan_config,
             type_ctx: &type_ctx,
             session_context: None,
+            default_catalog: None,
+            default_database: None,
         };
 
-        let recipe = if let Some(spark_name) = primitive_name.strip_prefix(SPARK_SCALAR_PREFIX) {
+        let recipe = if let Some(BoundFunctionImplementation::Scalar(udf)) = &context.bound_function
+        {
+            call_udf(Arc::clone(udf), arg_exprs)
+        } else if let Some(spark_name) = primitive_name.strip_prefix(SPARK_SCALAR_PREFIX) {
             let scalar_fn = BUILT_IN_SCALAR_FUNCTIONS.get(spark_name).ok_or_else(|| {
                 PlanBackendError::MissingKernel {
                     name: primitive_name.to_string(),
@@ -589,17 +453,6 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 arguments: arg_exprs,
                 function_context: func_ctx,
             })?
-        } else if let Some(udf_name) = primitive_name.strip_prefix(SPARK_UDF_PREFIX) {
-            let udf = self
-                .udfs
-                .read()
-                .ok()
-                .and_then(|guard| guard.get(udf_name).cloned())
-                .ok_or_else(|| PlanBackendError::MissingKernel {
-                    name: primitive_name.to_string(),
-                    version: primitive_version,
-                })?;
-            call_udf(udf, arg_exprs)
         } else {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
@@ -628,23 +481,14 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &AggregateFunctionKernelContext,
     ) -> PlanBackendResult<AggregateFunctionKernel> {
-        if let Some(udaf_name) = primitive_name.strip_prefix(SPARK_UDAF_PREFIX) {
-            let udaf = self
-                .udafs
-                .read()
-                .ok()
-                .and_then(|guard| guard.get(udaf_name).cloned())
-                .ok_or_else(|| PlanBackendError::MissingKernel {
-                    name: primitive_name.to_string(),
-                    version: primitive_version,
-                })?;
+        if let Some(BoundFunctionImplementation::Aggregate(udaf)) = &context.bound_function {
             let physical_args: Vec<Arc<dyn PhysicalExpr>> =
                 if context.argument_expressions.is_empty() {
                     vec![Arc::new(Literal::new(ScalarValue::Int64(Some(0))))]
                 } else {
                     context.argument_expressions.clone()
                 };
-            let mut builder = AggregateExprBuilder::new(udaf, physical_args)
+            let mut builder = AggregateExprBuilder::new(Arc::clone(udaf), physical_args)
                 .schema(Arc::clone(&context.input_schema))
                 .alias(context.return_field.name())
                 .order_by(context.order_by.clone());
@@ -668,7 +512,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         };
         let agg_fn = get_built_in_aggregate_function(agg_name)?;
         let plan_config =
-            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone));
+            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone, ""));
 
         let mut all_exprs = context.argument_expressions.clone();
         let mut all_fields = context.argument_fields.clone();
@@ -700,6 +544,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             plan_config: &plan_config,
             type_ctx: &type_ctx,
             session_context: None,
+            default_catalog: None,
+            default_database: None,
         };
 
         let recipe = agg_fn(AggFunctionInput {
@@ -810,16 +656,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &WindowFunctionKernelContext,
     ) -> PlanBackendResult<WindowFunctionKernel> {
-        if let Some(udaf_name) = primitive_name.strip_prefix(SPARK_UDAF_PREFIX) {
-            let udaf = self
-                .udafs
-                .read()
-                .ok()
-                .and_then(|guard| guard.get(udaf_name).cloned())
-                .ok_or_else(|| PlanBackendError::MissingKernel {
-                    name: primitive_name.to_string(),
-                    version: primitive_version,
-                })?;
+        if let Some(BoundFunctionImplementation::Aggregate(udaf)) = &context.bound_function {
             let physical_args: Vec<Arc<dyn PhysicalExpr>> =
                 if context.argument_expressions.is_empty() {
                     vec![Arc::new(Literal::new(ScalarValue::Int64(Some(0))))]
@@ -827,7 +664,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     context.argument_expressions.clone()
                 };
             let window_expr: Arc<dyn WindowExpr> = create_window_expr(
-                &WindowFunctionDefinition::AggregateUDF(udaf),
+                &WindowFunctionDefinition::AggregateUDF(Arc::clone(udaf)),
                 context.output_name.clone(),
                 &physical_args,
                 &context.partition_by,
@@ -851,7 +688,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         };
         let win_fn = get_built_in_window_function(win_name)?;
         let plan_config =
-            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone));
+            Arc::new(self.build_plan_config(context.ansi_mode, &context.session_timezone, ""));
 
         let mut all_exprs = context.argument_expressions.clone();
         let mut all_fields = context.argument_fields.clone();
@@ -872,6 +709,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             plan_config: &plan_config,
             type_ctx: &type_ctx,
             session_context: None,
+            default_catalog: None,
+            default_database: None,
         };
 
         let recipe = win_fn(WinFunctionInput {
@@ -1226,6 +1065,79 @@ fn extract_window_node(
                 .collect::<PlanBackendResult<Vec<_>>>()?,
         }),
         other => Ok(other),
+    }
+}
+
+fn try_materialize_query_stable_literal(
+    canonical: &str,
+    expr: &FunctionExpr,
+    expected_field: &Field,
+    arg_fields: &[FieldRef],
+    arg_constants: &[Option<ScalarValue>],
+    arg_aliases: &[Option<String>],
+    session_timezone: &str,
+    operation_timestamp_microseconds: i64,
+) -> Option<ScalarValue> {
+    let is_snapshot_string = matches!(
+        canonical,
+        "current_database"
+            | "current_schema"
+            | "current_catalog"
+            | "current_user"
+            | "user"
+            | "session_user"
+    );
+    if is_snapshot_string && arg_fields.is_empty() {
+        if let FunctionExpr::Literal(val) = expr
+            && val.data_type() == *expected_field.data_type()
+        {
+            return Some(val.clone());
+        }
+        return None;
+    }
+    let is_snapshot_temporal = matches!(
+        canonical,
+        "current_timestamp" | "now" | "current_date" | "curdate" | "localtimestamp"
+    ) || (canonical == "unix_timestamp" && arg_fields.is_empty());
+    if !is_snapshot_temporal || !arg_constants.iter().all(Option::is_some) {
+        return None;
+    }
+    let empty_schema = Arc::new(ArrowSchema::empty());
+    let arg_exprs: Vec<Arc<dyn PhysicalExpr>> = arg_constants
+        .iter()
+        .map(|opt| {
+            Arc::new(Literal::new(opt.clone().unwrap_or(ScalarValue::Null)))
+                as Arc<dyn PhysicalExpr>
+        })
+        .collect();
+    let phys_ctx = PhysicalEvalContext::new(
+        &arg_exprs,
+        arg_fields,
+        arg_constants,
+        arg_aliases,
+        empty_schema.as_ref(),
+        session_timezone,
+        Arc::new(ConfigOptions::default()),
+    )
+    .with_operation_timestamp_microseconds(operation_timestamp_microseconds);
+    let phys = expr.to_physical_expr(&phys_ctx).ok()?;
+    let batch = datafusion::arrow::record_batch::RecordBatch::try_new_with_options(
+        empty_schema,
+        Vec::new(),
+        &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .ok()?;
+    let scalar = match phys.evaluate(&batch).ok()? {
+        datafusion_expr::ColumnarValue::Scalar(s) => s,
+        datafusion_expr::ColumnarValue::Array(arr) if !arr.is_empty() => {
+            ScalarValue::try_from_array(&arr, 0).ok()?
+        }
+        _ => return None,
+    };
+    if scalar.data_type() == *expected_field.data_type() {
+        Some(scalar)
+    } else {
+        None
     }
 }
 

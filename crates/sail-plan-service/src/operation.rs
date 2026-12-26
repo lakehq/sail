@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use datafusion::prelude::SessionContext;
+use sail_catalog::lakehouse::LakehouseResolvedTable;
+use sail_catalog::manager::CatalogManager;
+use sail_catalog::provider::CatalogProvider;
+use sail_common_datafusion::catalog::TableStatus;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_plan_backend::registry::{FunctionKernels, ResourceRegistry};
+use sail_plan_core::graph::PlanContext;
+
+use crate::config::{ServicePlanConfig, current_timestamp_microseconds, next_operation_id};
+
+/// Immutable statement-level evaluation snapshot captured once when a top-level planning
+/// operation starts and inherited by all nested views, subqueries, pivots, and DML commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluationContext {
+    pub operation_id: u64,
+    pub operation_timestamp_microseconds: i64,
+    pub session_timezone: String,
+    pub default_catalog: Option<String>,
+    pub default_database: Option<Vec<String>>,
+    pub session_user_id: String,
+}
+
+impl EvaluationContext {
+    /// Captures one consistent evaluation snapshot from `context` and `config`.
+    /// Preserves any caller-injected timestamp, including the Unix epoch (`0`).
+    pub fn capture(context: &SessionContext, config: &ServicePlanConfig) -> Self {
+        let operation_id = next_operation_id();
+        let operation_timestamp_microseconds = config
+            .operation_timestamp_microseconds
+            .unwrap_or_else(current_timestamp_microseconds);
+        let (default_catalog, default_database) = context
+            .extension::<CatalogManager>()
+            .ok()
+            .and_then(|manager| {
+                let catalog = manager.default_catalog().ok()?.to_string();
+                let database: Vec<String> = manager.default_database().ok()?.into();
+                Some((Some(catalog), Some(database)))
+            })
+            .unwrap_or((None, None));
+        Self {
+            operation_id,
+            operation_timestamp_microseconds,
+            session_timezone: config.session_timezone.clone(),
+            default_catalog,
+            default_database,
+            session_user_id: config.session_user_id.clone(),
+        }
+    }
+
+    /// Qualifies `parts` against the captured `(default_catalog, default_database)` snapshot.
+    pub fn qualify_object_name(&self, parts: &[String]) -> Option<Vec<String>> {
+        match parts.len() {
+            0 => None,
+            1 => {
+                let catalog = self.default_catalog.as_ref()?;
+                let database = self.default_database.as_ref()?;
+                let mut out = Vec::with_capacity(database.len() + 2);
+                out.push(catalog.clone());
+                out.extend(database.iter().cloned());
+                out.push(parts[0].clone());
+                Some(out)
+            }
+            2 => {
+                let catalog = self.default_catalog.as_ref()?;
+                Some(vec![catalog.clone(), parts[0].clone(), parts[1].clone()])
+            }
+            _ => Some(parts.to_vec()),
+        }
+    }
+}
+
+/// Operation-scoped catalog lookup cache and scoped creating-session catalog providers.
+#[derive(Default, Clone)]
+pub struct CatalogLookupState {
+    lookup_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
+    table_only_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
+    session_catalogs: HashMap<String, Arc<dyn CatalogProvider>>,
+    session_catalog_scopes: HashMap<u32, HashSet<String>>,
+}
+
+impl std::fmt::Debug for CatalogLookupState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogLookupState")
+            .field("lookup_cache", &self.lookup_cache.len())
+            .field("table_only_cache", &self.table_only_cache.len())
+            .field("session_catalogs", &self.session_catalogs.len())
+            .finish()
+    }
+}
+
+impl CatalogLookupState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_cached(
+        &self,
+        key: &[String],
+        catalog_tables_only: bool,
+    ) -> Option<&(TableStatus, Option<LakehouseResolvedTable>)> {
+        if catalog_tables_only {
+            self.table_only_cache.get(key)
+        } else {
+            self.lookup_cache.get(key)
+        }
+    }
+
+    pub fn insert_cached(
+        &mut self,
+        key: Vec<String>,
+        entry: (TableStatus, Option<LakehouseResolvedTable>),
+        catalog_tables_only: bool,
+    ) {
+        if catalog_tables_only {
+            self.table_only_cache.insert(key, entry);
+        } else {
+            self.lookup_cache.insert(key, entry);
+        }
+    }
+
+    pub fn register_session_catalog(
+        &mut self,
+        scope_id: u32,
+        catalog_name: String,
+        provider: Arc<dyn CatalogProvider>,
+    ) {
+        self.session_catalogs
+            .entry(catalog_name.clone())
+            .or_insert(provider);
+        self.session_catalog_scopes
+            .entry(scope_id)
+            .or_default()
+            .insert(catalog_name);
+    }
+
+    pub fn session_catalog(&self, catalog_name: &str) -> Option<&Arc<dyn CatalogProvider>> {
+        self.session_catalogs.get(catalog_name)
+    }
+
+    pub fn retire_scope(&mut self, scope_id: u32) {
+        let Some(removed) = self.session_catalog_scopes.remove(&scope_id) else {
+            return;
+        };
+        for name in removed {
+            let still_used = self
+                .session_catalog_scopes
+                .values()
+                .any(|names| names.contains(&name));
+            if !still_used {
+                self.session_catalogs.remove(&name);
+            }
+        }
+    }
+}
+
+/// Host-side planning operation owning the captured `EvaluationContext`, operation-scoped
+/// `ResourceRegistry`, catalog lookup state, and function kernels for one request.
+pub struct PlanningOperation {
+    pub context: SessionContext,
+    pub config: ServicePlanConfig,
+    pub eval_context: EvaluationContext,
+    pub kernels: Arc<dyn FunctionKernels>,
+    pub registry: ResourceRegistry,
+    pub catalog_state: CatalogLookupState,
+}
+
+impl PlanningOperation {
+    /// Creates a new top-level planning operation, capturing one evaluation snapshot before any
+    /// write qualification, default substitution, pivot processing, or translation runs.
+    pub fn new(
+        context: &SessionContext,
+        config: &ServicePlanConfig,
+        kernels: Arc<dyn FunctionKernels>,
+    ) -> Self {
+        let eval_context = EvaluationContext::capture(context, config);
+        let mut pinned_config = config.clone();
+        pinned_config.operation_timestamp_microseconds =
+            Some(eval_context.operation_timestamp_microseconds);
+        Self {
+            context: context.clone(),
+            config: pinned_config,
+            eval_context,
+            kernels,
+            registry: ResourceRegistry::new(),
+            catalog_state: CatalogLookupState::new(),
+        }
+    }
+
+    /// Creates a child planning operation that inherits the parent evaluation snapshot and
+    /// catalog lookup state while isolating its own provisional resource registry.
+    pub fn child(&self) -> Self {
+        Self::with_snapshot(
+            &self.context,
+            &self.config,
+            Arc::clone(&self.kernels),
+            self.eval_context.clone(),
+            self.catalog_state.clone(),
+        )
+    }
+
+    /// Creates a planning operation reusing a captured `EvaluationContext` and `CatalogLookupState`.
+    pub fn with_snapshot(
+        context: &SessionContext,
+        config: &ServicePlanConfig,
+        kernels: Arc<dyn FunctionKernels>,
+        eval_context: EvaluationContext,
+        catalog_state: CatalogLookupState,
+    ) -> Self {
+        let mut pinned_config = config.clone();
+        pinned_config.operation_timestamp_microseconds =
+            Some(eval_context.operation_timestamp_microseconds);
+        Self {
+            context: context.clone(),
+            config: pinned_config,
+            eval_context,
+            kernels,
+            registry: ResourceRegistry::new(),
+            catalog_state,
+        }
+    }
+
+    /// Builds a portable `PlanContext` bound to this operation ID and evaluation snapshot.
+    pub fn plan_context(&self) -> PlanContext {
+        self.config.plan_context_with(
+            self.eval_context.operation_id,
+            self.eval_context.operation_timestamp_microseconds,
+        )
+    }
+
+    /// Retires a speculative scope across both host resources and scoped session catalogs.
+    pub fn retire_scope(&mut self, scope_id: u32) {
+        self.registry.retire_scope(scope_id);
+        self.catalog_state.retire_scope(scope_id);
+    }
+}

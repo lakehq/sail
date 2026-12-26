@@ -22,7 +22,7 @@ use crate::kernel::expression::{
     contains_async_udf, contains_scalar_pandas_iter_udf, extract_async_exprs,
 };
 use crate::kernel::project::{project_to_schema, rename_plan_fields};
-use crate::registry::FunctionKernels;
+use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a physical join execution plan (`CrossJoinExec`, `HashJoinExec`, or `NestedLoopJoinExec`).
 pub fn build_join_execution_plan(
@@ -32,6 +32,7 @@ pub fn build_join_execution_plan(
     mut left: Arc<dyn ExecutionPlan>,
     mut right: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let Deferred::Ready(condition) = &join.condition else {
         return Err(PlanBackendError::Admission(
@@ -138,6 +139,7 @@ pub fn build_join_execution_plan(
                 &combined_schema,
                 Some(&multi_map),
                 kernels,
+                bound_functions,
             )
         })
         .transpose()?;
@@ -155,8 +157,20 @@ pub fn build_join_execution_plan(
             .equi_keys
             .iter()
             .map(|pair| {
-                let l = build_physical_expression(graph, pair.left, &left_schema, kernels)?;
-                let r = build_physical_expression(graph, pair.right, &right_schema, kernels)?;
+                let l = build_physical_expression(
+                    graph,
+                    pair.left,
+                    &left_schema,
+                    kernels,
+                    bound_functions,
+                )?;
+                let r = build_physical_expression(
+                    graph,
+                    pair.right,
+                    &right_schema,
+                    kernels,
+                    bound_functions,
+                )?;
                 Ok((l, r))
             })
             .collect::<PlanBackendResult<Vec<_>>>()?;
@@ -193,8 +207,10 @@ pub fn build_join_execution_plan(
     let is_null_aware_in =
         condition.null_aware && matches!(join_type, JoinType::LeftAnti | JoinType::Left);
     for (idx, pair) in condition.equi_keys.iter().enumerate() {
-        let l = build_physical_expression(graph, pair.left, &left_schema, kernels)?;
-        let r_raw = build_physical_expression(graph, pair.right, &right_schema, kernels)?;
+        let l =
+            build_physical_expression(graph, pair.left, &left_schema, kernels, bound_functions)?;
+        let r_raw =
+            build_physical_expression(graph, pair.right, &right_schema, kernels, bound_functions)?;
         let r = r_raw
             .transform_up(|node| {
                 if let Some(col) = node.downcast_ref::<Column>() {

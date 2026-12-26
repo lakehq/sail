@@ -9,13 +9,13 @@ use sail_plan_core::graph::{
     CallArgument, CastExpression, CastNaming, DataType, DataTypeId, Deferred, Expression,
     ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall, FunctionDefinition,
     FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey, FunctionSyntax, Metadata,
-    Origin, PlanGraph, SiteId, SymbolId, SymbolTable,
+    Origin, PlanGraph, SiteId, SymbolId, SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_macro::rule;
 
 use crate::analysis::source::{
-    remap_data_type_table, remap_field, remap_symbol_table, require_mapped_data_type,
-    require_mapped_symbol,
+    remap_data_type_table, remap_field, remap_symbol_table, remap_typed_value, remap_value_store,
+    require_mapped_data_type, require_mapped_symbol,
 };
 
 /// Built-in surface function mapping resolved synchronously in the analyzer.
@@ -93,6 +93,7 @@ pub struct PendingFunctionItem {
 pub struct ExternalFunctionBinding {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
+    pub values: ValueStore,
     pub key_name: SymbolId,
     pub key_version: u32,
     pub primitive_name: SymbolId,
@@ -102,6 +103,7 @@ pub struct ExternalFunctionBinding {
     pub coercions: Vec<Option<DataTypeId>>,
     pub return_field: Field,
     pub properties: ExpressionProperties,
+    pub folded_literal: Option<TypedValue>,
 }
 
 /// One resolved function binding paired with its expression and site.
@@ -344,15 +346,74 @@ fn import_bound_function(graph: &mut PlanGraph, entry: &BoundFunctionEntry) -> P
     let type_map =
         remap_data_type_table(graph, binding.data_types.as_slice(), symbol_map.as_slice())?;
 
-    let key_name = require_mapped_symbol(binding.key_name, symbol_map.as_slice())?;
-    let primitive_name = require_mapped_symbol(binding.primitive_name, symbol_map.as_slice())?;
     let return_field = remap_field(
         &binding.return_field,
         symbol_map.as_slice(),
         type_map.as_slice(),
     )?;
-    let coerced_targets =
-        remap_coercion_targets(binding.coercions.as_slice(), type_map.as_slice())?;
+
+    let Some((call, origin)) = extract_function_call(graph, entry.expression) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    if call.site != entry.site {
+        return Err(PlanError::InvalidResponse { origin });
+    }
+
+    match binding.folded_literal {
+        Some(folded_literal) => import_folded_literal(
+            graph,
+            entry,
+            folded_literal,
+            return_field,
+            symbol_map.as_slice(),
+            type_map.as_slice(),
+        ),
+        None => import_bound_call(
+            graph,
+            entry,
+            call,
+            origin,
+            return_field,
+            symbol_map.as_slice(),
+            type_map.as_slice(),
+        ),
+    }
+}
+
+fn import_folded_literal(
+    graph: &mut PlanGraph,
+    entry: &BoundFunctionEntry,
+    folded_literal: TypedValue,
+    return_field: Field,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<()> {
+    let binding = &entry.binding;
+    let value_map = remap_value_store(graph, &binding.values, symbol_map)?;
+    let remapped = remap_typed_value(folded_literal, type_map, value_map.as_slice())?;
+    if let Some(expr) = graph.expression_mut(entry.expression) {
+        expr.kind = ExpressionKind::Literal(remapped);
+        expr.field = Deferred::Ready(return_field);
+        expr.properties = Deferred::Ready(binding.properties);
+    }
+    Ok(())
+}
+
+fn import_bound_call(
+    graph: &mut PlanGraph,
+    entry: &BoundFunctionEntry,
+    call: FunctionCall,
+    origin: Origin,
+    return_field: Field,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<()> {
+    let binding = &entry.binding;
+    let key_name = require_mapped_symbol(binding.key_name, symbol_map)?;
+    let primitive_name = require_mapped_symbol(binding.primitive_name, symbol_map)?;
+    let coerced_targets = remap_coercion_targets(binding.coercions.as_slice(), type_map)?;
 
     let function_id = graph.resources_mut().add_function(FunctionDefinition {
         key: FunctionKey {
@@ -367,14 +428,6 @@ fn import_bound_function(graph: &mut PlanGraph, entry: &BoundFunctionEntry) -> P
         options: binding.options,
     })?;
 
-    let Some((call, origin)) = extract_function_call(graph, entry.expression) else {
-        return Err(PlanError::InvalidResponse {
-            origin: Origin::none(),
-        });
-    };
-    if call.site != entry.site {
-        return Err(PlanError::InvalidResponse { origin });
-    }
     let default_name = graph.intern_symbol("cast")?;
     let new_arguments = apply_argument_coercions(
         graph,
@@ -384,27 +437,49 @@ fn import_bound_function(graph: &mut PlanGraph, entry: &BoundFunctionEntry) -> P
         origin,
     )?;
 
-    if let Some(expr) = graph.expression_mut(entry.expression)
+    apply_bound_call_to_expr(
+        graph,
+        entry.expression,
+        function_id,
+        new_arguments,
+        return_field,
+        binding.properties,
+    );
+    Ok(())
+}
+
+fn copy_pending_call_modifiers(call_mut: &mut FunctionCall) {
+    if let Deferred::Pending(syntax) = &call_mut.function {
+        call_mut.is_distinct = call_mut.is_distinct || syntax.is_distinct;
+        if call_mut.ignore_nulls.is_none() {
+            call_mut.ignore_nulls = syntax.ignore_nulls;
+        }
+        if call_mut.filter.is_none() {
+            call_mut.filter = syntax.filter;
+        }
+        if call_mut.order_by.is_empty() {
+            call_mut.order_by = syntax.order_by.clone();
+        }
+    }
+}
+
+fn apply_bound_call_to_expr(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    function_id: sail_plan_core::graph::FunctionId,
+    new_arguments: Vec<CallArgument>,
+    return_field: Field,
+    properties: ExpressionProperties,
+) {
+    if let Some(expr) = graph.expression_mut(expr_id)
         && let ExpressionKind::FunctionCall(call_mut) = &mut expr.kind
     {
-        if let Deferred::Pending(syntax) = &call_mut.function {
-            call_mut.is_distinct = call_mut.is_distinct || syntax.is_distinct;
-            if call_mut.ignore_nulls.is_none() {
-                call_mut.ignore_nulls = syntax.ignore_nulls;
-            }
-            if call_mut.filter.is_none() {
-                call_mut.filter = syntax.filter;
-            }
-            if call_mut.order_by.is_empty() {
-                call_mut.order_by = syntax.order_by.clone();
-            }
-        }
+        copy_pending_call_modifiers(call_mut);
         call_mut.function = Deferred::Ready(function_id);
         call_mut.arguments = new_arguments;
         expr.field = Deferred::Ready(return_field);
-        expr.properties = Deferred::Ready(binding.properties);
+        expr.properties = Deferred::Ready(properties);
     }
-    Ok(())
 }
 
 fn remap_coercion_targets(

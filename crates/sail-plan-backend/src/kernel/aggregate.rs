@@ -22,7 +22,10 @@ use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::{build_physical_sort_exprs, pin_input_sort};
-use crate::registry::{AggregateFunctionKernelContext, FunctionKernels};
+use crate::registry::{
+    AggregateFunctionKernelContext, BoundFunctionImplementation, BoundFunctionLookup,
+    FunctionKernels, parse_leased_udaf_id,
+};
 
 enum AggOutputSlot {
     Aggregate {
@@ -45,6 +48,7 @@ pub fn build_aggregate_execution_plan(
     expected_schema: &arrow_schema::Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input = if aggregate_requires_input_order(graph, agg) {
         pin_input_sort(input)?
@@ -59,6 +63,7 @@ pub fn build_aggregate_execution_plan(
         agg.with_grouping_expressions,
         &input_schema,
         kernels,
+        bound_functions,
     )?;
     let (mut input, group_expr) = {
         let (raw_exprs, names): (Vec<_>, Vec<_>) = group_expr.into_iter().unzip();
@@ -199,7 +204,15 @@ pub fn build_aggregate_execution_plan(
         let argument_expressions = call
             .arguments
             .iter()
-            .map(|a| build_physical_expression(graph, a.expression, &input_schema, kernels))
+            .map(|a| {
+                build_physical_expression(
+                    graph,
+                    a.expression,
+                    &input_schema,
+                    kernels,
+                    bound_functions,
+                )
+            })
             .collect::<PlanBackendResult<Vec<_>>>()?;
         let (new_input, argument_expressions) = extract_async_exprs(input, argument_expressions)?;
         let (new_input, argument_expressions) =
@@ -231,7 +244,8 @@ pub fn build_aggregate_execution_plan(
         }
         let filter = match call.filter {
             Some(f) => {
-                let raw_f = build_physical_expression(graph, f, &input_schema, kernels)?;
+                let raw_f =
+                    build_physical_expression(graph, f, &input_schema, kernels, bound_functions)?;
                 let (new_input, rewritten) = extract_async_exprs(input, vec![raw_f])?;
                 let (new_input, rewritten) = stage_input_file_metadata(new_input, rewritten)?;
                 let (new_input, mut rewritten) = stage_seeded_random_calls(new_input, rewritten)?;
@@ -241,7 +255,30 @@ pub fn build_aggregate_execution_plan(
             }
             None => None,
         };
-        let order_by = build_physical_sort_exprs(graph, &call.order_by, &input_schema, kernels)?;
+        let order_by = build_physical_sort_exprs(
+            graph,
+            &call.order_by,
+            &input_schema,
+            kernels,
+            bound_functions,
+        )?;
+        let bound_function = if let Some(bound_id) = parse_leased_udaf_id(&primitive_name) {
+            let implementation = bound_functions.bound_function(bound_id).ok_or_else(|| {
+                PlanBackendError::MissingBinding(format!(
+                    "missing leased aggregate UDF {}",
+                    bound_id.0
+                ))
+            })?;
+            if !matches!(implementation, BoundFunctionImplementation::Aggregate(_)) {
+                return Err(PlanBackendError::MissingBinding(format!(
+                    "leased function {} is not an aggregate UDF",
+                    bound_id.0
+                )));
+            }
+            Some(implementation.clone())
+        } else {
+            None
+        };
         let ctx = AggregateFunctionKernelContext {
             input_schema: Arc::clone(&input_schema),
             argument_expressions,
@@ -255,6 +292,7 @@ pub fn build_aggregate_execution_plan(
             order_by,
             ansi_mode: graph.context().semantic.ansi_mode,
             session_timezone: session_timezone.clone(),
+            bound_function,
         };
         let kernel = kernels.build_aggregate_kernel(
             &primitive_name,
@@ -623,6 +661,7 @@ fn build_group_by(
     with_grouping_expressions: bool,
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<GroupBySpecs> {
     let mut flat_ids: Vec<ExpressionId> = Vec::new();
     let mut current_masks: Vec<Vec<bool>> = vec![Vec::new()];
@@ -664,6 +703,7 @@ fn build_group_by(
         with_grouping_expressions,
         input_schema,
         kernels,
+        bound_functions,
     )?;
     if current_masks.is_empty() {
         current_masks.push(vec![false; flat_ids.len()]);
@@ -837,11 +877,13 @@ fn build_named_group_list(
     with_grouping_expressions: bool,
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Vec<(Arc<dyn PhysicalExpr>, String)>> {
     ids.iter()
         .enumerate()
         .map(|(i, &id)| {
-            let phys = build_physical_expression(graph, id, input_schema, kernels)?;
+            let phys =
+                build_physical_expression(graph, id, input_schema, kernels, bound_functions)?;
             let name = if with_grouping_expressions {
                 expected_schema
                     .fields()

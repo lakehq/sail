@@ -12,7 +12,7 @@ use sail_plan_core::graph::{
 use sail_plan_engine::runtime::{
     RequestId, RequestKind, Response, ResponsePayload, ScanReadLookupResponse,
 };
-use sail_plan_engine::schedule::{PlanningOperation, PlanningOutput, PlanningStep, resume, start};
+use sail_plan_engine::schedule::{PlanningOutput, PlanningStep, ScheduleMode, resume, start};
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError> {
@@ -122,7 +122,7 @@ fn sample_source_description() -> Result<ExternalSourceDescription, PlanError> {
 #[test]
 fn test_analyze_suspends_for_source_only() -> Result<(), PlanError> {
     let graph = build_sample_query_graph(PlanContext::default())?;
-    let step = start(PlanningOperation::Analyze, graph);
+    let step = start(ScheduleMode::Analyze, graph);
     let PlanningStep::Suspended {
         continuation,
         requests,
@@ -166,7 +166,7 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
             continuation,
             requests,
             ..
-        } = start(PlanningOperation::Compile, graph)
+        } = start(ScheduleMode::Compile, graph)
         else {
             return Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
@@ -243,7 +243,7 @@ fn test_rejects_stale_request_id_and_enforces_budget() -> Result<(), PlanError> 
         continuation,
         requests,
         ..
-    } = start(PlanningOperation::Analyze, graph)
+    } = start(ScheduleMode::Analyze, graph)
     else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
@@ -268,7 +268,7 @@ fn test_rejects_stale_request_id_and_enforces_budget() -> Result<(), PlanError> 
     context.planning.max_requests = 0;
     let graph = build_sample_query_graph(context)?;
     assert!(matches!(
-        start(PlanningOperation::Analyze, graph),
+        start(ScheduleMode::Analyze, graph),
         PlanningStep::Failed(PlanError::ResourceLimit { .. })
     ));
     Ok(())

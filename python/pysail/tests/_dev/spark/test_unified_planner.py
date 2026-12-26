@@ -106,3 +106,50 @@ def test_unified_planner_csv_and_json(spark, tmp_path):
         (20, "y"),
         (30, "none"),
     ]
+
+
+def test_unified_planner_udf_isolation_and_snapshot_consistency(remote):
+    from pyspark.sql import SparkSession
+    from pyspark.sql.types import LongType, StringType
+
+    session_a = SparkSession.builder.remote(remote).create()
+    session_b = SparkSession.builder.remote(remote).create()
+    try:
+        # Two sessions register the same UDF name with different implementations.
+        session_a.udf.register("shared_name_udf", lambda x: x + 10, LongType())
+        session_b.udf.register("shared_name_udf", lambda x: x + 100, LongType())
+
+        res_a = session_a.sql("SELECT shared_name_udf(CAST(5 AS BIGINT)) AS v").collect()[0].v
+        res_b = session_b.sql("SELECT shared_name_udf(CAST(5 AS BIGINT)) AS v").collect()[0].v
+        assert res_a == 15
+        assert res_b == 105
+
+        # Re-registering in session A must not affect session B.
+        session_a.udf.register("shared_name_udf", lambda x: x + 500, LongType())
+        assert session_a.sql("SELECT shared_name_udf(CAST(5 AS BIGINT)) AS v").collect()[0].v == 505
+        assert session_b.sql("SELECT shared_name_udf(CAST(5 AS BIGINT)) AS v").collect()[0].v == 105
+
+        # Two inline UDFs with identical display names and different implementations.
+        udf_one = F.udf(lambda s: f"one:{s}", StringType())
+        udf_two = F.udf(lambda s: f"two:{s}", StringType())
+        df = session_a.range(1).select(
+            udf_one(F.lit("x")).alias("a"),
+            udf_two(F.lit("x")).alias("b"),
+        )
+        row = df.collect()[0]
+        assert (row.a, row.b) == ("one:x", "two:x")
+
+        # Statement timestamp snapshot is consistent across top-level query, subquery, and view.
+        session_a.sql("CREATE OR REPLACE TEMP VIEW ts_view AS SELECT current_timestamp() AS view_ts")
+        ts_row = session_a.sql(
+            """
+            SELECT
+                current_timestamp() AS main_ts,
+                (SELECT current_timestamp()) AS subq_ts,
+                (SELECT view_ts FROM ts_view) AS view_ts
+            """
+        ).collect()[0]
+        assert ts_row.main_ts == ts_row.subq_ts == ts_row.view_ts
+    finally:
+        session_a.stop()
+        session_b.stop()

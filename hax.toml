@@ -40,6 +40,7 @@ charon-args = [
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
 ]
 aeneas-args = [
+  "-sequential",
   "-emit-json",
   "-external-names",
   "../../lean/scenarios/plan-core/translation.json",
@@ -60,6 +61,7 @@ charon-args = [
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_optimizer::_}",
 ]
 aeneas-args = [
+  "-sequential",
   "-emit-json",
   "-external-names",
   "../../lean/scenarios/plan-core/translation.json",

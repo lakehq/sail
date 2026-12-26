@@ -20,19 +20,18 @@ use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot};
 
-use crate::compile::{analyze_spec, compile_spec};
+use crate::compile::{analyze_spec_with_operation, compile_spec_with_operation};
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::explain::explain_plan;
+use crate::explain::explain_plan_with_operation;
+use crate::operation::PlanningOperation;
 
-/// Runs analysis on `plan` and returns its Arrow output schema without executing or pinning leases.
-pub async fn analyze_schema(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+/// Runs analysis inside `op` and returns the Arrow output schema without executing or pinning leases.
+pub async fn analyze_schema_with_operation(
+    op: &mut PlanningOperation,
     plan: &spec::Plan,
 ) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let (analyzed, _origins) = analyze_spec(context, config, kernels, plan).await?;
+    let (analyzed, _origins) = analyze_spec_with_operation(op, plan).await?;
     let graph = analyzed.graph();
     match graph.root() {
         PlanRoot::Relation(relation_id) => {
@@ -83,18 +82,29 @@ pub async fn analyze_schema(
     }
 }
 
-/// Compiles `plan` through the unified engine, admits it in the backend, and builds a DataFusion
-/// `ExecutionPlan`.
-pub async fn build_physical_plan(
+/// Runs analysis on `plan` and returns its Arrow output schema without executing or pinning leases.
+pub async fn analyze_schema(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
+) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
+    let mut op = PlanningOperation::new(context, config, kernels);
+    let result = analyze_schema_with_operation(&mut op, plan).await;
+    drop(op);
+    result
+}
+
+/// Compiles `plan` inside `op`, admits it in the backend, and builds a DataFusion `ExecutionPlan`.
+pub async fn build_physical_plan_with_operation(
+    op: PlanningOperation,
+    plan: &spec::Plan,
 ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
+    let context = op.context.clone();
     if let spec::Plan::Command(command) = plan
         && let spec::CommandNode::Explain { mode, input } = &command.node
     {
-        let text = explain_plan(context, config, kernels, input, mode.clone()).await?;
+        let text = explain_plan_with_operation(op, input, mode.clone()).await?;
         let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             "plan",
             arrow_schema::DataType::Utf8,
@@ -104,7 +114,7 @@ pub async fn build_physical_plan(
             .map_err(PlanBackendError::from)?;
         return Ok(context.read_batch(batch)?.create_physical_plan().await?);
     }
-    let compiled = compile_spec(context, config, kernels, plan).await?;
+    let compiled = compile_spec_with_operation(op, plan).await?;
     let state = context.state();
     let (execution_plan, exit_schema) =
         build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
@@ -112,6 +122,18 @@ pub async fn build_physical_plan(
     let execution_plan =
         finalize_execution_plan_output(&compiled.admitted, execution_plan, exit_schema.as_deref())?;
     Ok(execution_plan)
+}
+
+/// Compiles `plan` through the unified engine, admits it in the backend, and builds a DataFusion
+/// `ExecutionPlan`.
+pub async fn build_physical_plan(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
+    let op = PlanningOperation::new(context, config, kernels);
+    build_physical_plan_with_operation(op, plan).await
 }
 
 /// Applies the full session physical optimizer pipeline while preserving the `LakeProcedureExec`
@@ -149,6 +171,25 @@ pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
     crate::services::is_driver_local_command_plan(plan)
 }
 
+/// Compiles and executes `plan` inside an existing `PlanningOperation`.
+pub async fn execute_plan_with_operation(
+    op: PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<SendableRecordBatchStream> {
+    let context = op.context.clone();
+    let execution_plan = build_physical_plan_with_operation(op, plan).await?;
+    if !is_driver_local_command_plan(&execution_plan)
+        && let Ok(job_service) = context.extension::<JobService>()
+    {
+        Ok(job_service
+            .runner()
+            .execute(&context, execution_plan)
+            .await?)
+    } else {
+        Ok(execute_stream(execution_plan, context.task_ctx())?)
+    }
+}
+
 /// Compiles and executes `plan`, dispatching through `JobService` when installed on the session
 /// or executing directly via DataFusion otherwise.
 pub async fn execute_plan(
@@ -157,15 +198,6 @@ pub async fn execute_plan(
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
-    let execution_plan = build_physical_plan(context, config, kernels, plan).await?;
-    if !is_driver_local_command_plan(&execution_plan)
-        && let Ok(job_service) = context.extension::<JobService>()
-    {
-        Ok(job_service
-            .runner()
-            .execute(context, execution_plan)
-            .await?)
-    } else {
-        Ok(execute_stream(execution_plan, context.task_ctx())?)
-    }
+    let op = PlanningOperation::new(context, config, kernels);
+    execute_plan_with_operation(op, plan).await
 }

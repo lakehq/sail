@@ -42,21 +42,6 @@ pub struct TranslationAttachments {
     pub data_source_schemas: HashMap<u32, spec::Schema>,
     pub temporals: HashMap<u32, spec::TableTemporal>,
     pub metadata_references: Vec<Vec<String>>,
-    /// Creating-session `CatalogProvider`s inherited from global temporary views, keyed by catalog name.
-    pub session_catalogs:
-        HashMap<String, std::sync::Arc<dyn sail_catalog::provider::CatalogProvider>>,
-    /// Per-statement catalog lookup cache keyed by requested object name parts so repeated
-    /// reads of a view or table within one statement observe a single consistent definition.
-    pub catalog_lookup_cache: HashMap<
-        Vec<String>,
-        (
-            sail_common_datafusion::catalog::TableStatus,
-            Option<sail_catalog::lakehouse::LakehouseResolvedTable>,
-        ),
-    >,
-    /// Active default `(catalog, database)` captured once per statement so concurrent
-    /// `USE <db>` does not rebind subsequent unqualified lookups in the same statement.
-    pub statement_default_database: Option<(String, Vec<String>)>,
 }
 
 impl std::fmt::Debug for TranslationAttachments {
@@ -70,12 +55,6 @@ impl std::fmt::Debug for TranslationAttachments {
             .field("data_source_schemas", &self.data_source_schemas.len())
             .field("temporals", &self.temporals.len())
             .field("metadata_references", &self.metadata_references.len())
-            .field("session_catalogs", &self.session_catalogs.len())
-            .field("catalog_lookup_cache", &self.catalog_lookup_cache.len())
-            .field(
-                "statement_default_database",
-                &self.statement_default_database,
-            )
             .finish()
     }
 }

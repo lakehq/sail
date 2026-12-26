@@ -34150,7 +34150,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs
       ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_pair_predicate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3617:0-3683:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3616:0-3682:1 -/
 def logical.rewrite_subqueries.build_join_pair_predicate
   (graph : sail_plan_core.graph.PlanGraph)
   (pair : sail_plan_core.graph.relation.join.JoinKeyPair) (null_aware : Bool)
@@ -34321,7 +34321,7 @@ def logical.rewrite_subqueries.build_join_pair_predicate
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3695:4-3713:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3694:4-3712:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.conjoin_pair_exprs_loop.body
   (pairs : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -34388,7 +34388,7 @@ def logical.rewrite_subqueries.conjoin_pair_exprs_loop.body
   else ok (done (core.result.Result.Ok acc, graph))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3695:4-3713:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3694:4-3712:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.conjoin_pair_exprs_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -34408,7 +34408,7 @@ def logical.rewrite_subqueries.conjoin_pair_exprs_loop
     (graph, acc, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3685:0-3713:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3684:0-3712:1 -/
 @[reducible]
 def logical.rewrite_subqueries.conjoin_pair_exprs
   (graph : sail_plan_core.graph.PlanGraph)
@@ -35645,7 +35645,7 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery
     ok (r1, self, graph)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_value_exists_with_offset]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3716:0-3921:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3715:0-3920:1 -/
 def logical.rewrite_subqueries.lower_value_exists_with_offset
   (graph : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -36448,7 +36448,7 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3591:4-3613:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3590:4-3612:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36546,7 +36546,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop.body
   else ok (done result)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3591:4-3613:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3590:4-3612:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -36561,7 +36561,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop
     (cur, depth, done1, result)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3586:0-3615:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3585:0-3614:1 -/
 @[reducible]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate
   (graph : sail_plan_core.graph.PlanGraph)

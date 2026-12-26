@@ -23,7 +23,7 @@ const MAX_FUNCTION_BIND_ROUNDS: u32 = 256;
 
 /// Fixed schedule requested by the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlanningOperation {
+pub enum ScheduleMode {
     Analyze,
     Compile,
 }
@@ -48,13 +48,13 @@ pub enum PlanningStep {
 
 /// Opaque, single-use continuation owned by the service across an async suspension.
 pub struct Continuation {
-    operation: PlanningOperation,
+    operation: ScheduleMode,
     runtime: PlanningRuntime,
     state: Box<ScheduleSuspension>,
 }
 
 /// Starts a fixed planning schedule on a raw `PlanGraph`.
-pub fn start(operation: PlanningOperation, input: PlanGraph) -> PlanningStep {
+pub fn start(operation: ScheduleMode, input: PlanGraph) -> PlanningStep {
     let operation_id = input.context().operation_id;
     let max_rewrite_steps = input.context().planning.max_rewrite_steps;
     let max_requests = input.context().planning.max_requests;
@@ -138,7 +138,7 @@ struct ScheduleSuspension {
     max_rounds: u32,
 }
 
-fn build_schedule(operation: PlanningOperation, max_rounds: u32) -> UnifiedSchedule {
+fn build_schedule(operation: ScheduleMode, max_rounds: u32) -> UnifiedSchedule {
     let source_loop = Loop {
         body: Then(
             Pure(BindScopesAndCollectSourcesStep),
@@ -202,7 +202,7 @@ fn build_schedule(operation: PlanningOperation, max_rounds: u32) -> UnifiedSched
 }
 
 fn finish_schedule_step(
-    operation: PlanningOperation,
+    operation: ScheduleMode,
     max_rounds: u32,
     mut runtime: PlanningRuntime,
     result: Result<Progress<PlanningOutput, UnifiedSuspension>, PlanError>,

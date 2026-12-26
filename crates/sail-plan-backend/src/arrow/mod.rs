@@ -506,6 +506,80 @@ pub fn relation_schema_to_internal_arrow(
     Ok(arrow_schema::Schema::new_with_metadata(fields, metadata))
 }
 
+pub fn scalar_to_typed_value(
+    symbols: &mut SymbolTable,
+    data_types: &mut Vec<DataType>,
+    values: &mut sail_plan_core::graph::ValueStore,
+    scalar: &ScalarValue,
+) -> PlanBackendResult<TypedValue> {
+    let data_type = data_type_from_arrow(symbols, data_types, &scalar.data_type())?;
+    if scalar.is_null() {
+        return Ok(TypedValue {
+            data_type,
+            value: None,
+        });
+    }
+    let val = match scalar {
+        ScalarValue::Boolean(Some(v)) => Value::Boolean(*v),
+        ScalarValue::Int8(Some(v)) => Value::Int8(*v),
+        ScalarValue::Int16(Some(v)) => Value::Int16(*v),
+        ScalarValue::Int32(Some(v)) => Value::Int32(*v),
+        ScalarValue::Int64(Some(v)) => Value::Int64(*v),
+        ScalarValue::UInt8(Some(v)) => Value::UInt8(*v),
+        ScalarValue::UInt16(Some(v)) => Value::UInt16(*v),
+        ScalarValue::UInt32(Some(v)) => Value::UInt32(*v),
+        ScalarValue::UInt64(Some(v)) => Value::UInt64(*v),
+        ScalarValue::Float16(Some(v)) => Value::Float16Bits(v.to_bits()),
+        ScalarValue::Float32(Some(v)) => Value::Float32Bits(v.to_bits()),
+        ScalarValue::Float64(Some(v)) => Value::Float64Bits(v.to_bits()),
+        ScalarValue::Decimal128(Some(v), _, _) => Value::Decimal128(*v),
+        ScalarValue::Decimal256(Some(v), _, _) => Value::Decimal256(v.to_le_bytes().to_vec()),
+        ScalarValue::Utf8(Some(v))
+        | ScalarValue::LargeUtf8(Some(v))
+        | ScalarValue::Utf8View(Some(v)) => Value::Utf8(symbols.intern(v)?),
+        ScalarValue::Binary(Some(v))
+        | ScalarValue::LargeBinary(Some(v))
+        | ScalarValue::BinaryView(Some(v))
+        | ScalarValue::FixedSizeBinary(_, Some(v)) => Value::Binary(v.clone()),
+        ScalarValue::Date32(Some(v)) => Value::Date32(*v),
+        ScalarValue::Date64(Some(v)) => Value::Date64(*v),
+        ScalarValue::Time32Second(Some(v)) | ScalarValue::Time32Millisecond(Some(v)) => {
+            Value::Time32(*v)
+        }
+        ScalarValue::Time64Microsecond(Some(v)) | ScalarValue::Time64Nanosecond(Some(v)) => {
+            Value::Time64(*v)
+        }
+        ScalarValue::TimestampSecond(Some(v), _)
+        | ScalarValue::TimestampMillisecond(Some(v), _)
+        | ScalarValue::TimestampMicrosecond(Some(v), _)
+        | ScalarValue::TimestampNanosecond(Some(v), _) => Value::Timestamp(*v),
+        ScalarValue::DurationSecond(Some(v))
+        | ScalarValue::DurationMillisecond(Some(v))
+        | ScalarValue::DurationMicrosecond(Some(v))
+        | ScalarValue::DurationNanosecond(Some(v)) => Value::Duration(*v),
+        ScalarValue::IntervalYearMonth(Some(v)) => Value::IntervalYearMonth(*v),
+        ScalarValue::IntervalDayTime(Some(v)) => Value::IntervalDayTime {
+            days: v.days,
+            milliseconds: v.milliseconds,
+        },
+        ScalarValue::IntervalMonthDayNano(Some(v)) => Value::IntervalMonthDayNano {
+            months: v.months,
+            days: v.days,
+            nanoseconds: v.nanoseconds,
+        },
+        other => {
+            return Err(PlanBackendError::Unsupported(format!(
+                "converting ScalarValue to portable TypedValue: {other:?}"
+            )));
+        }
+    };
+    let value_id = values.add(val)?;
+    Ok(TypedValue {
+        data_type,
+        value: Some(value_id),
+    })
+}
+
 pub fn typed_value_to_scalar(
     graph: &PlanGraph,
     typed_value: TypedValue,

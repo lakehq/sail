@@ -388,13 +388,13 @@ structure schedule.markers.Optional (A : Type _) where
   enabled : Bool
   inner : A
 
-/-- [sail_plan_engine::schedule::pipeline::PlanningOperation]
+/-- [sail_plan_engine::schedule::pipeline::ScheduleMode]
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 26:0-29:1
     Visibility: public -/
 @[discriminant isize]
-inductive schedule.pipeline.PlanningOperation where
-| Analyze : schedule.pipeline.PlanningOperation
-| Compile : schedule.pipeline.PlanningOperation
+inductive schedule.pipeline.ScheduleMode where
+| Analyze : schedule.pipeline.ScheduleMode
+| Compile : schedule.pipeline.ScheduleMode
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningOutput]
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 33:0-36:1
@@ -454,7 +454,7 @@ structure schedule.pipeline.ScheduleSuspension where
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 50:0-54:1
     Visibility: public -/
 structure schedule.pipeline.Continuation where
-  operation : schedule.pipeline.PlanningOperation
+  operation : schedule.pipeline.ScheduleMode
   runtime : runtime.PlanningRuntime
   state : schedule.pipeline.ScheduleSuspension
 
@@ -511,7 +511,7 @@ def schedule.steps.FinishAnalyzeStep := Unit
 /-- [sail_plan_engine::schedule::steps::SelectOperationArmStep]
     Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 331:0-333:1 -/
 structure schedule.steps.SelectOperationArmStep where
-  operation : schedule.pipeline.PlanningOperation
+  operation : schedule.pipeline.ScheduleMode
 
 /-- [sail_plan_engine::schedule::steps::FinalizeAnalysisStep]
     Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 304:0-304:39 -/

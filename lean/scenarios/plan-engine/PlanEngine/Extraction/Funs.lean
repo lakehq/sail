@@ -3070,49 +3070,46 @@ def schedule.pipeline.MAX_SOURCE_RESOLUTION_ROUNDS : Std.U32 := 512#u32
 @[global_simps, irreducible]
 def schedule.pipeline.MAX_FUNCTION_BIND_ROUNDS : Std.U32 := 256#u32
 
-/-- [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::PlanningOperation}::clone]:
+/-- [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::ScheduleMode}::clone]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:16-25:21
     Visibility: public -/
-def schedule.pipeline.PlanningOperation.Insts.CoreCloneClone.clone
-  (self : schedule.pipeline.PlanningOperation) :
-  RustM schedule.pipeline.PlanningOperation
+def schedule.pipeline.ScheduleMode.Insts.CoreCloneClone.clone
+  (self : schedule.pipeline.ScheduleMode) :
+  RustM schedule.pipeline.ScheduleMode
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::PlanningOperation}]
+/-- Trait implementation: [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::ScheduleMode}]
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:16-25:21 -/
 @[reducible]
-impl_def schedule.pipeline.PlanningOperation.Insts.CoreCloneClone :
-  core.clone.Clone schedule.pipeline.PlanningOperation := {
-  clone := schedule.pipeline.PlanningOperation.Insts.CoreCloneClone.clone
+impl_def schedule.pipeline.ScheduleMode.Insts.CoreCloneClone : core.clone.Clone
+  schedule.pipeline.ScheduleMode := {
+  clone := schedule.pipeline.ScheduleMode.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    schedule.pipeline.PlanningOperation.Insts.CoreCloneClone
+    schedule.pipeline.ScheduleMode.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_engine::schedule::pipeline::{impl core::cmp::PartialEq<sail_plan_engine::schedule::pipeline::PlanningOperation> for sail_plan_engine::schedule::pipeline::PlanningOperation}::eq]:
+/-- [sail_plan_engine::schedule::pipeline::{impl core::cmp::PartialEq<sail_plan_engine::schedule::pipeline::ScheduleMode> for sail_plan_engine::schedule::pipeline::ScheduleMode}::eq]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:29-25:38
     Visibility: public -/
-def
-  schedule.pipeline.PlanningOperation.Insts.CoreCmpPartialEqPlanningOperation.eq
-  (self : schedule.pipeline.PlanningOperation)
-  (other : schedule.pipeline.PlanningOperation) :
+def schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode.eq
+  (self : schedule.pipeline.ScheduleMode)
+  (other : schedule.pipeline.ScheduleMode) :
   RustM Bool
   := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   ok (self1 = other1)
 
-/-- Trait implementation: [sail_plan_engine::schedule::pipeline::{impl core::cmp::PartialEq<sail_plan_engine::schedule::pipeline::PlanningOperation> for sail_plan_engine::schedule::pipeline::PlanningOperation}]
+/-- Trait implementation: [sail_plan_engine::schedule::pipeline::{impl core::cmp::PartialEq<sail_plan_engine::schedule::pipeline::ScheduleMode> for sail_plan_engine::schedule::pipeline::ScheduleMode}]
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:29-25:38 -/
 @[reducible]
-impl_def
-  schedule.pipeline.PlanningOperation.Insts.CoreCmpPartialEqPlanningOperation :
-  core.cmp.PartialEq schedule.pipeline.PlanningOperation
-  schedule.pipeline.PlanningOperation := {
-  eq :=
-    schedule.pipeline.PlanningOperation.Insts.CoreCmpPartialEqPlanningOperation.eq
+impl_def schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode :
+  core.cmp.PartialEq schedule.pipeline.ScheduleMode
+  schedule.pipeline.ScheduleMode := {
+  eq := schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode.eq
   ne := core.cmp.PartialEq.ne.default
-    schedule.pipeline.PlanningOperation.Insts.CoreCmpPartialEqPlanningOperation
+    schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode
 }
 
 /-- [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::PlanningOutput}::clone]:
@@ -4926,9 +4923,9 @@ def
     runtime.PlanningRuntime)
   := do
   match self.operation with
-  | schedule.pipeline.PlanningOperation.Analyze =>
+  | schedule.pipeline.ScheduleMode.Analyze =>
     ok (core.result.Result.Ok (computation.Either.Left plan), _runtime)
-  | schedule.pipeline.PlanningOperation.Compile =>
+  | schedule.pipeline.ScheduleMode.Compile =>
     ok (core.result.Result.Ok (computation.Either.Right plan), _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>>> for sail_plan_engine::schedule::steps::SelectOperationArmStep}]
@@ -6797,7 +6794,7 @@ def
 /-- [sail_plan_engine::schedule::pipeline::finish_schedule_step]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 204:0-239:1 -/
 def schedule.pipeline.finish_schedule_step
-  (operation : schedule.pipeline.PlanningOperation) (max_rounds : Std.U32)
+  (operation : schedule.pipeline.ScheduleMode) (max_rounds : Std.U32)
   (runtime1 : runtime.PlanningRuntime)
   (result : core.result.Result (computation.Progress
   schedule.pipeline.PlanningOutput (computation.Either (computation.Either
@@ -6855,7 +6852,7 @@ def schedule.pipeline.finish_schedule_step
 /-- [sail_plan_engine::schedule::pipeline::build_schedule]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 141:0-202:1 -/
 def schedule.pipeline.build_schedule
-  (operation : schedule.pipeline.PlanningOperation) (max_rounds : Std.U32) :
+  (operation : schedule.pipeline.ScheduleMode) (max_rounds : Std.U32) :
   RustM (computation.then.Then (computation.then.Then (computation.loop.Loop
     (computation.then.Then (computation.pure.Pure
     schedule.steps.BindScopesAndCollectSourcesStep) (computation.branch.Branch
@@ -6901,7 +6898,7 @@ def schedule.pipeline.build_schedule
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 57:0-71:1
     Visibility: public -/
 def schedule.pipeline.start
-  (operation : schedule.pipeline.PlanningOperation)
+  (operation : schedule.pipeline.ScheduleMode)
   (input : sail_plan_core.graph.PlanGraph) :
   RustM schedule.pipeline.PlanningStep
   := do

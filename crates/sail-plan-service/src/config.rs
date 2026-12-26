@@ -9,6 +9,17 @@ use sail_python_udf::config::PySparkUdfConfig;
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn next_operation_id() -> u64 {
+    NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn current_timestamp_microseconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
 pub enum StoreAssignmentPolicy {
     Ansi,
@@ -102,9 +113,21 @@ impl ServicePlanConfig {
         }
     }
 
-    /// Allocates a fresh `PlanContext` with a monotonic operation ID for one planning run.
+    /// Allocates a fresh `PlanContext` with a monotonic operation ID and captured timestamp.
     pub fn next_plan_context(&self) -> PlanContext {
-        let operation_id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
+        let operation_id = next_operation_id();
+        let timestamp = self
+            .operation_timestamp_microseconds
+            .unwrap_or_else(current_timestamp_microseconds);
+        self.plan_context_with(operation_id, timestamp)
+    }
+
+    /// Builds a `PlanContext` using an already captured operation ID and timestamp.
+    pub fn plan_context_with(
+        &self,
+        operation_id: u64,
+        operation_timestamp_microseconds: i64,
+    ) -> PlanContext {
         let default_planning = PlanningOptions::default();
         PlanContext {
             operation_id,
@@ -112,9 +135,7 @@ impl ServicePlanConfig {
             semantic: SemanticOptions {
                 ansi_mode: self.ansi_mode,
                 case_sensitive: self.case_sensitive,
-                operation_timestamp_microseconds: self
-                    .operation_timestamp_microseconds
-                    .unwrap_or(0),
+                operation_timestamp_microseconds,
                 session_timezone: self.session_timezone.clone(),
                 default_timestamp_type_ntz: self.default_timestamp_type_ntz,
                 group_by_aliases: self.group_by_aliases,

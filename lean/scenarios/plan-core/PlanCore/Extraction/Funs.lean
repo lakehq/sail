@@ -17341,7 +17341,7 @@ impl_def graph.command.CommandEffect.Insts.CoreCmpPartialEqCommandEffect :
 }
 
 /-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 70:16-70:21
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:16-74:21
     Visibility: public -/
 def graph.PlanRoot.Insts.CoreCloneClone.clone
   (self : graph.PlanRoot) : RustM graph.PlanRoot := do
@@ -17446,7 +17446,7 @@ impl_def graph.id.RelationId.Insts.CoreCmpPartialEqRelationId :
 }
 
 /-- [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanRoot> for sail_plan_core::graph::PlanRoot}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 70:29-70:38
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:29-74:38
     Visibility: public -/
 def graph.PlanRoot.Insts.CoreCmpPartialEqPlanRoot.eq
   (self : graph.PlanRoot) (other : graph.PlanRoot) : RustM Bool := do
@@ -17469,7 +17469,7 @@ def graph.PlanRoot.Insts.CoreCmpPartialEqPlanRoot.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanRoot> for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 70:29-70:38 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:29-74:38 -/
 @[reducible]
 impl_def graph.PlanRoot.Insts.CoreCmpPartialEqPlanRoot : core.cmp.PartialEq
   graph.PlanRoot graph.PlanRoot := {
@@ -23866,6 +23866,3230 @@ def graph.compact.PlanGraph.compact
     let o ← graph.origin.Origin.none
     ok (core.result.Result.Err (error.PlanError.InvalidStorage o))
 
+/-- [sail_plan_core::graph::compare::{impl core::clone::Clone for sail_plan_core::graph::compare::ExprComparePolicy}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 17:16-17:21
+    Visibility: public -/
+def graph.compare.ExprComparePolicy.Insts.CoreCloneClone.clone
+  (self : graph.compare.ExprComparePolicy) :
+  RustM graph.compare.ExprComparePolicy
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::compare::{impl core::clone::Clone for sail_plan_core::graph::compare::ExprComparePolicy}]
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 17:16-17:21 -/
+@[reducible]
+impl_def graph.compare.ExprComparePolicy.Insts.CoreCloneClone :
+  core.clone.Clone graph.compare.ExprComparePolicy := {
+  clone := graph.compare.ExprComparePolicy.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.compare.ExprComparePolicy.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::compare::{impl core::cmp::PartialEq<sail_plan_core::graph::compare::ExprComparePolicy> for sail_plan_core::graph::compare::ExprComparePolicy}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 17:29-17:38
+    Visibility: public -/
+def graph.compare.ExprComparePolicy.Insts.CoreCmpPartialEqExprComparePolicy.eq
+  (self : graph.compare.ExprComparePolicy)
+  (other : graph.compare.ExprComparePolicy) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | graph.compare.ExprComparePolicy.UnresolvedSyntax __self_0 =>
+      match other with
+      | graph.compare.ExprComparePolicy.UnresolvedSyntax __arg1_0 =>
+        core.Bool.Insts.CoreCmpPartialEqBool.eq __self_0 __arg1_0
+      | graph.compare.ExprComparePolicy.BoundStructure => ok true
+    | graph.compare.ExprComparePolicy.BoundStructure => ok true
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::compare::{impl core::cmp::PartialEq<sail_plan_core::graph::compare::ExprComparePolicy> for sail_plan_core::graph::compare::ExprComparePolicy}]
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 17:29-17:38 -/
+@[reducible]
+impl_def
+  graph.compare.ExprComparePolicy.Insts.CoreCmpPartialEqExprComparePolicy :
+  core.cmp.PartialEq graph.compare.ExprComparePolicy
+  graph.compare.ExprComparePolicy := {
+  eq :=
+    graph.compare.ExprComparePolicy.Insts.CoreCmpPartialEqExprComparePolicy.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.compare.ExprComparePolicy.Insts.CoreCmpPartialEqExprComparePolicy
+}
+
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 21:0-24:1
+    Visibility: public -/
+def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+  (self : graph.id.ExpressionId) (other : graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  ok (self = other)
+
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::LambdaId> for sail_plan_core::graph::id::LambdaId}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1
+    Visibility: public -/
+def graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId.eq
+  (self : graph.id.LambdaId) (other : graph.id.LambdaId) : RustM Bool := do
+  ok (self = other)
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::LambdaId> for sail_plan_core::graph::id::LambdaId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1 -/
+@[reducible]
+impl_def graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId : core.cmp.PartialEq
+  graph.id.LambdaId graph.id.LambdaId := {
+  eq := graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId
+}
+
+/-- [sail_plan_core::graph::symbol::{sail_plan_core::graph::symbol::SymbolTable}::matches]:
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 78:4-90:5
+    Visibility: public -/
+def graph.symbol.SymbolTable.matches
+  (self : graph.symbol.SymbolTable) (left : graph.id.SymbolId)
+  (right : graph.id.SymbolId) (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  let o ← graph.symbol.SymbolTable.get self left
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some left_text =>
+    let o1 ← graph.symbol.SymbolTable.get self right
+    match o1 with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some right_text =>
+      if case_sensitive
+      then core.Str.Insts.CoreCmpPartialEqStr.eq left_text right_text
+      else core.str.Str.eq_ignore_ascii_case left_text right_text
+
+/-- [sail_plan_core::graph::compare::symbol_slices_match]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 644:4-651:1 -/
+@[rust_loop_body]
+def graph.compare.symbol_slices_match_loop.body
+  (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
+  (qb : Slice graph.id.SymbolId) (case_sensitive : Bool) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len qa
+  if i < i1
+  then
+    let st ← graph.access.PlanGraph.symbols graph1
+    let si ← Slice.index_usize qa i
+    let si1 ← Slice.index_usize qb i
+    let b ← graph.symbol.SymbolTable.matches st si si1 case_sensitive
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::compare::symbol_slices_match]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 644:4-651:1 -/
+@[rust_loop]
+def graph.compare.symbol_slices_match_loop
+  (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
+  (qb : Slice graph.id.SymbolId) (case_sensitive : Bool) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.compare.symbol_slices_match_loop.body graph1 qa qb
+      case_sensitive i1)
+    i
+
+/-- [sail_plan_core::graph::compare::symbol_slices_match]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 634:0-651:1 -/
+def graph.compare.symbol_slices_match
+  (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
+  (qb : Slice graph.id.SymbolId) (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  let i ← core.slice.Slice.len qa
+  let i1 ← core.slice.Slice.len qb
+  if i != i1
+  then ok false
+  else
+    graph.compare.symbol_slices_match_loop graph1 qa qb case_sensitive 0#usize
+
+/-- [sail_plan_core::graph::compare::compare_lambda_var_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 612:0-632:1 -/
+def graph.compare.compare_lambda_var_rhs
+  (graph1 : graph.PlanGraph) (name_a : Slice graph.id.SymbolId)
+  (id_a : core.option.Option graph.id.LambdaId)
+  (b : graph.expression.ExpressionKind)
+  (policy : graph.compare.ExprComparePolicy) :
+  RustM Bool
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok false
+  | graph.expression.ExpressionKind.Column _ => ok false
+  | graph.expression.ExpressionKind.OuterReference _ => ok false
+  | graph.expression.ExpressionKind.Unary _ _ => ok false
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok false
+  | graph.expression.ExpressionKind.Cast _ => ok false
+  | graph.expression.ExpressionKind.Case _ => ok false
+  | graph.expression.ExpressionKind.InList _ => ok false
+  | graph.expression.ExpressionKind.Like _ => ok false
+  | graph.expression.ExpressionKind.GetStructField _ => ok false
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok false
+  | graph.expression.ExpressionKind.UpdateFields _ => ok false
+  | graph.expression.ExpressionKind.FunctionCall _ => ok false
+  | graph.expression.ExpressionKind.Window _ => ok false
+  | graph.expression.ExpressionKind.Lambda _ => ok false
+  | graph.expression.ExpressionKind.LambdaVariable name_b id_b =>
+    match policy with
+    | graph.compare.ExprComparePolicy.UnresolvedSyntax case_sensitive =>
+      let b1 ←
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId id_a id_b
+      if b1
+      then
+        let s ← alloc.vec.Vec.as_slice name_b
+        graph.compare.symbol_slices_match graph1 name_a s case_sensitive
+      else ok false
+    | graph.compare.ExprComparePolicy.BoundStructure =>
+      let b1 ←
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId id_a id_b
+      if b1
+      then
+        let s ← alloc.vec.Vec.as_slice name_b
+        core.Slice.Insts.CoreCmpPartialEqSlice.eq
+          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId name_a s
+      else ok false
+  | graph.expression.ExpressionKind.GroupingSet _ => ok false
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok false
+  | graph.expression.ExpressionKind.Exists _ _ => ok false
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
+  | graph.expression.ExpressionKind.Wildcard _ => ok false
+  | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.Alias _ => ok false
+  | graph.expression.ExpressionKind.MultiAlias _ => ok false
+  | graph.expression.ExpressionKind.Between _ => ok false
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok false
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok false
+  | graph.expression.ExpressionKind.Placeholder _ => ok false
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok false
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok false
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok false
+  | graph.expression.ExpressionKind.SortOrder _ => ok false
+
+/-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 602:4-610:1 -/
+@[rust_loop_body]
+def graph.compare.push_sort_order_pairs_loop.body
+  (a : Slice graph.expression.SortOrderExpr)
+  (b : Slice graph.expression.SortOrderExpr)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) (Bool × (alloc.vec.Vec
+    (graph.id.ExpressionId × graph.id.ExpressionId))))
+  := do
+  let i1 ← core.slice.Slice.len a
+  if i < i1
+  then
+    let soe ← Slice.index_usize a i
+    let soe1 ← Slice.index_usize b i
+    if soe.ascending != soe1.ascending
+    then ok (done (false, stack))
+    else
+      if soe.nulls_first != soe1.nulls_first
+      then ok (done (false, stack))
+      else
+        let stack1 ←
+          alloc.vec.Vec.push stack (soe.expression, soe1.expression)
+        let i2 ← i + 1#usize
+        ok (cont (stack1, i2))
+  else ok (done (true, stack))
+
+/-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 602:4-610:1 -/
+@[rust_loop]
+def graph.compare.push_sort_order_pairs_loop
+  (a : Slice graph.expression.SortOrderExpr)
+  (b : Slice graph.expression.SortOrderExpr)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  loop
+    (fun (stack1, i1) => graph.compare.push_sort_order_pairs_loop.body a b
+      stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::compare::push_sort_order_pairs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 593:0-610:1 -/
+def graph.compare.push_sort_order_pairs
+  (a : Slice graph.expression.SortOrderExpr)
+  (b : Slice graph.expression.SortOrderExpr)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  let i ← core.slice.Slice.len a
+  let i1 ← core.slice.Slice.len b
+  if i != i1
+  then ok (false, stack)
+  else graph.compare.push_sort_order_pairs_loop a b stack 0#usize
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 21:0-24:1 -/
+@[reducible]
+impl_def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId :
+  core.cmp.PartialEq graph.id.ExpressionId graph.id.ExpressionId := {
+  eq := graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameBoundary> for sail_plan_core::graph::expression::WindowFrameBoundary}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:29-162:38
+    Visibility: public -/
+def
+  graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
+  (self : graph.expression.WindowFrameBoundary)
+  (other : graph.expression.WindowFrameBoundary) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
+    | graph.expression.WindowFrameBoundary.CurrentRow => ok true
+    | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
+    | graph.expression.WindowFrameBoundary.Preceding __self_0 =>
+      match other with
+      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
+      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
+      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
+      | graph.expression.WindowFrameBoundary.Preceding __arg1_0 =>
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
+          __arg1_0
+      | graph.expression.WindowFrameBoundary.Following _ => ok true
+      | graph.expression.WindowFrameBoundary.Value _ => ok true
+    | graph.expression.WindowFrameBoundary.Following __self_0 =>
+      match other with
+      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
+      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
+      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
+      | graph.expression.WindowFrameBoundary.Preceding _ => ok true
+      | graph.expression.WindowFrameBoundary.Following __arg1_0 =>
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
+          __arg1_0
+      | graph.expression.WindowFrameBoundary.Value _ => ok true
+    | graph.expression.WindowFrameBoundary.Value __self_0 =>
+      match other with
+      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
+      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
+      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
+      | graph.expression.WindowFrameBoundary.Preceding _ => ok true
+      | graph.expression.WindowFrameBoundary.Following _ => ok true
+      | graph.expression.WindowFrameBoundary.Value __arg1_0 =>
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
+          __arg1_0
+  else ok false
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:29-155:38
+    Visibility: public -/
+def graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
+  (self : graph.expression.WindowFrameKind)
+  (other : graph.expression.WindowFrameKind) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrame> for sail_plan_core::graph::expression::WindowFrame}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 173:29-173:38
+    Visibility: public -/
+def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame.eq
+  (self : graph.expression.WindowFrame) (other : graph.expression.WindowFrame)
+  :
+  RustM Bool
+  := do
+  let b ←
+    graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
+      self.kind other.kind
+  if b
+  then
+    let b1 ←
+      graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
+        self.lower other.lower
+    if b1
+    then
+      graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
+        self.upper other.upper
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrame> for sail_plan_core::graph::expression::WindowFrame}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 173:29-173:38 -/
+@[reducible]
+impl_def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame :
+  core.cmp.PartialEq graph.expression.WindowFrame graph.expression.WindowFrame
+  := {
+  eq := graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame
+}
+
+/-- [sail_plan_core::graph::compare::compare_optional_window_frame]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 574:0-576:1 -/
+def graph.compare.compare_optional_window_frame
+  (a : core.option.Option graph.expression.WindowFrame)
+  (b : core.option.Option graph.expression.WindowFrame) :
+  RustM Bool
+  := do
+  core.option.Option.Insts.CoreCmpPartialEqOption.eq
+    graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame a b
+
+/-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 560:12-563:13 -/
+@[rust_loop_body]
+def graph.compare.compare_window_spec_loop0.body
+  (ca : alloc.vec.Vec graph.id.ExpressionId)
+  (cb : alloc.vec.Vec graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) (alloc.vec.Vec (graph.id.ExpressionId
+    × graph.id.ExpressionId)))
+  := do
+  let i1 ← alloc.vec.Vec.len ca
+  if i < i1
+  then
+    let ei ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.id.ExpressionId)
+        ca i
+    let ei1 ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.id.ExpressionId)
+        cb i
+    let stack1 ← alloc.vec.Vec.push stack (ei, ei1)
+    let i2 ← i + 1#usize
+    ok (cont (stack1, i2))
+  else ok (done stack)
+
+/-- [sail_plan_core::graph::compare::compare_window_spec]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 560:12-563:13 -/
+@[rust_loop]
+def graph.compare.compare_window_spec_loop0
+  (ca : alloc.vec.Vec graph.id.ExpressionId)
+  (cb : alloc.vec.Vec graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  := do
+  loop
+    (fun (stack1, i1) => graph.compare.compare_window_spec_loop0.body ca cb
+      stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 1:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 565:12-568:13 -/
+@[rust_loop_body]
+def graph.compare.compare_window_spec_loop1.body
+  (pa : alloc.vec.Vec graph.id.ExpressionId)
+  (pb : alloc.vec.Vec graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (j : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) (alloc.vec.Vec (graph.id.ExpressionId
+    × graph.id.ExpressionId)))
+  := do
+  let i ← alloc.vec.Vec.len pa
+  if j < i
+  then
+    let ei ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.id.ExpressionId)
+        pa j
+    let ei1 ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.id.ExpressionId)
+        pb j
+    let stack1 ← alloc.vec.Vec.push stack (ei, ei1)
+    let j1 ← j + 1#usize
+    ok (cont (stack1, j1))
+  else ok (done stack)
+
+/-- [sail_plan_core::graph::compare::compare_window_spec]: loop 1:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 565:12-568:13 -/
+@[rust_loop]
+def graph.compare.compare_window_spec_loop1
+  (pa : alloc.vec.Vec graph.id.ExpressionId)
+  (pb : alloc.vec.Vec graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (j : Std.Usize) :
+  RustM (alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  := do
+  loop
+    (fun (stack1, j1) => graph.compare.compare_window_spec_loop1.body pa pb
+      stack1 j1)
+    (stack, j)
+
+/-- [sail_plan_core::graph::compare::compare_window_spec]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 530:0-572:1 -/
+def graph.compare.compare_window_spec
+  (sa : graph.expression.WindowSpec) (sb : graph.expression.WindowSpec)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match sa with
+  | graph.expression.WindowSpec.Named na =>
+    match sb with
+    | graph.expression.WindowSpec.Named nb =>
+      let b ← graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq na nb
+      if b
+      then ok (true, stack)
+      else ok (false, stack)
+    | graph.expression.WindowSpec.Inline _ _ _ _ => ok (false, stack)
+  | graph.expression.WindowSpec.Inline ca pa oa fa =>
+    match sb with
+    | graph.expression.WindowSpec.Named _ => ok (false, stack)
+    | graph.expression.WindowSpec.Inline cb pb ob fb =>
+      let i ← alloc.vec.Vec.len ca
+      let i1 ← alloc.vec.Vec.len cb
+      if i != i1
+      then ok (false, stack)
+      else
+        let i2 ← alloc.vec.Vec.len pa
+        let i3 ← alloc.vec.Vec.len pb
+        if i2 != i3
+        then ok (false, stack)
+        else
+          let i4 ← alloc.vec.Vec.len oa
+          let i5 ← alloc.vec.Vec.len ob
+          if i4 != i5
+          then ok (false, stack)
+          else
+            let b ← graph.compare.compare_optional_window_frame fa fb
+            if b
+            then
+              let stack1 ←
+                graph.compare.compare_window_spec_loop0 ca cb stack 0#usize
+              let stack2 ←
+                graph.compare.compare_window_spec_loop1 pa pb stack1 0#usize
+              let s ← alloc.vec.Vec.as_slice oa
+              let s1 ← alloc.vec.Vec.as_slice ob
+              graph.compare.push_sort_order_pairs s s1 stack2
+            else ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::compare_window_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 515:0-528:1 -/
+def graph.compare.compare_window_rhs
+  (wa : graph.expression.WindowExpression)
+  (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window wb =>
+    let (b1, stack1) ←
+      graph.compare.compare_window_spec wa.spec wb.spec stack
+    if b1
+    then
+      let stack2 ← alloc.vec.Vec.push stack1 (wa.function, wb.function)
+      ok (true, stack2)
+    else ok (false, stack1)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::push_optional_expr_pair]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 578:0-591:1 -/
+def graph.compare.push_optional_expr_pair
+  (a : core.option.Option graph.id.ExpressionId)
+  (b : core.option.Option graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match a with
+  | core.option.Option.None =>
+    match b with
+    | core.option.Option.None => ok (true, stack)
+    | core.option.Option.Some _ => ok (false, stack)
+  | core.option.Option.Some ea =>
+    match b with
+    | core.option.Option.None => ok (false, stack)
+    | core.option.Option.Some eb =>
+      let stack1 ← alloc.vec.Vec.push stack (ea, eb)
+      ok (true, stack1)
+
+/-- [sail_plan_core::graph::compare::optional_symbol_matches]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 497:0-513:1 -/
+def graph.compare.optional_symbol_matches
+  (graph1 : graph.PlanGraph) (a : core.option.Option graph.id.SymbolId)
+  (b : core.option.Option graph.id.SymbolId)
+  (policy : graph.compare.ExprComparePolicy) :
+  RustM Bool
+  := do
+  match a with
+  | core.option.Option.None =>
+    match b with
+    | core.option.Option.None => ok true
+    | core.option.Option.Some _ => ok false
+  | core.option.Option.Some sa =>
+    match b with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some sb =>
+      match policy with
+      | graph.compare.ExprComparePolicy.UnresolvedSyntax case_sensitive =>
+        let st ← graph.access.PlanGraph.symbols graph1
+        graph.symbol.SymbolTable.matches st sa sb case_sensitive
+      | graph.compare.ExprComparePolicy.BoundStructure =>
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq sa sb
+
+/-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 487:4-495:1 -/
+@[rust_loop_body]
+def graph.compare.push_call_argument_pairs_loop.body
+  (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
+  (args_b : Slice graph.expression.CallArgument)
+  (policy : graph.compare.ExprComparePolicy)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (k : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) (Bool × (alloc.vec.Vec
+    (graph.id.ExpressionId × graph.id.ExpressionId))))
+  := do
+  let i ← core.slice.Slice.len args_a
+  if k < i
+  then
+    let ca ← Slice.index_usize args_a k
+    let ca1 ← Slice.index_usize args_b k
+    let b ←
+      graph.compare.optional_symbol_matches graph1 ca.name ca1.name policy
+    if b
+    then
+      let stack1 ← alloc.vec.Vec.push stack (ca.expression, ca1.expression)
+      let k1 ← k + 1#usize
+      ok (cont (stack1, k1))
+    else ok (done (false, stack))
+  else ok (done (true, stack))
+
+/-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 487:4-495:1 -/
+@[rust_loop]
+def graph.compare.push_call_argument_pairs_loop
+  (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
+  (args_b : Slice graph.expression.CallArgument)
+  (policy : graph.compare.ExprComparePolicy)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (k : Std.Usize) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  loop
+    (fun (stack1, k1) => graph.compare.push_call_argument_pairs_loop.body
+      graph1 args_a args_b policy stack1 k1)
+    (stack, k)
+
+/-- [sail_plan_core::graph::compare::push_call_argument_pairs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 476:0-495:1 -/
+def graph.compare.push_call_argument_pairs
+  (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
+  (args_b : Slice graph.expression.CallArgument)
+  (policy : graph.compare.ExprComparePolicy)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  let i ← core.slice.Slice.len args_a
+  let i1 ← core.slice.Slice.len args_b
+  if i != i1
+  then ok (false, stack)
+  else
+    graph.compare.push_call_argument_pairs_loop graph1 args_a args_b policy
+      stack 0#usize
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SortOrderExpr> for sail_plan_core::graph::expression::SortOrderExpr}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:29-145:38
+    Visibility: public -/
+def graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr.eq
+  (self : graph.expression.SortOrderExpr)
+  (other : graph.expression.SortOrderExpr) :
+  RustM Bool
+  := do
+  if self.ascending = other.ascending
+  then
+    if self.nulls_first = other.nulls_first
+    then
+      if self.explicit_direction = other.explicit_direction
+      then
+        if self.explicit_nulls = other.explicit_nulls
+        then
+          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+            self.expression other.expression
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SortOrderExpr> for sail_plan_core::graph::expression::SortOrderExpr}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:29-145:38 -/
+@[reducible]
+impl_def graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr :
+  core.cmp.PartialEq graph.expression.SortOrderExpr
+  graph.expression.SortOrderExpr := {
+  eq := graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:23-200:32
+    Visibility: public -/
+def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
+  (self : graph.expression.FunctionSyntax)
+  (other : graph.expression.FunctionSyntax) :
+  RustM Bool
+  := do
+  if self.is_distinct = other.is_distinct
+  then
+    if self.is_user_defined = other.is_user_defined
+    then
+      let b ←
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name 
+          other.name
+      if b
+      then
+        let b1 ←
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            core.Bool.Insts.CoreCmpPartialEqBool self.is_internal
+            other.is_internal
+        if b1
+        then
+          let b2 ←
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
+              other.ignore_nulls
+          if b2
+          then
+            let b3 ←
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+                self.filter other.filter
+            if b3
+            then
+              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
+                self.order_by other.order_by
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:23-200:32 -/
+@[reducible]
+impl_def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax :
+  core.cmp.PartialEq graph.expression.FunctionSyntax
+  graph.expression.FunctionSyntax := {
+  eq := graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax
+}
+
+/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionKind> for sail_plan_core::graph::resources::FunctionKind}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 99:29-99:38
+    Visibility: public -/
+def graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
+  (self : graph.resources.FunctionKind) (other : graph.resources.FunctionKind)
+  :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionOptions> for sail_plan_core::graph::resources::FunctionOptions}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 81:29-81:38
+    Visibility: public -/
+def graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
+  (self : graph.resources.FunctionOptions)
+  (other : graph.resources.FunctionOptions) :
+  RustM Bool
+  := do
+  if self.deterministic = other.deterministic
+  then
+    if self.strict = other.strict
+    then ok (self.fallible = other.fallible)
+    else ok false
+  else ok false
+
+/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionKey> for sail_plan_core::graph::resources::FunctionKey}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 74:29-74:38
+    Visibility: public -/
+def graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq
+  (self : graph.resources.FunctionKey) (other : graph.resources.FunctionKey) :
+  RustM Bool
+  := do
+  if self.version = other.version
+  then graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name other.name
+  else ok false
+
+/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionPrimitiveKey> for sail_plan_core::graph::resources::FunctionPrimitiveKey}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 67:29-67:38
+    Visibility: public -/
+def
+  graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
+  (self : graph.resources.FunctionPrimitiveKey)
+  (other : graph.resources.FunctionPrimitiveKey) :
+  RustM Bool
+  := do
+  if self.version = other.version
+  then graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name other.name
+  else ok false
+
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::FunctionId> for sail_plan_core::graph::id::FunctionId}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1
+    Visibility: public -/
+def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
+  (self : graph.id.FunctionId) (other : graph.id.FunctionId) : RustM Bool := do
+  ok (self = other)
+
+/-- [sail_plan_core::graph::compare::function_definitions_match]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 460:0-474:1 -/
+def graph.compare.function_definitions_match
+  (graph1 : graph.PlanGraph) (ida : graph.id.FunctionId)
+  (idb : graph.id.FunctionId) :
+  RustM Bool
+  := do
+  let b ← graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq ida idb
+  if b
+  then ok true
+  else
+    let pr ← graph.access.PlanGraph.resources graph1
+    let o ← graph.resources.PlanResources.function pr ida
+    match o with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some da =>
+      let o1 ← graph.resources.PlanResources.function pr idb
+      match o1 with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some db =>
+        let b1 ←
+          graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq
+            da.key db.key
+        if b1
+        then
+          let b2 ←
+            graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
+              da.primitive db.primitive
+          if b2
+          then
+            let b3 ←
+              graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
+                da.kind db.kind
+            if b3
+            then
+              graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
+                da.options db.options
+            else ok false
+          else ok false
+        else ok false
+
+/-- [sail_plan_core::graph::compare::compare_function_targets]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 436:0-458:1 -/
+def graph.compare.compare_function_targets
+  (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
+  (fb : graph.expression.FunctionCall)
+  (policy : graph.compare.ExprComparePolicy) :
+  RustM Bool
+  := do
+  match fa.function with
+  | graph.deferred.Deferred.Pending sa =>
+    match fb.function with
+    | graph.deferred.Deferred.Pending sb =>
+      match policy with
+      | graph.compare.ExprComparePolicy.UnresolvedSyntax _ =>
+        if sa.is_distinct = sb.is_distinct
+        then
+          let b ←
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              core.Bool.Insts.CoreCmpPartialEqBool sa.ignore_nulls
+              sb.ignore_nulls
+          if b
+          then
+            if sa.is_user_defined = sb.is_user_defined
+            then
+              let b1 ←
+                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                  core.Bool.Insts.CoreCmpPartialEqBool sa.is_internal
+                  sb.is_internal
+              if b1
+              then
+                let s ← alloc.vec.Vec.as_slice sa.name
+                let s1 ← alloc.vec.Vec.as_slice sb.name
+                graph.compare.symbol_slices_match graph1 s s1 false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | graph.compare.ExprComparePolicy.BoundStructure =>
+        graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
+          sa sb
+    | graph.deferred.Deferred.Ready _ => ok false
+  | graph.deferred.Deferred.Ready ida =>
+    match fb.function with
+    | graph.deferred.Deferred.Pending _ => ok false
+    | graph.deferred.Deferred.Ready idb =>
+      graph.compare.function_definitions_match graph1 ida idb
+
+/-- [sail_plan_core::graph::compare::compare_function_call_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 401:0-434:1 -/
+def graph.compare.compare_function_call_rhs
+  (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
+  (b : graph.expression.ExpressionKind)
+  (policy : graph.compare.ExprComparePolicy)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall fb =>
+    if fa.is_distinct != fb.is_distinct
+    then ok (false, stack)
+    else
+      let b1 ←
+        core.cmp.PartialEq.ne.default
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+          core.Bool.Insts.CoreCmpPartialEqBool) fa.ignore_nulls fb.ignore_nulls
+      if b1
+      then ok (false, stack)
+      else
+        let i ← alloc.vec.Vec.len fa.arguments
+        let i1 ← alloc.vec.Vec.len fb.arguments
+        if i != i1
+        then ok (false, stack)
+        else
+          let i2 ← alloc.vec.Vec.len fa.order_by
+          let i3 ← alloc.vec.Vec.len fb.order_by
+          if i2 != i3
+          then ok (false, stack)
+          else
+            let b2 ←
+              graph.compare.compare_function_targets graph1 fa fb policy
+            if b2
+            then
+              let (b3, stack1) ←
+                graph.compare.push_optional_expr_pair fa.filter fb.filter stack
+              if b3
+              then
+                let s ← alloc.vec.Vec.as_slice fa.order_by
+                let s1 ← alloc.vec.Vec.as_slice fb.order_by
+                let (b4, stack2) ←
+                  graph.compare.push_sort_order_pairs s s1 stack1
+                if b4
+                then
+                  let s2 ← alloc.vec.Vec.as_slice fa.arguments
+                  let s3 ← alloc.vec.Vec.as_slice fb.arguments
+                  graph.compare.push_call_argument_pairs graph1 s2 s3 policy
+                    stack2
+                else ok (false, stack2)
+              else ok (false, stack1)
+            else ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::compare_extract_value_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 383:0-399:1 -/
+def graph.compare.compare_extract_value_rhs
+  (child_a : graph.id.ExpressionId) (ext_a : graph.id.ExpressionId)
+  (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue child_b ext_b =>
+    let stack1 ← alloc.vec.Vec.push stack (child_a, child_b)
+    let stack2 ← alloc.vec.Vec.push stack1 (ext_a, ext_b)
+    ok (true, stack2)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::compare_get_struct_field_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 358:0-381:1 -/
+def graph.compare.compare_get_struct_field_rhs
+  (graph1 : graph.PlanGraph) (ga : graph.expression.GetStructField)
+  (b : graph.expression.ExpressionKind)
+  (policy : graph.compare.ExprComparePolicy)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField gb =>
+    let name_matches ←
+      match policy with
+      | graph.compare.ExprComparePolicy.UnresolvedSyntax case_sensitive =>
+        do
+        let st ← graph.access.PlanGraph.symbols graph1
+        graph.symbol.SymbolTable.matches st ga.field_name gb.field_name
+          case_sensitive
+      | graph.compare.ExprComparePolicy.BoundStructure =>
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq ga.field_name
+          gb.field_name
+    if name_matches
+    then
+      let stack1 ← alloc.vec.Vec.push stack (ga.expression, gb.expression)
+      ok (true, stack1)
+    else ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::compare_like_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 338:0-356:1 -/
+def graph.compare.compare_like_rhs
+  (la : graph.expression.LikeExpression) (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like lb =>
+    if la.negated != lb.negated
+    then ok (false, stack)
+    else
+      if la.case_insensitive != lb.case_insensitive
+      then ok (false, stack)
+      else
+        let b1 ←
+          core.cmp.PartialEq.ne.default
+            (core.option.Option.Insts.CoreCmpPartialEqOption
+            core.U32.Insts.CoreCmpPartialEqU32) la.escape_char lb.escape_char
+        if b1
+        then ok (false, stack)
+        else
+          if la.is_similar_to != lb.is_similar_to
+          then ok (false, stack)
+          else
+            let stack1 ←
+              alloc.vec.Vec.push stack (la.expression, lb.expression)
+            let stack2 ← alloc.vec.Vec.push stack1 (la.pattern, lb.pattern)
+            ok (true, stack2)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 331:4-334:5 -/
+@[rust_loop_body]
+def graph.compare.compare_in_list_rhs_loop.body
+  (v : alloc.vec.Vec graph.id.ExpressionId)
+  (v1 : alloc.vec.Vec graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) (alloc.vec.Vec (graph.id.ExpressionId
+    × graph.id.ExpressionId)))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let ei ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.id.ExpressionId)
+        v i
+    let ei1 ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT graph.id.ExpressionId)
+        v1 i
+    let stack1 ← alloc.vec.Vec.push stack (ei, ei1)
+    let i2 ← i + 1#usize
+    ok (cont (stack1, i2))
+  else ok (done stack)
+
+/-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 331:4-334:5 -/
+@[rust_loop]
+def graph.compare.compare_in_list_rhs_loop
+  (v : alloc.vec.Vec graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (v1 : alloc.vec.Vec graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  := do
+  loop
+    (fun (stack1, i1) => graph.compare.compare_in_list_rhs_loop.body v v1
+      stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::compare::compare_in_list_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 318:0-336:1 -/
+def graph.compare.compare_in_list_rhs
+  (ia : graph.expression.InListExpression)
+  (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList ib =>
+    if ia.negated != ib.negated
+    then ok (false, stack)
+    else
+      let i ← alloc.vec.Vec.len ia.list
+      let i1 ← alloc.vec.Vec.len ib.list
+      if i != i1
+      then ok (false, stack)
+      else
+        let stack1 ← alloc.vec.Vec.push stack (ia.expression, ib.expression)
+        let stack2 ←
+          graph.compare.compare_in_list_rhs_loop ia.list stack1 ib.list 0#usize
+        ok (true, stack2)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::compare_case_rhs]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 310:4-314:5 -/
+@[rust_loop_body]
+def graph.compare.compare_case_rhs_loop.body
+  (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (v1 : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) (alloc.vec.Vec (graph.id.ExpressionId
+    × graph.id.ExpressionId)))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let (ei, ei1) ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (graph.id.ExpressionId
+        × graph.id.ExpressionId)) v i
+    let (ei2, ei3) ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (graph.id.ExpressionId
+        × graph.id.ExpressionId)) v1 i
+    let stack1 ← alloc.vec.Vec.push stack (ei, ei2)
+    let stack2 ← alloc.vec.Vec.push stack1 (ei1, ei3)
+    let i2 ← i + 1#usize
+    ok (cont (stack2, i2))
+  else ok (done stack)
+
+/-- [sail_plan_core::graph::compare::compare_case_rhs]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 310:4-314:5 -/
+@[rust_loop]
+def graph.compare.compare_case_rhs_loop
+  (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (v1 : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  := do
+  loop
+    (fun (stack1, i1) => graph.compare.compare_case_rhs_loop.body v v1 stack1
+      i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::compare::compare_case_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 292:0-316:1 -/
+def graph.compare.compare_case_rhs
+  (ca : graph.expression.CaseExpression) (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case cb =>
+    let i ← alloc.vec.Vec.len ca.when_then
+    let i1 ← alloc.vec.Vec.len cb.when_then
+    if i != i1
+    then ok (false, stack)
+    else
+      let (b1, stack1) ←
+        graph.compare.push_optional_expr_pair ca.operand cb.operand stack
+      if b1
+      then
+        let (b2, stack2) ←
+          graph.compare.push_optional_expr_pair ca.else_expr cb.else_expr
+            stack1
+        if b2
+        then
+          let stack3 ←
+            graph.compare.compare_case_rhs_loop ca.when_then stack2
+              cb.when_then 0#usize
+          ok (true, stack3)
+        else ok (false, stack2)
+      else ok (false, stack1)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::compare_cast_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 277:0-290:1 -/
+def graph.compare.compare_cast_rhs
+  (ca : graph.expression.CastExpression) (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast cb =>
+    let b1 ←
+      core.cmp.PartialEq.ne.default
+        graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId ca.target_type
+        cb.target_type
+    if b1
+    then ok (false, stack)
+    else
+      if ca.is_try != cb.is_try
+      then ok (false, stack)
+      else
+        let stack1 ← alloc.vec.Vec.push stack (ca.expression, cb.expression)
+        ok (true, stack1)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperator> for sail_plan_core::graph::expression::BinaryOperator}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:29-61:38
+    Visibility: public -/
+def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
+  (self : graph.expression.BinaryOperator)
+  (other : graph.expression.BinaryOperator) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperator> for sail_plan_core::graph::expression::BinaryOperator}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:29-61:38 -/
+@[reducible]
+impl_def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator :
+  core.cmp.PartialEq graph.expression.BinaryOperator
+  graph.expression.BinaryOperator := {
+  eq := graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator
+}
+
+/-- [sail_plan_core::graph::compare::compare_binary_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 254:0-275:1 -/
+def graph.compare.compare_binary_rhs
+  (oa : graph.expression.BinaryOperator) (la : graph.id.ExpressionId)
+  (ra : graph.id.ExpressionId) (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Binary ob lb rb =>
+    let b1 ←
+      core.cmp.PartialEq.ne.default
+        graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator oa
+        ob
+    if b1
+    then ok (false, stack)
+    else
+      let stack1 ← alloc.vec.Vec.push stack (ra, rb)
+      let stack2 ← alloc.vec.Vec.push stack1 (la, lb)
+      ok (true, stack2)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnaryOperator> for sail_plan_core::graph::expression::UnaryOperator}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:29-45:38
+    Visibility: public -/
+def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator.eq
+  (self : graph.expression.UnaryOperator)
+  (other : graph.expression.UnaryOperator) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnaryOperator> for sail_plan_core::graph::expression::UnaryOperator}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:29-45:38 -/
+@[reducible]
+impl_def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator :
+  core.cmp.PartialEq graph.expression.UnaryOperator
+  graph.expression.UnaryOperator := {
+  eq := graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator
+}
+
+/-- [sail_plan_core::graph::compare::compare_unary_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 234:0-252:1 -/
+def graph.compare.compare_unary_rhs
+  (oa : graph.expression.UnaryOperator) (ea : graph.id.ExpressionId)
+  (b : graph.expression.ExpressionKind)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+  | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary ob eb =>
+    let b1 ←
+      core.cmp.PartialEq.ne.default
+        graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator oa
+        ob
+    if b1
+    then ok (false, stack)
+    else let stack1 ← alloc.vec.Vec.push stack (ea, eb)
+         ok (true, stack1)
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 24:23-24:32
+    Visibility: public -/
+def graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
+  (self : graph.expression.UnresolvedColumn)
+  (other : graph.expression.UnresolvedColumn) :
+  RustM Bool
+  := do
+  if self.is_metadata_column = other.is_metadata_column
+  then
+    let b ←
+      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.qualifier
+        other.qualifier
+    if b
+    then
+      let b1 ←
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name
+          other.name
+      if b1
+      then
+        let b2 ←
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            core.I64.Insts.CoreCmpPartialEqI64 self.plan_id other.plan_id
+        if b2
+        then
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            core.Usize.Insts.CoreCmpPartialEqUsize self.resolved_index
+            other.resolved_index
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 24:23-24:32 -/
+@[reducible]
+impl_def
+  graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn :
+  core.cmp.PartialEq graph.expression.UnresolvedColumn
+  graph.expression.UnresolvedColumn := {
+  eq :=
+    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn
+}
+
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::InputIndex> for sail_plan_core::graph::id::InputIndex}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 86:0-89:1
+    Visibility: public -/
+def graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq
+  (self : graph.id.InputIndex) (other : graph.id.InputIndex) : RustM Bool := do
+  ok (self = other)
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 17:29-17:38
+    Visibility: public -/
+def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
+  (self : graph.expression.InputSlot) (other : graph.expression.InputSlot) :
+  RustM Bool
+  := do
+  if self.position = other.position
+  then
+    graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq self.input
+      other.input
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 17:29-17:38 -/
+@[reducible]
+impl_def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot :
+  core.cmp.PartialEq graph.expression.InputSlot graph.expression.InputSlot := {
+  eq := graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ColumnReference> for sail_plan_core::graph::expression::ColumnReference}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 34:23-34:32
+    Visibility: public -/
+def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
+  (self : graph.expression.ColumnReference)
+  (other : graph.expression.ColumnReference) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | graph.expression.ColumnReference.Unresolved __self_0 =>
+      match other with
+      | graph.expression.ColumnReference.Unresolved __arg1_0 =>
+        graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
+          __self_0 __arg1_0
+      | graph.expression.ColumnReference.Resolved _ => fail panic
+      | graph.expression.ColumnReference.Bound _ _ => fail panic
+    | graph.expression.ColumnReference.Resolved __self_0 =>
+      match other with
+      | graph.expression.ColumnReference.Unresolved _ => fail panic
+      | graph.expression.ColumnReference.Resolved __arg1_0 =>
+        graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq __self_0
+          __arg1_0
+      | graph.expression.ColumnReference.Bound _ _ => fail panic
+    | graph.expression.ColumnReference.Bound __self_0 __self_1 =>
+      match other with
+      | graph.expression.ColumnReference.Unresolved _ => fail panic
+      | graph.expression.ColumnReference.Resolved _ => fail panic
+      | graph.expression.ColumnReference.Bound __arg1_0 __arg1_1 =>
+        let b ←
+          graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq __self_0
+            __arg1_0
+        if b
+        then
+          graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
+            __self_1 __arg1_1
+        else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ColumnReference> for sail_plan_core::graph::expression::ColumnReference}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 34:23-34:32 -/
+@[reducible]
+impl_def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
+  : core.cmp.PartialEq graph.expression.ColumnReference
+  graph.expression.ColumnReference := {
+  eq :=
+    graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
+}
+
+/-- [sail_plan_core::graph::compare::compare_unresolved_columns]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 205:0-232:1 -/
+def graph.compare.compare_unresolved_columns
+  (graph1 : graph.PlanGraph) (ua : graph.expression.UnresolvedColumn)
+  (ub : graph.expression.UnresolvedColumn) (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  let st ← graph.access.PlanGraph.symbols graph1
+  let b ← graph.symbol.SymbolTable.matches st ua.name ub.name case_sensitive
+  if b
+  then
+    let b1 ← alloc.vec.Vec.is_empty ua.qualifier
+    if b1
+    then
+      let b2 ← core.option.Option.is_some ua.resolved_index
+      if b2
+      then
+        let b3 ← core.option.Option.is_some ub.resolved_index
+        if b3
+        then
+          let b4 ←
+            core.cmp.PartialEq.ne.default
+              (core.option.Option.Insts.CoreCmpPartialEqOption
+              core.Usize.Insts.CoreCmpPartialEqUsize) ua.resolved_index
+              ub.resolved_index
+          if b4
+          then ok false
+          else ok true
+        else ok true
+      else ok true
+    else
+      let b2 ← alloc.vec.Vec.is_empty ub.qualifier
+      if b2
+      then
+        let b3 ← core.option.Option.is_some ua.resolved_index
+        if b3
+        then
+          let b4 ← core.option.Option.is_some ub.resolved_index
+          if b4
+          then
+            let b5 ←
+              core.cmp.PartialEq.ne.default
+                (core.option.Option.Insts.CoreCmpPartialEqOption
+                core.Usize.Insts.CoreCmpPartialEqUsize) ua.resolved_index
+                ub.resolved_index
+            if b5
+            then ok false
+            else ok true
+          else ok true
+        else ok true
+      else
+        let s ← alloc.vec.Vec.as_slice ua.qualifier
+        let s1 ← alloc.vec.Vec.as_slice ub.qualifier
+        let b3 ← graph.compare.symbol_slices_match graph1 s s1 case_sensitive
+        if b3
+        then
+          let b4 ← core.option.Option.is_some ua.resolved_index
+          if b4
+          then
+            let b5 ← core.option.Option.is_some ub.resolved_index
+            if b5
+            then
+              let b6 ←
+                core.cmp.PartialEq.ne.default
+                  (core.option.Option.Insts.CoreCmpPartialEqOption
+                  core.Usize.Insts.CoreCmpPartialEqUsize) ua.resolved_index
+                  ub.resolved_index
+              if b6
+              then ok false
+              else ok true
+            else ok true
+          else ok true
+        else ok false
+  else ok false
+
+/-- [sail_plan_core::graph::compare::compare_column_syntax]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 188:0-203:1 -/
+def graph.compare.compare_column_syntax
+  (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
+  (cb : graph.expression.ColumnReference) (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  match ca with
+  | graph.expression.ColumnReference.Unresolved ua =>
+    match cb with
+    | graph.expression.ColumnReference.Unresolved ub =>
+      graph.compare.compare_unresolved_columns graph1 ua ub case_sensitive
+    | graph.expression.ColumnReference.Resolved _ => ok false
+    | graph.expression.ColumnReference.Bound _ _ => ok false
+  | graph.expression.ColumnReference.Resolved _ =>
+    graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
+      ca cb
+  | graph.expression.ColumnReference.Bound _ _ =>
+    graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
+      ca cb
+
+/-- [sail_plan_core::graph::compare::compare_column_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 171:0-186:1 -/
+def graph.compare.compare_column_rhs
+  (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
+  (b : graph.expression.ExpressionKind)
+  (policy : graph.compare.ExprComparePolicy) :
+  RustM Bool
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal _ => ok false
+  | graph.expression.ExpressionKind.Column cb =>
+    match policy with
+    | graph.compare.ExprComparePolicy.UnresolvedSyntax case_sensitive =>
+      graph.compare.compare_column_syntax graph1 ca cb case_sensitive
+    | graph.compare.ExprComparePolicy.BoundStructure =>
+      graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
+        ca cb
+  | graph.expression.ExpressionKind.OuterReference _ => ok false
+  | graph.expression.ExpressionKind.Unary _ _ => ok false
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok false
+  | graph.expression.ExpressionKind.Cast _ => ok false
+  | graph.expression.ExpressionKind.Case _ => ok false
+  | graph.expression.ExpressionKind.InList _ => ok false
+  | graph.expression.ExpressionKind.Like _ => ok false
+  | graph.expression.ExpressionKind.GetStructField _ => ok false
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok false
+  | graph.expression.ExpressionKind.UpdateFields _ => ok false
+  | graph.expression.ExpressionKind.FunctionCall _ => ok false
+  | graph.expression.ExpressionKind.Window _ => ok false
+  | graph.expression.ExpressionKind.Lambda _ => ok false
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok false
+  | graph.expression.ExpressionKind.GroupingSet _ => ok false
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok false
+  | graph.expression.ExpressionKind.Exists _ _ => ok false
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
+  | graph.expression.ExpressionKind.Wildcard _ => ok false
+  | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.Alias _ => ok false
+  | graph.expression.ExpressionKind.MultiAlias _ => ok false
+  | graph.expression.ExpressionKind.Between _ => ok false
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok false
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok false
+  | graph.expression.ExpressionKind.Placeholder _ => ok false
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok false
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok false
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok false
+  | graph.expression.ExpressionKind.SortOrder _ => ok false
+
+/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ValueId> for sail_plan_core::graph::id::ValueId}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1
+    Visibility: public -/
+def graph.id.ValueId.Insts.CoreCmpPartialEqValueId.eq
+  (self : graph.id.ValueId) (other : graph.id.ValueId) : RustM Bool := do
+  ok (self = other)
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ValueId> for sail_plan_core::graph::id::ValueId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1 -/
+@[reducible]
+impl_def graph.id.ValueId.Insts.CoreCmpPartialEqValueId : core.cmp.PartialEq
+  graph.id.ValueId graph.id.ValueId := {
+  eq := graph.id.ValueId.Insts.CoreCmpPartialEqValueId.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.id.ValueId.Insts.CoreCmpPartialEqValueId
+}
+
+/-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::Value> for sail_plan_core::graph::value::Value}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:23-10:32
+    Visibility: public -/
+def graph.value.Value.Insts.CoreCmpPartialEqValue.eq
+  (self : graph.value.Value) (other : graph.value.Value) : RustM Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | graph.value.Value.Boolean __self_0 =>
+      match other with
+      | graph.value.Value.Boolean __arg1_0 =>
+        core.Bool.Insts.CoreCmpPartialEqBool.eq __self_0 __arg1_0
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Int8 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 __arg1_0 =>
+        core.I8.Insts.CoreCmpPartialEqI8.eq __self_0 __arg1_0
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Int16 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 __arg1_0 =>
+        core.I16.Insts.CoreCmpPartialEqI16.eq __self_0 __arg1_0
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Int32 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 __arg1_0 =>
+        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Int64 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 __arg1_0 =>
+        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.UInt8 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 __arg1_0 =>
+        core.U8.Insts.CoreCmpPartialEqU8.eq __self_0 __arg1_0
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.UInt16 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 __arg1_0 =>
+        core.U16.Insts.CoreCmpPartialEqU16.eq __self_0 __arg1_0
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.UInt32 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 __arg1_0 =>
+        core.U32.Insts.CoreCmpPartialEqU32.eq __self_0 __arg1_0
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.UInt64 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 __arg1_0 =>
+        core.U64.Insts.CoreCmpPartialEqU64.eq __self_0 __arg1_0
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Float16Bits __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits __arg1_0 =>
+        core.U16.Insts.CoreCmpPartialEqU16.eq __self_0 __arg1_0
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Float32Bits __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits __arg1_0 =>
+        core.U32.Insts.CoreCmpPartialEqU32.eq __self_0 __arg1_0
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Float64Bits __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits __arg1_0 =>
+        core.U64.Insts.CoreCmpPartialEqU64.eq __self_0 __arg1_0
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Decimal128 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 __arg1_0 =>
+        core.I128.Insts.CoreCmpPartialEqI128.eq __self_0 __arg1_0
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Decimal256 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 __arg1_0 =>
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          core.U8.Insts.CoreCmpPartialEqU8 __self_0 __arg1_0
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Utf8 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 __arg1_0 =>
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq __self_0 __arg1_0
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Binary __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary __arg1_0 =>
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          core.U8.Insts.CoreCmpPartialEqU8 __self_0 __arg1_0
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Date32 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 __arg1_0 =>
+        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Date64 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 __arg1_0 =>
+        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Time32 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 __arg1_0 =>
+        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Time64 __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 __arg1_0 =>
+        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Timestamp __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp __arg1_0 =>
+        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Duration __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration __arg1_0 =>
+        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.IntervalYearMonth __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth __arg1_0 =>
+        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.IntervalDayTime __self_0 __self_1 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime __arg1_0 __arg1_1 =>
+        let b ← core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
+        if b
+        then core.I32.Insts.CoreCmpPartialEqI32.eq __self_1 __arg1_1
+        else ok false
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.IntervalMonthDayNano __self_0 __self_1 __self_2 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ← core.I32.Insts.CoreCmpPartialEqI32.eq __self_1 __arg1_1
+          if b1
+          then core.I64.Insts.CoreCmpPartialEqI64.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.List __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List __arg1_0 =>
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+          graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_0 __arg1_0
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Struct __self_0 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct __arg1_0 =>
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+          graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_0 __arg1_0
+      | graph.value.Value.Map _ _ => fail panic
+    | graph.value.Value.Map __self_0 __self_1 =>
+      match other with
+      | graph.value.Value.Boolean _ => fail panic
+      | graph.value.Value.Int8 _ => fail panic
+      | graph.value.Value.Int16 _ => fail panic
+      | graph.value.Value.Int32 _ => fail panic
+      | graph.value.Value.Int64 _ => fail panic
+      | graph.value.Value.UInt8 _ => fail panic
+      | graph.value.Value.UInt16 _ => fail panic
+      | graph.value.Value.UInt32 _ => fail panic
+      | graph.value.Value.UInt64 _ => fail panic
+      | graph.value.Value.Float16Bits _ => fail panic
+      | graph.value.Value.Float32Bits _ => fail panic
+      | graph.value.Value.Float64Bits _ => fail panic
+      | graph.value.Value.Decimal128 _ => fail panic
+      | graph.value.Value.Decimal256 _ => fail panic
+      | graph.value.Value.Utf8 _ => fail panic
+      | graph.value.Value.Binary _ => fail panic
+      | graph.value.Value.Date32 _ => fail panic
+      | graph.value.Value.Date64 _ => fail panic
+      | graph.value.Value.Time32 _ => fail panic
+      | graph.value.Value.Time64 _ => fail panic
+      | graph.value.Value.Timestamp _ => fail panic
+      | graph.value.Value.Duration _ => fail panic
+      | graph.value.Value.IntervalYearMonth _ => fail panic
+      | graph.value.Value.IntervalDayTime _ _ => fail panic
+      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
+      | graph.value.Value.List _ => fail panic
+      | graph.value.Value.Struct _ => fail panic
+      | graph.value.Value.Map __arg1_0 __arg1_1 =>
+        let b ←
+          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+            (core.option.Option.Insts.CoreCmpPartialEqOption
+            graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_0 __arg1_0
+        if b
+        then
+          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+            (core.option.Option.Insts.CoreCmpPartialEqOption
+            graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_1 __arg1_1
+        else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::Value> for sail_plan_core::graph::value::Value}]
+    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:23-10:32 -/
+@[reducible]
+impl_def graph.value.Value.Insts.CoreCmpPartialEqValue : core.cmp.PartialEq
+  graph.value.Value graph.value.Value := {
+  eq := graph.value.Value.Insts.CoreCmpPartialEqValue.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.value.Value.Insts.CoreCmpPartialEqValue
+}
+
+/-- [sail_plan_core::graph::compare::compare_literal_rhs]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 157:0-169:1 -/
+def graph.compare.compare_literal_rhs
+  (graph1 : graph.PlanGraph) (la : graph.value.TypedValue)
+  (b : graph.expression.ExpressionKind) :
+  RustM Bool
+  := do
+  match b with
+  | graph.expression.ExpressionKind.Literal lb =>
+    let b1 ←
+      core.cmp.PartialEq.ne.default
+        graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId la.data_type
+        lb.data_type
+    if b1
+    then ok false
+    else
+      match la.value with
+      | core.option.Option.None =>
+        match lb.value with
+        | core.option.Option.None => ok true
+        | core.option.Option.Some _ => ok false
+      | core.option.Option.Some va =>
+        match lb.value with
+        | core.option.Option.None => ok false
+        | core.option.Option.Some vb =>
+          let o ← graph.access.PlanGraph.value graph1 va
+          let o1 ← graph.access.PlanGraph.value graph1 vb
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            (core.Shared1A.Insts.CoreCmpPartialEqShared0B
+            graph.value.Value.Insts.CoreCmpPartialEqValue) o o1
+  | graph.expression.ExpressionKind.Column _ => ok false
+  | graph.expression.ExpressionKind.OuterReference _ => ok false
+  | graph.expression.ExpressionKind.Unary _ _ => ok false
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok false
+  | graph.expression.ExpressionKind.Cast _ => ok false
+  | graph.expression.ExpressionKind.Case _ => ok false
+  | graph.expression.ExpressionKind.InList _ => ok false
+  | graph.expression.ExpressionKind.Like _ => ok false
+  | graph.expression.ExpressionKind.GetStructField _ => ok false
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok false
+  | graph.expression.ExpressionKind.UpdateFields _ => ok false
+  | graph.expression.ExpressionKind.FunctionCall _ => ok false
+  | graph.expression.ExpressionKind.Window _ => ok false
+  | graph.expression.ExpressionKind.Lambda _ => ok false
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok false
+  | graph.expression.ExpressionKind.GroupingSet _ => ok false
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok false
+  | graph.expression.ExpressionKind.Exists _ _ => ok false
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
+  | graph.expression.ExpressionKind.Wildcard _ => ok false
+  | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.Alias _ => ok false
+  | graph.expression.ExpressionKind.MultiAlias _ => ok false
+  | graph.expression.ExpressionKind.Between _ => ok false
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok false
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok false
+  | graph.expression.ExpressionKind.Placeholder _ => ok false
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok false
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok false
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok false
+  | graph.expression.ExpressionKind.SortOrder _ => ok false
+
+/-- [sail_plan_core::graph::compare::compare_expression_kinds]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 116:0-155:1 -/
+def graph.compare.compare_expression_kinds
+  (graph1 : graph.PlanGraph) (a : graph.expression.ExpressionKind)
+  (b : graph.expression.ExpressionKind)
+  (policy : graph.compare.ExprComparePolicy)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
+  RustM (Bool × (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)))
+  := do
+  match a with
+  | graph.expression.ExpressionKind.Literal la =>
+    let b1 ← graph.compare.compare_literal_rhs graph1 la b
+    ok (b1, stack)
+  | graph.expression.ExpressionKind.Column ca =>
+    let b1 ← graph.compare.compare_column_rhs graph1 ca b policy
+    ok (b1, stack)
+  | graph.expression.ExpressionKind.OuterReference «attribute» =>
+    match b with
+    | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+    | graph.expression.ExpressionKind.OuterReference rb =>
+      let b1 ←
+        graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq «attribute»
+          rb
+      if b1
+      then ok (true, stack)
+      else ok (false, stack)
+    | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+    | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+    | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+    | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+    | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+    | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+    | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+    | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+    | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+    | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+    | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+    | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+    | graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok (false, stack)
+    | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Unary operator expression =>
+    graph.compare.compare_unary_rhs operator expression b stack
+  | graph.expression.ExpressionKind.Binary operator left right =>
+    graph.compare.compare_binary_rhs operator left right b stack
+  | graph.expression.ExpressionKind.Cast ca =>
+    graph.compare.compare_cast_rhs ca b stack
+  | graph.expression.ExpressionKind.Case ca =>
+    graph.compare.compare_case_rhs ca b stack
+  | graph.expression.ExpressionKind.InList ia =>
+    graph.compare.compare_in_list_rhs ia b stack
+  | graph.expression.ExpressionKind.Like la =>
+    graph.compare.compare_like_rhs la b stack
+  | graph.expression.ExpressionKind.GetStructField ga =>
+    graph.compare.compare_get_struct_field_rhs graph1 ga b policy stack
+  | graph.expression.ExpressionKind.ExtractValue child extraction =>
+    graph.compare.compare_extract_value_rhs child extraction b stack
+  | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+  | graph.expression.ExpressionKind.FunctionCall fa =>
+    graph.compare.compare_function_call_rhs graph1 fa b policy stack
+  | graph.expression.ExpressionKind.Window wa =>
+    graph.compare.compare_window_rhs wa b stack
+  | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+  | graph.expression.ExpressionKind.LambdaVariable «name» id =>
+    let s ← alloc.vec.Vec.as_slice «name»
+    let b1 ← graph.compare.compare_lambda_var_rhs graph1 s id b policy
+    ok (b1, stack)
+  | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+  | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok (false, stack)
+  | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
+
+/-- [sail_plan_core::graph::compare::exprs_equal]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 37:4-56:1
+    Visibility: public -/
+@[rust_loop_body]
+def graph.compare.exprs_equal_loop.body
+  (graph1 : graph.PlanGraph) (policy : graph.compare.ExprComparePolicy)
+  (max_steps : Std.Usize)
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (steps : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) Bool)
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done true)
+  | core.option.Option.Some p =>
+    let (a_id, b_id) := p
+    let b ←
+      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq a_id b_id
+    if b
+    then ok (cont (stack1, steps))
+    else
+      if steps >= max_steps
+      then ok (done false)
+      else
+        let steps1 ← steps + 1#usize
+        let o1 ← graph.access.PlanGraph.expression graph1 a_id
+        match o1 with
+        | core.option.Option.None => ok (done false)
+        | core.option.Option.Some a =>
+          let o2 ← graph.access.PlanGraph.expression graph1 b_id
+          match o2 with
+          | core.option.Option.None => ok (done false)
+          | core.option.Option.Some b1 =>
+            let (b2, stack2) ←
+              graph.compare.compare_expression_kinds graph1 a.kind b1.kind
+                policy stack1
+            if b2
+            then ok (cont (stack2, steps1))
+            else ok (done false)
+
+/-- [sail_plan_core::graph::compare::exprs_equal]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 37:4-56:1
+    Visibility: public -/
+@[rust_loop]
+def graph.compare.exprs_equal_loop
+  (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (graph1 : graph.PlanGraph) (policy : graph.compare.ExprComparePolicy)
+  (max_steps : Std.Usize) (steps : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun (stack1, steps1) => graph.compare.exprs_equal_loop.body graph1 policy
+      max_steps stack1 steps1)
+    (stack, steps)
+
+/-- [sail_plan_core::graph::compare::exprs_equal]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 24:0-56:1
+    Visibility: public -/
+def graph.compare.exprs_equal
+  (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
+  (right : graph.id.ExpressionId) (policy : graph.compare.ExprComparePolicy) :
+  RustM Bool
+  := do
+  let b ←
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq left right
+  if b
+  then ok true
+  else
+    let y ←
+      lift (Std.Array.to_slice (Array.make 1#usize [ (left, right) ] : Array
+        (graph.id.ExpressionId × graph.id.ExpressionId) 1#usize))
+    let ret ← alloc.slice.Slice.into_vec y
+    let s ← graph.access.PlanGraph.expressions graph1
+    let i ← core.slice.Slice.len s
+    let doubled ← core.num.Usize.saturating_mul i 2#usize
+    let max_steps ← if doubled > 256#usize
+                      then ok doubled
+                      else ok 256#usize
+    graph.compare.exprs_equal_loop ret graph1 policy max_steps 0#usize
+
+/-- [sail_plan_core::graph::compare::exprs_equal_syntax]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 59:0-71:1
+    Visibility: public -/
+def graph.compare.exprs_equal_syntax
+  (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
+  (right : graph.id.ExpressionId) (case_sensitive : Bool) :
+  RustM Bool
+  := do
+  graph.compare.exprs_equal graph1 left right
+    (graph.compare.ExprComparePolicy.UnresolvedSyntax case_sensitive)
+
+/-- [sail_plan_core::graph::compare::exprs_equal_bound]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 74:0-76:1
+    Visibility: public -/
+def graph.compare.exprs_equal_bound
+  (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
+  (right : graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  graph.compare.exprs_equal graph1 left right
+    graph.compare.ExprComparePolicy.BoundStructure
+
+/-- [sail_plan_core::graph::compare::expr_is_safe_to_share]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 84:4-114:1
+    Visibility: public -/
+@[rust_loop_body]
+def graph.compare.expr_is_safe_to_share_loop.body
+  (graph1 : graph.PlanGraph) (stack : alloc.vec.Vec graph.id.ExpressionId)
+  (visited : alloc.vec.Vec Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.ExpressionId) × (alloc.vec.Vec
+    Bool)) Bool)
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done true)
+  | core.option.Option.Some id =>
+    let idx ← lift (UScalar.cast .Usize id)
+    let i ← alloc.vec.Vec.len visited
+    if idx >= i
+    then ok (done false)
+    else
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+      if b
+      then ok (cont (stack1, visited))
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+        let o1 ← graph.access.PlanGraph.expression graph1 id
+        match o1 with
+        | core.option.Option.None => ok (done false)
+        | core.option.Option.Some expr =>
+          match expr.properties with
+          | graph.deferred.Deferred.Pending _ => ok (done false)
+          | graph.deferred.Deferred.Ready props =>
+            if props.volatile
+            then ok (done false)
+            else
+              if props.fallible
+              then ok (done false)
+              else
+                let (visited1, ek, b1) ←
+                  match expr.kind with
+                  | graph.expression.ExpressionKind.Literal _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Column _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.OuterReference _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Unary _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Binary _ _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Cast _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Case _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.InList _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Like _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.GetStructField _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.ExtractValue _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.UpdateFields _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.FunctionCall _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Window _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, true)
+                  | graph.expression.ExpressionKind.Lambda _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.LambdaVariable _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.GroupingSet _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.ScalarSubquery _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, true)
+                  | graph.expression.ExpressionKind.Exists _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, true)
+                  | graph.expression.ExpressionKind.InSubquery _ _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, true)
+                  | graph.expression.ExpressionKind.Wildcard _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.TableArgument _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Alias _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.MultiAlias _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Between _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.Placeholder _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.DefaultColumnValue =>
+                    let visited2 := index_mut_back true
+                    ok (visited2,
+                      graph.expression.ExpressionKind.DefaultColumnValue,
+                      false)
+                  | graph.expression.ExpressionKind.IdentifierClause _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.SortOrder _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                if b1
+                then ok (done false)
+                else
+                  let stack2 ←
+                    graph.expression.Expression.push_children
+                      { expr with kind := ek } stack1
+                  ok (cont (stack2, visited1))
+
+/-- [sail_plan_core::graph::compare::expr_is_safe_to_share]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 84:4-114:1
+    Visibility: public -/
+@[rust_loop]
+def graph.compare.expr_is_safe_to_share_loop
+  (stack : alloc.vec.Vec graph.id.ExpressionId) (graph1 : graph.PlanGraph)
+  (visited : alloc.vec.Vec Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (stack1, visited1) => graph.compare.expr_is_safe_to_share_loop.body
+      graph1 stack1 visited1)
+    (stack, visited)
+
+/-- [sail_plan_core::graph::compare::expr_is_safe_to_share]:
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 80:0-114:1
+    Visibility: public -/
+def graph.compare.expr_is_safe_to_share
+  (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId) : RustM Bool := do
+  let s ← graph.access.PlanGraph.expressions graph1
+  let count ← core.slice.Slice.len s
+  let visited ←
+    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false count
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
+      graph.id.ExpressionId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  graph.compare.expr_is_safe_to_share_loop ret graph1 visited
+
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::SemanticOptions}]
     Source: 'crates/sail-plan-core/src/graph/context.rs', lines 6:16-6:21 -/
 @[reducible]
@@ -24247,36 +27471,6 @@ impl_def graph.expression.InputSlot.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.InputSlot.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::InputIndex> for sail_plan_core::graph::id::InputIndex}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 86:0-89:1
-    Visibility: public -/
-def graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq
-  (self : graph.id.InputIndex) (other : graph.id.InputIndex) : RustM Bool := do
-  ok (self = other)
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 17:29-17:38
-    Visibility: public -/
-def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
-  (self : graph.expression.InputSlot) (other : graph.expression.InputSlot) :
-  RustM Bool
-  := do
-  if self.position = other.position
-  then
-    graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq self.input
-      other.input
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InputSlot> for sail_plan_core::graph::expression::InputSlot}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 17:29-17:38 -/
-@[reducible]
-impl_def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot :
-  core.cmp.PartialEq graph.expression.InputSlot graph.expression.InputSlot := {
-  eq := graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot
-}
-
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnresolvedColumn}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 24:16-24:21 -/
 @[reducible]
@@ -24287,53 +27481,6 @@ impl_def graph.expression.UnresolvedColumn.Insts.CoreCloneClone :
     graph.expression.UnresolvedColumn.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 24:23-24:32
-    Visibility: public -/
-def graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
-  (self : graph.expression.UnresolvedColumn)
-  (other : graph.expression.UnresolvedColumn) :
-  RustM Bool
-  := do
-  if self.is_metadata_column = other.is_metadata_column
-  then
-    let b ←
-      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.qualifier
-        other.qualifier
-    if b
-    then
-      let b1 ←
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name
-          other.name
-      if b1
-      then
-        let b2 ←
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.I64.Insts.CoreCmpPartialEqI64 self.plan_id other.plan_id
-        if b2
-        then
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.Usize.Insts.CoreCmpPartialEqUsize self.resolved_index
-            other.resolved_index
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 24:23-24:32 -/
-@[reducible]
-impl_def
-  graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn :
-  core.cmp.PartialEq graph.expression.UnresolvedColumn
-  graph.expression.UnresolvedColumn := {
-  eq :=
-    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn
-}
-
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ColumnReference}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 34:16-34:21 -/
 @[reducible]
@@ -24342,60 +27489,6 @@ impl_def graph.expression.ColumnReference.Insts.CoreCloneClone :
   clone := graph.expression.ColumnReference.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.ColumnReference.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ColumnReference> for sail_plan_core::graph::expression::ColumnReference}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 34:23-34:32
-    Visibility: public -/
-def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
-  (self : graph.expression.ColumnReference)
-  (other : graph.expression.ColumnReference) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.expression.ColumnReference.Unresolved __self_0 =>
-      match other with
-      | graph.expression.ColumnReference.Unresolved __arg1_0 =>
-        graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn.eq
-          __self_0 __arg1_0
-      | graph.expression.ColumnReference.Resolved _ => fail panic
-      | graph.expression.ColumnReference.Bound _ _ => fail panic
-    | graph.expression.ColumnReference.Resolved __self_0 =>
-      match other with
-      | graph.expression.ColumnReference.Unresolved _ => fail panic
-      | graph.expression.ColumnReference.Resolved __arg1_0 =>
-        graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq __self_0
-          __arg1_0
-      | graph.expression.ColumnReference.Bound _ _ => fail panic
-    | graph.expression.ColumnReference.Bound __self_0 __self_1 =>
-      match other with
-      | graph.expression.ColumnReference.Unresolved _ => fail panic
-      | graph.expression.ColumnReference.Resolved _ => fail panic
-      | graph.expression.ColumnReference.Bound __arg1_0 __arg1_1 =>
-        let b ←
-          graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq __self_0
-            __arg1_0
-        if b
-        then
-          graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot.eq
-            __self_1 __arg1_1
-        else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ColumnReference> for sail_plan_core::graph::expression::ColumnReference}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 34:23-34:32 -/
-@[reducible]
-impl_def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
-  : core.cmp.PartialEq graph.expression.ColumnReference
-  graph.expression.ColumnReference := {
-  eq :=
-    graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}::clone]:
@@ -24417,29 +27510,6 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.UnaryOperator.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnaryOperator> for sail_plan_core::graph::expression::UnaryOperator}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:29-45:38
-    Visibility: public -/
-def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator.eq
-  (self : graph.expression.UnaryOperator)
-  (other : graph.expression.UnaryOperator) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnaryOperator> for sail_plan_core::graph::expression::UnaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:29-45:38 -/
-@[reducible]
-impl_def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator :
-  core.cmp.PartialEq graph.expression.UnaryOperator
-  graph.expression.UnaryOperator := {
-  eq := graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}::clone]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:16-61:21
     Visibility: public -/
@@ -24457,29 +27527,6 @@ impl_def graph.expression.BinaryOperator.Insts.CoreCloneClone :
   clone := graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.BinaryOperator.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperator> for sail_plan_core::graph::expression::BinaryOperator}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:29-61:38
-    Visibility: public -/
-def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
-  (self : graph.expression.BinaryOperator)
-  (other : graph.expression.BinaryOperator) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperator> for sail_plan_core::graph::expression::BinaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:29-61:38 -/
-@[reducible]
-impl_def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator :
-  core.cmp.PartialEq graph.expression.BinaryOperator
-  graph.expression.BinaryOperator := {
-  eq := graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperatorKind}::clone]:
@@ -24587,15 +27634,6 @@ impl_def graph.expression.CastExpression.Insts.CoreCloneClone :
     graph.expression.CastExpression.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 21:0-24:1
-    Visibility: public -/
-def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-  (self : graph.id.ExpressionId) (other : graph.id.ExpressionId) :
-  RustM Bool
-  := do
-  ok (self = other)
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastExpression> for sail_plan_core::graph::expression::CastExpression}::eq]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:29-136:38
     Visibility: public -/
@@ -24652,40 +27690,6 @@ impl_def graph.expression.SortOrderExpr.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.SortOrderExpr.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SortOrderExpr> for sail_plan_core::graph::expression::SortOrderExpr}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:29-145:38
-    Visibility: public -/
-def graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr.eq
-  (self : graph.expression.SortOrderExpr)
-  (other : graph.expression.SortOrderExpr) :
-  RustM Bool
-  := do
-  if self.ascending = other.ascending
-  then
-    if self.nulls_first = other.nulls_first
-    then
-      if self.explicit_direction = other.explicit_direction
-      then
-        if self.explicit_nulls = other.explicit_nulls
-        then
-          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-            self.expression other.expression
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SortOrderExpr> for sail_plan_core::graph::expression::SortOrderExpr}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:29-145:38 -/
-@[reducible]
-impl_def graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr :
-  core.cmp.PartialEq graph.expression.SortOrderExpr
-  graph.expression.SortOrderExpr := {
-  eq := graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameKind}::clone]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:16-155:21
     Visibility: public -/
@@ -24704,18 +27708,6 @@ impl_def graph.expression.WindowFrameKind.Insts.CoreCloneClone :
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.WindowFrameKind.Insts.CoreCloneClone
 }
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:29-155:38
-    Visibility: public -/
-def graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
-  (self : graph.expression.WindowFrameKind)
-  (other : graph.expression.WindowFrameKind) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:29-155:38 -/
@@ -24748,65 +27740,6 @@ impl_def graph.expression.WindowFrameBoundary.Insts.CoreCloneClone :
     graph.expression.WindowFrameBoundary.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 21:0-24:1 -/
-@[reducible]
-impl_def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId :
-  core.cmp.PartialEq graph.id.ExpressionId graph.id.ExpressionId := {
-  eq := graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameBoundary> for sail_plan_core::graph::expression::WindowFrameBoundary}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:29-162:38
-    Visibility: public -/
-def
-  graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
-  (self : graph.expression.WindowFrameBoundary)
-  (other : graph.expression.WindowFrameBoundary) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-    | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-    | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-    | graph.expression.WindowFrameBoundary.Preceding __self_0 =>
-      match other with
-      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-      | graph.expression.WindowFrameBoundary.Preceding __arg1_0 =>
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
-          __arg1_0
-      | graph.expression.WindowFrameBoundary.Following _ => ok true
-      | graph.expression.WindowFrameBoundary.Value _ => ok true
-    | graph.expression.WindowFrameBoundary.Following __self_0 =>
-      match other with
-      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-      | graph.expression.WindowFrameBoundary.Preceding _ => ok true
-      | graph.expression.WindowFrameBoundary.Following __arg1_0 =>
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
-          __arg1_0
-      | graph.expression.WindowFrameBoundary.Value _ => ok true
-    | graph.expression.WindowFrameBoundary.Value __self_0 =>
-      match other with
-      | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
-      | graph.expression.WindowFrameBoundary.CurrentRow => ok true
-      | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
-      | graph.expression.WindowFrameBoundary.Preceding _ => ok true
-      | graph.expression.WindowFrameBoundary.Following _ => ok true
-      | graph.expression.WindowFrameBoundary.Value __arg1_0 =>
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
-          __arg1_0
-  else ok false
-
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameBoundary> for sail_plan_core::graph::expression::WindowFrameBoundary}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:29-162:38 -/
 @[reducible]
@@ -24837,40 +27770,6 @@ impl_def graph.expression.WindowFrame.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.expression.WindowFrame.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.WindowFrame.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrame> for sail_plan_core::graph::expression::WindowFrame}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 173:29-173:38
-    Visibility: public -/
-def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame.eq
-  (self : graph.expression.WindowFrame) (other : graph.expression.WindowFrame)
-  :
-  RustM Bool
-  := do
-  let b ←
-    graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
-      self.kind other.kind
-  if b
-  then
-    let b1 ←
-      graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
-        self.lower other.lower
-    if b1
-    then
-      graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
-        self.upper other.upper
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrame> for sail_plan_core::graph::expression::WindowFrame}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 173:29-173:38 -/
-@[reducible]
-impl_def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame :
-  core.cmp.PartialEq graph.expression.WindowFrame graph.expression.WindowFrame
-  := {
-  eq := graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowSpec}::clone]:
@@ -25064,63 +27963,6 @@ impl_def graph.expression.FunctionSyntax.Insts.CoreCloneClone :
     graph.expression.FunctionSyntax.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:23-200:32
-    Visibility: public -/
-def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
-  (self : graph.expression.FunctionSyntax)
-  (other : graph.expression.FunctionSyntax) :
-  RustM Bool
-  := do
-  if self.is_distinct = other.is_distinct
-  then
-    if self.is_user_defined = other.is_user_defined
-    then
-      let b ←
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name 
-          other.name
-      if b
-      then
-        let b1 ←
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.Bool.Insts.CoreCmpPartialEqBool self.is_internal
-            other.is_internal
-        if b1
-        then
-          let b2 ←
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
-              other.ignore_nulls
-          if b2
-          then
-            let b3 ←
-              core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-                self.filter other.filter
-            if b3
-            then
-              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-                graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
-                self.order_by other.order_by
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:23-200:32 -/
-@[reducible]
-impl_def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax :
-  core.cmp.PartialEq graph.expression.FunctionSyntax
-  graph.expression.FunctionSyntax := {
-  eq := graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax
-}
-
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::FunctionSyntax}::simple]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 212:4-222:5
     Visibility: public -/
@@ -25253,13 +28095,6 @@ impl_def graph.expression.FunctionCall.Insts.CoreCloneClone : core.clone.Clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.FunctionCall.Insts.CoreCloneClone
 }
-
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::FunctionId> for sail_plan_core::graph::id::FunctionId}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1
-    Visibility: public -/
-def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
-  (self : graph.id.FunctionId) (other : graph.id.FunctionId) : RustM Bool := do
-  ok (self = other)
 
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::FunctionId> for sail_plan_core::graph::id::FunctionId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
@@ -25894,13 +28729,6 @@ impl_def graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr
   ne := core.cmp.PartialEq.ne.default
     graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr
 }
-
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::LambdaId> for sail_plan_core::graph::id::LambdaId}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1
-    Visibility: public -/
-def graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId.eq
-  (self : graph.id.LambdaId) (other : graph.id.LambdaId) : RustM Bool := do
-  ok (self = other)
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaParam> for sail_plan_core::graph::expression::LambdaParam}::eq]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 321:23-321:32
@@ -26645,23 +29473,6 @@ impl_def graph.expression.ExpressionKind.Insts.CoreCloneClone :
     graph.expression.ExpressionKind.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ValueId> for sail_plan_core::graph::id::ValueId}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1
-    Visibility: public -/
-def graph.id.ValueId.Insts.CoreCmpPartialEqValueId.eq
-  (self : graph.id.ValueId) (other : graph.id.ValueId) : RustM Bool := do
-  ok (self = other)
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ValueId> for sail_plan_core::graph::id::ValueId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1 -/
-@[reducible]
-impl_def graph.id.ValueId.Insts.CoreCmpPartialEqValueId : core.cmp.PartialEq
-  graph.id.ValueId graph.id.ValueId := {
-  eq := graph.id.ValueId.Insts.CoreCmpPartialEqValueId.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.id.ValueId.Insts.CoreCmpPartialEqValueId
-}
-
 /-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::TypedValue> for sail_plan_core::graph::value::TypedValue}::eq]:
     Source: 'crates/sail-plan-core/src/graph/value.rs', lines 53:29-53:38
     Visibility: public -/
@@ -26686,16 +29497,6 @@ impl_def graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue :
   eq := graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue.eq
   ne := core.cmp.PartialEq.ne.default
     graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::LambdaId> for sail_plan_core::graph::id::LambdaId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1 -/
-@[reducible]
-impl_def graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId : core.cmp.PartialEq
-  graph.id.LambdaId graph.id.LambdaId := {
-  eq := graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionKind> for sail_plan_core::graph::expression::ExpressionKind}::eq]:
@@ -29792,7 +32593,7 @@ impl_def graph.relation.Relation.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 77:16-77:21
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:16-81:21
     Visibility: public -/
 def graph.PlanGraph.Insts.CoreCloneClone.clone
   (self : graph.PlanGraph) : RustM graph.PlanGraph := do
@@ -29857,921 +32658,6 @@ impl_def graph.fragment.PlanFragment.Insts.CoreCloneClone : core.clone.Clone
     graph.fragment.PlanFragment.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::Value> for sail_plan_core::graph::value::Value}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:23-10:32
-    Visibility: public -/
-def graph.value.Value.Insts.CoreCmpPartialEqValue.eq
-  (self : graph.value.Value) (other : graph.value.Value) : RustM Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.value.Value.Boolean __self_0 =>
-      match other with
-      | graph.value.Value.Boolean __arg1_0 =>
-        core.Bool.Insts.CoreCmpPartialEqBool.eq __self_0 __arg1_0
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Int8 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 __arg1_0 =>
-        core.I8.Insts.CoreCmpPartialEqI8.eq __self_0 __arg1_0
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Int16 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 __arg1_0 =>
-        core.I16.Insts.CoreCmpPartialEqI16.eq __self_0 __arg1_0
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Int32 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 __arg1_0 =>
-        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Int64 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 __arg1_0 =>
-        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.UInt8 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 __arg1_0 =>
-        core.U8.Insts.CoreCmpPartialEqU8.eq __self_0 __arg1_0
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.UInt16 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 __arg1_0 =>
-        core.U16.Insts.CoreCmpPartialEqU16.eq __self_0 __arg1_0
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.UInt32 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 __arg1_0 =>
-        core.U32.Insts.CoreCmpPartialEqU32.eq __self_0 __arg1_0
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.UInt64 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 __arg1_0 =>
-        core.U64.Insts.CoreCmpPartialEqU64.eq __self_0 __arg1_0
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Float16Bits __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits __arg1_0 =>
-        core.U16.Insts.CoreCmpPartialEqU16.eq __self_0 __arg1_0
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Float32Bits __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits __arg1_0 =>
-        core.U32.Insts.CoreCmpPartialEqU32.eq __self_0 __arg1_0
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Float64Bits __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits __arg1_0 =>
-        core.U64.Insts.CoreCmpPartialEqU64.eq __self_0 __arg1_0
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Decimal128 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 __arg1_0 =>
-        core.I128.Insts.CoreCmpPartialEqI128.eq __self_0 __arg1_0
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Decimal256 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 __arg1_0 =>
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          core.U8.Insts.CoreCmpPartialEqU8 __self_0 __arg1_0
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Utf8 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 __arg1_0 =>
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq __self_0 __arg1_0
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Binary __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary __arg1_0 =>
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          core.U8.Insts.CoreCmpPartialEqU8 __self_0 __arg1_0
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Date32 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 __arg1_0 =>
-        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Date64 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 __arg1_0 =>
-        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Time32 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 __arg1_0 =>
-        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Time64 __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 __arg1_0 =>
-        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Timestamp __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp __arg1_0 =>
-        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Duration __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration __arg1_0 =>
-        core.I64.Insts.CoreCmpPartialEqI64.eq __self_0 __arg1_0
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.IntervalYearMonth __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth __arg1_0 =>
-        core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.IntervalDayTime __self_0 __self_1 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime __arg1_0 __arg1_1 =>
-        let b ← core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
-        if b
-        then core.I32.Insts.CoreCmpPartialEqI32.eq __self_1 __arg1_1
-        else ok false
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.IntervalMonthDayNano __self_0 __self_1 __self_2 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano __arg1_0 __arg1_1 __arg1_2 =>
-        let b ← core.I32.Insts.CoreCmpPartialEqI32.eq __self_0 __arg1_0
-        if b
-        then
-          let b1 ← core.I32.Insts.CoreCmpPartialEqI32.eq __self_1 __arg1_1
-          if b1
-          then core.I64.Insts.CoreCmpPartialEqI64.eq __self_2 __arg1_2
-          else ok false
-        else ok false
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.List __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List __arg1_0 =>
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          (core.option.Option.Insts.CoreCmpPartialEqOption
-          graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_0 __arg1_0
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Struct __self_0 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct __arg1_0 =>
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          (core.option.Option.Insts.CoreCmpPartialEqOption
-          graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_0 __arg1_0
-      | graph.value.Value.Map _ _ => fail panic
-    | graph.value.Value.Map __self_0 __self_1 =>
-      match other with
-      | graph.value.Value.Boolean _ => fail panic
-      | graph.value.Value.Int8 _ => fail panic
-      | graph.value.Value.Int16 _ => fail panic
-      | graph.value.Value.Int32 _ => fail panic
-      | graph.value.Value.Int64 _ => fail panic
-      | graph.value.Value.UInt8 _ => fail panic
-      | graph.value.Value.UInt16 _ => fail panic
-      | graph.value.Value.UInt32 _ => fail panic
-      | graph.value.Value.UInt64 _ => fail panic
-      | graph.value.Value.Float16Bits _ => fail panic
-      | graph.value.Value.Float32Bits _ => fail panic
-      | graph.value.Value.Float64Bits _ => fail panic
-      | graph.value.Value.Decimal128 _ => fail panic
-      | graph.value.Value.Decimal256 _ => fail panic
-      | graph.value.Value.Utf8 _ => fail panic
-      | graph.value.Value.Binary _ => fail panic
-      | graph.value.Value.Date32 _ => fail panic
-      | graph.value.Value.Date64 _ => fail panic
-      | graph.value.Value.Time32 _ => fail panic
-      | graph.value.Value.Time64 _ => fail panic
-      | graph.value.Value.Timestamp _ => fail panic
-      | graph.value.Value.Duration _ => fail panic
-      | graph.value.Value.IntervalYearMonth _ => fail panic
-      | graph.value.Value.IntervalDayTime _ _ => fail panic
-      | graph.value.Value.IntervalMonthDayNano _ _ _ => fail panic
-      | graph.value.Value.List _ => fail panic
-      | graph.value.Value.Struct _ => fail panic
-      | graph.value.Value.Map __arg1_0 __arg1_1 =>
-        let b ←
-          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-            (core.option.Option.Insts.CoreCmpPartialEqOption
-            graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_0 __arg1_0
-        if b
-        then
-          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-            (core.option.Option.Insts.CoreCmpPartialEqOption
-            graph.id.ValueId.Insts.CoreCmpPartialEqValueId) __self_1 __arg1_1
-        else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::Value> for sail_plan_core::graph::value::Value}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:23-10:32 -/
-@[reducible]
-impl_def graph.value.Value.Insts.CoreCmpPartialEqValue : core.cmp.PartialEq
-  graph.value.Value graph.value.Value := {
-  eq := graph.value.Value.Insts.CoreCmpPartialEqValue.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.value.Value.Insts.CoreCmpPartialEqValue
-}
-
 /-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::ValueStore> for sail_plan_core::graph::value::ValueStore}::eq]:
     Source: 'crates/sail-plan-core/src/graph/value.rs', lines 60:23-60:32
     Visibility: public -/
@@ -30791,57 +32677,6 @@ def graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable.eq
   := do
   alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
     alloc.string.String.Insts.CoreCmpPartialEqString self.entries other.entries
-
-/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionKind> for sail_plan_core::graph::resources::FunctionKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 99:29-99:38
-    Visibility: public -/
-def graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
-  (self : graph.resources.FunctionKind) (other : graph.resources.FunctionKind)
-  :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionOptions> for sail_plan_core::graph::resources::FunctionOptions}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 81:29-81:38
-    Visibility: public -/
-def graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
-  (self : graph.resources.FunctionOptions)
-  (other : graph.resources.FunctionOptions) :
-  RustM Bool
-  := do
-  if self.deterministic = other.deterministic
-  then
-    if self.strict = other.strict
-    then ok (self.fallible = other.fallible)
-    else ok false
-  else ok false
-
-/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionKey> for sail_plan_core::graph::resources::FunctionKey}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 74:29-74:38
-    Visibility: public -/
-def graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq
-  (self : graph.resources.FunctionKey) (other : graph.resources.FunctionKey) :
-  RustM Bool
-  := do
-  if self.version = other.version
-  then graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name other.name
-  else ok false
-
-/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionPrimitiveKey> for sail_plan_core::graph::resources::FunctionPrimitiveKey}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 67:29-67:38
-    Visibility: public -/
-def
-  graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
-  (self : graph.resources.FunctionPrimitiveKey)
-  (other : graph.resources.FunctionPrimitiveKey) :
-  RustM Bool
-  := do
-  if self.version = other.version
-  then graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name other.name
-  else ok false
 
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionDefinition> for sail_plan_core::graph::resources::FunctionDefinition}::eq]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 109:29-109:38
@@ -35233,7 +37068,7 @@ impl_def graph.relation.Relation.Insts.CoreCmpPartialEqRelation :
 }
 
 /-- [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanGraph> for sail_plan_core::graph::PlanGraph}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 77:23-77:32
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:23-81:32
     Visibility: public -/
 def graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
   (self : graph.PlanGraph) (other : graph.PlanGraph) : RustM Bool := do
@@ -35946,7 +37781,7 @@ def graph.metadata.Metadata.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 70:16-70:21 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:16-74:21 -/
 @[reducible]
 impl_def graph.PlanRoot.Insts.CoreCloneClone : core.clone.Clone graph.PlanRoot
   := {
@@ -35956,7 +37791,7 @@ impl_def graph.PlanRoot.Insts.CoreCloneClone : core.clone.Clone graph.PlanRoot
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 77:16-77:21 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:16-81:21 -/
 @[reducible]
 impl_def graph.PlanGraph.Insts.CoreCloneClone : core.clone.Clone
   graph.PlanGraph := {
@@ -35966,7 +37801,7 @@ impl_def graph.PlanGraph.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanGraph> for sail_plan_core::graph::PlanGraph}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 77:23-77:32 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:23-81:32 -/
 @[reducible]
 impl_def graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph : core.cmp.PartialEq
   graph.PlanGraph graph.PlanGraph := {
@@ -37237,26 +39072,6 @@ def graph.symbol.SymbolTable.len
 def graph.symbol.SymbolTable.is_empty
   (self : graph.symbol.SymbolTable) : RustM Bool := do
   alloc.vec.Vec.is_empty self.entries
-
-/-- [sail_plan_core::graph::symbol::{sail_plan_core::graph::symbol::SymbolTable}::matches]:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 78:4-90:5
-    Visibility: public -/
-def graph.symbol.SymbolTable.matches
-  (self : graph.symbol.SymbolTable) (left : graph.id.SymbolId)
-  (right : graph.id.SymbolId) (case_sensitive : Bool) :
-  RustM Bool
-  := do
-  let o ← graph.symbol.SymbolTable.get self left
-  match o with
-  | core.option.Option.None => ok false
-  | core.option.Option.Some left_text =>
-    let o1 ← graph.symbol.SymbolTable.get self right
-    match o1 with
-    | core.option.Option.None => ok false
-    | core.option.Option.Some right_text =>
-      if case_sensitive
-      then core.Str.Insts.CoreCmpPartialEqStr.eq left_text right_text
-      else core.str.Str.eq_ignore_ascii_case left_text right_text
 
 /-- [sail_plan_core::graph::symbol::{impl core::default::Default for sail_plan_core::graph::symbol::SymbolTable}::default]:
     Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 94:4-96:5

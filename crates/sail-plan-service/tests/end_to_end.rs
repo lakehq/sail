@@ -484,3 +484,410 @@ async fn test_invalid_plans_and_backend_admission_rejection()
 
     Ok(())
 }
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OffsetScalarUdf {
+    name: String,
+    offset: i64,
+    signature: datafusion_expr::Signature,
+}
+
+impl OffsetScalarUdf {
+    fn new(name: impl Into<String>, offset: i64) -> Self {
+        Self {
+            name: name.into(),
+            offset,
+            signature: datafusion_expr::Signature::exact(
+                vec![DataType::Int64],
+                datafusion_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion_expr::ScalarUDFImpl for OffsetScalarUdf {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &datafusion_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion_expr::ScalarFunctionArgs,
+    ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+        let arr = args.args[0].clone().into_array(args.number_rows)?;
+        let ints = arr
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| datafusion_common::DataFusionError::Internal("expected Int64".into()))?;
+        let out: Int64Array = ints.iter().map(|v| v.map(|x| x + self.offset)).collect();
+        Ok(datafusion_expr::ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+#[derive(Debug)]
+struct CountingScalarUdf {
+    name: String,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    signature: datafusion_expr::Signature,
+}
+
+impl PartialEq for CountingScalarUdf {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && Arc::ptr_eq(&self.calls, &other.calls)
+    }
+}
+
+impl Eq for CountingScalarUdf {}
+
+impl std::hash::Hash for CountingScalarUdf {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        Arc::as_ptr(&self.calls).hash(state);
+    }
+}
+
+impl CountingScalarUdf {
+    fn new(name: impl Into<String>, calls: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            name: name.into(),
+            calls,
+            signature: datafusion_expr::Signature::any(1, datafusion_expr::Volatility::Immutable),
+        }
+    }
+}
+
+impl datafusion_expr::ScalarUDFImpl for CountingScalarUdf {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &datafusion_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion_expr::ScalarFunctionArgs,
+    ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(args.args[0].clone())
+    }
+}
+
+#[tokio::test]
+async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_plan::execute_stream;
+    use datafusion_expr::ScalarUDF;
+    use sail_plan_backend::datafusion::build_execution_plan;
+    use sail_plan_service::compile::compile_spec;
+
+    // One shared immutable built-in registry (and a session-options copy) across two sessions.
+    let shared_registry = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+    let kernels_a: Arc<dyn FunctionKernels> =
+        Arc::clone(&shared_registry) as Arc<dyn FunctionKernels>;
+    let kernels_b: Arc<dyn FunctionKernels> =
+        Arc::new(shared_registry.with_session_options(true, false, true, false));
+    let config = ServicePlanConfig::default();
+
+    let session_a = create_test_context()?;
+    let session_b = create_test_context()?;
+    session_a.register_udf(ScalarUDF::from(OffsetScalarUdf::new("add_offset", 10)));
+    session_b.register_udf(ScalarUDF::from(OffsetScalarUdf::new("add_offset", 100)));
+
+    let plan = parse_sql("SELECT add_offset(CAST(5 AS BIGINT)) AS out")?;
+
+    // Interleave compiling both plans before executing either.
+    let compiled_a = compile_spec(&session_a, &config, Arc::clone(&kernels_a), &plan).await?;
+    let compiled_b = compile_spec(&session_b, &config, Arc::clone(&kernels_b), &plan).await?;
+    assert_eq!(compiled_a.admitted.lease().bound_function_count(), 1);
+    assert_eq!(compiled_b.admitted.lease().bound_function_count(), 1);
+
+    // Re-register `add_offset` in session A AFTER plan A is compiled.
+    session_a.register_udf(ScalarUDF::from(OffsetScalarUdf::new("add_offset", 999)));
+
+    // Execute the already-bound plan A: it MUST still execute the +10 implementation.
+    let exec_a = build_execution_plan(&compiled_a.admitted, &session_a.state()).await?;
+    let batches_a: Vec<RecordBatch> = execute_stream(exec_a, session_a.task_ctx())?
+        .try_collect()
+        .await?;
+    let val_a = batches_a[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    assert_eq!(val_a, 15);
+
+    // Execute plan B: it MUST execute the +100 implementation.
+    let exec_b = build_execution_plan(&compiled_b.admitted, &session_b.state()).await?;
+    let batches_b: Vec<RecordBatch> = execute_stream(exec_b, session_b.task_ctx())?
+        .try_collect()
+        .await?;
+    let val_b = batches_b[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    assert_eq!(val_b, 105);
+
+    // Newly compiled plan on session A observes the updated +999 implementation.
+    let batches_a2: Vec<RecordBatch> =
+        execute_plan(&session_a, &config, Arc::clone(&kernels_a), &plan)
+            .await?
+            .try_collect()
+            .await?;
+    let val_a2 = batches_a2[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    assert_eq!(val_a2, 1004);
+
+    // Verify missing leased function fails backend admission.
+    let graph_a = compiled_a.admitted.graph().clone();
+    assert!(
+        AdmittedPlan::try_new(graph_a, ExecutionLease::empty(), Arc::clone(&kernels_a)).is_err()
+    );
+
+    // Verify polymorphic calls with different bound signatures do not collide.
+    let poly_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    session_a.register_udf(ScalarUDF::from(CountingScalarUdf::new(
+        "echo_any",
+        Arc::clone(&poly_calls),
+    )));
+    let poly_plan = parse_sql("SELECT echo_any(CAST(7 AS BIGINT)) AS a, echo_any('hi') AS b")?;
+    let poly_compiled =
+        compile_spec(&session_a, &config, Arc::clone(&kernels_a), &poly_plan).await?;
+    assert_eq!(poly_compiled.admitted.lease().bound_function_count(), 2);
+    assert_eq!(poly_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let poly_exec = build_execution_plan(&poly_compiled.admitted, &session_a.state()).await?;
+    let poly_batches: Vec<RecordBatch> = execute_stream(poly_exec, session_a.task_ctx())?
+        .try_collect()
+        .await?;
+    let col0 = poly_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    let col1 = poly_batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("expected StringArray")?
+        .value(0);
+    assert_eq!(col0, 7);
+    assert_eq!(col1, "hi");
+    assert_eq!(poly_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_m1_no_unsafe_udf_evaluation_during_schema_analysis_and_scope_retirement()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion_expr::ScalarUDF;
+    use sail_plan_backend::registry::{BoundFunctionImplementation, ResourceRegistry};
+
+    let context = create_test_context()?;
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+    let config = ServicePlanConfig::default();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    context.register_udf(ScalarUDF::from(CountingScalarUdf::new(
+        "side_effect_udf",
+        Arc::clone(&calls),
+    )));
+
+    let plan = parse_sql(
+        "SELECT side_effect_udf(CAST(42 AS BIGINT)) AS a, abs(side_effect_udf(CAST(-5 AS BIGINT))) AS b",
+    )?;
+    let schema = analyze_schema(&context, &config, Arc::clone(&kernels), &plan).await?;
+    assert_eq!(schema.fields().len(), 2);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Scope retirement releases unused bound functions cleanly.
+    let mut registry = ResourceRegistry::new();
+    let udf = Arc::new(ScalarUDF::from(OffsetScalarUdf::new("tmp", 1)));
+    let id1 =
+        registry.register_bound_function(10, BoundFunctionImplementation::Scalar(udf.clone()));
+    let id2 = registry.register_bound_function(20, BoundFunctionImplementation::Scalar(udf));
+    assert_eq!(registry.bound_function_count(), 2);
+    registry.retire_scope(10);
+    assert_eq!(registry.bound_function_count(), 1);
+    assert!(registry.bound_function(id1).is_none());
+    assert!(registry.bound_function(id2).is_some());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_m1_operation_timestamp_unix_epoch_and_database_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    use arrow::array::{Date32Array, TimestampMicrosecondArray};
+    use sail_catalog::provider::CreateDatabaseOptions;
+    use sail_plan_core::graph::ExpressionKind;
+    use sail_plan_service::compile::{analyze_spec, compile_spec_with_operation};
+    use sail_plan_service::operation::PlanningOperation;
+
+    let context = create_test_context()?;
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Injected Unix epoch (0) must be preserved without falling back to the wall clock,
+    // and query-stable values must materialize as typed graph literals.
+    let epoch_config = ServicePlanConfig {
+        operation_timestamp_microseconds: Some(0),
+        ..Default::default()
+    };
+    let ts_plan = parse_sql(
+        "SELECT current_timestamp() AS ts, current_date() AS dt, unix_timestamp() AS ut, \
+         current_catalog() AS cat, current_database() AS db",
+    )?;
+    let (analyzed, _) =
+        analyze_spec(&context, &epoch_config, Arc::clone(&kernels), &ts_plan).await?;
+    let literal_count = analyzed
+        .graph()
+        .expressions()
+        .iter()
+        .filter(|e| matches!(e.kind, ExpressionKind::Literal(_)))
+        .count();
+    assert!(literal_count >= 5);
+
+    let batches: Vec<RecordBatch> =
+        execute_plan(&context, &epoch_config, Arc::clone(&kernels), &ts_plan)
+            .await?
+            .try_collect()
+            .await?;
+    let ts = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .ok_or("expected TimestampMicrosecondArray")?
+        .value(0);
+    let dt = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Date32Array>()
+        .ok_or("expected Date32Array")?
+        .value(0);
+    let ut = batches[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    let cat = batches[0]
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("expected StringArray")?
+        .value(0);
+    let db = batches[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("expected StringArray")?
+        .value(0);
+    assert_eq!(ts, 0);
+    assert_eq!(dt, 0);
+    assert_eq!(ut, 0);
+    assert_eq!(cat, "sail");
+    assert_eq!(db, "default");
+
+    // 2. Active database snapshot isolation: changing the active database after creating a
+    // PlanningOperation must not change unqualified lookups or current_database() for that statement.
+    let catalog_manager = context.extension::<CatalogManager>()?;
+    for db_name in ["db_a", "db_b"] {
+        catalog_manager
+            .create_database(
+                &[db_name],
+                CreateDatabaseOptions {
+                    comment: None,
+                    location: None,
+                    if_not_exists: true,
+                    properties: vec![],
+                },
+            )
+            .await?;
+    }
+    let single_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    catalog_manager.set_default_database(vec!["db_a"]).await?;
+    register_catalog_table(
+        &context,
+        "items",
+        "mem_db_a",
+        Arc::new(MemTable::try_new(
+            Arc::clone(&single_schema),
+            vec![vec![RecordBatch::try_new(
+                Arc::clone(&single_schema),
+                vec![Arc::new(Int64Array::from(vec![10]))],
+            )?]],
+        )?),
+    )
+    .await?;
+    catalog_manager.set_default_database(vec!["db_b"]).await?;
+    register_catalog_table(
+        &context,
+        "items",
+        "mem_db_b",
+        Arc::new(MemTable::try_new(
+            Arc::clone(&single_schema),
+            vec![vec![RecordBatch::try_new(
+                Arc::clone(&single_schema),
+                vec![Arc::new(Int64Array::from(vec![20]))],
+            )?]],
+        )?),
+    )
+    .await?;
+
+    // Start the operation while db_a is active, then switch session default database to db_b.
+    catalog_manager.set_default_database(vec!["db_a"]).await?;
+    let op = PlanningOperation::new(
+        &context,
+        &ServicePlanConfig::default(),
+        Arc::clone(&kernels),
+    );
+    catalog_manager.set_default_database(vec!["db_b"]).await?;
+
+    let query = parse_sql("SELECT v, current_database() AS db FROM items")?;
+    let compiled = compile_spec_with_operation(op, &query).await?;
+    let exec =
+        sail_plan_backend::datafusion::build_execution_plan(&compiled.admitted, &context.state())
+            .await?;
+    let out_batches: Vec<RecordBatch> =
+        datafusion::physical_plan::execute_stream(exec, context.task_ctx())?
+            .try_collect()
+            .await?;
+    let v = out_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    let captured_db = out_batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or("expected StringArray")?
+        .value(0);
+    assert_eq!(v, 10);
+    assert_eq!(captured_db, "db_a");
+
+    Ok(())
+}

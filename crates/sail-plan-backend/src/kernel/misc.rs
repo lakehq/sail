@@ -27,7 +27,7 @@ use crate::kernel::expression::build_physical_expression;
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::pin_input_sort;
-use crate::registry::{ExecutionLease, FunctionKernels};
+use crate::registry::{BoundFunctionLookup, ExecutionLease, FunctionKernels};
 
 /// Builds a `MemorySourceConfig` execution plan from constant `Values` rows.
 pub fn build_values_execution_plan(
@@ -35,6 +35,7 @@ pub fn build_values_execution_plan(
     values: &Values,
     expected_schema: Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     if values.rows.is_empty() {
         return Ok(MemorySourceConfig::try_new_exec(
@@ -56,7 +57,8 @@ pub fn build_values_execution_plan(
 
     for row in &values.rows {
         for (c, &expr_id) in row.iter().enumerate() {
-            let phys = build_physical_expression(graph, expr_id, &empty_schema, kernels)?;
+            let phys =
+                build_physical_expression(graph, expr_id, &empty_schema, kernels, bound_functions)?;
             if c < num_cols {
                 let meta_json = graph
                     .expression(expr_id)
@@ -185,6 +187,7 @@ pub fn build_generate_execution_plan(
     expected_schema: Arc<arrow_schema::Schema>,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
     use datafusion::physical_plan::unnest::{ListUnnest, UnnestExec};
@@ -233,8 +236,13 @@ pub fn build_generate_execution_plan(
         GenerateKind::Explode
     };
     let raw_arg = if is_inline_wrapped || is_wrapped_explode {
-        let gen_expr =
-            build_physical_expression(graph, generate.generator, &input_schema, kernels)?;
+        let gen_expr = build_physical_expression(
+            graph,
+            generate.generator,
+            &input_schema,
+            kernels,
+            bound_functions,
+        )?;
         if let Some(sf) = gen_expr.downcast_ref::<ScalarFunctionExpr>()
             && let Some(inner) = sf.args().first()
         {
@@ -248,7 +256,13 @@ pub fn build_generate_execution_plan(
                 "generator function requires at least one argument".to_string(),
             ));
         };
-        build_physical_expression(graph, first_arg.expression, &input_schema, kernels)?
+        build_physical_expression(
+            graph,
+            first_arg.expression,
+            &input_schema,
+            kernels,
+            bound_functions,
+        )?
     };
     let (input, staged_gen_args) = stage_input_file_metadata(input, vec![raw_arg])?;
     let (input, mut staged_gen_args) = stage_seeded_random_calls(input, staged_gen_args)?;
@@ -517,6 +531,7 @@ pub fn build_repartition_execution_plan(
     rep: &Repartition,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
     default_partitions: usize,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     match &rep.kind {
@@ -546,7 +561,9 @@ pub fn build_repartition_execution_plan(
             let orig_len = input_schema.fields().len();
             let phys_exprs = exprs
                 .iter()
-                .map(|&id| build_physical_expression(graph, id, &input_schema, kernels))
+                .map(|&id| {
+                    build_physical_expression(graph, id, &input_schema, kernels, bound_functions)
+                })
                 .collect::<PlanBackendResult<Vec<_>>>()?;
             let (input, phys_exprs) = stage_input_file_metadata(input, phys_exprs)?;
             let (input, phys_exprs) = stage_seeded_random_calls(input, phys_exprs)?;

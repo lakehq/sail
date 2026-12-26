@@ -25,6 +25,8 @@ pub struct FunctionContextInput<'a> {
     pub plan_config: &'a Arc<PlanConfig>,
     pub type_ctx: &'a TypeEvalContext<'a>,
     pub session_context: Option<&'a SessionContext>,
+    pub default_catalog: Option<&'a str>,
+    pub default_database: Option<&'a [String]>,
 }
 
 pub struct ScalarFunctionInput<'a> {

@@ -64,6 +64,9 @@ fn assert_true(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
 
 fn current_catalog(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     input.arguments.zero()?;
+    if let Some(default_catalog) = input.function_context.default_catalog {
+        return Ok(lit(default_catalog.to_string()));
+    }
     let Some(session) = input.function_context.session_context else {
         return Ok(lit("sail"));
     };
@@ -73,6 +76,15 @@ fn current_catalog(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
 
 fn current_database(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     input.arguments.zero()?;
+    if let Some(default_database) = input.function_context.default_database {
+        let namespace: sail_catalog::provider::Namespace = default_database
+            .iter()
+            .map(|part| std::sync::Arc::<str>::from(part.as_str()))
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| PlanError::invalid("empty default database namespace"))?;
+        return Ok(lit(quote_namespace_if_needed(&namespace)));
+    }
     let Some(session) = input.function_context.session_context else {
         return Ok(lit("default"));
     };

@@ -26,18 +26,25 @@ use crate::error::PlanBackendResult;
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
-use crate::registry::FunctionKernels;
+use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 pub fn build_physical_sort_exprs(
     graph: &PlanGraph,
     orders: &[SortOrderExpr],
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Vec<PhysicalSortExpr>> {
     orders
         .iter()
         .map(|order| {
-            let expr = build_physical_expression(graph, order.expression, input_schema, kernels)?;
+            let expr = build_physical_expression(
+                graph,
+                order.expression,
+                input_schema,
+                kernels,
+                bound_functions,
+            )?;
             Ok(PhysicalSortExpr {
                 expr,
                 options: SortOptions {
@@ -55,10 +62,12 @@ pub fn build_sort_execution_plan(
     sort: &Sort,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
     let orig_len = input_schema.fields().len();
-    let exprs = build_physical_sort_exprs(graph, &sort.order, &input_schema, kernels)?;
+    let exprs =
+        build_physical_sort_exprs(graph, &sort.order, &input_schema, kernels, bound_functions)?;
     if exprs.is_empty() {
         return Ok(input);
     }

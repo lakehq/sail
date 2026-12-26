@@ -3211,105 +3211,7 @@ fn resolved_exprs_structurally_equal(
     left: ExpressionId,
     right: ExpressionId,
 ) -> bool {
-    if left == right {
-        return true;
-    }
-    let mut stack = Vec::new();
-    stack.push((left, right));
-    let mut steps = 0usize;
-    while let Some((a_id, b_id)) = stack.pop() {
-        if a_id == b_id {
-            continue;
-        }
-        if steps >= 128 {
-            return false;
-        }
-        steps += 1;
-        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
-            return false;
-        };
-        match (&a.kind, &b.kind) {
-            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
-                if ca != cb {
-                    return false;
-                }
-            }
-            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
-                if la.data_type != lb.data_type {
-                    return false;
-                }
-                match (la.value, lb.value) {
-                    (None, None) => {}
-                    (Some(va), Some(vb)) => {
-                        if graph.value(va) != graph.value(vb) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            (
-                ExpressionKind::Unary {
-                    operator: oa,
-                    expression: ea,
-                },
-                ExpressionKind::Unary {
-                    operator: ob,
-                    expression: eb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ea, *eb));
-            }
-            (
-                ExpressionKind::Binary {
-                    operator: oa,
-                    left: la,
-                    right: ra,
-                },
-                ExpressionKind::Binary {
-                    operator: ob,
-                    left: lb,
-                    right: rb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ra, *rb));
-                stack.push((*la, *lb));
-            }
-            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
-                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
-                    return false;
-                }
-                stack.push((ca.expression, cb.expression));
-            }
-            (ExpressionKind::GetStructField(ga), ExpressionKind::GetStructField(gb)) => {
-                if ga.field_name != gb.field_name {
-                    return false;
-                }
-                stack.push((ga.expression, gb.expression));
-            }
-            (ExpressionKind::FunctionCall(fa), ExpressionKind::FunctionCall(fb)) => {
-                if fa.function != fb.function
-                    || fa.is_distinct != fb.is_distinct
-                    || fa.arguments.len() != fb.arguments.len()
-                {
-                    return false;
-                }
-                let mut k = 0usize;
-                while k < fa.arguments.len() {
-                    stack.push((fa.arguments[k].expression, fb.arguments[k].expression));
-                    k += 1;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
+    sail_plan_core::graph::exprs_equal_bound(graph, left, right)
 }
 
 fn update_aggregate_schema(
@@ -4515,76 +4417,97 @@ fn widen_comparison_spark_compatible(
     right: &DataType,
     ansi_mode: bool,
 ) -> Option<DataType> {
-    match (left, right) {
-        (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Date32 | DataType::Date64,
-        )
-        | (
-            DataType::Date32 | DataType::Date64,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        ) => Some(DataType::Date32),
-        _ => widen_spark_compatible(left, right, ansi_mode),
+    if (is_utf8_data_type(left) && is_date_data_type(right))
+        || (is_date_data_type(left) && is_utf8_data_type(right))
+    {
+        return Some(DataType::Date32);
+    }
+    widen_spark_compatible(left, right, ansi_mode)
+}
+
+fn is_utf8_data_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+fn is_date_data_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Date32 | DataType::Date64)
+}
+
+fn extract_timestamp_parts(data_type: &DataType) -> Option<(TimeUnit, TimestampZone)> {
+    match data_type {
+        DataType::Timestamp { unit, zone } => Some((*unit, *zone)),
+        _ => None,
     }
 }
 
-fn widen_spark_compatible(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
-    match (left, right) {
-        (
-            DataType::Timestamp { unit: u1, zone: z1 },
-            DataType::Timestamp { unit: u2, zone: z2 },
-        ) => {
-            let unit = max_time_unit(*u1, *u2);
-            let zone = match (*z1, *z2) {
-                (TimestampZone::None, TimestampZone::None) => TimestampZone::None,
-                (a, b) if a == b => a,
-                _ => TimestampZone::Local,
-            };
-            Some(DataType::Timestamp { unit, zone })
-        }
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp { unit, zone })
-        | (DataType::Timestamp { unit, zone }, DataType::Date32 | DataType::Date64) => {
-            let zone = if *zone == TimestampZone::None {
-                TimestampZone::None
-            } else {
-                TimestampZone::Local
-            };
-            Some(DataType::Timestamp { unit: *unit, zone })
-        }
-        (DataType::Date32, DataType::Date64) | (DataType::Date64, DataType::Date32) => {
-            Some(DataType::Date32)
-        }
-        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, other)
-        | (other, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => {
-            if ansi_mode {
-                if is_integer_data_type(other) {
-                    return Some(DataType::Int64);
-                }
-                if is_numeric_data_type(other) {
-                    return Some(DataType::Float64);
-                }
-                match other {
-                    DataType::Boolean => Some(DataType::Boolean),
-                    DataType::Date32 | DataType::Date64 => Some(DataType::Date32),
-                    DataType::Timestamp { zone, .. } => {
-                        let zone = if *zone == TimestampZone::None {
-                            TimestampZone::None
-                        } else {
-                            TimestampZone::Local
-                        };
-                        Some(DataType::Timestamp {
-                            unit: TimeUnit::Microsecond,
-                            zone,
-                        })
-                    }
-                    _ => Some(DataType::Utf8),
-                }
-            } else {
-                Some(DataType::Utf8)
-            }
-        }
-        _ => None,
+fn normalize_timestamp_zone(zone: TimestampZone) -> TimestampZone {
+    if zone == TimestampZone::None {
+        TimestampZone::None
+    } else {
+        TimestampZone::Local
     }
+}
+
+fn widen_utf8_with_other(other: &DataType, ansi_mode: bool) -> DataType {
+    if !ansi_mode {
+        return DataType::Utf8;
+    }
+    if is_integer_data_type(other) {
+        return DataType::Int64;
+    }
+    if is_numeric_data_type(other) {
+        return DataType::Float64;
+    }
+    if matches!(other, DataType::Boolean) {
+        return DataType::Boolean;
+    }
+    if is_date_data_type(other) {
+        return DataType::Date32;
+    }
+    if let Some((_, zone)) = extract_timestamp_parts(other) {
+        return DataType::Timestamp {
+            unit: TimeUnit::Microsecond,
+            zone: normalize_timestamp_zone(zone),
+        };
+    }
+    DataType::Utf8
+}
+
+fn widen_spark_compatible(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
+    let left_ts = extract_timestamp_parts(left);
+    let right_ts = extract_timestamp_parts(right);
+    if let (Some((u1, z1)), Some((u2, z2))) = (left_ts, right_ts) {
+        let unit = max_time_unit(u1, u2);
+        let zone = if z1 == z2 { z1 } else { TimestampZone::Local };
+        return Some(DataType::Timestamp { unit, zone });
+    }
+    let left_date = is_date_data_type(left);
+    let right_date = is_date_data_type(right);
+    if left_date && let Some((unit, zone)) = right_ts {
+        return Some(DataType::Timestamp {
+            unit,
+            zone: normalize_timestamp_zone(zone),
+        });
+    }
+    if right_date && let Some((unit, zone)) = left_ts {
+        return Some(DataType::Timestamp {
+            unit,
+            zone: normalize_timestamp_zone(zone),
+        });
+    }
+    if left_date && right_date && left != right {
+        return Some(DataType::Date32);
+    }
+    if is_utf8_data_type(left) {
+        return Some(widen_utf8_with_other(right, ansi_mode));
+    }
+    if is_utf8_data_type(right) {
+        return Some(widen_utf8_with_other(left, ansi_mode));
+    }
+    None
 }
 
 type TypedCallArguments = (Vec<CallArgument>, Vec<Field>, ExpressionProperties);

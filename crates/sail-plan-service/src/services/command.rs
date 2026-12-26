@@ -76,12 +76,14 @@ use crate::migration::{TranslationAttachments, spec_data_type_to_arrow};
 ///
 /// Analysis and physical plan construction (`EXPLAIN`) never mutate catalog or storage state.
 /// All side effects execute strictly inside `ExecutionPlan::execute`.
+#[expect(clippy::too_many_arguments)]
 pub async fn resolve_command_action(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     attachments: &TranslationAttachments,
     registry: &mut ResourceRegistry,
+    scope_id: u32,
     site: u32,
     command_id: CommandId,
     graph_snapshot: &PlanGraph,
@@ -1243,7 +1245,7 @@ pub async fn resolve_command_action(
         }
     };
 
-    registry.register_site_builder(site, builder);
+    registry.register_site_builder(scope_id, site, builder);
     let mut symbols = SymbolTable::new();
     let mut data_types = Vec::new();
     let schema = schema_from_arrow(&mut symbols, &mut data_types, arrow_schema.as_ref())?;

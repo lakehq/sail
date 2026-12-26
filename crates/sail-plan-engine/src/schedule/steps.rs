@@ -34,7 +34,7 @@ use crate::schedule::markers::{
     LogicalInvariant, Optional, Plan, summarize_analyzed, summarize_columns_resolved,
     summarize_input_validated, summarize_logical_invariant,
 };
-use crate::schedule::pipeline::{PlanningOperation, PlanningOutput};
+use crate::schedule::pipeline::{PlanningOutput, ScheduleMode};
 
 // --- Phase 1a: Scope Binding & Iterative Source/View Resolution ---
 
@@ -329,7 +329,7 @@ impl
 }
 
 pub(crate) struct SelectOperationArmStep {
-    pub(crate) operation: PlanningOperation,
+    pub(crate) operation: ScheduleMode,
 }
 
 impl PureStep<Plan<AnalyzedMarker>, PlanningRuntime, PlanError> for SelectOperationArmStep {
@@ -341,8 +341,8 @@ impl PureStep<Plan<AnalyzedMarker>, PlanningRuntime, PlanError> for SelectOperat
         _runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
         match self.operation {
-            PlanningOperation::Analyze => Ok(Either::Left(plan)),
-            PlanningOperation::Compile => Ok(Either::Right(plan)),
+            ScheduleMode::Analyze => Ok(Either::Left(plan)),
+            ScheduleMode::Compile => Ok(Either::Right(plan)),
         }
     }
 }

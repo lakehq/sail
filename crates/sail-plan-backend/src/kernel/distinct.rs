@@ -19,7 +19,7 @@ use sail_plan_core::graph::{Distinct, PlanGraph, SetOpKind, SetOperation};
 
 use crate::error::PlanBackendResult;
 use crate::kernel::expression::build_physical_expression;
-use crate::registry::FunctionKernels;
+use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a physical plan for `Distinct` (full distinct or `DISTINCT ON`).
 pub fn build_distinct_execution_plan(
@@ -28,6 +28,7 @@ pub fn build_distinct_execution_plan(
     expected_schema: &arrow_schema::Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
     match &distinct.on_exprs {
@@ -37,7 +38,13 @@ pub fn build_distinct_execution_plan(
                 .iter()
                 .enumerate()
                 .map(|(i, &id)| {
-                    let phys = build_physical_expression(graph, id, &input_schema, kernels)?;
+                    let phys = build_physical_expression(
+                        graph,
+                        id,
+                        &input_schema,
+                        kernels,
+                        bound_functions,
+                    )?;
                     Ok((phys, format!("__distinct_key_{i}")))
                 })
                 .collect::<PlanBackendResult<Vec<_>>>()?;

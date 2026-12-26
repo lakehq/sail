@@ -1,29 +1,60 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::execution::FunctionRegistry;
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_plan_backend::admission::{AdmittedPlan, build_binding_key};
-use sail_plan_backend::registry::{FunctionKernels, ResourceBindingKey, ResourceRegistry};
-use sail_plan_core::graph::{Deferred, PlanGraph, RelationId, RelationKind};
+use sail_plan_backend::arrow::require_symbol;
+use sail_plan_backend::registry::{
+    FunctionKernels, ReachableResources, ResourceRegistry, parse_leased_function_id,
+};
+use sail_plan_core::graph::{
+    CommandKind, Deferred, ExpressionId, ExpressionKind, PlanGraph, PlanRoot, RelationId,
+    RelationKind,
+};
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
 use sail_plan_engine::schedule::{
-    AnalyzedPlan, DispatchPlan, PlanningOperation, PlanningOutput, PlanningStep, resume, start,
+    AnalyzedPlan, DispatchPlan, PlanningOutput, PlanningStep, ScheduleMode, resume, start,
 };
 
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::{TranslationAttachments, translate_plan_with_attachments};
+use crate::operation::{EvaluationContext, PlanningOperation};
 use crate::services::{bind_function_request, plan_scan_read_request, resolve_source_request};
 
 /// Result of compiling a query plan through the unified engine and admitting it in the backend.
 pub struct CompiledPlan {
     pub admitted: AdmittedPlan,
     pub origins: OriginMap,
+}
+
+/// Runs the analysis-only schedule inside an existing `PlanningOperation`, retaining pinned
+/// resources inside `op.registry`.
+pub async fn analyze_spec_with_operation(
+    op: &mut PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
+    let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
+    let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
+    let resolved_plan =
+        resolve_insert_defaults_in_plan(&op.context, &op.config, effective_plan).await?;
+    let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
+    let resolved_pivots = resolve_dynamic_pivots_in_plan(op, effective_plan).await?;
+    let effective_plan = resolved_pivots.as_ref().unwrap_or(effective_plan);
+    let (graph, origins, mut attachments) =
+        translate_plan_with_attachments(effective_plan, op.plan_context())?;
+    let output =
+        drive_schedule(op, &mut attachments, &origins, ScheduleMode::Analyze, graph).await?;
+    match output {
+        PlanningOutput::Analyzed(analyzed) => Ok((analyzed, origins)),
+        PlanningOutput::Dispatch(_) => Err(PlanServiceError::InvalidInput(
+            "expected analyzed output from Analyze schedule".to_string(),
+        )),
+    }
 }
 
 /// Runs the analysis-only schedule on `plan`, returning the analyzed plan, origin map, and
@@ -34,35 +65,9 @@ pub(crate) async fn analyze_spec_with_registry(
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap, ResourceRegistry)> {
-    let plan_context = config.next_plan_context();
-    let qualified_plan = qualify_write_target_in_plan(context, plan).await;
-    let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
-    let resolved_plan = resolve_insert_defaults_in_plan(context, config, effective_plan).await?;
-    let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
-    let resolved_pivots =
-        resolve_dynamic_pivots_in_plan(context, config, Arc::clone(&kernels), effective_plan)
-            .await?;
-    let effective_plan = resolved_pivots.as_ref().unwrap_or(effective_plan);
-    let (graph, origins, mut attachments) =
-        translate_plan_with_attachments(effective_plan, plan_context)?;
-    let mut registry = ResourceRegistry::new();
-    let output = drive_schedule(
-        context,
-        config,
-        Arc::clone(&kernels),
-        &mut attachments,
-        &mut registry,
-        &origins,
-        PlanningOperation::Analyze,
-        graph,
-    )
-    .await?;
-    match output {
-        PlanningOutput::Analyzed(analyzed) => Ok((analyzed, origins, registry)),
-        PlanningOutput::Dispatch(_) => Err(PlanServiceError::InvalidInput(
-            "expected analyzed output from Analyze schedule".to_string(),
-        )),
-    }
+    let mut op = PlanningOperation::new(context, config, kernels);
+    let (analyzed, origins) = analyze_spec_with_operation(&mut op, plan).await?;
+    Ok((analyzed, origins, op.registry))
 }
 
 /// Runs the analysis-only schedule on `plan`, releasing all provisional resources on completion.
@@ -72,50 +77,33 @@ pub async fn analyze_spec(
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
-    let (analyzed, origins, registry) =
-        analyze_spec_with_registry(context, config, kernels, plan).await?;
+    let mut op = PlanningOperation::new(context, config, kernels);
+    let result = analyze_spec_with_operation(&mut op, plan).await;
     // Release all provisional resources for portable analysis results.
-    drop(registry);
-    Ok((analyzed, origins))
+    drop(op);
+    result
 }
 
-/// Runs the full compilation schedule on `plan`, builds an `ExecutionLease` for reachable bindings,
-/// and validates the result through `AdmittedPlan::try_new`.
-pub async fn compile_spec(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+/// Runs the full compilation schedule inside `op`, builds an `ExecutionLease` for reachable
+/// bindings, and validates the result through `AdmittedPlan::try_new`.
+pub async fn compile_spec_with_operation(
+    mut op: PlanningOperation,
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
-    let mut pinned_config = config.clone();
-    if pinned_config.operation_timestamp_microseconds.is_none() {
-        let micros = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as i64;
-        pinned_config.operation_timestamp_microseconds = Some(micros);
-    }
-    let config = &pinned_config;
-    let plan_context = config.next_plan_context();
-    let qualified_plan = qualify_write_target_in_plan(context, plan).await;
+    let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
-    let resolved_plan = resolve_insert_defaults_in_plan(context, config, effective_plan).await?;
+    let resolved_plan =
+        resolve_insert_defaults_in_plan(&op.context, &op.config, effective_plan).await?;
     let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
-    let resolved_pivots =
-        resolve_dynamic_pivots_in_plan(context, config, Arc::clone(&kernels), effective_plan)
-            .await?;
+    let resolved_pivots = resolve_dynamic_pivots_in_plan(&op, effective_plan).await?;
     let effective_plan = resolved_pivots.as_ref().unwrap_or(effective_plan);
     let (graph, origins, mut attachments) =
-        translate_plan_with_attachments(effective_plan, plan_context)?;
-    let mut registry = ResourceRegistry::new();
+        translate_plan_with_attachments(effective_plan, op.plan_context())?;
     let output = drive_schedule(
-        context,
-        config,
-        Arc::clone(&kernels),
+        &mut op,
         &mut attachments,
-        &mut registry,
         &origins,
-        PlanningOperation::Compile,
+        ScheduleMode::Compile,
         graph,
     )
     .await?;
@@ -127,23 +115,32 @@ pub async fn compile_spec(
             ));
         }
     };
-    let reachable_keys = collect_reachable_source_keys(dispatch.graph())?;
-    let lease = registry.into_execution_lease(&reachable_keys)?;
-    let admitted = AdmittedPlan::try_new(dispatch.into_graph(), lease, kernels)?;
+    let reachable = collect_reachable_resources(dispatch.graph())?;
+    let lease = op.registry.into_execution_lease(&reachable)?;
+    let admitted = AdmittedPlan::try_new(dispatch.into_graph(), lease, op.kernels)?;
     Ok(CompiledPlan { admitted, origins })
 }
 
-async fn drive_schedule(
+/// Runs the full compilation schedule on `plan`, builds an `ExecutionLease` for reachable bindings,
+/// and validates the result through `AdmittedPlan::try_new`.
+pub async fn compile_spec(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<CompiledPlan> {
+    let op = PlanningOperation::new(context, config, kernels);
+    compile_spec_with_operation(op, plan).await
+}
+
+async fn drive_schedule(
+    op: &mut PlanningOperation,
     attachments: &mut TranslationAttachments,
-    registry: &mut ResourceRegistry,
     origins: &OriginMap,
-    operation: PlanningOperation,
+    mode: ScheduleMode,
     graph: PlanGraph,
 ) -> PlanServiceResult<PlanningOutput> {
-    let mut step = start(operation, graph);
+    let mut step = start(mode, graph);
     loop {
         match step {
             PlanningStep::Suspended {
@@ -152,17 +149,9 @@ async fn drive_schedule(
                 retired_scopes,
             } => {
                 for scope in retired_scopes {
-                    registry.retire_scope(scope.0);
+                    op.retire_scope(scope.0);
                 }
-                let responses = fulfill_requests(
-                    context,
-                    config,
-                    Arc::clone(&kernels),
-                    attachments,
-                    registry,
-                    requests,
-                )
-                .await?;
+                let responses = fulfill_requests(op, attachments, requests).await?;
                 step = resume(continuation, responses);
             }
             PlanningStep::Complete(output) => return Ok(output),
@@ -174,11 +163,8 @@ async fn drive_schedule(
 }
 
 async fn fulfill_requests(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &mut PlanningOperation,
     attachments: &mut TranslationAttachments,
-    registry: &mut ResourceRegistry,
     requests: Vec<Request>,
 ) -> PlanServiceResult<Vec<Response>> {
     let mut responses = Vec::with_capacity(requests.len());
@@ -186,11 +172,13 @@ async fn fulfill_requests(
         let payload = match &request.payload {
             RequestPayload::ResolveSource(source_request) => {
                 let resolved = resolve_source_request(
-                    context,
-                    config,
-                    Arc::clone(&kernels),
+                    &op.context,
+                    &op.config,
+                    &op.eval_context,
+                    Arc::clone(&op.kernels),
                     attachments,
-                    registry,
+                    &mut op.catalog_state,
+                    &mut op.registry,
                     request.scope.0,
                     source_request,
                 )
@@ -199,16 +187,20 @@ async fn fulfill_requests(
             }
             RequestPayload::BindFunction(function_request) => {
                 let bound = bind_function_request(
-                    context,
-                    config,
-                    kernels.as_ref(),
+                    &op.context,
+                    &op.config,
+                    &op.eval_context,
+                    op.kernels.as_ref(),
                     attachments,
+                    &mut op.registry,
+                    request.scope.0,
                     function_request,
                 )?;
                 ResponsePayload::FunctionBound(bound)
             }
             RequestPayload::PlanScanRead(read_request) => {
-                let planned = plan_scan_read_request(registry, kernels.as_ref(), read_request)?;
+                let planned =
+                    plan_scan_read_request(&op.registry, op.kernels.as_ref(), read_request)?;
                 ResponsePayload::ScanReadPlanned(planned)
             }
         };
@@ -223,35 +215,69 @@ async fn fulfill_requests(
     Ok(responses)
 }
 
-fn collect_reachable_source_keys(
+pub(crate) fn collect_reachable_resources(
     graph: &PlanGraph,
-) -> PlanServiceResult<HashSet<ResourceBindingKey>> {
-    graph
-        .reachable_relations()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, is_reachable)| {
-            if !is_reachable {
-                return None;
+) -> PlanServiceResult<ReachableResources> {
+    let mut reachable = ReachableResources::default();
+    for (i, is_reachable) in graph.reachable_relations().into_iter().enumerate() {
+        if !is_reachable {
+            continue;
+        }
+        let Some(relation) = graph.relation(RelationId(i as u32)) else {
+            continue;
+        };
+        match &relation.kind {
+            RelationKind::Scan(scan) => {
+                if let Deferred::Ready(source_id) = scan.source
+                    && let Deferred::Ready(snapshot_id) = scan.snapshot
+                {
+                    reachable
+                        .sources
+                        .insert(build_binding_key(graph, source_id, snapshot_id)?);
+                }
             }
-            let relation = graph.relation(RelationId(i as u32))?;
-            if let RelationKind::Scan(scan) = &relation.kind
-                && let Deferred::Ready(source_id) = scan.source
-                && let Deferred::Ready(snapshot_id) = scan.snapshot
-            {
-                Some(build_binding_key(graph, source_id, snapshot_id).map_err(Into::into))
-            } else {
-                None
+            RelationKind::LocalRelation(local) => {
+                let binding_id = require_symbol(graph.symbols(), local.binding_id)?;
+                reachable.local_relations.insert(binding_id);
             }
-        })
-        .collect()
+            RelationKind::Extension(ext) => {
+                reachable.site_builders.insert(ext.site.0);
+            }
+            _ => {}
+        }
+    }
+    if let PlanRoot::Command(command_id) = graph.root()
+        && let Some(command) = graph.command(command_id)
+        && let CommandKind::Action { site, .. } = &command.kind
+    {
+        reachable.site_builders.insert(site.0);
+    }
+    for (i, is_reachable) in graph.reachable_expressions().into_iter().enumerate() {
+        if !is_reachable {
+            continue;
+        }
+        let Some(expression) = graph.expression(ExpressionId(i as u32)) else {
+            continue;
+        };
+        if let ExpressionKind::FunctionCall(call) = &expression.kind
+            && let Deferred::Ready(function_id) = call.function
+            && let Some(definition) = graph.resources().function(function_id)
+        {
+            let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
+            if let Some(bound_id) = parse_leased_function_id(&primitive_name) {
+                reachable.bound_functions.insert(bound_id);
+            }
+        }
+    }
+    Ok(reachable)
 }
 
 /// Resolves the target table name of `saveAsTable` writes against the session catalog and
-/// database active at statement start, before source resolution can trigger mid-statement
+/// database captured in `eval_context`, before source resolution can trigger mid-statement
 /// database changes.
 async fn qualify_write_target_in_plan(
     context: &SessionContext,
+    eval_context: &EvaluationContext,
     plan: &spec::Plan,
 ) -> Option<spec::Plan> {
     let spec::Plan::Command(cmd) = plan else {
@@ -291,7 +317,9 @@ async fn qualify_write_target_in_plan(
         return None;
     }
     let parts: Vec<String> = table.clone().into();
-    let fqn = manager.resolve_fully_qualified_object_name(&parts).ok()?;
+    let fqn = eval_context
+        .qualify_object_name(&parts)
+        .or_else(|| manager.resolve_fully_qualified_object_name(&parts).ok())?;
     let mut cloned = plan.clone();
     if let spec::Plan::Command(ref mut cloned_cmd) = cloned
         && let spec::CommandNode::Write(ref mut cloned_write) = cloned_cmd.node
@@ -673,9 +701,7 @@ fn replace_default_in_expr(expr: &mut spec::Expr, replacement: spec::Expr) {
 /// Evaluates distinct pivot values for `spec::QueryNode::Pivot` nodes that omitted explicit
 /// `values` (e.g. `df.groupBy("g").pivot("p").sum("v")`), mirroring Spark `collectPivotValues`.
 async fn resolve_dynamic_pivots_in_plan(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &PlanningOperation,
     plan: &spec::Plan,
 ) -> PlanServiceResult<Option<spec::Plan>> {
     if !plan_has_dynamic_pivot(plan) {
@@ -684,10 +710,10 @@ async fn resolve_dynamic_pivots_in_plan(
     let mut cloned = plan.clone();
     match &mut cloned {
         spec::Plan::Query(q) => {
-            Box::pin(resolve_dynamic_pivots_in_query(context, config, kernels, q)).await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, q)).await?;
         }
         spec::Plan::Command(cmd) => {
-            resolve_dynamic_pivots_in_command(context, config, kernels, cmd).await?;
+            resolve_dynamic_pivots_in_command(op, cmd).await?;
         }
     }
     Ok(Some(cloned))
@@ -766,94 +792,44 @@ fn query_has_dynamic_pivot(q: &spec::QueryPlan) -> bool {
 }
 
 async fn resolve_dynamic_pivots_in_command(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &PlanningOperation,
     cmd: &mut spec::CommandPlan,
 ) -> PlanServiceResult<()> {
     match &mut cmd.node {
         spec::CommandNode::ShowString(s) => {
-            Box::pin(resolve_dynamic_pivots_in_query(
-                context,
-                config,
-                kernels,
-                &mut s.input,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, &mut s.input)).await?;
         }
         spec::CommandNode::HtmlString(s) => {
-            Box::pin(resolve_dynamic_pivots_in_query(
-                context,
-                config,
-                kernels,
-                &mut s.input,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, &mut s.input)).await?;
         }
         spec::CommandNode::Write(w) => {
-            Box::pin(resolve_dynamic_pivots_in_query(
-                context,
-                config,
-                kernels,
-                &mut w.input,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, &mut w.input)).await?;
         }
         spec::CommandNode::WriteTo(w) => {
-            Box::pin(resolve_dynamic_pivots_in_query(
-                context,
-                config,
-                kernels,
-                &mut w.input,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, &mut w.input)).await?;
         }
         spec::CommandNode::InsertInto { input, .. } => {
-            Box::pin(resolve_dynamic_pivots_in_query(
-                context, config, kernels, input,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, input)).await?;
         }
         spec::CommandNode::CreateTableAsSelect { query, .. } => {
-            Box::pin(resolve_dynamic_pivots_in_query(
-                context, config, kernels, query,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, query)).await?;
         }
         spec::CommandNode::CreateTemporaryView { definition, .. } => {
-            Box::pin(resolve_dynamic_pivots_in_query(
-                context,
-                config,
-                kernels,
-                &mut definition.input,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_query(op, &mut definition.input)).await?;
         }
         spec::CommandNode::Explain { input, .. } => match input.as_mut() {
             spec::Plan::Query(q) => {
-                Box::pin(resolve_dynamic_pivots_in_query(context, config, kernels, q)).await?;
+                Box::pin(resolve_dynamic_pivots_in_query(op, q)).await?;
             }
             spec::Plan::Command(c) => {
-                Box::pin(resolve_dynamic_pivots_in_command(
-                    context, config, kernels, c,
-                ))
-                .await?;
+                Box::pin(resolve_dynamic_pivots_in_command(op, c)).await?;
             }
         },
         spec::CommandNode::WithRelations { root, references } => {
             for r in references.iter_mut() {
-                Box::pin(resolve_dynamic_pivots_in_query(
-                    context,
-                    config,
-                    Arc::clone(&kernels),
-                    r,
-                ))
-                .await?;
+                Box::pin(resolve_dynamic_pivots_in_query(op, r)).await?;
             }
-            Box::pin(resolve_dynamic_pivots_in_command(
-                context, config, kernels, root,
-            ))
-            .await?;
+            Box::pin(resolve_dynamic_pivots_in_command(op, root)).await?;
         }
         _ => {}
     }
@@ -861,27 +837,19 @@ async fn resolve_dynamic_pivots_in_command(
 }
 
 fn resolve_dynamic_pivots_in_query<'a>(
-    context: &'a SessionContext,
-    config: &'a ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &'a PlanningOperation,
     query: &'a mut spec::QueryPlan,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlanServiceResult<()>> + Send + 'a>> {
     Box::pin(async move {
         match &mut query.node {
             spec::QueryNode::Pivot(pivot) => {
-                resolve_dynamic_pivots_in_query(
-                    context,
-                    config,
-                    Arc::clone(&kernels),
-                    &mut pivot.input,
-                )
-                .await?;
-                let lowered = lower_pivot_to_aggregate(context, config, kernels, pivot).await?;
+                resolve_dynamic_pivots_in_query(op, &mut pivot.input).await?;
+                let lowered = lower_pivot_to_aggregate(op, pivot).await?;
                 query.node = spec::QueryNode::Aggregate(lowered);
             }
             spec::QueryNode::Project { input, .. } | spec::QueryNode::LateralView { input, .. } => {
                 if let Some(child) = input.as_deref_mut() {
-                    resolve_dynamic_pivots_in_query(context, config, kernels, child).await?;
+                    resolve_dynamic_pivots_in_query(op, child).await?;
                 }
             }
             spec::QueryNode::Filter { input, .. }
@@ -901,48 +869,43 @@ fn resolve_dynamic_pivots_in_query<'a>(
             | spec::QueryNode::Drop { input, .. }
             | spec::QueryNode::WithParameters { input, .. }
             | spec::QueryNode::NamedWindows { input, .. } => {
-                resolve_dynamic_pivots_in_query(context, config, kernels, input).await?;
+                resolve_dynamic_pivots_in_query(op, input).await?;
             }
             spec::QueryNode::Sample(s) => {
-                resolve_dynamic_pivots_in_query(context, config, kernels, &mut s.input).await?;
+                resolve_dynamic_pivots_in_query(op, &mut s.input).await?;
             }
             spec::QueryNode::Unpivot(u) => {
-                resolve_dynamic_pivots_in_query(context, config, kernels, &mut u.input).await?;
+                resolve_dynamic_pivots_in_query(op, &mut u.input).await?;
             }
             spec::QueryNode::Aggregate(a) => {
-                resolve_dynamic_pivots_in_query(context, config, kernels, &mut a.input).await?;
+                resolve_dynamic_pivots_in_query(op, &mut a.input).await?;
             }
             spec::QueryNode::Deduplicate(d) => {
-                resolve_dynamic_pivots_in_query(context, config, kernels, &mut d.input).await?;
+                resolve_dynamic_pivots_in_query(op, &mut d.input).await?;
             }
             spec::QueryNode::Join(j) => {
-                resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), &mut j.left)
-                    .await?;
-                resolve_dynamic_pivots_in_query(context, config, kernels, &mut j.right).await?;
+                resolve_dynamic_pivots_in_query(op, &mut j.left).await?;
+                resolve_dynamic_pivots_in_query(op, &mut j.right).await?;
             }
             spec::QueryNode::LateralJoin { left, right, .. } => {
-                resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), left)
-                    .await?;
-                resolve_dynamic_pivots_in_query(context, config, kernels, right).await?;
+                resolve_dynamic_pivots_in_query(op, left).await?;
+                resolve_dynamic_pivots_in_query(op, right).await?;
             }
             spec::QueryNode::SetOperation(s) => {
-                resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), &mut s.left)
-                    .await?;
-                resolve_dynamic_pivots_in_query(context, config, kernels, &mut s.right).await?;
+                resolve_dynamic_pivots_in_query(op, &mut s.left).await?;
+                resolve_dynamic_pivots_in_query(op, &mut s.right).await?;
             }
             spec::QueryNode::WithCtes { input, ctes, .. } => {
                 for (_, c) in ctes.iter_mut() {
-                    resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), c)
-                        .await?;
+                    resolve_dynamic_pivots_in_query(op, c).await?;
                 }
-                resolve_dynamic_pivots_in_query(context, config, kernels, input).await?;
+                resolve_dynamic_pivots_in_query(op, input).await?;
             }
             spec::QueryNode::WithRelations { root, references } => {
                 for r in references.iter_mut() {
-                    resolve_dynamic_pivots_in_query(context, config, Arc::clone(&kernels), r)
-                        .await?;
+                    resolve_dynamic_pivots_in_query(op, r).await?;
                 }
-                resolve_dynamic_pivots_in_query(context, config, kernels, root).await?;
+                resolve_dynamic_pivots_in_query(op, root).await?;
             }
             _ => {}
         }
@@ -951,13 +914,14 @@ fn resolve_dynamic_pivots_in_query<'a>(
 }
 
 async fn lower_pivot_to_aggregate(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+    op: &PlanningOperation,
     pivot: &spec::Pivot,
 ) -> PlanServiceResult<spec::Aggregate> {
     use datafusion_common::ScalarValue;
     use futures::TryStreamExt;
+
+    let context = &op.context;
+    let config = &op.config;
 
     if pivot.columns.is_empty() {
         return Err(PlanServiceError::InvalidInput(
@@ -968,18 +932,14 @@ async fn lower_pivot_to_aggregate(
         check_valid_pivot_aggregate_spec(context, agg_expr)?;
     }
 
-    let input_schema = crate::execute::analyze_schema(
-        context,
-        config,
-        Arc::clone(&kernels),
+    let input_schema = crate::execute::analyze_schema_with_operation(
+        &mut op.child(),
         &spec::Plan::Query((*pivot.input).clone()),
     )
     .await?;
 
-    let pivot_col_schema = crate::execute::analyze_schema(
-        context,
-        config,
-        Arc::clone(&kernels),
+    let pivot_col_schema = crate::execute::analyze_schema_with_operation(
+        &mut op.child(),
         &spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
             input: Some(pivot.input.clone()),
             expressions: pivot.columns.clone(),
@@ -997,10 +957,8 @@ async fn lower_pivot_to_aggregate(
         .map(|f| f.name().clone())
         .unwrap_or_else(|| "pivot".to_string());
 
-    let agg_schema = crate::execute::analyze_schema(
-        context,
-        config,
-        Arc::clone(&kernels),
+    let agg_schema = crate::execute::analyze_schema_with_operation(
+        &mut op.child(),
         &spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Aggregate(
             spec::Aggregate {
                 input: pivot.input.clone(),
@@ -1072,8 +1030,7 @@ async fn lower_pivot_to_aggregate(
             })),
         }));
         let mut stream =
-            crate::execute::execute_plan(context, config, Arc::clone(&kernels), &distinct_query)
-                .await?;
+            crate::execute::execute_plan_with_operation(op.child(), &distinct_query).await?;
         let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
         while let Some(batch) = stream.try_next().await? {
             if batch.num_columns() >= column_arity {
@@ -1125,7 +1082,7 @@ async fn lower_pivot_to_aggregate(
             expressions: flat_exprs,
         }));
         let mut stream =
-            crate::execute::execute_plan(context, config, Arc::clone(&kernels), &eval_plan).await?;
+            crate::execute::execute_plan_with_operation(op.child(), &eval_plan).await?;
         let mut flat_scalars: Vec<ScalarValue> =
             Vec::with_capacity(pivot.values.len() * column_arity);
         while let Some(batch) = stream.try_next().await? {

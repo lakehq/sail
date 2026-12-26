@@ -15,21 +15,24 @@ use sail_plan_backend::datafusion::{
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{Deferred, PlanGraph, PlanRoot, RelationId, RelationKind};
 
-use crate::compile::{analyze_spec, compile_spec};
+use crate::compile::{analyze_spec_with_operation, compile_spec_with_operation};
 use crate::config::ServicePlanConfig;
 use crate::error::PlanServiceResult;
 use crate::execute::optimize_physical_plan;
+use crate::operation::PlanningOperation;
 
-/// Renders human-readable EXPLAIN output for a unified query plan without executing it.
-pub async fn explain_plan(
-    context: &SessionContext,
-    config: &ServicePlanConfig,
-    kernels: Arc<dyn FunctionKernels>,
+/// Renders human-readable EXPLAIN output for a unified query plan within a single
+/// `PlanningOperation` snapshot without executing the plan.
+pub async fn explain_plan_with_operation(
+    op: PlanningOperation,
     plan: &spec::Plan,
     mode: spec::ExplainMode,
 ) -> PlanServiceResult<String> {
-    let (analyzed, _origins) = analyze_spec(context, config, Arc::clone(&kernels), plan).await?;
-    let compiled = compile_spec(context, config, kernels, plan).await?;
+    let context = op.context.clone();
+    let mut analyze_op = op.child();
+    let (analyzed, _origins) = analyze_spec_with_operation(&mut analyze_op, plan).await?;
+    drop(analyze_op);
+    let compiled = compile_spec_with_operation(op, plan).await?;
     let state = context.state();
     let (execution_plan, exit_schema) =
         build_execution_plan_for_optimization(&compiled.admitted, &state).await?;
@@ -77,6 +80,18 @@ pub async fn explain_plan(
         }
     }
     Ok(output)
+}
+
+/// Renders human-readable EXPLAIN output for a unified query plan without executing it.
+pub async fn explain_plan(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+    mode: spec::ExplainMode,
+) -> PlanServiceResult<String> {
+    let op = PlanningOperation::new(context, config, kernels);
+    explain_plan_with_operation(op, plan, mode).await
 }
 
 fn format_graph_tree(graph: &PlanGraph) -> String {

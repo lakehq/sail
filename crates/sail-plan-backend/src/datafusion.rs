@@ -103,7 +103,13 @@ pub async fn build_execution_plan_for_optimization(
             }
             RelationKind::Filter(filter) => {
                 let input = get_child(filter.input, "filter")?;
-                build_filter_execution_plan(graph, filter, input, admitted.kernels())?
+                build_filter_execution_plan(
+                    graph,
+                    filter,
+                    input,
+                    admitted.kernels(),
+                    admitted.lease(),
+                )?
             }
             RelationKind::Project(project) => {
                 let input = get_child(project.input, "project")?;
@@ -113,6 +119,7 @@ pub async fn build_execution_plan_for_optimization(
                     expected_schema.as_ref(),
                     input,
                     admitted.kernels(),
+                    admitted.lease(),
                 )?
             }
             RelationKind::Join(join) => {
@@ -125,6 +132,7 @@ pub async fn build_execution_plan_for_optimization(
                     left,
                     right,
                     admitted.kernels(),
+                    admitted.lease(),
                 )?
             }
             RelationKind::Aggregate(agg) => {
@@ -135,6 +143,7 @@ pub async fn build_execution_plan_for_optimization(
                     expected_schema.as_ref(),
                     input,
                     admitted.kernels(),
+                    admitted.lease(),
                 )?
             }
             RelationKind::Window(window) => {
@@ -145,11 +154,12 @@ pub async fn build_execution_plan_for_optimization(
                     expected_schema.as_ref(),
                     input,
                     admitted.kernels(),
+                    admitted.lease(),
                 )?
             }
             RelationKind::Sort(sort) => {
                 let input = get_child(sort.input, "sort")?;
-                build_sort_execution_plan(graph, sort, input, admitted.kernels())?
+                build_sort_execution_plan(graph, sort, input, admitted.kernels(), admitted.lease())?
             }
             RelationKind::Limit(limit) => {
                 let input = get_child(limit.input, "limit")?;
@@ -163,6 +173,7 @@ pub async fn build_execution_plan_for_optimization(
                     expected_schema.as_ref(),
                     input,
                     admitted.kernels(),
+                    admitted.lease(),
                 )?
             }
             RelationKind::SetOperation(op) => {
@@ -175,6 +186,7 @@ pub async fn build_execution_plan_for_optimization(
                 values,
                 Arc::clone(&expected_schema),
                 admitted.kernels(),
+                admitted.lease(),
             )?,
             RelationKind::Range(range) => {
                 build_range_execution_plan(range, Arc::clone(&expected_schema))?
@@ -195,6 +207,7 @@ pub async fn build_execution_plan_for_optimization(
                     Arc::clone(&expected_schema),
                     input,
                     admitted.kernels(),
+                    admitted.lease(),
                 )?
             }
             RelationKind::Repartition(rep) => {
@@ -204,6 +217,7 @@ pub async fn build_execution_plan_for_optimization(
                     rep,
                     input,
                     admitted.kernels(),
+                    admitted.lease(),
                     state.config_options().execution.target_partitions,
                 )?
             }

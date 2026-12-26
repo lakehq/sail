@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::execution::FunctionRegistry;
 use datafusion::prelude::SessionContext;
 use datafusion_expr::{AggregateUDF, ScalarUDF};
 use sail_catalog::manager::CatalogManager;
@@ -9,12 +10,19 @@ use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_analyzer::analysis::ExternalFunctionBinding;
 use sail_plan_backend::arrow::{
-    data_type_from_arrow, field_from_arrow, field_to_arrow, require_symbol, typed_value_to_scalar,
+    data_type_from_arrow, field_from_arrow, field_to_arrow, require_symbol, scalar_to_typed_value,
+    typed_value_to_scalar,
 };
 use sail_plan_backend::error::PlanBackendError;
-use sail_plan_backend::registry::{FunctionBindInput, FunctionKernels};
+use sail_plan_backend::registry::{
+    BoundFunctionImplementation, BoundFunctionLookup, FunctionBindInput, FunctionKernels,
+    ResourceRegistry, leased_udaf_primitive_name, leased_udf_primitive_name,
+    parse_leased_function_id,
+};
+use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    Deferred, ExpressionId, ExpressionKind, PlanGraph, RelationKind, SymbolTable,
+    Deferred, ExpressionId, ExpressionKind, ExpressionProperties, FunctionKind, FunctionOptions,
+    PlanGraph, RelationKind, SymbolTable, ValueStore,
 };
 use sail_plan_engine::runtime::FunctionBindLookupRequest;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
@@ -28,14 +36,19 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::{TranslationAttachments, spec_data_type_to_arrow};
+use crate::operation::EvaluationContext;
 
-/// Binds one pending function call against `kernels` and returns a self-contained portable
-/// `ExternalFunctionBinding` for import into the `PlanGraph`.
+/// Binds one pending function call against `kernels` or session/inline user-defined functions,
+/// pinning dynamic implementations into `registry` under `scope_id`, and returns a self-contained
+/// portable `ExternalFunctionBinding` for import into the `PlanGraph`.
 pub fn bind_function_request(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    eval_context: &EvaluationContext,
     kernels: &dyn FunctionKernels,
     attachments: &TranslationAttachments,
+    registry: &mut ResourceRegistry,
+    scope_id: u32,
     request: &FunctionBindLookupRequest,
 ) -> PlanServiceResult<ExternalFunctionBinding> {
     let graph = &request.graph_snapshot;
@@ -98,7 +111,7 @@ pub fn bind_function_request(
         argument_lambdas.push(lambda_params);
         let constant = match &arg_node.kind {
             ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
-            _ => try_evaluate_constant_expression(graph, arg.expression, kernels),
+            _ => try_evaluate_constant_expression(graph, arg.expression, kernels, registry),
         };
         argument_constants.push(constant);
     }
@@ -106,66 +119,6 @@ pub fn bind_function_request(
     let is_window = is_expression_used_as_window(graph, request.expression);
     let is_generator = is_expression_used_as_generator(graph, request.expression);
 
-    // Materialize inline or catalog-registered Python UDFs/UDAFs on demand and register them in the
-    // session context so `kernels.bind_function` binds and caches them seamlessly.
-    let mut resolved_user_defined = false;
-    if let Some(raw_name) = request.name.last() {
-        let input_types: Vec<arrow_schema::DataType> = argument_fields
-            .iter()
-            .map(|f| f.data_type().clone())
-            .collect();
-        if let Some(inline_udf) = attachments.inline_udfs.get(raw_name) {
-            resolved_user_defined = true;
-            match build_inline_python_udf(
-                raw_name,
-                inline_udf,
-                &input_types,
-                &argument_names,
-                &argument_aliases,
-                is_window,
-                Arc::clone(&config.pyspark_udf_config),
-            )? {
-                BuiltPythonUdf::Scalar(udf) => {
-                    context.register_udf(udf);
-                }
-                BuiltPythonUdf::Aggregate(udaf) => {
-                    context.register_udaf(udaf);
-                }
-            }
-        } else if let Ok(catalog_manager) = context.extension::<CatalogManager>() {
-            let catalog_udf = match catalog_manager.get_function(raw_name) {
-                Ok(Some(f)) => Some(f),
-                _ => catalog_manager
-                    .get_function(raw_name.to_ascii_lowercase())
-                    .ok()
-                    .flatten(),
-            };
-            if let Some(catalog_udf) = catalog_udf {
-                resolved_user_defined = true;
-                if let Some(unresolved) = catalog_udf.inner().downcast_ref::<PySparkUnresolvedUDF>()
-                {
-                    match build_catalog_python_udf(
-                        raw_name,
-                        unresolved,
-                        &input_types,
-                        &argument_names,
-                        &argument_aliases,
-                        is_window,
-                        Arc::clone(&config.pyspark_udf_config),
-                    )? {
-                        BuiltPythonUdf::Scalar(udf) => {
-                            context.register_udf(udf);
-                        }
-                        BuiltPythonUdf::Aggregate(udaf) => {
-                            context.register_udaf(udaf);
-                        }
-                    }
-                } else {
-                    context.register_udf(catalog_udf);
-                }
-            }
-        }
-    }
     let mut order_by_fields = Vec::new();
     if let Some(expr_node) = graph.expression(request.expression)
         && let ExpressionKind::FunctionCall(call) = &expr_node.kind
@@ -180,6 +133,11 @@ pub fn bind_function_request(
         }
     }
 
+    let input_types: Vec<arrow_schema::DataType> = argument_fields
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
+
     let bind_input = FunctionBindInput {
         session: context,
         name: request.name.as_slice(),
@@ -190,7 +148,7 @@ pub fn bind_function_request(
         argument_lambdas,
         order_by_fields,
         is_distinct: request.is_distinct,
-        is_user_defined: request.is_user_defined || resolved_user_defined,
+        is_user_defined: request.is_user_defined,
         is_internal: request.is_internal,
         ignore_nulls: request.ignore_nulls,
         has_filter: request.has_filter,
@@ -198,42 +156,295 @@ pub fn bind_function_request(
         is_window,
         is_generator,
         ansi_mode: config.ansi_mode,
-        session_timezone: config.session_timezone.clone(),
+        session_timezone: eval_context.session_timezone.clone(),
+        operation_timestamp_microseconds: eval_context.operation_timestamp_microseconds,
+        default_catalog: eval_context.default_catalog.clone(),
+        default_database: eval_context.default_database.clone(),
+        session_user_id: eval_context.session_user_id.clone(),
     };
 
-    let output = kernels.bind_function(&bind_input)?;
+    // 1. Resolve inline or catalog-registered user-defined functions without mutating SessionContext.
+    if !is_generator && let Some(raw_name) = request.name.last() {
+        let canonical = raw_name.to_ascii_lowercase();
+        if let Some(inline_udf) = attachments.inline_udfs.get(raw_name) {
+            let built = build_inline_python_udf(
+                raw_name,
+                inline_udf,
+                &input_types,
+                &bind_input.argument_names,
+                &bind_input.argument_aliases,
+                is_window,
+                Arc::clone(&config.pyspark_udf_config),
+            )?;
+            return pin_and_encode_dynamic_udf(
+                raw_name,
+                built,
+                inline_udf.deterministic,
+                is_window,
+                kernels,
+                &bind_input,
+                registry,
+                scope_id,
+            );
+        }
+        if let Ok(catalog_manager) = context.extension::<CatalogManager>() {
+            let catalog_udf = match catalog_manager.get_function(raw_name) {
+                Ok(Some(f)) => Some(f),
+                _ => catalog_manager.get_function(&canonical).ok().flatten(),
+            };
+            if let Some(catalog_udf) = catalog_udf {
+                if let Some(unresolved) = catalog_udf.inner().downcast_ref::<PySparkUnresolvedUDF>()
+                {
+                    let built = build_catalog_python_udf(
+                        raw_name,
+                        unresolved,
+                        &input_types,
+                        &bind_input.argument_names,
+                        &bind_input.argument_aliases,
+                        is_window,
+                        Arc::clone(&config.pyspark_udf_config),
+                    )?;
+                    return pin_and_encode_dynamic_udf(
+                        raw_name,
+                        built,
+                        unresolved.deterministic(),
+                        is_window,
+                        kernels,
+                        &bind_input,
+                        registry,
+                        scope_id,
+                    );
+                }
+                let deterministic =
+                    catalog_udf.signature().volatility == datafusion_expr::Volatility::Immutable;
+                return pin_and_encode_dynamic_udf(
+                    raw_name,
+                    BuiltPythonUdf::Scalar(catalog_udf),
+                    deterministic,
+                    is_window,
+                    kernels,
+                    &bind_input,
+                    registry,
+                    scope_id,
+                );
+            }
+        }
+        if request.is_user_defined
+            && let Some(binding) = try_bind_session_dynamic_udf(
+                context,
+                raw_name,
+                &canonical,
+                is_window,
+                kernels,
+                &bind_input,
+                registry,
+                scope_id,
+            )?
+        {
+            return Ok(binding);
+        }
+    }
+
+    // 2. Try built-in function binding.
+    match kernels.bind_function(&bind_input) {
+        Ok(output) => {
+            let mut symbols = SymbolTable::new();
+            let mut data_types = Vec::new();
+            let mut values = ValueStore::new();
+            let key_name = symbols
+                .intern(&output.key_name)
+                .map_err(PlanBackendError::from)?;
+            let primitive_name = symbols
+                .intern(&output.primitive_name)
+                .map_err(PlanBackendError::from)?;
+            let coercions = output
+                .coercions
+                .iter()
+                .map(|opt| {
+                    opt.as_ref()
+                        .map(|dt| data_type_from_arrow(&mut symbols, &mut data_types, dt))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let return_field =
+                field_from_arrow(&mut symbols, &mut data_types, &output.return_field)?;
+            let folded_literal = output
+                .folded_literal
+                .as_ref()
+                .map(|scalar| {
+                    scalar_to_typed_value(&mut symbols, &mut data_types, &mut values, scalar)
+                })
+                .transpose()?;
+
+            Ok(ExternalFunctionBinding {
+                symbols,
+                data_types,
+                values,
+                key_name,
+                key_version: output.key_version,
+                primitive_name,
+                primitive_version: output.primitive_version,
+                kind: output.kind,
+                options: output.options,
+                coercions,
+                return_field,
+                properties: output.properties,
+                folded_literal,
+            })
+        }
+        Err(builtin_err) => {
+            // 3. Fall back to session-registered DataFusion UDF / UDAF and pin it to the operation.
+            if !is_generator && let Some(raw_name) = request.name.last() {
+                let canonical = raw_name.to_ascii_lowercase();
+                if let Some(binding) = try_bind_session_dynamic_udf(
+                    context,
+                    raw_name,
+                    &canonical,
+                    is_window,
+                    kernels,
+                    &bind_input,
+                    registry,
+                    scope_id,
+                )? {
+                    return Ok(binding);
+                }
+            }
+            Err(builtin_err.into())
+        }
+    }
+}
+
+fn try_bind_session_dynamic_udf(
+    context: &SessionContext,
+    raw_name: &str,
+    canonical: &str,
+    is_window: bool,
+    kernels: &dyn FunctionKernels,
+    bind_input: &FunctionBindInput<'_>,
+    registry: &mut ResourceRegistry,
+    scope_id: u32,
+) -> PlanServiceResult<Option<ExternalFunctionBinding>> {
+    if let Ok(udaf) = context.udaf(raw_name).or_else(|_| context.udaf(canonical)) {
+        let deterministic = udaf.signature().volatility == datafusion_expr::Volatility::Immutable;
+        return pin_and_encode_dynamic_udf(
+            raw_name,
+            BuiltPythonUdf::Aggregate(udaf.as_ref().clone()),
+            deterministic,
+            is_window,
+            kernels,
+            bind_input,
+            registry,
+            scope_id,
+        )
+        .map(Some);
+    }
+    if !is_window && let Ok(udf) = context.udf(raw_name).or_else(|_| context.udf(canonical)) {
+        let deterministic = udf.signature().volatility == datafusion_expr::Volatility::Immutable;
+        return pin_and_encode_dynamic_udf(
+            raw_name,
+            BuiltPythonUdf::Scalar(udf.as_ref().clone()),
+            deterministic,
+            is_window,
+            kernels,
+            bind_input,
+            registry,
+            scope_id,
+        )
+        .map(Some);
+    }
+    Ok(None)
+}
+
+fn pin_and_encode_dynamic_udf(
+    raw_name: &str,
+    built: BuiltPythonUdf,
+    deterministic: bool,
+    is_window: bool,
+    kernels: &dyn FunctionKernels,
+    bind_input: &FunctionBindInput<'_>,
+    registry: &mut ResourceRegistry,
+    scope_id: u32,
+) -> PlanServiceResult<ExternalFunctionBinding> {
+    let (bound_id, primitive_name, kind, key_version, arrow_return_field) = match built {
+        BuiltPythonUdf::Scalar(udf) => {
+            if is_window {
+                return Err(PlanServiceError::Unsupported(format!(
+                    "unknown window function: {raw_name}"
+                )));
+            }
+            let udf = Arc::new(udf);
+            let field = kernels.infer_scalar_udf_field(Arc::clone(&udf), bind_input)?;
+            let id = registry
+                .register_bound_function(scope_id, BoundFunctionImplementation::Scalar(udf));
+            (
+                id,
+                leased_udf_primitive_name(id),
+                FunctionKind::Scalar,
+                BUILTIN_PRIMITIVE_VERSION,
+                field,
+            )
+        }
+        BuiltPythonUdf::Aggregate(udaf) => {
+            let udaf = Arc::new(udaf);
+            let field_args: Vec<arrow_schema::FieldRef> = if bind_input.argument_fields.is_empty() {
+                vec![Arc::new(arrow_schema::Field::new(
+                    "arg0",
+                    arrow_schema::DataType::Int64,
+                    false,
+                ))]
+            } else {
+                bind_input.argument_fields.clone()
+            };
+            let field = udaf
+                .return_field(&field_args)
+                .map_err(PlanBackendError::from)?
+                .as_ref()
+                .clone();
+            let id = registry
+                .register_bound_function(scope_id, BoundFunctionImplementation::Aggregate(udaf));
+            let (kind, key_version) = if is_window {
+                (FunctionKind::Window, 3)
+            } else {
+                (FunctionKind::Aggregate, BUILTIN_PRIMITIVE_VERSION)
+            };
+            (id, leased_udaf_primitive_name(id), kind, key_version, field)
+        }
+    };
 
     let mut symbols = SymbolTable::new();
     let mut data_types = Vec::new();
     let key_name = symbols
-        .intern(&output.key_name)
+        .intern(&format!("{raw_name}#leased_{}", bound_id.0))
         .map_err(PlanBackendError::from)?;
-    let primitive_name = symbols
-        .intern(&output.primitive_name)
+    let primitive_symbol = symbols
+        .intern(&primitive_name)
         .map_err(PlanBackendError::from)?;
-    let coercions = output
-        .coercions
-        .iter()
-        .map(|opt| {
-            opt.as_ref()
-                .map(|dt| data_type_from_arrow(&mut symbols, &mut data_types, dt))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let return_field = field_from_arrow(&mut symbols, &mut data_types, &output.return_field)?;
+    let return_field = field_from_arrow(&mut symbols, &mut data_types, &arrow_return_field)?;
+    let options = FunctionOptions {
+        deterministic,
+        strict: false,
+        fallible: true,
+    };
+    let properties = ExpressionProperties {
+        volatile: !deterministic,
+        fallible: true,
+        constant: false,
+    };
 
     Ok(ExternalFunctionBinding {
         symbols,
         data_types,
+        values: ValueStore::new(),
         key_name,
-        key_version: output.key_version,
-        primitive_name,
-        primitive_version: output.primitive_version,
-        kind: output.kind,
-        options: output.options,
-        coercions,
+        key_version,
+        primitive_name: primitive_symbol,
+        primitive_version: BUILTIN_PRIMITIVE_VERSION,
+        kind,
+        options,
+        coercions: vec![None; bind_input.argument_fields.len()],
         return_field,
-        properties: output.properties,
+        properties,
+        folded_literal: None,
     })
 }
 
@@ -419,7 +630,20 @@ fn expression_is_foldable_constant(graph: &PlanGraph, root: ExpressionId) -> boo
             | ExpressionKind::UnresolvedRegex { .. }
             | ExpressionKind::TableArgument { .. } => return false,
             ExpressionKind::FunctionCall(call) => {
-                if !matches!(call.function, Deferred::Ready(_)) {
+                let Deferred::Ready(function_id) = call.function else {
+                    return false;
+                };
+                if !matches!(expr.properties, Deferred::Ready(props) if props.constant && !props.volatile)
+                {
+                    return false;
+                }
+                let Some(definition) = graph.resources().function(function_id) else {
+                    return false;
+                };
+                let Some(primitive_name) = graph.symbols().get(definition.primitive.name) else {
+                    return false;
+                };
+                if parse_leased_function_id(primitive_name).is_some() {
                     return false;
                 }
                 expr.push_children(&mut stack);
@@ -434,6 +658,7 @@ fn try_evaluate_constant_expression(
     graph: &PlanGraph,
     expr_id: ExpressionId,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> Option<datafusion_common::ScalarValue> {
     if !expression_is_foldable_constant(graph, expr_id) {
         return None;
@@ -444,6 +669,7 @@ fn try_evaluate_constant_expression(
         expr_id,
         &empty_schema,
         kernels,
+        bound_functions,
     )
     .ok()?;
     let batch = arrow::record_batch::RecordBatch::try_new_with_options(

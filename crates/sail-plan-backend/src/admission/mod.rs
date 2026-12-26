@@ -13,7 +13,10 @@ use crate::arrow::{
     validate_arrow_schema_match,
 };
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::registry::{ExecutionLease, FunctionKernels, ResourceBindingKey};
+use crate::registry::{
+    BoundFunctionImplementation, ExecutionLease, FunctionKernels, ResourceBindingKey,
+    parse_leased_udaf_id, parse_leased_udf_id,
+};
 
 /// Opaque execution-ready plan that has passed full backend admission rechecks.
 /// Only `AdmittedPlan::try_new` can construct this type.
@@ -50,34 +53,51 @@ impl AdmittedPlan {
                     "missing reachable relation {i}"
                 )));
             };
-            if let RelationKind::Scan(scan) = &relation.kind {
-                let Deferred::Ready(source_id) = scan.source else {
-                    return Err(PlanBackendError::Admission(
-                        "scan has unresolved source at admission".to_string(),
-                    ));
-                };
-                let Deferred::Ready(snapshot_id) = scan.snapshot else {
-                    return Err(PlanBackendError::Admission(
-                        "scan has unresolved snapshot at admission".to_string(),
-                    ));
-                };
-                let key = build_binding_key(&graph, source_id, snapshot_id)?;
-                let pinned = lease.source(&key).ok_or_else(|| {
-                    PlanBackendError::MissingBinding(format!(
-                        "scan source {}:{} (snapshot {:?}) missing from execution lease",
-                        key.format, key.identifier, key.snapshot_version
-                    ))
-                })?;
-                let source = graph.resources().source(source_id).ok_or_else(|| {
-                    PlanBackendError::Admission(format!("invalid source id {}", source_id.0))
-                })?;
-                let declared_schema =
-                    schema_to_arrow(graph.symbols(), graph.data_types(), &source.schema)?;
-                validate_arrow_schema_match(pinned.arrow_schema.as_ref(), &declared_schema)?;
+            match &relation.kind {
+                RelationKind::Scan(scan) => {
+                    let Deferred::Ready(source_id) = scan.source else {
+                        return Err(PlanBackendError::Admission(
+                            "scan has unresolved source at admission".to_string(),
+                        ));
+                    };
+                    let Deferred::Ready(snapshot_id) = scan.snapshot else {
+                        return Err(PlanBackendError::Admission(
+                            "scan has unresolved snapshot at admission".to_string(),
+                        ));
+                    };
+                    let key = build_binding_key(&graph, source_id, snapshot_id)?;
+                    let pinned = lease.source(&key).ok_or_else(|| {
+                        PlanBackendError::MissingBinding(format!(
+                            "scan source {}:{} (snapshot {:?}) missing from execution lease",
+                            key.format, key.identifier, key.snapshot_version
+                        ))
+                    })?;
+                    let source = graph.resources().source(source_id).ok_or_else(|| {
+                        PlanBackendError::Admission(format!("invalid source id {}", source_id.0))
+                    })?;
+                    let declared_schema =
+                        schema_to_arrow(graph.symbols(), graph.data_types(), &source.schema)?;
+                    validate_arrow_schema_match(pinned.arrow_schema.as_ref(), &declared_schema)?;
+                }
+                RelationKind::LocalRelation(local) => {
+                    let binding_id = require_symbol(graph.symbols(), local.binding_id)?;
+                    if lease.local_relation(&binding_id).is_none() {
+                        return Err(PlanBackendError::MissingBinding(format!(
+                            "local relation '{binding_id}' missing from execution lease"
+                        )));
+                    }
+                }
+                RelationKind::Extension(ext) if lease.site_builder(ext.site.0).is_none() => {
+                    return Err(PlanBackendError::MissingBinding(format!(
+                        "extension site builder {} missing from execution lease",
+                        ext.site.0
+                    )));
+                }
+                _ => {}
             }
         }
 
-        // Verify every reachable function call references a primitive supported by the kernel registry.
+        // Verify every reachable function call references a leased bound function or supported primitive.
         let reachable_expressions = graph.reachable_expressions();
         for (i, &is_reachable) in reachable_expressions.iter().enumerate() {
             if !is_reachable {
@@ -98,7 +118,28 @@ impl AdmittedPlan {
                     PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
                 })?;
                 let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
-                if !kernels.supports_primitive(&primitive_name, definition.primitive.version) {
+                if let Some(bound_id) = parse_leased_udf_id(&primitive_name) {
+                    if !matches!(
+                        lease.bound_function(bound_id),
+                        Some(BoundFunctionImplementation::Scalar(_))
+                    ) {
+                        return Err(PlanBackendError::MissingBinding(format!(
+                            "leased scalar UDF {} missing from execution lease",
+                            bound_id.0
+                        )));
+                    }
+                } else if let Some(bound_id) = parse_leased_udaf_id(&primitive_name) {
+                    if !matches!(
+                        lease.bound_function(bound_id),
+                        Some(BoundFunctionImplementation::Aggregate(_))
+                    ) {
+                        return Err(PlanBackendError::MissingBinding(format!(
+                            "leased aggregate UDF {} missing from execution lease",
+                            bound_id.0
+                        )));
+                    }
+                } else if !kernels.supports_primitive(&primitive_name, definition.primitive.version)
+                {
                     return Err(PlanBackendError::MissingKernel {
                         name: primitive_name,
                         version: definition.primitive.version,
@@ -143,14 +184,22 @@ impl AdmittedPlan {
                             false,
                         )]))
                     }
-                    CommandKind::Action { .. } => match &command.schema {
-                        Deferred::Ready(schema) => Arc::new(schema_to_arrow(
-                            graph.symbols(),
-                            graph.data_types(),
-                            schema,
-                        )?),
-                        Deferred::Pending(_) => Arc::new(arrow_schema::Schema::empty()),
-                    },
+                    CommandKind::Action { site, .. } => {
+                        if lease.site_builder(site.0).is_none() {
+                            return Err(PlanBackendError::MissingBinding(format!(
+                                "command action site builder {} missing from execution lease",
+                                site.0
+                            )));
+                        }
+                        match &command.schema {
+                            Deferred::Ready(schema) => Arc::new(schema_to_arrow(
+                                graph.symbols(),
+                                graph.data_types(),
+                                schema,
+                            )?),
+                            Deferred::Pending(_) => Arc::new(arrow_schema::Schema::empty()),
+                        }
+                    }
                     CommandKind::Explain { .. } | CommandKind::Noop => {
                         Arc::new(arrow_schema::Schema::empty())
                     }

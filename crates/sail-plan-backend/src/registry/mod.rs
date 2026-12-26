@@ -10,7 +10,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::prelude::SessionContext;
 use datafusion_common::ScalarValue;
-use datafusion_expr::{LogicalPlan, TableProviderFilterPushDown, WindowFrame};
+use datafusion_expr::{
+    AggregateUDF, LogicalPlan, ReturnFieldArgs, ScalarUDF, TableProviderFilterPushDown, WindowFrame,
+};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::window::WindowExpr;
@@ -20,6 +22,71 @@ use sail_plan_core::graph::{
 };
 
 use crate::error::{PlanBackendError, PlanBackendResult};
+
+pub const LEASED_UDF_PREFIX: &str = "sail.leased.udf.";
+pub const LEASED_UDAF_PREFIX: &str = "sail.leased.udaf.";
+
+/// Stable operation-scoped resource ID for one specialized dynamic UDF or UDAF implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundFunctionId(pub u64);
+
+/// Immutable dynamic function implementation pinned to one operation and retained through execution.
+#[derive(Clone)]
+pub enum BoundFunctionImplementation {
+    Scalar(Arc<ScalarUDF>),
+    Aggregate(Arc<AggregateUDF>),
+}
+
+pub fn leased_udf_primitive_name(id: BoundFunctionId) -> String {
+    format!("{LEASED_UDF_PREFIX}{}", id.0)
+}
+
+pub fn leased_udaf_primitive_name(id: BoundFunctionId) -> String {
+    format!("{LEASED_UDAF_PREFIX}{}", id.0)
+}
+
+pub fn parse_leased_udf_id(primitive_name: &str) -> Option<BoundFunctionId> {
+    primitive_name
+        .strip_prefix(LEASED_UDF_PREFIX)?
+        .parse::<u64>()
+        .ok()
+        .map(BoundFunctionId)
+}
+
+pub fn parse_leased_udaf_id(primitive_name: &str) -> Option<BoundFunctionId> {
+    primitive_name
+        .strip_prefix(LEASED_UDAF_PREFIX)?
+        .parse::<u64>()
+        .ok()
+        .map(BoundFunctionId)
+}
+
+pub fn parse_leased_function_id(primitive_name: &str) -> Option<BoundFunctionId> {
+    parse_leased_udf_id(primitive_name).or_else(|| parse_leased_udaf_id(primitive_name))
+}
+
+/// Read-only lookup for operation-pinned dynamic function implementations.
+pub trait BoundFunctionLookup: Send + Sync {
+    fn bound_function(&self, id: BoundFunctionId) -> Option<&BoundFunctionImplementation>;
+}
+
+/// Empty `BoundFunctionLookup` for callers without pinned dynamic functions.
+pub struct EmptyBoundFunctions;
+
+impl BoundFunctionLookup for EmptyBoundFunctions {
+    fn bound_function(&self, _id: BoundFunctionId) -> Option<&BoundFunctionImplementation> {
+        None
+    }
+}
+
+/// Reachable host resources referenced by a finalized `PlanGraph`.
+#[derive(Debug, Default)]
+pub struct ReachableResources {
+    pub sources: HashSet<ResourceBindingKey>,
+    pub local_relations: HashSet<String>,
+    pub site_builders: HashSet<u32>,
+    pub bound_functions: HashSet<BoundFunctionId>,
+}
 
 /// Backend scan interface abstracting over both DataFusion `TableProvider` and Sail `TableSource`
 /// implementations (such as listing file sources).
@@ -191,13 +258,18 @@ impl LakeSnapshotPins {
 }
 
 /// Per-operation registry holding pinned table providers, local relations, site builders,
-/// snapshot pins, and speculative scopes.
+/// bound dynamic function implementations, snapshot pins, and speculative scopes.
 pub struct ResourceRegistry {
     pins: LakeSnapshotPins,
     bindings: HashMap<ResourceBindingKey, PinnedSource>,
     local_relations: HashMap<String, Arc<dyn ExecutionPlan>>,
     site_builders: HashMap<u32, Arc<dyn PinnedPlanBuilder>>,
+    bound_functions: HashMap<BoundFunctionId, BoundFunctionImplementation>,
+    next_bound_function_id: u64,
     scopes: HashMap<u32, HashSet<ResourceBindingKey>>,
+    local_relation_scopes: HashMap<u32, HashSet<String>>,
+    site_builder_scopes: HashMap<u32, HashSet<u32>>,
+    bound_function_scopes: HashMap<u32, HashSet<BoundFunctionId>>,
 }
 
 impl ResourceRegistry {
@@ -207,7 +279,12 @@ impl ResourceRegistry {
             bindings: HashMap::new(),
             local_relations: HashMap::new(),
             site_builders: HashMap::new(),
+            bound_functions: HashMap::new(),
+            next_bound_function_id: 1,
             scopes: HashMap::new(),
+            local_relation_scopes: HashMap::new(),
+            site_builder_scopes: HashMap::new(),
+            bound_function_scopes: HashMap::new(),
         }
     }
 
@@ -222,18 +299,50 @@ impl ResourceRegistry {
         self.scopes.entry(scope_id).or_default().insert(key);
     }
 
-    /// Registers an inline local relation execution plan keyed by `binding_id`.
+    /// Registers an inline local relation execution plan keyed by `binding_id` under `scope_id`.
     pub fn register_local_relation(
         &mut self,
+        scope_id: u32,
         binding_id: impl Into<String>,
         plan: Arc<dyn ExecutionPlan>,
     ) {
-        self.local_relations.insert(binding_id.into(), plan);
+        let key = binding_id.into();
+        self.local_relations.insert(key.clone(), plan);
+        self.local_relation_scopes
+            .entry(scope_id)
+            .or_default()
+            .insert(key);
     }
 
-    /// Registers an opaque site plan builder (`RelationKind::Extension` or `CommandKind::Action`).
-    pub fn register_site_builder(&mut self, site: u32, builder: Arc<dyn PinnedPlanBuilder>) {
+    /// Registers an opaque site plan builder (`RelationKind::Extension` or `CommandKind::Action`)
+    /// under `scope_id`.
+    pub fn register_site_builder(
+        &mut self,
+        scope_id: u32,
+        site: u32,
+        builder: Arc<dyn PinnedPlanBuilder>,
+    ) {
         self.site_builders.insert(site, builder);
+        self.site_builder_scopes
+            .entry(scope_id)
+            .or_default()
+            .insert(site);
+    }
+
+    /// Pins a specialized dynamic function implementation under `scope_id` and returns its stable ID.
+    pub fn register_bound_function(
+        &mut self,
+        scope_id: u32,
+        implementation: BoundFunctionImplementation,
+    ) -> BoundFunctionId {
+        let id = BoundFunctionId(self.next_bound_function_id);
+        self.next_bound_function_id = self.next_bound_function_id.saturating_add(1);
+        self.bound_functions.insert(id, implementation);
+        self.bound_function_scopes
+            .entry(scope_id)
+            .or_default()
+            .insert(id);
+        id
     }
 
     /// Returns a previously pinned source by portable key.
@@ -245,25 +354,78 @@ impl ResourceRegistry {
         self.local_relations.get(binding_id)
     }
 
+    pub fn bound_function(&self, id: BoundFunctionId) -> Option<&BoundFunctionImplementation> {
+        self.bound_functions.get(&id)
+    }
+
+    pub fn source_count(&self) -> usize {
+        self.bindings.len()
+    }
+
+    pub fn local_relation_count(&self) -> usize {
+        self.local_relations.len()
+    }
+
+    pub fn site_builder_count(&self) -> usize {
+        self.site_builders.len()
+    }
+
+    pub fn bound_function_count(&self) -> usize {
+        self.bound_functions.len()
+    }
+
     /// Retires a speculative resource scope, releasing bindings no longer referenced by any active scope.
     pub fn retire_scope(&mut self, scope_id: u32) {
-        let Some(removed) = self.scopes.remove(&scope_id) else {
-            return;
-        };
-        for key in removed {
-            let still_used = self.scopes.values().any(|keys| keys.contains(&key));
-            if !still_used {
-                self.bindings.remove(&key);
+        if let Some(removed) = self.scopes.remove(&scope_id) {
+            for key in removed {
+                let still_used = self.scopes.values().any(|keys| keys.contains(&key));
+                if !still_used {
+                    self.bindings.remove(&key);
+                }
+            }
+        }
+        if let Some(removed) = self.local_relation_scopes.remove(&scope_id) {
+            for key in removed {
+                let still_used = self
+                    .local_relation_scopes
+                    .values()
+                    .any(|keys| keys.contains(&key));
+                if !still_used {
+                    self.local_relations.remove(&key);
+                }
+            }
+        }
+        if let Some(removed) = self.site_builder_scopes.remove(&scope_id) {
+            for key in removed {
+                let still_used = self
+                    .site_builder_scopes
+                    .values()
+                    .any(|keys| keys.contains(&key));
+                if !still_used {
+                    self.site_builders.remove(&key);
+                }
+            }
+        }
+        if let Some(removed) = self.bound_function_scopes.remove(&scope_id) {
+            for key in removed {
+                let still_used = self
+                    .bound_function_scopes
+                    .values()
+                    .any(|keys| keys.contains(&key));
+                if !still_used {
+                    self.bound_functions.remove(&key);
+                }
             }
         }
     }
 
-    /// Sweeps all provisional scopes and transfers reachable bindings into an immutable `ExecutionLease`.
+    /// Sweeps all provisional scopes and transfers only reachable bindings into an immutable `ExecutionLease`.
     pub fn into_execution_lease(
         mut self,
-        reachable_keys: &HashSet<ResourceBindingKey>,
+        reachable: &ReachableResources,
     ) -> PlanBackendResult<ExecutionLease> {
-        let bindings = reachable_keys
+        let bindings = reachable
+            .sources
             .iter()
             .map(|key| {
                 let pinned = self.bindings.remove(key).ok_or_else(|| {
@@ -275,13 +437,63 @@ impl ResourceRegistry {
                 Ok((key.clone(), pinned))
             })
             .collect::<PlanBackendResult<HashMap<_, _>>>()?;
+        let local_relations = reachable
+            .local_relations
+            .iter()
+            .map(|key| {
+                let plan = self.local_relations.remove(key).ok_or_else(|| {
+                    PlanBackendError::MissingBinding(format!(
+                        "local relation '{key}' is not bound in resource registry"
+                    ))
+                })?;
+                Ok((key.clone(), plan))
+            })
+            .collect::<PlanBackendResult<HashMap<_, _>>>()?;
+        let site_builders = reachable
+            .site_builders
+            .iter()
+            .map(|&site| {
+                let builder = self.site_builders.remove(&site).ok_or_else(|| {
+                    PlanBackendError::MissingBinding(format!(
+                        "site builder {site} is not bound in resource registry"
+                    ))
+                })?;
+                Ok((site, builder))
+            })
+            .collect::<PlanBackendResult<HashMap<_, _>>>()?;
+        let bound_functions = reachable
+            .bound_functions
+            .iter()
+            .map(|&id| {
+                let implementation = self.bound_functions.remove(&id).ok_or_else(|| {
+                    PlanBackendError::MissingBinding(format!(
+                        "bound function {} is not registered in resource registry",
+                        id.0
+                    ))
+                })?;
+                Ok((id, implementation))
+            })
+            .collect::<PlanBackendResult<HashMap<_, _>>>()?;
         self.bindings.clear();
+        self.local_relations.clear();
+        self.site_builders.clear();
+        self.bound_functions.clear();
         self.scopes.clear();
+        self.local_relation_scopes.clear();
+        self.site_builder_scopes.clear();
+        self.bound_function_scopes.clear();
         Ok(ExecutionLease {
             bindings,
-            local_relations: self.local_relations,
-            site_builders: self.site_builders,
+            local_relations,
+            site_builders,
+            bound_functions,
         })
+    }
+}
+
+impl BoundFunctionLookup for ResourceRegistry {
+    fn bound_function(&self, id: BoundFunctionId) -> Option<&BoundFunctionImplementation> {
+        self.bound_functions.get(&id)
     }
 }
 
@@ -291,11 +503,13 @@ impl Default for ResourceRegistry {
     }
 }
 
-/// Immutable lease retaining only the pinned provider bindings reachable by an admitted plan.
+/// Immutable lease retaining only the pinned provider, local relation, site builder, and dynamic
+/// function bindings reachable by an admitted plan.
 pub struct ExecutionLease {
     bindings: HashMap<ResourceBindingKey, PinnedSource>,
     local_relations: HashMap<String, Arc<dyn ExecutionPlan>>,
     site_builders: HashMap<u32, Arc<dyn PinnedPlanBuilder>>,
+    bound_functions: HashMap<BoundFunctionId, BoundFunctionImplementation>,
 }
 
 impl ExecutionLease {
@@ -304,6 +518,7 @@ impl ExecutionLease {
             bindings: HashMap::new(),
             local_relations: HashMap::new(),
             site_builders: HashMap::new(),
+            bound_functions: HashMap::new(),
         }
     }
 
@@ -319,12 +534,34 @@ impl ExecutionLease {
         self.site_builders.get(&site)
     }
 
+    pub fn bound_function(&self, id: BoundFunctionId) -> Option<&BoundFunctionImplementation> {
+        self.bound_functions.get(&id)
+    }
+
     pub fn len(&self) -> usize {
         self.bindings.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
+    }
+
+    pub fn local_relation_count(&self) -> usize {
+        self.local_relations.len()
+    }
+
+    pub fn site_builder_count(&self) -> usize {
+        self.site_builders.len()
+    }
+
+    pub fn bound_function_count(&self) -> usize {
+        self.bound_functions.len()
+    }
+}
+
+impl BoundFunctionLookup for ExecutionLease {
+    fn bound_function(&self, id: BoundFunctionId) -> Option<&BoundFunctionImplementation> {
+        self.bound_functions.get(&id)
     }
 }
 
@@ -348,6 +585,10 @@ pub struct FunctionBindInput<'a> {
     pub is_generator: bool,
     pub ansi_mode: bool,
     pub session_timezone: String,
+    pub operation_timestamp_microseconds: i64,
+    pub default_catalog: Option<String>,
+    pub default_database: Option<Vec<String>>,
+    pub session_user_id: String,
 }
 
 /// Result returned by `FunctionKernels::bind_function` for import into `PlanGraph`.
@@ -361,6 +602,7 @@ pub struct FunctionBindOutput {
     pub coercions: Vec<Option<arrow_schema::DataType>>,
     pub return_field: arrow_schema::Field,
     pub properties: ExpressionProperties,
+    pub folded_literal: Option<ScalarValue>,
 }
 
 /// Inputs passed to a scalar function kernel factory during execution plan assembly.
@@ -376,6 +618,7 @@ pub struct ScalarFunctionKernelContext {
     pub ansi_mode: bool,
     pub session_timezone: String,
     pub operation_timestamp_microseconds: i64,
+    pub bound_function: Option<BoundFunctionImplementation>,
 }
 
 /// Executable physical scalar function kernel built from a versioned primitive.
@@ -397,6 +640,7 @@ pub struct AggregateFunctionKernelContext {
     pub order_by: Vec<PhysicalSortExpr>,
     pub ansi_mode: bool,
     pub session_timezone: String,
+    pub bound_function: Option<BoundFunctionImplementation>,
 }
 
 /// Executable physical aggregate function kernel.
@@ -422,6 +666,7 @@ pub struct WindowFunctionKernelContext {
     pub ignore_nulls: Option<bool>,
     pub ansi_mode: bool,
     pub session_timezone: String,
+    pub bound_function: Option<BoundFunctionImplementation>,
 }
 
 /// Executable physical window function kernel.
@@ -441,6 +686,23 @@ pub trait FunctionKernels: Send + Sync {
         Err(PlanBackendError::Unsupported(
             "external function binding is not supported by this kernel registry".to_string(),
         ))
+    }
+
+    fn infer_scalar_udf_field(
+        &self,
+        udf: Arc<ScalarUDF>,
+        input: &FunctionBindInput<'_>,
+    ) -> PlanBackendResult<arrow_schema::Field> {
+        let scalar_refs: Vec<Option<&ScalarValue>> = input
+            .argument_constants
+            .iter()
+            .map(|c| c.as_ref())
+            .collect();
+        let field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &input.argument_fields,
+            scalar_arguments: &scalar_refs,
+        })?;
+        Ok(field.as_ref().clone())
     }
 
     fn build_scalar_kernel(

@@ -4,6 +4,7 @@ mod access;
 mod builder;
 mod command;
 mod compact;
+mod compare;
 mod context;
 mod data_type;
 mod deferred;
@@ -21,6 +22,9 @@ mod value;
 use alloc::vec::Vec;
 
 pub use crate::graph::command::{Command, CommandEffect, CommandKind};
+pub use crate::graph::compare::{
+    ExprComparePolicy, expr_is_safe_to_share, exprs_equal, exprs_equal_bound, exprs_equal_syntax,
+};
 pub use crate::graph::context::{PlanContext, PlanningOptions, SemanticOptions};
 pub use crate::graph::data_type::{
     Attribute, DataType, Field, IntervalUnit, RelationSchema, Schema, TimeUnit, TimestampZone,

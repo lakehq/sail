@@ -64,6 +64,7 @@ pub fn plan_scan_read_request(
                 &pinned.arrow_schema,
                 Some(scan_relation_schema),
                 kernels,
+                registry,
             ) {
                 Ok(Some(expression)) => Some(Ok((i, expression))),
                 _ => build_datafusion_filter_expression(

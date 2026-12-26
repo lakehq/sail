@@ -59,6 +59,7 @@ pub async fn build_scan_execution_plan(
                 &pinned.arrow_schema,
                 None,
                 kernels,
+                lease,
             ) {
                 Ok(Some(expr)) => Some(Ok(expr)),
                 _ => build_datafusion_filter_expression(

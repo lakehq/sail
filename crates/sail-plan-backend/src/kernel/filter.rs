@@ -10,7 +10,7 @@ use crate::error::PlanBackendResult;
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_expressions;
-use crate::registry::FunctionKernels;
+use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a `FilterExec` from a bound `Filter` relation.
 pub fn build_filter_execution_plan(
@@ -18,10 +18,17 @@ pub fn build_filter_execution_plan(
     filter: &Filter,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
     let orig_len = input_schema.fields().len();
-    let predicate = build_physical_expression(graph, filter.predicate, &input_schema, kernels)?;
+    let predicate = build_physical_expression(
+        graph,
+        filter.predicate,
+        &input_schema,
+        kernels,
+        bound_functions,
+    )?;
     let (input, rewritten) = extract_async_exprs(input, vec![predicate])?;
     let (input, rewritten) = stage_input_file_metadata(input, rewritten)?;
     let (input, mut rewritten) = stage_seeded_random_expressions(input, rewritten)?;

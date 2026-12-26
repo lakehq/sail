@@ -55,15 +55,19 @@ use sail_sql_analyzer::statement::from_ast_statement;
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::{TranslationAttachments, translate_plan_with_attachments};
+use crate::operation::{CatalogLookupState, EvaluationContext};
 use crate::services::command::resolve_command_action;
 
 /// Resolves one `SourceLookupRequest`, pinning providers/local relations/command builders inside
 /// `registry` under `scope_id`, and returns the portable `ResolvedSourcePayload`.
+#[expect(clippy::too_many_arguments)]
 pub async fn resolve_source_request(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    eval_context: &EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
     attachments: &mut TranslationAttachments,
+    catalog_state: &mut CatalogLookupState,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     request: &SourceLookupRequest,
@@ -71,6 +75,7 @@ pub async fn resolve_source_request(
     let resolution = SourceResolutionContext {
         context,
         config,
+        eval_context,
         kernels: Arc::clone(&kernels),
         site: request.site.0,
         scope_id,
@@ -136,6 +141,7 @@ pub async fn resolve_source_request(
                         .resolve_named_table(
                             registry,
                             attachments,
+                            catalog_state,
                             name,
                             options,
                             Some(format.as_str()),
@@ -189,7 +195,14 @@ pub async fn resolve_source_request(
             }
 
             resolution
-                .resolve_named_table(registry, attachments, name.clone(), options, None)
+                .resolve_named_table(
+                    registry,
+                    attachments,
+                    catalog_state,
+                    name.clone(),
+                    options,
+                    None,
+                )
                 .await
         }
         SourceLookupSyntax::LocalRelation { binding_id } => {
@@ -201,7 +214,7 @@ pub async fn resolve_source_request(
             let (arrow_schema, batches) = decode_local_relation(payload, config)?;
             let exec =
                 MemorySourceConfig::try_new_exec(&[batches], Arc::clone(&arrow_schema), None)?;
-            registry.register_local_relation(binding_id.clone(), exec);
+            registry.register_local_relation(scope_id, binding_id.clone(), exec);
             let mut symbols = SymbolTable::new();
             let mut data_types = Vec::new();
             let schema = schema_from_arrow(&mut symbols, &mut data_types, arrow_schema.as_ref())?;
@@ -223,6 +236,7 @@ pub async fn resolve_source_request(
                 kernels,
                 attachments,
                 registry,
+                scope_id,
                 request.site.0,
                 *command,
                 graph_snapshot,
@@ -234,9 +248,11 @@ pub async fn resolve_source_request(
             resolve_table_function_source(
                 context,
                 config,
+                eval_context,
                 kernels,
                 attachments,
                 registry,
+                scope_id,
                 request.site.0,
                 name,
             )
@@ -252,6 +268,7 @@ pub async fn resolve_source_request(
                 kernels,
                 attachments,
                 registry,
+                scope_id,
                 request.site.0,
                 kind,
             )
@@ -266,6 +283,7 @@ async fn resolve_relation_extension(
     kernels: Arc<dyn FunctionKernels>,
     attachments: &TranslationAttachments,
     registry: &mut ResourceRegistry,
+    scope_id: u32,
     site: u32,
     kind: &str,
 ) -> PlanServiceResult<ResolvedSourcePayload> {
@@ -289,7 +307,7 @@ async fn resolve_relation_extension(
                     relation_id: relation_id.clone(),
                     logical_schema: Arc::clone(&logical_schema),
                 });
-            registry.register_site_builder(site, builder);
+            registry.register_site_builder(scope_id, site, builder);
             let mut symbols = SymbolTable::new();
             let mut data_types = Vec::new();
             let schema = schema_from_arrow(&mut symbols, &mut data_types, logical_schema.as_ref())?;
@@ -301,7 +319,8 @@ async fn resolve_relation_extension(
             }))
         }
         spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => {
-            resolve_inline_udtf_extension(context, config, kernels, registry, site, udtf).await
+            resolve_inline_udtf_extension(context, config, kernels, registry, scope_id, site, udtf)
+                .await
         }
         spec::QueryNode::MapPartitions { function, .. } => {
             let spec::CommonInlineUserDefinedFunction {
@@ -377,7 +396,7 @@ async fn resolve_relation_extension(
                     output_schema: Arc::clone(&output_schema),
                     config: udf_config,
                 });
-            registry.register_site_builder(site, builder);
+            registry.register_site_builder(scope_id, site, builder);
             let mut symbols = SymbolTable::new();
             let mut data_types = Vec::new();
             let schema = schema_from_arrow(&mut symbols, &mut data_types, output_schema.as_ref())?;
@@ -638,6 +657,7 @@ async fn resolve_inline_udtf_extension(
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     registry: &mut ResourceRegistry,
+    scope_id: u32,
     site: u32,
     udtf: &spec::CommonInlineUserDefinedTableFunction,
 ) -> PlanServiceResult<ResolvedSourcePayload> {
@@ -704,7 +724,7 @@ async fn resolve_inline_udtf_extension(
             }))),
             expressions: arg_exprs,
         }));
-        let (analyzed, _) = Box::pin(crate::compile::analyze_spec(
+        let (analyzed, _, arg_registry) = Box::pin(crate::compile::analyze_spec_with_registry(
             context,
             config,
             Arc::clone(&kernels),
@@ -736,8 +756,13 @@ async fn resolve_inline_udtf_extension(
                     "invalid UDTF argument item".to_string(),
                 ));
             };
-            let phys =
-                build_physical_expression(graph, *expression, &empty_schema, kernels.as_ref())?;
+            let phys = build_physical_expression(
+                graph,
+                *expression,
+                &empty_schema,
+                kernels.as_ref(),
+                &arg_registry,
+            )?;
             let dt = phys
                 .data_type(empty_schema.as_ref())
                 .map_err(PlanBackendError::from)?;
@@ -828,6 +853,7 @@ async fn resolve_inline_udtf_extension(
             Arc::clone(&output_schema),
         ));
     registry.register_site_builder(
+        scope_id,
         site,
         Arc::new(PrebuiltExecutionPlanBuilder { plan: map_exec }),
     );
@@ -919,6 +945,7 @@ fn spec_schema_to_arrow_with_config(
 struct SourceResolutionContext<'a> {
     context: &'a SessionContext,
     config: &'a ServicePlanConfig,
+    eval_context: &'a EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
     site: u32,
     scope_id: u32,
@@ -1116,7 +1143,7 @@ impl SourceResolutionContext<'_> {
             }))),
             expressions: vec![expr.clone()],
         }));
-        let (analyzed, _) = Box::pin(crate::compile::analyze_spec(
+        let (analyzed, _, expr_registry) = Box::pin(crate::compile::analyze_spec_with_registry(
             self.context,
             self.config,
             Arc::clone(&self.kernels),
@@ -1151,8 +1178,13 @@ impl SourceResolutionContext<'_> {
             &RecordBatchOptions::new().with_row_count(Some(1)),
         )
         .map_err(PlanBackendError::from)?;
-        let phys =
-            build_physical_expression(graph, *expression, &empty_schema, self.kernels.as_ref())?;
+        let phys = build_physical_expression(
+            graph,
+            *expression,
+            &empty_schema,
+            self.kernels.as_ref(),
+            &expr_registry,
+        )?;
         let cv = phys.evaluate(&one_row).map_err(PlanBackendError::from)?;
         match cv {
             datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
@@ -1247,55 +1279,55 @@ impl SourceResolutionContext<'_> {
 
     async fn lookup_catalog_object(
         catalog_manager: &CatalogManager,
-        attachments: &mut TranslationAttachments,
+        eval_context: &EvaluationContext,
+        catalog_state: &mut CatalogLookupState,
         parts: &[String],
         catalog_tables_only: bool,
     ) -> Result<(TableStatus, Option<LakehouseResolvedTable>), CatalogError> {
         if !catalog_tables_only {
-            if let Some(cached) = attachments.catalog_lookup_cache.get(parts) {
+            if let Some(cached) = catalog_state.get_cached(parts, false) {
                 return Ok(cached.clone());
             }
             if let Some(view) = catalog_manager.find_temporary_view(parts).await? {
                 let entry = (view, None);
-                attachments
-                    .catalog_lookup_cache
-                    .insert(parts.to_vec(), entry.clone());
+                catalog_state.insert_cached(parts.to_vec(), entry.clone(), false);
                 return Ok(entry);
             }
         }
-        let (default_catalog, default_database) = match &attachments.statement_default_database {
-            Some(pair) => pair.clone(),
+        let fqn: Vec<String> = match eval_context.qualify_object_name(parts) {
+            Some(fqn) => fqn,
             None => {
-                let cat = catalog_manager.default_catalog()?.to_string();
-                let db: Vec<String> = catalog_manager.default_database()?.into();
-                attachments.statement_default_database = Some((cat.clone(), db.clone()));
-                (cat, db)
+                if parts.is_empty() {
+                    return Err(CatalogError::InvalidArgument(
+                        "empty object name".to_string(),
+                    ));
+                }
+                let default_catalog = catalog_manager.default_catalog()?.to_string();
+                let default_database: Vec<String> = catalog_manager.default_database()?.into();
+                match parts.len() {
+                    1 => {
+                        let mut out = Vec::with_capacity(default_database.len() + 2);
+                        out.push(default_catalog);
+                        out.extend(default_database);
+                        out.push(parts[0].clone());
+                        out
+                    }
+                    2 => vec![default_catalog, parts[0].clone(), parts[1].clone()],
+                    _ => parts.to_vec(),
+                }
             }
         };
-        let fqn: Vec<String> = match parts.len() {
-            0 => {
-                return Err(CatalogError::InvalidArgument(
-                    "empty object name".to_string(),
-                ));
-            }
-            1 => {
-                let mut out = Vec::with_capacity(default_database.len() + 2);
-                out.push(default_catalog);
-                out.extend(default_database);
-                out.push(parts[0].clone());
-                out
-            }
-            2 => vec![default_catalog, parts[0].clone(), parts[1].clone()],
-            _ => parts.to_vec(),
-        };
-        if let Some(cached) = attachments.catalog_lookup_cache.get(&fqn).cloned()
-            && (!catalog_tables_only || matches!(cached.0.kind, TableKind::Table { .. }))
-        {
+        if let Some(cached) = catalog_state.get_cached(&fqn, catalog_tables_only).cloned() {
             if !catalog_tables_only {
-                attachments
-                    .catalog_lookup_cache
-                    .insert(parts.to_vec(), cached.clone());
+                catalog_state.insert_cached(parts.to_vec(), cached.clone(), false);
             }
+            return Ok(cached);
+        }
+        if catalog_tables_only
+            && let Some(cached) = catalog_state.get_cached(&fqn, false).cloned()
+            && matches!(cached.0.kind, TableKind::Table { .. })
+        {
+            catalog_state.insert_cached(fqn, cached.clone(), true);
             return Ok(cached);
         }
         let request = ResolveLakehouseTableRequest {
@@ -1322,7 +1354,7 @@ impl SourceResolutionContext<'_> {
                 | CatalogError::NotSupported(_)),
             ) => {
                 if let Some(catalog_name) = fqn.first()
-                    && let Some(provider) = attachments.session_catalogs.get(catalog_name).cloned()
+                    && let Some(provider) = catalog_state.session_catalog(catalog_name).cloned()
                 {
                     let (_, database, table) = split_fqn_table(&fqn)?;
                     provider
@@ -1336,11 +1368,12 @@ impl SourceResolutionContext<'_> {
             }
             Err(other) => Err(other),
         }?;
-        attachments.catalog_lookup_cache.insert(fqn, result.clone());
+        catalog_state.insert_cached(fqn.clone(), result.clone(), catalog_tables_only);
+        if matches!(result.0.kind, TableKind::Table { .. }) {
+            catalog_state.insert_cached(fqn, result.clone(), !catalog_tables_only);
+        }
         if !catalog_tables_only {
-            attachments
-                .catalog_lookup_cache
-                .insert(parts.to_vec(), result.clone());
+            catalog_state.insert_cached(parts.to_vec(), result.clone(), false);
         }
         Ok(result)
     }
@@ -1349,15 +1382,21 @@ impl SourceResolutionContext<'_> {
         &self,
         registry: &mut ResourceRegistry,
         attachments: &mut TranslationAttachments,
+        catalog_state: &mut CatalogLookupState,
         parts: Vec<String>,
         options: Vec<(String, String)>,
         format_required: Option<&str>,
     ) -> PlanServiceResult<ResolvedSourcePayload> {
         let catalog_manager = self.context.extension::<CatalogManager>()?;
         let catalog_tables_only = format_required.is_some();
-        let lookup =
-            Self::lookup_catalog_object(&catalog_manager, attachments, &parts, catalog_tables_only)
-                .await;
+        let lookup = Self::lookup_catalog_object(
+            &catalog_manager,
+            self.eval_context,
+            catalog_state,
+            &parts,
+            catalog_tables_only,
+        )
+        .await;
         let ((status, resolved), lake_relation) = match lookup {
             Ok(found) => (found, None),
             Err(error @ CatalogError::NotFound(_, _))
@@ -1371,7 +1410,8 @@ impl SourceResolutionContext<'_> {
                 }
                 let base_lookup = match Self::lookup_catalog_object(
                     &catalog_manager,
-                    attachments,
+                    self.eval_context,
+                    catalog_state,
                     base_parts,
                     catalog_tables_only,
                 )
@@ -1421,6 +1461,7 @@ impl SourceResolutionContext<'_> {
         self.resolve_catalog_table_status(
             registry,
             attachments,
+            catalog_state,
             status,
             resolved,
             lake_relation,
@@ -1433,6 +1474,7 @@ impl SourceResolutionContext<'_> {
         &self,
         registry: &mut ResourceRegistry,
         attachments: &mut TranslationAttachments,
+        catalog_state: &mut CatalogLookupState,
         status: TableStatus,
         resolved: Option<LakehouseResolvedTable>,
         lake_relation: Option<(Arc<dyn LakeRelationProvider>, LakeRelation)>,
@@ -1686,15 +1728,16 @@ impl SourceResolutionContext<'_> {
                             any_provider.downcast_ref::<Arc<dyn CatalogProvider>>()
                         && let Some(cat_name) = captured.table_name.as_ref().and_then(|n| n.first())
                     {
-                        attachments
-                            .session_catalogs
-                            .entry(cat_name.clone())
-                            .or_insert_with(|| Arc::clone(provider));
+                        catalog_state.register_session_catalog(
+                            self.scope_id,
+                            cat_name.clone(),
+                            Arc::clone(provider),
+                        );
                     }
                     self.validate_captured_view_source(
                         &catalog_manager,
                         registry,
-                        attachments,
+                        catalog_state,
                         &view_display,
                         captured,
                     )
@@ -1702,7 +1745,10 @@ impl SourceResolutionContext<'_> {
                 }
                 let (mut fragment, _, sub_attachments) = translate_plan_with_attachments(
                     plan.as_ref(),
-                    self.config.next_plan_context(),
+                    self.config.plan_context_with(
+                        self.eval_context.operation_id,
+                        self.eval_context.operation_timestamp_microseconds,
+                    ),
                 )?;
                 merge_translation_attachments(attachments, sub_attachments);
                 let alias = Some(
@@ -1731,17 +1777,22 @@ impl SourceResolutionContext<'_> {
         &self,
         catalog_manager: &CatalogManager,
         registry: &mut ResourceRegistry,
-        attachments: &mut TranslationAttachments,
+        catalog_state: &mut CatalogLookupState,
         view_display: &str,
         captured: &UnifiedViewCapturedSource,
     ) -> PlanServiceResult<()> {
         let data_source_registry = self.context.extension::<DataSourceRegistry>()?;
         let (current_schema, table_display) = if let Some(fqn) = &captured.table_name {
             let table_display = quote_names(fqn);
-            let (table_status, resolved) =
-                Self::lookup_catalog_object(catalog_manager, attachments, fqn, false)
-                    .await
-                    .map_err(|err| match err {
+            let (table_status, resolved) = Self::lookup_catalog_object(
+                catalog_manager,
+                self.eval_context,
+                catalog_state,
+                fqn,
+                false,
+            )
+            .await
+            .map_err(|err| match err {
                         CatalogError::NotFound(_, _) => PlanServiceError::InvalidInput(format!(
                             "[TABLE_OR_VIEW_NOT_FOUND] The table or view {table_display} referenced by temporary view {view_display} cannot be found."
                         )),
@@ -2215,12 +2266,15 @@ fn merge_translation_attachments(target: &mut TranslationAttachments, sub: Trans
     target.metadata_references.extend(sub.metadata_references);
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn resolve_table_function_source(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    eval_context: &EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
     attachments: &mut TranslationAttachments,
     registry: &mut ResourceRegistry,
+    scope_id: u32,
     site: u32,
     name: &[String],
 ) -> PlanServiceResult<ResolvedSourcePayload> {
@@ -2265,8 +2319,13 @@ async fn resolve_table_function_source(
                 order_by: None,
             })],
         }));
-        let (fragment, _, sub_attachments) =
-            translate_plan_with_attachments(&gen_plan, config.next_plan_context())?;
+        let (fragment, _, sub_attachments) = translate_plan_with_attachments(
+            &gen_plan,
+            config.plan_context_with(
+                eval_context.operation_id,
+                eval_context.operation_timestamp_microseconds,
+            ),
+        )?;
         merge_translation_attachments(attachments, sub_attachments);
         return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
             fragment: Box::new(fragment),
@@ -2311,8 +2370,10 @@ async fn resolve_table_function_source(
                 python_version: unresolved.python_version().to_string(),
             },
         };
-        return resolve_inline_udtf_extension(context, config, kernels, registry, site, &inline)
-            .await;
+        return resolve_inline_udtf_extension(
+            context, config, kernels, registry, scope_id, site, &inline,
+        )
+        .await;
     }
 
     Err(PlanServiceError::Unsupported(format!(

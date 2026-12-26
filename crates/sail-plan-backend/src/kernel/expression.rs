@@ -17,7 +17,16 @@ use sail_plan_core::graph::{
 
 use crate::arrow::{data_type_to_arrow, field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::registry::{FunctionKernels, ScalarFunctionKernelContext};
+use crate::registry::{
+    BoundFunctionImplementation, BoundFunctionLookup, FunctionKernels, ScalarFunctionKernelContext,
+    parse_leased_udf_id,
+};
+
+#[derive(Clone, Copy)]
+struct ExprBuildEnv<'a> {
+    kernels: &'a dyn FunctionKernels,
+    bound_functions: &'a dyn BoundFunctionLookup,
+}
 
 /// Optional column remapping for multi-input expressions (such as `JoinFilter`).
 pub struct MultiInputColumnMap<'a> {
@@ -31,8 +40,9 @@ pub fn build_physical_expression(
     id: ExpressionId,
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
-    build_physical_expression_with_map(graph, id, input_schema, None, kernels)
+    build_physical_expression_with_map(graph, id, input_schema, None, kernels, bound_functions)
 }
 
 #[derive(Clone, Copy)]
@@ -62,12 +72,17 @@ pub fn build_physical_expression_with_map(
     input_schema: &Arc<arrow_schema::Schema>,
     multi_input: Option<&MultiInputColumnMap<'_>>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
     let resolver = match multi_input {
         Some(map) => ColumnResolver::Multi(map),
         None => ColumnResolver::Unary,
     };
-    build_physical_expression_inner(graph, id, input_schema, resolver, &[], kernels)
+    let env = ExprBuildEnv {
+        kernels,
+        bound_functions,
+    };
+    build_physical_expression_inner(graph, id, input_schema, resolver, &[], env)
 }
 
 fn build_physical_expression_inner(
@@ -76,7 +91,7 @@ fn build_physical_expression_inner(
     input_schema: &Arc<arrow_schema::Schema>,
     multi_input: ColumnResolver<'_>,
     lambda_vars: &[(LambdaId, usize, Arc<arrow_schema::Field>)],
-    kernels: &dyn FunctionKernels,
+    kernels: ExprBuildEnv<'_>,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
     let expression = graph
         .expression(id)
@@ -958,6 +973,26 @@ fn build_physical_expression_inner(
             }
             let schema = multi_input.effective_schema(input_schema);
             let session_timezone = graph.context().semantic.session_timezone.clone();
+            let bound_function = if let Some(bound_id) = parse_leased_udf_id(&primitive_name) {
+                let implementation = kernels
+                    .bound_functions
+                    .bound_function(bound_id)
+                    .ok_or_else(|| {
+                        PlanBackendError::MissingBinding(format!(
+                            "missing leased scalar UDF {}",
+                            bound_id.0
+                        ))
+                    })?;
+                if !matches!(implementation, BoundFunctionImplementation::Scalar(_)) {
+                    return Err(PlanBackendError::MissingBinding(format!(
+                        "leased function {} is not a scalar UDF",
+                        bound_id.0
+                    )));
+                }
+                Some(implementation.clone())
+            } else {
+                None
+            };
             let context = ScalarFunctionKernelContext {
                 input_schema: Arc::clone(schema),
                 argument_expressions,
@@ -973,8 +1008,9 @@ fn build_physical_expression_inner(
                     .context()
                     .semantic
                     .operation_timestamp_microseconds,
+                bound_function,
             };
-            let kernel = kernels.build_scalar_kernel(
+            let kernel = kernels.kernels.build_scalar_kernel(
                 &primitive_name,
                 definition.primitive.version,
                 definition,
@@ -1320,8 +1356,9 @@ pub fn build_datafusion_expression(
     id: ExpressionId,
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Option<datafusion_expr::Expr>> {
-    build_datafusion_expression_for_schema(graph, id, input_schema, None, kernels)
+    build_datafusion_expression_for_schema(graph, id, input_schema, None, kernels, bound_functions)
 }
 
 pub fn build_datafusion_expression_for_schema(
@@ -1330,13 +1367,17 @@ pub fn build_datafusion_expression_for_schema(
     input_schema: &Arc<arrow_schema::Schema>,
     relation_schema: Option<&RelationSchema>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Option<datafusion_expr::Expr>> {
     let resolver = match relation_schema {
         Some(rs) => ColumnResolver::Resolved(rs),
         None => ColumnResolver::Unary,
     };
-    let physical =
-        build_physical_expression_inner(graph, id, input_schema, resolver, &[], kernels)?;
+    let env = ExprBuildEnv {
+        kernels,
+        bound_functions,
+    };
+    let physical = build_physical_expression_inner(graph, id, input_schema, resolver, &[], env)?;
     Ok(physical_expr_to_datafusion_expr(&physical))
 }
 

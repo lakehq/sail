@@ -24,7 +24,10 @@ use crate::kernel::expression::build_physical_expression;
 use crate::kernel::input_file::stage_input_file_metadata;
 use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::build_physical_sort_exprs;
-use crate::registry::{FunctionKernels, WindowFunctionKernelContext};
+use crate::registry::{
+    BoundFunctionImplementation, BoundFunctionLookup, FunctionKernels, WindowFunctionKernelContext,
+    parse_leased_udaf_id,
+};
 
 /// Builds a `WindowAggExec` chain (with prerequisite `SortExec` per window specification).
 pub fn build_window_execution_plan(
@@ -33,6 +36,7 @@ pub fn build_window_execution_plan(
     expected_schema: &arrow_schema::Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let session_timezone = graph.context().semantic.session_timezone.clone();
 
@@ -70,13 +74,28 @@ pub fn build_window_execution_plan(
 
         let mut part_exprs = Vec::with_capacity(cluster_by.len() + partition_by.len());
         for &p in cluster_by.iter().chain(partition_by.iter()) {
-            part_exprs.push(build_physical_expression(graph, p, &input_schema, kernels)?);
+            part_exprs.push(build_physical_expression(
+                graph,
+                p,
+                &input_schema,
+                kernels,
+                bound_functions,
+            )?);
         }
-        let sort_exprs = build_physical_sort_exprs(graph, order_by, &input_schema, kernels)?;
+        let sort_exprs =
+            build_physical_sort_exprs(graph, order_by, &input_schema, kernels, bound_functions)?;
         let raw_arg_exprs = call
             .arguments
             .iter()
-            .map(|a| build_physical_expression(graph, a.expression, &input_schema, kernels))
+            .map(|a| {
+                build_physical_expression(
+                    graph,
+                    a.expression,
+                    &input_schema,
+                    kernels,
+                    bound_functions,
+                )
+            })
             .collect::<PlanBackendResult<Vec<_>>>()?;
 
         let part_len = part_exprs.len();
@@ -165,6 +184,23 @@ pub fn build_window_execution_plan(
         }
         let has_order_by = !sort_exprs.is_empty();
         let window_frame = build_window_frame(graph, frame.as_ref(), has_order_by)?;
+        let bound_function = if let Some(bound_id) = parse_leased_udaf_id(&primitive_name) {
+            let implementation = bound_functions.bound_function(bound_id).ok_or_else(|| {
+                PlanBackendError::MissingBinding(format!(
+                    "missing leased window aggregate UDF {}",
+                    bound_id.0
+                ))
+            })?;
+            if !matches!(implementation, BoundFunctionImplementation::Aggregate(_)) {
+                return Err(PlanBackendError::MissingBinding(format!(
+                    "leased function {} is not an aggregate UDF",
+                    bound_id.0
+                )));
+            }
+            Some(implementation.clone())
+        } else {
+            None
+        };
         let ctx = WindowFunctionKernelContext {
             input_schema: Arc::clone(&sorted_schema),
             argument_expressions,
@@ -180,6 +216,7 @@ pub fn build_window_execution_plan(
             ignore_nulls: call.ignore_nulls,
             ansi_mode: graph.context().semantic.ansi_mode,
             session_timezone: session_timezone.clone(),
+            bound_function,
         };
         let kernel = kernels.build_window_kernel(
             &primitive_name,

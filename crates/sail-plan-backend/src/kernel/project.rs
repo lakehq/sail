@@ -12,7 +12,7 @@ use crate::arrow::is_timestamp_relabel_only;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::kernel::seeded_random::stage_seeded_random_expressions;
-use crate::registry::FunctionKernels;
+use crate::registry::{BoundFunctionLookup, FunctionKernels};
 
 /// Builds a `ProjectionExec` preserving exact field order, duplicate names, nullability, and metadata.
 pub fn build_project_execution_plan(
@@ -21,6 +21,7 @@ pub fn build_project_execution_plan(
     expected_schema: &arrow_schema::Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
     if project.items.len() != expected_schema.fields().len() {
@@ -38,7 +39,8 @@ pub fn build_project_execution_plan(
                 "unresolved wildcard in physical projection".to_string(),
             ));
         };
-        let physical = build_physical_expression(graph, *expression, &input_schema, kernels)?;
+        let physical =
+            build_physical_expression(graph, *expression, &input_schema, kernels, bound_functions)?;
         raw_exprs.push(physical);
         names.push(expected_schema.field(i).name().clone());
     }

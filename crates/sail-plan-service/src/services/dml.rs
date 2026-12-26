@@ -1447,7 +1447,13 @@ pub(crate) async fn resolve_row_level_expr(
             "Unresolved row-level expression schema".to_string(),
         ));
     };
-    if let Some(expr) = build_datafusion_expression(graph, *expression, schema, kernels.as_ref())? {
+    if let Some(expr) = build_datafusion_expression(
+        graph,
+        *expression,
+        schema,
+        kernels.as_ref(),
+        compiled.admitted.lease(),
+    )? {
         return Ok(expr);
     }
     build_datafusion_filter_expression(graph, *expression, schema.as_ref(), Some(rel_schema))?
@@ -1602,6 +1608,7 @@ fn lower_leaf_expr_with_outer_refs(
     input_schema: &Arc<arrow_schema::Schema>,
     rel_schema: Option<&RelationSchema>,
     outer_map: &HashMap<AttributeId, (Field, Option<String>)>,
+    registry: &ResourceRegistry,
     kernels: &dyn FunctionKernels,
     used_outer_refs: &mut Vec<Expr>,
 ) -> PlanServiceResult<Expr> {
@@ -1623,6 +1630,7 @@ fn lower_leaf_expr_with_outer_refs(
         &extended_schema,
         rel_schema,
         kernels,
+        registry,
     )?
     .or(build_datafusion_filter_expression(
         graph,
@@ -1675,6 +1683,7 @@ fn lower_analyzed_expr_with_subqueries(
             input_schema,
             rel_schema,
             outer_map,
+            registry,
             kernels,
             used_outer_refs,
         );
@@ -2692,6 +2701,8 @@ fn lower_agg_output_expr(
                 df_args.push(df_arg);
             }
             let session_timezone = graph.context().semantic.session_timezone.clone();
+            let bound_function = sail_plan_backend::registry::parse_leased_udaf_id(&primitive_name)
+                .and_then(|id| registry.bound_function(id).cloned());
             let agg_ctx = AggregateFunctionKernelContext {
                 input_schema: Arc::clone(child_arrow),
                 argument_expressions: phys_args,
@@ -2705,6 +2716,7 @@ fn lower_agg_output_expr(
                 order_by: vec![],
                 ansi_mode: graph.context().semantic.ansi_mode,
                 session_timezone,
+                bound_function,
             };
             let kernel = kernels.build_aggregate_kernel(
                 &primitive_name,
@@ -5797,9 +5809,13 @@ async fn resolve_merge_source_only_expr(
         .map(|(field, (_, alias))| Arc::new(field.as_ref().clone().with_name(alias.clone())))
         .collect();
     let aliased_schema = Arc::new(arrow_schema::Schema::new(aliased_fields));
-    if let Some(expr) =
-        build_datafusion_expression(graph, *expression, &aliased_schema, kernels.as_ref())?
-    {
+    if let Some(expr) = build_datafusion_expression(
+        graph,
+        *expression,
+        &aliased_schema,
+        kernels.as_ref(),
+        compiled.admitted.lease(),
+    )? {
         return Ok(expr);
     }
     build_datafusion_filter_expression(
@@ -6095,9 +6111,13 @@ pub(crate) async fn resolve_merge_expr(
         combined_fields.push(Arc::new(field.as_ref().clone().with_name(alias.clone())));
     }
     let combined_schema = Arc::new(arrow_schema::Schema::new(combined_fields));
-    if let Some(expr) =
-        build_datafusion_expression(graph, *expression, &combined_schema, kernels.as_ref())?
-    {
+    if let Some(expr) = build_datafusion_expression(
+        graph,
+        *expression,
+        &combined_schema,
+        kernels.as_ref(),
+        compiled.admitted.lease(),
+    )? {
         return Ok(expr);
     }
     build_datafusion_filter_expression(

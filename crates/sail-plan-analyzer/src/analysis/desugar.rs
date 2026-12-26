@@ -876,6 +876,143 @@ impl DesugarPlanRelationRewriter {
         Ok((rewritten, combined))
     }
 
+    fn desugar_aggregate_grouping(
+        &self,
+        graph: &mut PlanGraph,
+        grouping: Vec<ExpressionId>,
+        aggregates: &[ExpressionId],
+        explicit_aliases: &[Option<SymbolId>],
+        input_scope: &ScopeInfo,
+        origin: Origin,
+    ) -> PlanResult<Vec<ExpressionId>> {
+        if grouping.len() == 1
+            && is_group_by_all_keyword(
+                graph,
+                grouping[0],
+                input_scope,
+                explicit_aliases,
+                self.case_sensitive,
+                self.group_by_aliases,
+            )?
+        {
+            return Ok(collect_non_aggregate_grouping_exprs(
+                graph,
+                aggregates,
+                explicit_aliases,
+                input_scope,
+                self.case_sensitive,
+            ));
+        }
+        let expand_opts = GroupingExpandOptions {
+            case_sensitive: self.case_sensitive,
+            group_by_aliases: self.group_by_aliases,
+            group_by_ordinal: self.group_by_ordinal,
+        };
+        expand_grouping_ordinals_and_aliases(
+            graph,
+            grouping,
+            aggregates,
+            explicit_aliases,
+            input_scope,
+            expand_opts,
+            origin,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn desugar_aggregate_having(
+        &self,
+        graph: &mut PlanGraph,
+        having: Option<ExpressionId>,
+        input_scope: &ScopeInfo,
+        aggregates: &[ExpressionId],
+        explicit_aliases: &[Option<SymbolId>],
+        flat_grouping: &[ExpressionId],
+        extracted_part_ops: &[(PartitionOpKind, SymbolId)],
+        extracted_windows: &[(ExpressionId, SymbolId)],
+        pure_aggs: &mut Vec<ExpressionId>,
+        pure_aliases: &mut Vec<Option<SymbolId>>,
+        origin: Origin,
+    ) -> PlanResult<Option<ExpressionId>> {
+        let Some(having) = having else {
+            return Ok(None);
+        };
+        let desugared_having = self.desugar_expression(graph, having, input_scope)?;
+        let desugared_having =
+            replace_existing_partition_ops(graph, desugared_having, extracted_part_ops)?;
+        let desugared_having = rewrite_having_window_generators(
+            graph,
+            desugared_having,
+            extracted_windows,
+            self.case_sensitive,
+        )?;
+        let desugared_having = substitute_having_select_aliases(
+            graph,
+            desugared_having,
+            aggregates,
+            explicit_aliases,
+            flat_grouping,
+            input_scope,
+            self.case_sensitive,
+        )?;
+        let h = replace_aggregates_with_columns(
+            graph,
+            desugared_having,
+            pure_aggs,
+            pure_aliases,
+            origin,
+        )?;
+        let h = replace_grouping_exprs_with_indexed_cols(
+            graph,
+            h,
+            flat_grouping,
+            self.case_sensitive,
+            origin,
+        )?;
+        Ok(Some(h))
+    }
+
+    fn apply_optional_having_filter(
+        graph: &mut PlanGraph,
+        agg_id: RelationId,
+        rewritten_having: Option<ExpressionId>,
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let Some(pred) = rewritten_having else {
+            return Ok(agg_id);
+        };
+        let (filter_input, pred, _) = extract_partition_ops_from_expr(graph, agg_id, pred, origin)?;
+        graph.add_relation_detached(Relation::new(
+            RelationKind::Filter(Filter {
+                input: filter_input,
+                predicate: pred,
+            }),
+            origin,
+        ))
+    }
+
+    fn maybe_append_grouping_passthrough(
+        graph: &mut PlanGraph,
+        with_grouping_expressions: bool,
+        flat_grouping: &[ExpressionId],
+        grouping_aliases: &[Option<SymbolId>],
+        origin: Origin,
+        proj_items: &mut Vec<SelectItem>,
+        output_names: &mut Vec<SymbolId>,
+    ) -> PlanResult<()> {
+        if with_grouping_expressions {
+            append_grouping_passthrough_items(
+                graph,
+                flat_grouping,
+                grouping_aliases,
+                origin,
+                proj_items,
+                output_names,
+            )?;
+        }
+        Ok(())
+    }
+
     fn desugar_aggregate(
         &self,
         graph: &mut PlanGraph,
@@ -886,42 +1023,17 @@ impl DesugarPlanRelationRewriter {
         let input = require_mapped_relation(mapped, agg.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), agg.input, origin)?;
         let grouping_aliases = extract_grouping_explicit_aliases(graph, agg.grouping.as_slice());
-        let mut grouping = self.desugar_expr_list(graph, agg.grouping.as_slice(), &input_scope)?;
+        let raw_grouping = self.desugar_expr_list(graph, agg.grouping.as_slice(), &input_scope)?;
         let (aggregates, explicit_aliases, agg_names) =
             self.desugar_aggregate_list(graph, agg.aggregates.as_slice(), &input_scope, origin)?;
-        if grouping.len() == 1
-            && is_group_by_all_keyword(
-                graph,
-                grouping[0],
-                &input_scope,
-                explicit_aliases.as_slice(),
-                self.case_sensitive,
-                self.group_by_aliases,
-            )?
-        {
-            grouping = collect_non_aggregate_grouping_exprs(
-                graph,
-                aggregates.as_slice(),
-                explicit_aliases.as_slice(),
-                &input_scope,
-                self.case_sensitive,
-            );
-        } else {
-            let expand_opts = GroupingExpandOptions {
-                case_sensitive: self.case_sensitive,
-                group_by_aliases: self.group_by_aliases,
-                group_by_ordinal: self.group_by_ordinal,
-            };
-            grouping = expand_grouping_ordinals_and_aliases(
-                graph,
-                grouping,
-                aggregates.as_slice(),
-                explicit_aliases.as_slice(),
-                &input_scope,
-                expand_opts,
-                origin,
-            )?;
-        }
+        let grouping = self.desugar_aggregate_grouping(
+            graph,
+            raw_grouping,
+            aggregates.as_slice(),
+            explicit_aliases.as_slice(),
+            &input_scope,
+            origin,
+        )?;
         let (input, grouping, aggregates, extracted_part_ops) =
             extract_partition_ops_from_aggregate(graph, input, grouping, aggregates, origin)?;
         let (input, grouping, aggregates, extracted_windows) =
@@ -974,16 +1086,15 @@ impl DesugarPlanRelationRewriter {
         let mut pure_aliases = Vec::new();
         let mut proj_items = Vec::new();
         let mut output_names = Vec::new();
-        if agg.with_grouping_expressions {
-            append_grouping_passthrough_items(
-                graph,
-                flat_grouping.as_slice(),
-                grouping_aliases.as_slice(),
-                origin,
-                &mut proj_items,
-                &mut output_names,
-            )?;
-        }
+        Self::maybe_append_grouping_passthrough(
+            graph,
+            agg.with_grouping_expressions,
+            flat_grouping.as_slice(),
+            grouping_aliases.as_slice(),
+            origin,
+            &mut proj_items,
+            &mut output_names,
+        )?;
         extract_mixed_aggregate_items(
             graph,
             aggregates.as_slice(),
@@ -997,47 +1108,19 @@ impl DesugarPlanRelationRewriter {
             &mut proj_items,
             &mut output_names,
         )?;
-        let rewritten_having = match agg.having {
-            Some(having) => {
-                let desugared_having = self.desugar_expression(graph, having, &input_scope)?;
-                let desugared_having = replace_existing_partition_ops(
-                    graph,
-                    desugared_having,
-                    extracted_part_ops.as_slice(),
-                )?;
-                let desugared_having = rewrite_having_window_generators(
-                    graph,
-                    desugared_having,
-                    extracted_windows.as_slice(),
-                    self.case_sensitive,
-                )?;
-                let desugared_having = substitute_having_select_aliases(
-                    graph,
-                    desugared_having,
-                    aggregates.as_slice(),
-                    explicit_aliases.as_slice(),
-                    flat_grouping.as_slice(),
-                    &input_scope,
-                    self.case_sensitive,
-                )?;
-                let h = replace_aggregates_with_columns(
-                    graph,
-                    desugared_having,
-                    &mut pure_aggs,
-                    &mut pure_aliases,
-                    origin,
-                )?;
-                let h = replace_grouping_exprs_with_indexed_cols(
-                    graph,
-                    h,
-                    flat_grouping.as_slice(),
-                    self.case_sensitive,
-                    origin,
-                )?;
-                Some(h)
-            }
-            None => None,
-        };
+        let rewritten_having = self.desugar_aggregate_having(
+            graph,
+            agg.having,
+            &input_scope,
+            aggregates.as_slice(),
+            explicit_aliases.as_slice(),
+            flat_grouping.as_slice(),
+            extracted_part_ops.as_slice(),
+            extracted_windows.as_slice(),
+            &mut pure_aggs,
+            &mut pure_aliases,
+            origin,
+        )?;
         let agg_id = graph.add_relation_detached(Relation::new(
             RelationKind::Aggregate(Aggregate {
                 input,
@@ -1050,20 +1133,7 @@ impl DesugarPlanRelationRewriter {
             }),
             origin,
         ))?;
-        let filtered = match rewritten_having {
-            Some(pred) => {
-                let (filter_input, pred, _) =
-                    extract_partition_ops_from_expr(graph, agg_id, pred, origin)?;
-                graph.add_relation_detached(Relation::new(
-                    RelationKind::Filter(Filter {
-                        input: filter_input,
-                        predicate: pred,
-                    }),
-                    origin,
-                ))?
-            }
-            None => agg_id,
-        };
+        let filtered = Self::apply_optional_having_filter(graph, agg_id, rewritten_having, origin)?;
         let empty_scope = ScopeInfo::empty();
         let (windowed, proj_items) = extract_windows_from_project(
             graph,
@@ -7854,6 +7924,41 @@ fn extract_expr_call_name_symbol(graph: &PlanGraph, expr_id: ExpressionId) -> Op
     extract_call_name_symbol(graph, &call.function)
 }
 
+fn extract_literal_or_cast_data_type(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<DataTypeId> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::Literal(lit) => Some(lit.data_type),
+        ExpressionKind::Cast(cast) => Some(cast.target_type),
+        _ => None,
+    }
+}
+
+fn extract_function_call_arguments(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<Vec<CallArgument>> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::FunctionCall(call) => Some(call.arguments.clone()),
+        _ => None,
+    }
+}
+
+fn classify_struct_constructor(graph: &PlanGraph, expr_id: ExpressionId) -> Option<bool> {
+    let call_name_sym = extract_expr_call_name_symbol(graph, expr_id)?;
+    let call_name = graph.symbols().get(call_name_sym)?;
+    if call_name.eq_ignore_ascii_case("struct") {
+        Some(true)
+    } else if call_name.eq_ignore_ascii_case("named_struct") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn infer_direct_struct_data_type(
     graph: &mut PlanGraph,
     expr_id: ExpressionId,
@@ -7861,41 +7966,28 @@ fn infer_direct_struct_data_type(
     if let Some(dt) = extract_expression_ready_data_type(graph, expr_id) {
         return Ok(Some(dt));
     }
-    if let Some(expr) = graph.expression(expr_id) {
-        match &expr.kind {
-            ExpressionKind::Literal(lit) => return Ok(Some(lit.data_type)),
-            ExpressionKind::Cast(cast) => return Ok(Some(cast.target_type)),
-            _ => {}
-        }
+    if let Some(dt) = extract_literal_or_cast_data_type(graph, expr_id) {
+        return Ok(Some(dt));
     }
-    let Some(call_name_sym) = extract_expr_call_name_symbol(graph, expr_id) else {
+    let Some(is_struct) = classify_struct_constructor(graph, expr_id) else {
         return Ok(None);
     };
-    let Some(call_name) = graph.symbols().get(call_name_sym) else {
+    let Some(args) = extract_function_call_arguments(graph, expr_id) else {
         return Ok(None);
-    };
-    let is_struct = call_name.eq_ignore_ascii_case("struct");
-    let is_named_struct = call_name.eq_ignore_ascii_case("named_struct");
-    if !is_struct && !is_named_struct {
-        return Ok(None);
-    }
-    let args = match graph.expression(expr_id) {
-        Some(expr) => match &expr.kind {
-            ExpressionKind::FunctionCall(call) => call.arguments.clone(),
-            _ => return Ok(None),
-        },
-        None => return Ok(None),
     };
     if is_struct {
         let names = collect_struct_call_field_names(graph, args.as_slice())?;
         let dt = build_placeholder_struct_type(graph, names.as_slice())?;
-        return Ok(Some(dt));
+        Ok(Some(dt))
+    } else {
+        match collect_named_struct_field_names(graph, args.as_slice()) {
+            Some(names) => {
+                let dt = build_placeholder_struct_type(graph, names.as_slice())?;
+                Ok(Some(dt))
+            }
+            None => Ok(None),
+        }
     }
-    if let Some(names) = collect_named_struct_field_names(graph, args.as_slice()) {
-        let dt = build_placeholder_struct_type(graph, names.as_slice())?;
-        return Ok(Some(dt));
-    }
-    Ok(None)
 }
 
 fn infer_struct_shape_data_type(
@@ -10450,173 +10542,13 @@ fn find_matching_grouping_index(
     None
 }
 
-fn qualifiers_match_desugar(
-    graph: &PlanGraph,
-    qa: &[SymbolId],
-    qb: &[SymbolId],
-    case_sensitive: bool,
-) -> bool {
-    if qa.len() != qb.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < qa.len() {
-        if !graph.symbols().matches(qa[i], qb[i], case_sensitive) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 fn desugar_exprs_equal(
     graph: &PlanGraph,
     left: ExpressionId,
     right: ExpressionId,
     case_sensitive: bool,
 ) -> bool {
-    if left == right {
-        return true;
-    }
-    let mut stack = Vec::new();
-    stack.push((left, right));
-    let mut steps = 0usize;
-    while let Some((a_id, b_id)) = stack.pop() {
-        if a_id == b_id {
-            continue;
-        }
-        if steps >= 128 {
-            return false;
-        }
-        steps += 1;
-        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
-            return false;
-        };
-        match (&a.kind, &b.kind) {
-            (
-                ExpressionKind::Column(ColumnReference::Unresolved(ua)),
-                ExpressionKind::Column(ColumnReference::Unresolved(ub)),
-            ) => {
-                if !graph.symbols().matches(ua.name, ub.name, case_sensitive) {
-                    return false;
-                }
-                if !ua.qualifier.is_empty()
-                    && !ub.qualifier.is_empty()
-                    && !qualifiers_match_desugar(
-                        graph,
-                        ua.qualifier.as_slice(),
-                        ub.qualifier.as_slice(),
-                        case_sensitive,
-                    )
-                {
-                    return false;
-                }
-                if ua.resolved_index.is_some()
-                    && ub.resolved_index.is_some()
-                    && ua.resolved_index != ub.resolved_index
-                {
-                    return false;
-                }
-            }
-            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
-                if ca != cb {
-                    return false;
-                }
-            }
-            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
-                if la.data_type != lb.data_type {
-                    return false;
-                }
-                match (la.value, lb.value) {
-                    (None, None) => {}
-                    (Some(va), Some(vb)) => {
-                        if graph.value(va) != graph.value(vb) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            (
-                ExpressionKind::Unary {
-                    operator: oa,
-                    expression: ea,
-                },
-                ExpressionKind::Unary {
-                    operator: ob,
-                    expression: eb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ea, *eb));
-            }
-            (
-                ExpressionKind::Binary {
-                    operator: oa,
-                    left: la,
-                    right: ra,
-                },
-                ExpressionKind::Binary {
-                    operator: ob,
-                    left: lb,
-                    right: rb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ra, *rb));
-                stack.push((*la, *lb));
-            }
-            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
-                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
-                    return false;
-                }
-                stack.push((ca.expression, cb.expression));
-            }
-            (ExpressionKind::GetStructField(ga), ExpressionKind::GetStructField(gb)) => {
-                if !graph
-                    .symbols()
-                    .matches(ga.field_name, gb.field_name, case_sensitive)
-                {
-                    return false;
-                }
-                stack.push((ga.expression, gb.expression));
-            }
-            (ExpressionKind::FunctionCall(fa), ExpressionKind::FunctionCall(fb)) => {
-                if fa.is_distinct != fb.is_distinct || fa.arguments.len() != fb.arguments.len() {
-                    return false;
-                }
-                match (&fa.function, &fb.function) {
-                    (Deferred::Pending(sa), Deferred::Pending(sb)) => {
-                        if !qualifiers_match_desugar(
-                            graph,
-                            sa.name.as_slice(),
-                            sb.name.as_slice(),
-                            false,
-                        ) {
-                            return false;
-                        }
-                    }
-                    (Deferred::Ready(ida), Deferred::Ready(idb)) => {
-                        if ida != idb {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-                let mut k = 0usize;
-                while k < fa.arguments.len() {
-                    stack.push((fa.arguments[k].expression, fb.arguments[k].expression));
-                    k += 1;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
+    sail_plan_core::graph::exprs_equal_syntax(graph, left, right, case_sensitive)
 }
 
 struct ReplaceGroupingExprRewriter<'a> {
@@ -10799,6 +10731,106 @@ fn unwrap_aggregate_stack(graph: &PlanGraph, work_input: RelationId) -> Option<A
     }
 }
 
+fn flatten_agg_grouping_if_visible(
+    graph: &PlanGraph,
+    agg: &Aggregate,
+    case_sensitive: bool,
+) -> Vec<ExpressionId> {
+    if agg.with_grouping_expressions {
+        flatten_desugar_grouping(graph, agg.grouping.as_slice(), case_sensitive)
+    } else {
+        Vec::new()
+    }
+}
+
+fn rewrite_sort_orders_aggs_if_present(
+    graph: &mut PlanGraph,
+    orders: Vec<SortOrderExpr>,
+    new_aggs: &mut Vec<ExpressionId>,
+    new_aliases: &mut Vec<SymbolId>,
+    origin: Origin,
+) -> PlanResult<Vec<SortOrderExpr>> {
+    if orders_contain_aggregate(graph, orders.as_slice()) {
+        rewrite_sort_order_aggs(graph, orders, new_aggs, new_aliases, origin)
+    } else {
+        Ok(orders)
+    }
+}
+
+type SortOrderRewrite = (Vec<SortOrderExpr>, Vec<(usize, SymbolId)>);
+
+fn rewrite_sort_orders_grouping_if_projected(
+    graph: &mut PlanGraph,
+    has_project: bool,
+    orders: Vec<SortOrderExpr>,
+    flat_grouping: &[ExpressionId],
+    work_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> PlanResult<SortOrderRewrite> {
+    if has_project && !flat_grouping.is_empty() {
+        rewrite_sort_orders_with_grouping(graph, orders, flat_grouping, work_scope, case_sensitive)
+    } else {
+        Ok((orders, Vec::new()))
+    }
+}
+
+fn rebuild_sort_aggregate_base(
+    graph: &mut PlanGraph,
+    agg_id: RelationId,
+    mut agg: Aggregate,
+    agg_origin: Origin,
+    new_aggs: Vec<ExpressionId>,
+    new_aliases: &[SymbolId],
+) -> PlanResult<RelationId> {
+    if new_aggs.is_empty() {
+        return Ok(agg_id);
+    }
+    append_sort_agg_to_aggregate(&mut agg, new_aggs, new_aliases);
+    graph.add_relation_detached(Relation::new(RelationKind::Aggregate(agg), agg_origin))
+}
+
+fn wrap_sort_optional_filter(
+    graph: &mut PlanGraph,
+    cur_id: RelationId,
+    opt_filter: Option<(Filter, Origin)>,
+) -> PlanResult<RelationId> {
+    let Some((mut flt, flt_origin)) = opt_filter else {
+        return Ok(cur_id);
+    };
+    flt.input = cur_id;
+    graph.add_relation_detached(Relation::new(RelationKind::Filter(flt), flt_origin))
+}
+
+fn wrap_sort_optional_window(
+    graph: &mut PlanGraph,
+    cur_id: RelationId,
+    opt_window: Option<(WindowRelation, Origin)>,
+) -> PlanResult<RelationId> {
+    let Some((mut win, win_origin)) = opt_window else {
+        return Ok(cur_id);
+    };
+    win.input = cur_id;
+    graph.add_relation_detached(Relation::new(RelationKind::Window(win), win_origin))
+}
+
+fn wrap_sort_optional_project(
+    graph: &mut PlanGraph,
+    cur_id: RelationId,
+    opt_project: Option<(Project, Origin)>,
+    new_aliases: &[SymbolId],
+    flat_grouping: &[ExpressionId],
+    added_groups: &[(usize, SymbolId)],
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    let Some((mut proj, proj_origin)) = opt_project else {
+        return Ok(cur_id);
+    };
+    proj.input = cur_id;
+    append_sort_agg_project_items(graph, &mut proj, new_aliases, origin)?;
+    append_sort_grp_project_items(graph, &mut proj, flat_grouping, added_groups, origin)?;
+    graph.add_relation_detached(Relation::new(RelationKind::Project(proj), proj_origin))
+}
+
 fn resolve_sort_over_aggregate(
     graph: &mut PlanGraph,
     work_input: RelationId,
@@ -10815,72 +10847,57 @@ fn resolve_sort_over_aggregate(
     let Some(agg_rel) = graph.relation(agg_id).cloned() else {
         return Ok((work_input, orders, 0));
     };
-    let RelationKind::Aggregate(mut agg) = agg_rel.kind else {
+    let RelationKind::Aggregate(agg) = agg_rel.kind else {
         return Ok((work_input, orders, 0));
     };
-    let flat_grouping = if agg.with_grouping_expressions {
-        flatten_desugar_grouping(graph, agg.grouping.as_slice(), case_sensitive)
-    } else {
-        Vec::new()
-    };
+    let flat_grouping = flatten_agg_grouping_if_visible(graph, &agg, case_sensitive);
 
     // 1. Push any aggregate calls in `ORDER BY` into `agg.aggregates`.
     let mut new_aggs: Vec<ExpressionId> = Vec::new();
     let mut new_aliases: Vec<SymbolId> = Vec::new();
-    let orders = if orders_contain_aggregate(graph, orders.as_slice()) {
-        rewrite_sort_order_aggs(graph, orders, &mut new_aggs, &mut new_aliases, origin)?
-    } else {
-        orders
-    };
+    let orders = rewrite_sort_orders_aggs_if_present(
+        graph,
+        orders,
+        &mut new_aggs,
+        &mut new_aliases,
+        origin,
+    )?;
 
     // 2. If there is a `Project` over `Aggregate`, recover any grouping expressions
     //    referenced in `ORDER BY` that are not visible in `work_scope`.
-    let (orders, added_groups) = if opt_project.is_some() && !flat_grouping.is_empty() {
-        rewrite_sort_orders_with_grouping(
-            graph,
-            orders,
-            flat_grouping.as_slice(),
-            work_scope,
-            case_sensitive,
-        )?
-    } else {
-        (orders, Vec::new())
-    };
+    let (orders, added_groups) = rewrite_sort_orders_grouping_if_projected(
+        graph,
+        opt_project.is_some(),
+        orders,
+        flat_grouping.as_slice(),
+        work_scope,
+        case_sensitive,
+    )?;
 
     let total_added = new_aggs.len() + added_groups.len();
     if total_added == 0 {
         return Ok((work_input, orders, 0));
     }
 
-    let mut cur_id = if !new_aggs.is_empty() {
-        append_sort_agg_to_aggregate(&mut agg, new_aggs, new_aliases.as_slice());
-        graph.add_relation_detached(Relation::new(RelationKind::Aggregate(agg), agg_rel.origin))?
-    } else {
-        agg_id
-    };
-    if let Some((mut flt, flt_origin)) = opt_filter {
-        flt.input = cur_id;
-        cur_id =
-            graph.add_relation_detached(Relation::new(RelationKind::Filter(flt), flt_origin))?;
-    }
-    if let Some((mut win, win_origin)) = opt_window {
-        win.input = cur_id;
-        cur_id =
-            graph.add_relation_detached(Relation::new(RelationKind::Window(win), win_origin))?;
-    }
-    if let Some((mut proj, proj_origin)) = opt_project {
-        proj.input = cur_id;
-        append_sort_agg_project_items(graph, &mut proj, new_aliases.as_slice(), origin)?;
-        append_sort_grp_project_items(
-            graph,
-            &mut proj,
-            flat_grouping.as_slice(),
-            added_groups.as_slice(),
-            origin,
-        )?;
-        cur_id =
-            graph.add_relation_detached(Relation::new(RelationKind::Project(proj), proj_origin))?;
-    }
+    let cur_id = rebuild_sort_aggregate_base(
+        graph,
+        agg_id,
+        agg,
+        agg_rel.origin,
+        new_aggs,
+        new_aliases.as_slice(),
+    )?;
+    let cur_id = wrap_sort_optional_filter(graph, cur_id, opt_filter)?;
+    let cur_id = wrap_sort_optional_window(graph, cur_id, opt_window)?;
+    let cur_id = wrap_sort_optional_project(
+        graph,
+        cur_id,
+        opt_project,
+        new_aliases.as_slice(),
+        flat_grouping.as_slice(),
+        added_groups.as_slice(),
+        origin,
+    )?;
     Ok((cur_id, orders, total_added))
 }
 

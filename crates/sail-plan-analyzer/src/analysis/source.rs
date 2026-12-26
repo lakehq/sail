@@ -1108,15 +1108,15 @@ fn all_relations_mapped(ids: &[RelationId], map: &[Option<RelationId>]) -> bool 
     true
 }
 
-fn remap_value_table(
+pub(crate) fn remap_value_store(
     graph: &mut PlanGraph,
-    fragment: &PlanGraph,
+    values: &sail_plan_core::graph::ValueStore,
     symbol_map: &[SymbolId],
 ) -> PlanResult<Vec<ValueId>> {
-    let count = fragment.values().len();
+    let count = values.len();
     let mut value_map = Vec::with_capacity(count);
     for i in 0..count {
-        let Some(value) = fragment.value(ValueId(i as u32)) else {
+        let Some(value) = values.get(ValueId(i as u32)) else {
             return Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
             });
@@ -1126,6 +1126,14 @@ fn remap_value_table(
         value_map.push(id);
     }
     Ok(value_map)
+}
+
+fn remap_value_table(
+    graph: &mut PlanGraph,
+    fragment: &PlanGraph,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<ValueId>> {
+    remap_value_store(graph, fragment.values(), symbol_map)
 }
 
 fn remap_value(value: &Value, symbol_map: &[SymbolId], value_map: &[ValueId]) -> PlanResult<Value> {
@@ -1202,7 +1210,7 @@ fn remap_optional_values(
     Ok(out)
 }
 
-fn remap_typed_value(
+pub(crate) fn remap_typed_value(
     tv: TypedValue,
     type_map: &[DataTypeId],
     value_map: &[ValueId],
