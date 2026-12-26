@@ -382,6 +382,38 @@ pub async fn resolve_command_action(
                 )
                 .collect();
             let manager = context.extension::<CatalogManager>()?;
+            if format.eq_ignore_ascii_case("delta") && !columns.is_empty() {
+                let table_parts: Vec<String> = table.clone().into();
+                let skip_if_exists = definition.mode == spec::CreateTableMode::CreateIfNotExists
+                    && manager.get_table(&table_parts).await.is_ok();
+                let check_constraints =
+                    crate::services::dml::delta_check_constraints_from_properties(&properties);
+                if !skip_if_exists && !check_constraints.is_empty() {
+                    let check_schema = Arc::new(arrow_schema::Schema::new(
+                        columns
+                            .iter()
+                            .map(|c| {
+                                arrow_schema::Field::new(
+                                    c.name.clone(),
+                                    c.data_type.clone(),
+                                    c.nullable,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ));
+                    let part_names: Vec<String> =
+                        partition_by.iter().map(|p| p.column.clone()).collect();
+                    crate::services::dml::resolve_delta_check_constraints(
+                        context,
+                        config,
+                        Arc::clone(&kernels),
+                        check_constraints,
+                        &check_schema,
+                        &part_names,
+                    )
+                    .await?;
+                }
+            }
             if let Some(delta_path) = manager.delta_table_path(table.parts()).await? {
                 if definition.location.is_some() {
                     return Err(PlanServiceError::InvalidInput(

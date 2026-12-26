@@ -73,6 +73,7 @@ pub struct FunctionPrimitiveRegistry {
     map_key_dedup_policy_last_win: bool,
     legacy_size_of_null: bool,
     json_generator_ignore_null_fields: bool,
+    legacy_allow_parameterless_count: bool,
 }
 
 impl FunctionPrimitiveRegistry {
@@ -84,6 +85,7 @@ impl FunctionPrimitiveRegistry {
             map_key_dedup_policy_last_win: false,
             legacy_size_of_null: true,
             json_generator_ignore_null_fields: true,
+            legacy_allow_parameterless_count: false,
         }
     }
 
@@ -98,6 +100,7 @@ impl FunctionPrimitiveRegistry {
         map_key_dedup_policy_last_win: bool,
         legacy_size_of_null: bool,
         json_generator_ignore_null_fields: bool,
+        legacy_allow_parameterless_count: bool,
     ) -> Self {
         Self {
             scalars: Arc::clone(&self.scalars),
@@ -106,6 +109,7 @@ impl FunctionPrimitiveRegistry {
             map_key_dedup_policy_last_win,
             legacy_size_of_null,
             json_generator_ignore_null_fields,
+            legacy_allow_parameterless_count,
         }
     }
 
@@ -132,6 +136,7 @@ impl FunctionPrimitiveRegistry {
             },
             legacy_size_of_null: self.legacy_size_of_null,
             json_generator_ignore_null_fields: self.json_generator_ignore_null_fields,
+            legacy_allow_parameterless_count: self.legacy_allow_parameterless_count,
             ..PlanConfig::default()
         };
         if !session_timezone.is_empty() {
@@ -381,6 +386,11 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 function_context: func_ctx,
             })?;
             let field = expr.infer_field(&type_ctx)?;
+            let return_field = preserve_aggregate_type_metadata(
+                &canonical,
+                field.as_ref(),
+                &input.argument_fields,
+            );
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: 2,
@@ -389,7 +399,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 kind: FunctionKind::Aggregate,
                 options: FunctionOptions::pure_total(),
                 coercions: vec![None; input.argument_fields.len()],
-                return_field: field.as_ref().clone(),
+                return_field,
                 properties: ExpressionProperties::pure_total(),
             });
         }
@@ -975,6 +985,54 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
     ) -> Vec<sail_common_datafusion::catalog::FunctionStatus> {
         crate::catalog::list_built_in_function_statuses()
     }
+}
+
+fn is_type_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY
+            | sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY
+            | "ARROW:extension:name"
+            | "ARROW:extension:metadata"
+    )
+}
+
+fn preserve_aggregate_type_metadata(
+    canonical: &str,
+    field: &Field,
+    arg_fields: &[FieldRef],
+) -> Field {
+    let mut meta: std::collections::HashMap<String, String> = field
+        .metadata()
+        .iter()
+        .filter(|(k, _)| is_type_metadata_key(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let preserves_arg0 = matches!(
+        canonical,
+        "min"
+            | "max"
+            | "first"
+            | "first_value"
+            | "last"
+            | "last_value"
+            | "any_value"
+            | "min_by"
+            | "max_by"
+            | "sum"
+            | "try_sum"
+    );
+    if preserves_arg0
+        && let Some(arg0) = arg_fields.first()
+        && arg0.data_type() == field.data_type()
+    {
+        for (k, v) in arg0.metadata() {
+            if is_type_metadata_key(k) {
+                meta.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    field.clone().with_metadata(meta)
 }
 
 struct ExtractedAggregate {

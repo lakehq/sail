@@ -171,6 +171,8 @@ impl SparkSession {
         service_config.legacy_size_of_null = plan_config.legacy_size_of_null;
         service_config.json_generator_ignore_null_fields =
             plan_config.json_generator_ignore_null_fields;
+        service_config.legacy_allow_parameterless_count =
+            plan_config.legacy_allow_parameterless_count;
         service_config.pivot_max_values = plan_config.pivot_max_values;
         service_config.lakehouse_options = plan_config.lakehouse_options.clone();
         service_config.property_redaction = plan_config.property_redaction.clone();

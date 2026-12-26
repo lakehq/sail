@@ -47,6 +47,7 @@ impl UnifiedPlanner {
         if !config.map_key_dedup_policy_last_win
             && config.legacy_size_of_null
             && config.json_generator_ignore_null_fields
+            && !config.legacy_allow_parameterless_count
         {
             return self.kernels();
         }
@@ -54,6 +55,7 @@ impl UnifiedPlanner {
             config.map_key_dedup_policy_last_win,
             config.legacy_size_of_null,
             config.json_generator_ignore_null_fields,
+            config.legacy_allow_parameterless_count,
         ))
     }
 

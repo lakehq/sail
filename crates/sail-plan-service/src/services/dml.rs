@@ -4356,6 +4356,15 @@ pub(crate) fn delta_constraint_names_equal(left: &str, right: &str) -> bool {
 }
 
 pub(crate) fn strip_delta_check_constraint_prefix(key: &str) -> Option<&str> {
+    let key = if key.len() > 7
+        && key
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("option."))
+    {
+        &key[7..]
+    } else {
+        key
+    };
     if key.len() <= DELTA_CHECK_CONSTRAINT_PREFIX.len() {
         return None;
     }
@@ -4544,6 +4553,311 @@ fn delta_invariant_expression(
     Ok(Some(sql.clone()))
 }
 
+fn validate_delta_check_builtin_name(name: &str, constraint_name: &str) -> PlanServiceResult<()> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "input_file_block_length"
+        | "input_file_block_start"
+        | "input_file_name"
+        | "monotonically_increasing_id"
+        | "rand"
+        | "randn"
+        | "random"
+        | "random_poisson"
+        | "randstr"
+        | "shuffle"
+        | "spark_partition_id"
+        | "uuid" => Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use {lower}()"
+        ))),
+        "sum"
+        | "try_sum"
+        | "count"
+        | "count_if"
+        | "avg"
+        | "mean"
+        | "try_avg"
+        | "min"
+        | "max"
+        | "min_by"
+        | "max_by"
+        | "first"
+        | "first_value"
+        | "last"
+        | "last_value"
+        | "any_value"
+        | "collect_list"
+        | "collect_set"
+        | "array_agg"
+        | "stddev"
+        | "std"
+        | "stddev_samp"
+        | "stddev_pop"
+        | "variance"
+        | "var_samp"
+        | "var_pop"
+        | "covar_samp"
+        | "covar_pop"
+        | "corr"
+        | "approx_count_distinct"
+        | "percentile"
+        | "percentile_approx"
+        | "approx_percentile"
+        | "median"
+        | "mode"
+        | "skewness"
+        | "kurtosis"
+        | "product"
+        | "bit_and"
+        | "bit_or"
+        | "bit_xor"
+        | "bool_and"
+        | "every"
+        | "bool_or"
+        | "some"
+        | "grouping"
+        | "grouping_id"
+        | "string_agg"
+        | "listagg"
+        | "hll_sketch_agg"
+        | "hll_union_agg"
+        | "theta_sketch_agg"
+        | "theta_union_agg"
+        | "count_min_sketch"
+        | "histogram_numeric" => Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_AGGREGATE_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use an aggregate ({lower})"
+        ))),
+        "!" | "%" | "&" | "*" | "+" | "-" | "/" | "<" | "<=" | "<=>" | "=" | "==" | ">" | ">="
+        | "^" | "abs" | "acos" | "acosh" | "add_months" | "aggregate" | "and" | "array"
+        | "array_append" | "array_compact" | "array_contains" | "array_distinct"
+        | "array_except" | "array_insert" | "array_intersect" | "array_join" | "array_max"
+        | "array_min" | "array_position" | "array_prepend" | "array_remove" | "array_repeat"
+        | "array_size" | "array_sort" | "array_union" | "arrays_overlap" | "arrays_zip"
+        | "ascii" | "asin" | "asinh" | "assert_true" | "atan" | "atan2" | "atanh" | "base64"
+        | "bin" | "bit_count" | "bit_length" | "bround" | "cardinality" | "cast" | "cbrt"
+        | "ceil" | "ceiling" | "char" | "char_length" | "character_length" | "charindex"
+        | "chr" | "coalesce" | "concat" | "concat_ws" | "contains" | "conv" | "cos" | "cosh"
+        | "cot" | "crc32" | "current_date" | "current_timestamp" | "date_add" | "date_format"
+        | "date_part" | "date_sub" | "date_trunc" | "datediff" | "day" | "dayofmonth"
+        | "dayofweek" | "dayofyear" | "decode" | "degrees" | "div" | "e" | "element_at" | "elt"
+        | "encode" | "endswith" | "exists" | "exp" | "expm1" | "extract" | "factorial"
+        | "filter" | "find_in_set" | "flatten" | "floor" | "forall" | "format_number"
+        | "format_string" | "from_csv" | "from_json" | "from_unixtime" | "from_utc_timestamp"
+        | "get_json_object" | "greatest" | "hash" | "hex" | "hour" | "hypot" | "if" | "iff"
+        | "ifnull" | "ilike" | "in" | "initcap" | "instr" | "isnan" | "isnotnull" | "isnull"
+        | "json_tuple" | "last_day" | "lcase" | "least" | "left" | "length" | "levenshtein"
+        | "like" | "ln" | "locate" | "log" | "log10" | "log1p" | "log2" | "lower" | "lpad"
+        | "ltrim" | "make_date" | "make_interval" | "make_timestamp" | "map" | "map_concat"
+        | "map_entries" | "map_filter" | "map_from_arrays" | "map_from_entries" | "map_keys"
+        | "map_values" | "map_zip_with" | "md5" | "minute" | "mod" | "month" | "months_between"
+        | "named_struct" | "nanvl" | "negative" | "next_day" | "not" | "now" | "nullif" | "nvl"
+        | "nvl2" | "octet_length" | "or" | "overlay" | "parse_url" | "pi" | "pmod" | "position"
+        | "positive" | "pow" | "power" | "printf" | "quarter" | "radians" | "raise_error"
+        | "reduce" | "regexp_extract" | "regexp_like" | "regexp_replace" | "repeat" | "replace"
+        | "reverse" | "right" | "rint" | "rlike" | "round" | "rpad" | "rtrim" | "schema_of_csv"
+        | "schema_of_json" | "second" | "sentences" | "sequence" | "sha" | "sha1" | "sha2"
+        | "shiftleft" | "shiftright" | "shiftrightunsigned" | "sign" | "signum" | "sin"
+        | "sinh" | "size" | "slice" | "sort_array" | "soundex" | "space" | "split" | "sqrt"
+        | "startswith" | "str_to_map" | "substr" | "substring" | "substring_index" | "tan"
+        | "tanh" | "timestampadd" | "timestampdiff" | "to_csv" | "to_date" | "to_json"
+        | "to_number" | "to_timestamp" | "to_unix_timestamp" | "to_utc_timestamp" | "transform"
+        | "transform_keys" | "transform_values" | "translate" | "trim" | "trunc" | "try_add"
+        | "try_divide" | "try_multiply" | "try_subtract" | "try_to_binary" | "try_to_number"
+        | "typeof" | "ucase" | "unbase64" | "unhex" | "unix_timestamp" | "upper"
+        | "variant_get" | "weekday" | "weekofyear" | "when" | "window" | "xpath"
+        | "xpath_boolean" | "xpath_double" | "xpath_float" | "xpath_int" | "xpath_long"
+        | "xpath_number" | "xpath_short" | "xpath_string" | "xxhash64" | "year" | "zip_with"
+        | "|" | "~" | "!=" | "<<" | ">>" | ">>>" | "bigint" | "binary" | "boolean" | "curdate"
+        | "date" | "date_diff" | "dateadd" | "datepart" | "decimal" | "double" | "float"
+        | "int" | "len" | "make_timestamp_ltz" | "make_timestamp_ntz" | "regexp" | "smallint"
+        | "st_asbinary" | "st_geogfromwkb" | "st_geomfromwkb" | "st_setsrid" | "st_srid"
+        | "string" | "strpos" | "struct" | "time" | "timestamp" | "tinyint"
+        | "to_timestamp_ltz" | "to_timestamp_ntz" | "try_to_date" | "try_to_timestamp"
+        | "try_variant_get" => Ok(()),
+        _ => Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use {lower}()"
+        ))),
+    }
+}
+
+fn validate_check_spec_expr(
+    context: &SessionContext,
+    expr: &spec::Expr,
+    constraint_name: &str,
+    table_columns: &[String],
+    lambda_params: &[String],
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    use datafusion::execution::FunctionRegistry;
+
+    let name_matches = |a: &str, b: &str| {
+        if case_sensitive {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    };
+    match expr {
+        spec::Expr::Between { .. } => Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use BETWEEN"
+        ))),
+        spec::Expr::SimilarTo { .. } => Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use SIMILAR TO"
+        ))),
+        spec::Expr::Window { .. }
+        | spec::Expr::ScalarSubquery { .. }
+        | spec::Expr::Exists { .. }
+        | spec::Expr::InSubquery { .. }
+        | spec::Expr::Subquery { .. } => Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use windows or subqueries"
+        ))),
+        spec::Expr::UnresolvedFunction(f) => {
+            if let [single] = f.function_name.parts() {
+                let raw = single.as_ref();
+                let lower = raw.to_ascii_lowercase();
+                if context.udf(&lower).is_ok() || context.udf(raw).is_ok() {
+                    return Err(PlanServiceError::InvalidInput(format!(
+                        "[DELTA_UDF_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use a user-defined function"
+                    )));
+                }
+                if context.udaf(&lower).is_ok() || context.udaf(raw).is_ok() {
+                    return Err(PlanServiceError::InvalidInput(format!(
+                        "[DELTA_AGGREGATE_IN_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use an aggregate"
+                    )));
+                }
+                validate_delta_check_builtin_name(raw, constraint_name)?;
+            } else {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use qualified function"
+                )));
+            }
+            for arg in &f.arguments {
+                validate_check_spec_expr(
+                    context,
+                    arg,
+                    constraint_name,
+                    table_columns,
+                    lambda_params,
+                    case_sensitive,
+                )?;
+            }
+            for (_, arg) in &f.named_arguments {
+                validate_check_spec_expr(
+                    context,
+                    arg,
+                    constraint_name,
+                    table_columns,
+                    lambda_params,
+                    case_sensitive,
+                )?;
+            }
+            Ok(())
+        }
+        spec::Expr::UnresolvedAttribute { name, .. } => {
+            if let [single] = name.parts() {
+                let raw = single.as_ref();
+                let in_lambda = lambda_params.iter().any(|p| name_matches(p, raw));
+                let in_table = table_columns.iter().any(|c| name_matches(c, raw));
+                if !in_lambda && !in_table {
+                    let lower = raw.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "current_user"
+                            | "session_user"
+                            | "user"
+                            | "current_catalog"
+                            | "current_database"
+                            | "current_schema"
+                            | "current_timezone"
+                            | "localtimestamp"
+                    ) {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{constraint_name}` cannot use {lower}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        spec::Expr::LambdaFunction {
+            function,
+            arguments,
+        } => {
+            let mut next_params = lambda_params.to_vec();
+            for arg in arguments {
+                if let [single] = arg.name.parts() {
+                    next_params.push(single.as_ref().to_string());
+                }
+            }
+            validate_check_spec_expr(
+                context,
+                function,
+                constraint_name,
+                table_columns,
+                &next_params,
+                case_sensitive,
+            )
+        }
+        spec::Expr::Alias { expr, .. }
+        | spec::Expr::Cast { expr, .. }
+        | spec::Expr::IsNull(expr)
+        | spec::Expr::IsNotNull(expr)
+        | spec::Expr::IsTrue(expr)
+        | spec::Expr::IsNotTrue(expr)
+        | spec::Expr::IsFalse(expr)
+        | spec::Expr::IsNotFalse(expr)
+        | spec::Expr::IsUnknown(expr)
+        | spec::Expr::IsNotUnknown(expr) => validate_check_spec_expr(
+            context,
+            expr,
+            constraint_name,
+            table_columns,
+            lambda_params,
+            case_sensitive,
+        ),
+        spec::Expr::InList { expr, list, .. } => {
+            validate_check_spec_expr(
+                context,
+                expr,
+                constraint_name,
+                table_columns,
+                lambda_params,
+                case_sensitive,
+            )?;
+            for item in list {
+                validate_check_spec_expr(
+                    context,
+                    item,
+                    constraint_name,
+                    table_columns,
+                    lambda_params,
+                    case_sensitive,
+                )?;
+            }
+            Ok(())
+        }
+        spec::Expr::UnresolvedExtractValue { child, extraction } => {
+            validate_check_spec_expr(
+                context,
+                child,
+                constraint_name,
+                table_columns,
+                lambda_params,
+                case_sensitive,
+            )?;
+            validate_check_spec_expr(
+                context,
+                extraction,
+                constraint_name,
+                table_columns,
+                lambda_params,
+                case_sensitive,
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 fn find_unsupported_check_spec_expr(expr: &spec::Expr) -> Option<&'static str> {
     match expr {
         spec::Expr::Between { .. } => Some("BETWEEN"),
@@ -4573,31 +4887,6 @@ fn find_unsupported_check_spec_expr(expr: &spec::Expr) -> Option<&'static str> {
     }
 }
 
-fn make_field_nullable(field: &arrow_schema::Field) -> arrow_schema::Field {
-    let dt = match field.data_type() {
-        DataType::Struct(children) => DataType::Struct(
-            children
-                .iter()
-                .map(|c| Arc::new(make_field_nullable(c.as_ref())))
-                .collect(),
-        ),
-        other => other.clone(),
-    };
-    field.clone().with_data_type(dt).with_nullable(true)
-}
-
-fn make_schema_nullable(schema: &arrow_schema::Schema) -> Arc<arrow_schema::Schema> {
-    let fields: Vec<Arc<arrow_schema::Field>> = schema
-        .fields()
-        .iter()
-        .map(|f| Arc::new(make_field_nullable(f.as_ref())))
-        .collect();
-    Arc::new(arrow_schema::Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    ))
-}
-
 pub(crate) async fn resolve_delta_check_expression(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -4616,7 +4905,16 @@ pub(crate) async fn resolve_delta_check_expression(
             "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use {kind}"
         )));
     }
-    let nullable_schema = make_schema_nullable(schema.as_ref());
+    let table_column_names: Vec<String> =
+        schema.fields().iter().map(|f| f.name().clone()).collect();
+    validate_check_spec_expr(
+        context,
+        expression,
+        name,
+        &table_column_names,
+        &[],
+        config.case_sensitive,
+    )?;
     let mut check_config = config.clone();
     check_config.enable_predicate_simplification = false;
     let expr = resolve_row_level_expr(
@@ -4624,7 +4922,7 @@ pub(crate) async fn resolve_delta_check_expression(
         &check_config,
         kernels,
         expression,
-        &nullable_schema,
+        schema,
         None,
         None,
     )
@@ -4634,7 +4932,7 @@ pub(crate) async fn resolve_delta_check_expression(
             "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{name}`: {err}"
         ))
     })?;
-    let df_schema = datafusion_common::DFSchema::try_from(nullable_schema.as_ref().clone())?;
+    let df_schema = datafusion_common::DFSchema::try_from(schema.as_ref().clone())?;
     let data_type = expr.get_type(&df_schema)?;
     if data_type != DataType::Boolean {
         return Err(PlanServiceError::InvalidInput(format!(
@@ -4661,6 +4959,13 @@ pub(crate) async fn resolve_delta_check_expression(
     if expr.exists(|node| {
         Ok(matches!(
             node,
+            Expr::ScalarFunction(call)
+                if call
+                    .func
+                    .inner()
+                    .is::<sail_function::scalar::r#struct::array_struct_field::ArrayStructField>()
+        ) || matches!(
+            node,
             Expr::WindowFunction(_)
                 | Expr::Exists(_)
                 | Expr::InSubquery(_)
@@ -4669,7 +4974,7 @@ pub(crate) async fn resolve_delta_check_expression(
         ))
     })? {
         return Err(PlanServiceError::InvalidInput(format!(
-            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows or subqueries"
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows, subqueries or array-of-struct field projection"
         )));
     }
     Ok(expr)
