@@ -1008,6 +1008,9 @@ fn build_physical_expression_inner(
                     .context()
                     .semantic
                     .operation_timestamp_microseconds,
+                policy_options: crate::registry::FunctionPolicyOptions::from_semantic(
+                    &graph.context().semantic,
+                ),
                 bound_function,
             };
             let kernel = kernels.kernels.build_scalar_kernel(

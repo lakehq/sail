@@ -5233,7 +5233,7 @@ async fn resolve_effective_overwrite_mode(
     }
 
     if let Some(cond_expr) = explicit_condition {
-        if crate::services::dml::spec_expr_is_nondeterministic(cond_expr) {
+        if crate::services::dml::spec_expr_is_nondeterministic(kernels.as_ref(), cond_expr) {
             return Err(DataFusionError::Plan(
                 "Non-deterministic expressions are not allowed in OVERWRITE conditions".to_string(),
             ));
@@ -5267,7 +5267,7 @@ async fn resolve_effective_overwrite_mode(
                 .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
             let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
                 .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
-            if crate::services::dml::spec_expr_is_nondeterministic(&spec_expr) {
+            if crate::services::dml::spec_expr_is_nondeterministic(kernels.as_ref(), &spec_expr) {
                 return Err(DataFusionError::Plan(
                     "Non-deterministic expressions are not allowed in OVERWRITE conditions"
                         .to_string(),
@@ -5408,7 +5408,7 @@ async fn resolve_insert_overwrite_mode(
     target_schema: &Arc<arrow_schema::Schema>,
 ) -> datafusion_common::Result<SinkMode> {
     if let Some(cond) = replace_condition {
-        if crate::services::dml::spec_expr_is_nondeterministic(&cond.expr) {
+        if crate::services::dml::spec_expr_is_nondeterministic(kernels.as_ref(), &cond.expr) {
             return Err(DataFusionError::Plan(
                 "Non-deterministic expressions are not allowed in OVERWRITE conditions".to_string(),
             ));

@@ -15,12 +15,13 @@ pub(crate) mod config;
 pub(crate) mod datetime_utils;
 pub(crate) mod error;
 mod generator;
-mod metadata;
 mod scalar;
 mod window;
 
-pub(crate) use aggregate::get_built_in_aggregate_function;
-pub(crate) use window::get_built_in_window_function;
+pub(crate) use aggregate::{
+    get_built_in_aggregate_function, list_built_in_aggregate_function_names,
+};
+pub(crate) use window::{get_built_in_window_function, list_built_in_window_function_names};
 
 lazy_static! {
     pub static ref BUILT_IN_SCALAR_FUNCTIONS: HashMap<&'static str, ScalarFunction> =
@@ -29,34 +30,8 @@ lazy_static! {
         HashMap::from_iter(generator::list_built_in_generator_functions());
 }
 
-const BUILT_IN_OPERATOR_FUNCTION_NAMES: &[&str] = &["<>", "between", "||"];
-
-pub fn get_built_in_function(name: &str) -> PlanResult<ScalarFunction> {
-    Ok(BUILT_IN_SCALAR_FUNCTIONS
-        .get(name)
-        .or_else(|| BUILT_IN_GENERATOR_FUNCTIONS.get(name))
-        .ok_or_else(|| PlanError::unsupported(format!("unknown function: {name}")))?
-        .clone())
-}
-
 pub fn is_built_in_generator_function(name: &str) -> bool {
     BUILT_IN_GENERATOR_FUNCTIONS.contains_key(name)
-}
-
-pub fn list_built_in_function_statuses() -> Vec<sail_common_datafusion::catalog::FunctionStatus> {
-    let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    names.extend(BUILT_IN_SCALAR_FUNCTIONS.keys().copied());
-    names.extend(BUILT_IN_GENERATOR_FUNCTIONS.keys().copied());
-    names.extend(aggregate::list_built_in_aggregate_function_names());
-    names.extend(window::list_built_in_window_function_names());
-    names.extend(BUILT_IN_OPERATOR_FUNCTION_NAMES.iter().copied());
-    names.insert("range");
-    let mut statuses: Vec<_> = names
-        .into_iter()
-        .filter_map(metadata::built_in_public_function_status)
-        .collect();
-    statuses.sort_by(|a, b| a.name.cmp(&b.name));
-    statuses
 }
 
 pub fn parse_timezone(tz: &str) -> PlanResult<Tz> {

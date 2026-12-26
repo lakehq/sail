@@ -12,6 +12,10 @@ pub struct SemanticOptions {
     pub default_timestamp_type_ntz: bool,
     pub group_by_aliases: bool,
     pub group_by_ordinal: bool,
+    pub map_key_dedup_policy_last_win: bool,
+    pub legacy_size_of_null: bool,
+    pub json_generator_ignore_null_fields: bool,
+    pub legacy_allow_parameterless_count: bool,
 }
 
 impl Default for SemanticOptions {
@@ -24,6 +28,10 @@ impl Default for SemanticOptions {
             default_timestamp_type_ntz: false,
             group_by_aliases: true,
             group_by_ordinal: true,
+            map_key_dedup_policy_last_win: false,
+            legacy_size_of_null: true,
+            json_generator_ignore_null_fields: true,
+            legacy_allow_parameterless_count: false,
         }
     }
 }

@@ -36,11 +36,12 @@ pub use crate::graph::expr_fragment::{CompactTableBuilder, ExpressionFragment};
 pub use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
     CastExpression, CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties,
-    FunctionCall, FunctionSyntax, GetStructField, GroupingSetExpr, InListExpression, InputSlot,
-    LambdaExpression, LambdaParam, LikeExpression, MultiAliasSyntax, SelectItem, SortOrderExpr,
-    SubqueryRefKind, TemporalLiteralKind, UnaryOperator, UnresolvedColumn, UpdateFields,
-    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
-    WindowFrameKind, WindowSpec,
+    FunctionCall, FunctionInvocationCapabilities, FunctionSyntax, GeneratorOutputShape,
+    GetStructField, GroupingSetExpr, InListExpression, InputSlot, LambdaExpression, LambdaParam,
+    LikeExpression, MultiAliasSyntax, SelectItem, SortOrderExpr, SubqueryRefKind,
+    TemporalLiteralKind, UnaryOperator, UnresolvedColumn, UpdateFields, WildcardOptions,
+    WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary, WindowFrameKind,
+    WindowSpec,
 };
 pub use crate::graph::fragment::{
     ExchangeDependency, FragmentInput, FragmentOutputContract, FragmentRoot, PlanFragment,

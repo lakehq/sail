@@ -43,20 +43,8 @@ impl UnifiedPlanner {
         Arc::clone(&self.kernels) as Arc<dyn FunctionKernels>
     }
 
-    pub fn kernels_for_config(&self, config: &ServicePlanConfig) -> Arc<dyn FunctionKernels> {
-        if !config.map_key_dedup_policy_last_win
-            && config.legacy_size_of_null
-            && config.json_generator_ignore_null_fields
-            && !config.legacy_allow_parameterless_count
-        {
-            return self.kernels();
-        }
-        Arc::new(self.kernels.with_session_options(
-            config.map_key_dedup_policy_last_win,
-            config.legacy_size_of_null,
-            config.json_generator_ignore_null_fields,
-            config.legacy_allow_parameterless_count,
-        ))
+    pub fn kernels_for_config(&self, _config: &ServicePlanConfig) -> Arc<dyn FunctionKernels> {
+        self.kernels()
     }
 
     pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {

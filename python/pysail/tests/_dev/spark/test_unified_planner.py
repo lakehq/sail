@@ -214,3 +214,33 @@ def test_unified_planner_m2_nested_views_inline_udfs_and_global_temp_view(remote
     finally:
         session_a.stop()
         session_b.stop()
+
+
+def test_unified_planner_m3_namespace_policy_and_public_discovery(remote):
+    from pyspark.sql import SparkSession
+    from pyspark.sql.types import LongType
+
+    session = SparkSession.builder.remote(remote).create()
+    try:
+        # User-defined `count` shadows bare `count(...)`, while `system.builtin.count(...)`
+        # and `builtin.count(...)` bypass user shadowing and resolve the built-in aggregate.
+        session.udf.register("count", lambda x: x + 999, LongType())
+        row = session.sql(
+            """
+            SELECT
+                count(CAST(1 AS BIGINT)) AS user_count,
+                (SELECT system.builtin.count(id) FROM range(3)) AS sys_count,
+                (SELECT builtin.count(id) FROM range(4)) AS builtin_count
+            """
+        ).collect()[0]
+        assert (row.user_count, row.sys_count, row.builtin_count) == (1000, 3, 4)
+
+        # Public function discovery reflects authoritative Rust registration (including table
+        # functions like `range`) and omits internal helpers.
+        fn_names = {r.function.lower() for r in session.sql("SHOW FUNCTIONS").collect()}
+        assert "abs" in fn_names
+        assert "count" in fn_names
+        assert "range" in fn_names
+        assert "spark_cast_to_udt" not in fn_names
+    finally:
+        session.stop()

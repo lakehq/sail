@@ -8,8 +8,9 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CallArgument, CastExpression, CastNaming, DataType, DataTypeId, Deferred, Expression,
     ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall, FunctionDefinition,
-    FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey, FunctionSyntax, Metadata,
-    Origin, PlanGraph, SiteId, SymbolId, SymbolTable, TypedValue, ValueStore,
+    FunctionInvocationCapabilities, FunctionKey, FunctionKind, FunctionOptions,
+    FunctionPrimitiveKey, FunctionSyntax, Metadata, Origin, PlanGraph, SiteId, SymbolId,
+    SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_macro::rule;
 
@@ -73,6 +74,109 @@ impl FunctionResolverRegistry {
             None
         }
     }
+}
+
+/// Pending function call awaiting invocation capability discovery before desugaring (D06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFunctionDiscoveryItem {
+    pub expression: ExpressionId,
+    pub site: SiteId,
+    pub origin: Origin,
+    pub syntax: FunctionSyntax,
+}
+
+/// Discovered invocation capabilities paired with the call site expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredFunctionEntry {
+    pub expression: ExpressionId,
+    pub site: SiteId,
+    pub capabilities: FunctionInvocationCapabilities,
+}
+
+/// Collects all reachable pending function calls whose invocation capabilities have not yet been
+/// discovered.
+pub fn collect_pending_function_discoveries(
+    graph: &PlanGraph,
+) -> PlanResult<Vec<PendingFunctionDiscoveryItem>> {
+    if !graph.is_valid_storage() {
+        return Err(PlanError::InvalidStorage {
+            origin: Origin::none(),
+        });
+    }
+    let reachable_exprs = graph.reachable_expressions();
+    let expressions = graph.expressions();
+    let mut pending = Vec::new();
+    let mut i = 0usize;
+    while i < expressions.len() {
+        if i < reachable_exprs.len() && reachable_exprs[i] {
+            maybe_push_pending_discovery(&expressions[i], ExpressionId(i as u32), &mut pending);
+        }
+        i += 1;
+    }
+    Ok(pending)
+}
+
+fn maybe_push_pending_discovery(
+    expr: &Expression,
+    id: ExpressionId,
+    pending: &mut Vec<PendingFunctionDiscoveryItem>,
+) {
+    if let ExpressionKind::FunctionCall(call) = &expr.kind
+        && let Deferred::Pending(syntax) = &call.function
+        && syntax.capabilities.is_pending()
+    {
+        pending.push(PendingFunctionDiscoveryItem {
+            expression: id,
+            site: call.site,
+            origin: expr.origin,
+            syntax: syntax.clone(),
+        });
+    }
+}
+
+/// Imports discovered invocation capabilities into pending `FunctionSyntax` nodes before desugaring.
+#[rule(
+    method = run,
+    requires(InputSyntaxValid),
+    ensures(InputSyntaxValid),
+    preserves(),
+)]
+pub struct ImportDiscoveredFunctions {
+    pub discovered: Vec<DiscoveredFunctionEntry>,
+}
+
+impl ImportDiscoveredFunctions {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let mut i = 0usize;
+        while i < self.discovered.len() {
+            import_one_discovered_function(&mut graph, &self.discovered[i])?;
+            i += 1;
+        }
+        Ok(graph)
+    }
+}
+
+fn import_one_discovered_function(
+    graph: &mut PlanGraph,
+    entry: &DiscoveredFunctionEntry,
+) -> PlanResult<()> {
+    let Some(expr) = graph.expression_mut(entry.expression) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    let origin = expr.origin;
+    let ExpressionKind::FunctionCall(call) = &mut expr.kind else {
+        return Err(PlanError::InvalidResponse { origin });
+    };
+    if call.site != entry.site {
+        return Err(PlanError::InvalidResponse { origin });
+    }
+    let Deferred::Pending(syntax) = &mut call.function else {
+        return Err(PlanError::InvalidResponse { origin });
+    };
+    syntax.capabilities = Deferred::Ready(entry.capabilities);
+    Ok(())
 }
 
 /// Pending function call collected for external contract binding in `sail-plan-function`.

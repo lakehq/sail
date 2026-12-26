@@ -11,8 +11,10 @@ pub use crate::analysis::bind_scopes::BindScopes;
 pub use crate::analysis::desugar::DesugarPlan;
 pub use crate::analysis::resolve_columns::ResolveColumns;
 pub use crate::analysis::resolve_functions::{
-    BoundFunctionEntry, BuiltinPrimitive, ExternalFunctionBinding, FunctionResolverRegistry,
-    ImportBoundFunctions, PendingFunctionItem, ResolveFunctions, collect_pending_functions,
+    BoundFunctionEntry, BuiltinPrimitive, DiscoveredFunctionEntry, ExternalFunctionBinding,
+    FunctionResolverRegistry, ImportBoundFunctions, ImportDiscoveredFunctions,
+    PendingFunctionDiscoveryItem, PendingFunctionItem, ResolveFunctions,
+    collect_pending_function_discoveries, collect_pending_functions,
 };
 pub use crate::analysis::source::{
     ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,

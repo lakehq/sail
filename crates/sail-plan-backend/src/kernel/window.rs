@@ -216,6 +216,9 @@ pub fn build_window_execution_plan(
             ignore_nulls: call.ignore_nulls,
             ansi_mode: graph.context().semantic.ansi_mode,
             session_timezone: session_timezone.clone(),
+            policy_options: crate::registry::FunctionPolicyOptions::from_semantic(
+                &graph.context().semantic,
+            ),
             bound_function,
         };
         let kernel = kernels.build_window_kernel(

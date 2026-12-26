@@ -16,15 +16,16 @@ use sail_plan_backend::arrow::{
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::{
     BoundFunctionImplementation, BoundFunctionLookup, FunctionBindInput, FunctionKernels,
-    ResourceRegistry, leased_udaf_primitive_name, leased_udf_primitive_name,
+    FunctionNamespace, ResourceRegistry, leased_udaf_primitive_name, leased_udf_primitive_name,
     parse_leased_function_id,
 };
 use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    Deferred, ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties, FunctionKind,
-    FunctionOptions, PlanGraph, SymbolTable, ValueStore,
+    Deferred, ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties,
+    FunctionInvocationCapabilities, FunctionKind, FunctionOptions, GeneratorOutputShape, PlanGraph,
+    SymbolTable, ValueStore,
 };
-use sail_plan_engine::runtime::FunctionBindLookupRequest;
+use sail_plan_engine::runtime::{FunctionBindLookupRequest, FunctionDiscoverLookupRequest};
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
 use sail_python_udf::config::PySparkUdfConfig;
 use sail_python_udf::udf::pyspark_udaf::{
@@ -37,6 +38,175 @@ use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::spec_data_type_to_arrow;
 use crate::operation::{CatalogLookupState, EvaluationContext};
+
+fn is_explicit_system_builtin_ref(name: &[String], is_internal: Option<bool>) -> bool {
+    if is_internal == Some(true) {
+        return true;
+    }
+    match name {
+        [ns, _] if ns.eq_ignore_ascii_case("builtin") => true,
+        [cat, ns, _]
+            if cat.eq_ignore_ascii_case("system") && ns.eq_ignore_ascii_case("builtin") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Discovers invocation capabilities for one pending function call before analyzer desugaring
+/// without mutating session state (D06, D07, D09).
+pub fn discover_function_request(
+    context: &SessionContext,
+    kernels: &dyn FunctionKernels,
+    catalog_state: &CatalogLookupState,
+    request: &FunctionDiscoverLookupRequest,
+) -> PlanServiceResult<FunctionInvocationCapabilities> {
+    // 1. Inline user-defined functions registered under operation-wide IDs.
+    if let Some(inline_id) = request.inline_id {
+        let deterministic = catalog_state
+            .inline_udf(inline_id)
+            .map(|u| u.deterministic)
+            .unwrap_or(false);
+        return Ok(FunctionInvocationCapabilities {
+            is_scalar: !request.inline_is_aggregate,
+            is_aggregate: request.inline_is_aggregate,
+            is_window: request.inline_is_aggregate,
+            aggregate_as_window: request.inline_is_aggregate,
+            is_generator: false,
+            is_outer_generator: false,
+            generator_shape: GeneratorOutputShape::None,
+            is_volatile: !deterministic,
+        });
+    }
+
+    // 2. Explicit system built-in references bypass user/catalog shadowing completely (D07).
+    let explicit_system =
+        is_explicit_system_builtin_ref(request.name.as_slice(), request.is_internal);
+    if explicit_system {
+        if let Some(discovered) =
+            kernels.discover_function(request.name.as_slice(), request.is_internal)
+        {
+            return Ok(discovered.capabilities);
+        }
+        return Ok(FunctionInvocationCapabilities::unknown());
+    }
+
+    // 3. Bare user/catalog/session registrations take precedence over built-ins (D07).
+    if request.name.len() == 1
+        && let Some(raw_name) = request.name.first()
+    {
+        let canonical = raw_name.to_ascii_lowercase();
+        if let Ok(catalog_manager) = context.extension::<CatalogManager>() {
+            let catalog_udf = match catalog_manager.get_function(raw_name) {
+                Ok(Some(f)) => Some(f),
+                _ => catalog_manager.get_function(&canonical).ok().flatten(),
+            };
+            if let Some(catalog_udf) = catalog_udf {
+                let is_agg = catalog_udf
+                    .inner()
+                    .downcast_ref::<PySparkUnresolvedUDF>()
+                    .is_some_and(|u| {
+                        matches!(
+                            u.eval_type(),
+                            spec::PySparkUdfType::GroupedAggPandas
+                                | spec::PySparkUdfType::GroupedAggPandasIter
+                                | spec::PySparkUdfType::GroupedAggArrow
+                                | spec::PySparkUdfType::GroupedAggArrowIter
+                        )
+                    });
+                let volatile = catalog_udf
+                    .inner()
+                    .downcast_ref::<PySparkUnresolvedUDF>()
+                    .map(|u| !u.deterministic())
+                    .unwrap_or_else(|| {
+                        catalog_udf.signature().volatility != datafusion_expr::Volatility::Immutable
+                    });
+                return Ok(FunctionInvocationCapabilities {
+                    is_scalar: !is_agg,
+                    is_aggregate: is_agg,
+                    is_window: is_agg,
+                    aggregate_as_window: is_agg,
+                    is_generator: false,
+                    is_outer_generator: false,
+                    generator_shape: GeneratorOutputShape::None,
+                    is_volatile: volatile,
+                });
+            }
+        }
+        if request.is_user_defined {
+            if let Ok(udaf) = context.udaf(raw_name).or_else(|_| context.udaf(&canonical)) {
+                let volatile =
+                    udaf.signature().volatility != datafusion_expr::Volatility::Immutable;
+                return Ok(FunctionInvocationCapabilities {
+                    is_scalar: false,
+                    is_aggregate: true,
+                    is_window: true,
+                    aggregate_as_window: true,
+                    is_generator: false,
+                    is_outer_generator: false,
+                    generator_shape: GeneratorOutputShape::None,
+                    is_volatile: volatile,
+                });
+            }
+            if let Ok(udf) = context.udf(raw_name).or_else(|_| context.udf(&canonical)) {
+                let volatile = udf.signature().volatility != datafusion_expr::Volatility::Immutable;
+                return Ok(FunctionInvocationCapabilities {
+                    is_scalar: true,
+                    is_aggregate: false,
+                    is_window: false,
+                    aggregate_as_window: false,
+                    is_generator: false,
+                    is_outer_generator: false,
+                    generator_shape: GeneratorOutputShape::None,
+                    is_volatile: volatile,
+                });
+            }
+        }
+    }
+
+    // 4. Authoritative Rust built-in discovery (enforces namespace policy).
+    if let Some(discovered) =
+        kernels.discover_function(request.name.as_slice(), request.is_internal)
+    {
+        return Ok(discovered.capabilities);
+    }
+
+    // 5. Bare session-registered DataFusion UDAF/UDF fallback.
+    if request.name.len() == 1
+        && let Some(raw_name) = request.name.first()
+    {
+        let canonical = raw_name.to_ascii_lowercase();
+        if let Ok(udaf) = context.udaf(raw_name).or_else(|_| context.udaf(&canonical)) {
+            let volatile = udaf.signature().volatility != datafusion_expr::Volatility::Immutable;
+            return Ok(FunctionInvocationCapabilities {
+                is_scalar: false,
+                is_aggregate: true,
+                is_window: true,
+                aggregate_as_window: true,
+                is_generator: false,
+                is_outer_generator: false,
+                generator_shape: GeneratorOutputShape::None,
+                is_volatile: volatile,
+            });
+        }
+        if let Ok(udf) = context.udf(raw_name).or_else(|_| context.udf(&canonical)) {
+            let volatile = udf.signature().volatility != datafusion_expr::Volatility::Immutable;
+            return Ok(FunctionInvocationCapabilities {
+                is_scalar: true,
+                is_aggregate: false,
+                is_window: false,
+                aggregate_as_window: false,
+                is_generator: false,
+                is_outer_generator: false,
+                generator_shape: GeneratorOutputShape::None,
+                is_volatile: volatile,
+            });
+        }
+    }
+
+    Ok(FunctionInvocationCapabilities::unknown())
+}
 
 /// Binds one pending function call against `kernels` or session/inline user-defined functions,
 /// pinning dynamic implementations into `registry` under `scope_id`, and returns a self-contained
@@ -120,6 +290,7 @@ pub fn bind_function_request(
         default_catalog: eval_context.default_catalog.clone(),
         default_database: eval_context.default_database.clone(),
         session_user_id: eval_context.session_user_id.clone(),
+        policy_options: config.function_policy_options(),
     };
 
     // 1. Resolve inline user-defined functions directly by operation-wide ID.
@@ -155,8 +326,19 @@ pub fn bind_function_request(
         );
     }
 
-    // 2. Resolve catalog-registered or session user-defined functions without mutating SessionContext.
-    if !is_generator && let Some(raw_name) = request.name.last() {
+    // 2. Resolve catalog-registered or session user-defined functions unless this call targets
+    //    the explicit system built-in namespace (`system.builtin.*`, `builtin.*`, or `is_internal`)
+    //    which bypasses user shadowing (D07).
+    let explicit_system =
+        is_explicit_system_builtin_ref(request.name.as_slice(), request.is_internal)
+            || kernels
+                .discover_function(request.name.as_slice(), request.is_internal)
+                .is_some_and(|d| d.namespace == FunctionNamespace::SystemBuiltin);
+    if !explicit_system
+        && !is_generator
+        && request.name.len() == 1
+        && let Some(raw_name) = request.name.first()
+    {
         let canonical = raw_name.to_ascii_lowercase();
         if let Ok(catalog_manager) = context.extension::<CatalogManager>() {
             let catalog_udf = match catalog_manager.get_function(raw_name) {
@@ -264,8 +446,13 @@ pub fn bind_function_request(
             })
         }
         Err(builtin_err) => {
-            // 3. Fall back to session-registered DataFusion UDF / UDAF and pin it to the operation.
-            if !is_generator && let Some(raw_name) = request.name.last() {
+            // 3. Fall back to session-registered DataFusion UDF / UDAF for bare names and pin it
+            //    to the operation (never bypassing explicit system namespace or unknown qualifiers).
+            if !explicit_system
+                && !is_generator
+                && request.name.len() == 1
+                && let Some(raw_name) = request.name.first()
+            {
                 let canonical = raw_name.to_ascii_lowercase();
                 if let Some(binding) = try_bind_session_dynamic_udf(
                     context,

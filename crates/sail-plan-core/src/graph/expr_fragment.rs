@@ -1805,6 +1805,7 @@ fn copy_expression_kind_into_fragment(
                     ignore_nulls: syntax.ignore_nulls,
                     filter: map_opt_expr_id(expr_map, syntax.filter, origin)?,
                     order_by: map_sort_orders(expr_map, syntax.order_by.as_slice(), origin)?,
+                    capabilities: syntax.capabilities,
                 }),
             };
             let arguments = copy_call_args_into_fragment(
@@ -2462,6 +2463,7 @@ fn import_fragment_expression_kind(
                     ignore_nulls: syntax.ignore_nulls,
                     filter: map_opt_expr_id(expr_map, syntax.filter, origin)?,
                     order_by: map_sort_orders(expr_map, syntax.order_by.as_slice(), origin)?,
+                    capabilities: syntax.capabilities,
                 }),
             };
             let arguments =

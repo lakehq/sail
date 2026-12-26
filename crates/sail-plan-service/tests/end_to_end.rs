@@ -594,13 +594,18 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
     use sail_plan_backend::datafusion::build_execution_plan;
     use sail_plan_service::compile::compile_spec;
 
-    // One shared immutable built-in registry (and a session-options copy) across two sessions.
+    // One shared immutable built-in registry across two sessions with different operation options.
     let shared_registry = Arc::new(FunctionPrimitiveRegistry::with_builtins());
     let kernels_a: Arc<dyn FunctionKernels> =
         Arc::clone(&shared_registry) as Arc<dyn FunctionKernels>;
     let kernels_b: Arc<dyn FunctionKernels> =
-        Arc::new(shared_registry.with_session_options(true, false, true, false));
+        Arc::clone(&shared_registry) as Arc<dyn FunctionKernels>;
     let config = ServicePlanConfig::default();
+    let config_b = ServicePlanConfig {
+        map_key_dedup_policy_last_win: true,
+        legacy_size_of_null: false,
+        ..ServicePlanConfig::default()
+    };
 
     let session_a = create_test_context()?;
     let session_b = create_test_context()?;
@@ -611,7 +616,7 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
 
     // Interleave compiling both plans before executing either.
     let compiled_a = compile_spec(&session_a, &config, Arc::clone(&kernels_a), &plan).await?;
-    let compiled_b = compile_spec(&session_b, &config, Arc::clone(&kernels_b), &plan).await?;
+    let compiled_b = compile_spec(&session_b, &config_b, Arc::clone(&kernels_b), &plan).await?;
     assert_eq!(compiled_a.admitted.lease().bound_function_count(), 1);
     assert_eq!(compiled_b.admitted.lease().bound_function_count(), 1);
 
@@ -888,6 +893,91 @@ async fn test_m1_operation_timestamp_unix_epoch_and_database_snapshot()
         .value(0);
     assert_eq!(v, 10);
     assert_eq!(captured_db, "db_a");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_m3_rust_alias_discovery_public_listing_and_system_namespace_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_plan::execute_stream;
+    use datafusion_expr::ScalarUDF;
+    use sail_plan_backend::datafusion::build_execution_plan;
+    use sail_plan_service::compile::compile_spec;
+
+    // 1. Register a brand-new public aggregate alias and a private scalar alias in Rust
+    //    without touching any analyzer name lists or YAML files.
+    let mut registry = FunctionPrimitiveRegistry::with_builtins();
+    registry.register_alias("sail_m3_total_alias", "sum", true)?;
+    registry.register_alias("sail_m3_private_abs", "abs", false)?;
+    // Conflicting alias registration must be rejected.
+    assert!(
+        registry
+            .register_alias("sail_m3_total_alias", "avg", true)
+            .is_err()
+    );
+
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(registry);
+    let statuses = kernels.list_built_in_function_statuses();
+    let names: std::collections::HashSet<&str> = statuses.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains("sail_m3_total_alias"));
+    assert!(names.contains("+"));
+    assert!(names.contains("range"));
+    assert!(!names.contains("sail_m3_private_abs"));
+    assert!(!names.contains("spark_cast_to_udt"));
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+
+    // Execute the newly registered aggregate alias through full discovery, desugaring, and binding.
+    let alias_plan =
+        parse_sql("SELECT sail_m3_total_alias(v) AS total FROM VALUES (10), (20), (30) AS t(v)")?;
+    let compiled = compile_spec(&session, &config, Arc::clone(&kernels), &alias_plan).await?;
+    let exec = build_execution_plan(&compiled.admitted, &session.state()).await?;
+    let batches: Vec<RecordBatch> = execute_stream(exec, session.task_ctx())?
+        .try_collect()
+        .await?;
+    let total = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    assert_eq!(total, 60);
+
+    // 2. Register a user-defined scalar UDF named `count` and prove `system.builtin.count` and
+    //    `builtin.count` bypass user shadowing while invalid qualifiers do not match built-ins.
+    session.register_udf(ScalarUDF::from(OffsetScalarUdf::new("count", 9000)));
+
+    let sys_plan = parse_sql(
+        "SELECT system.builtin.count(v) AS c1, builtin.count(v) AS c2 FROM VALUES (1), (2), (3) AS t(v)",
+    )?;
+    let compiled_sys = compile_spec(&session, &config, Arc::clone(&kernels), &sys_plan).await?;
+    let exec_sys = build_execution_plan(&compiled_sys.admitted, &session.state()).await?;
+    let sys_batches: Vec<RecordBatch> = execute_stream(exec_sys, session.task_ctx())?
+        .try_collect()
+        .await?;
+    let c1 = sys_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    let c2 = sys_batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("expected Int64Array")?
+        .value(0);
+    assert_eq!((c1, c2), (3, 3));
+
+    // 3. Qualified non-builtin name must NOT silently strip the qualifier to match a built-in.
+    let bad_qual_plan = parse_sql("SELECT default.abs(-5) AS v")?;
+    assert!(
+        compile_spec(&session, &config, Arc::clone(&kernels), &bad_qual_plan)
+            .await
+            .is_err()
+    );
 
     Ok(())
 }

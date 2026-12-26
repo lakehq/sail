@@ -632,6 +632,7 @@ fn remap_expression(
                     ignore_nulls: syntax.ignore_nulls,
                     filter: remap_optional_expression(syntax.filter, expression_map)?,
                     order_by: remap_sort_orders(syntax.order_by.as_slice(), expression_map)?,
+                    capabilities: syntax.capabilities,
                 }),
             };
             let arguments =

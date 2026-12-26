@@ -2292,19 +2292,10 @@ async fn resolve_table_function_source(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Built-in SQL generator table functions (`explode`, `variant_explode`, `inline`, etc.).
-    let is_builtin_generator = matches!(
-        leaf.as_str(),
-        "explode"
-            | "explode_outer"
-            | "posexplode"
-            | "posexplode_outer"
-            | "inline"
-            | "inline_outer"
-            | "variant_explode"
-            | "variant_explode_outer"
-            | "stack"
-    );
+    // 1. Built-in SQL generator table functions discovered from the authoritative Rust registry.
+    let is_builtin_generator = kernels
+        .discover_function(name, None)
+        .is_some_and(|d| d.capabilities.is_generator);
     if is_builtin_generator {
         let gen_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
             input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {

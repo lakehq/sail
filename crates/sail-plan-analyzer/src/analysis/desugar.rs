@@ -3416,6 +3416,7 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                             mapped,
                             origin,
                         )?,
+                        capabilities: syntax.capabilities,
                     }),
                 };
                 graph.add_expression(Expression::new(
@@ -5001,13 +5002,7 @@ fn is_generator_call(graph: &PlanGraph, id: ExpressionId) -> bool {
     let Deferred::Pending(syntax) = &call.function else {
         return false;
     };
-    if syntax.name.len() != 1 {
-        return false;
-    }
-    let Some(name) = graph.symbols().get(syntax.name[0]) else {
-        return false;
-    };
-    is_generator_function_name(name)
+    matches!(syntax.capabilities, Deferred::Ready(caps) if caps.is_generator)
 }
 
 fn is_outer_generator_call(graph: &PlanGraph, id: ExpressionId) -> bool {
@@ -5020,30 +5015,7 @@ fn is_outer_generator_call(graph: &PlanGraph, id: ExpressionId) -> bool {
     let Deferred::Pending(syntax) = &call.function else {
         return false;
     };
-    if syntax.name.len() != 1 {
-        return false;
-    }
-    let Some(name) = graph.symbols().get(syntax.name[0]) else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("explode_outer")
-        || name.eq_ignore_ascii_case("posexplode_outer")
-        || name.eq_ignore_ascii_case("inline_outer")
-        || name.eq_ignore_ascii_case("variant_explode_outer")
-}
-
-fn is_generator_function_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("explode")
-        || name.eq_ignore_ascii_case("explode_outer")
-        || name.eq_ignore_ascii_case("posexplode")
-        || name.eq_ignore_ascii_case("posexplode_outer")
-        || name.eq_ignore_ascii_case("inline")
-        || name.eq_ignore_ascii_case("inline_outer")
-        || name.eq_ignore_ascii_case("stack")
-        || name.eq_ignore_ascii_case("json_tuple")
-        || name.eq_ignore_ascii_case("variant_explode")
-        || name.eq_ignore_ascii_case("variant_explode_outer")
-        || name.eq_ignore_ascii_case("window")
+    matches!(syntax.capabilities, Deferred::Ready(caps) if caps.is_outer_generator)
 }
 
 fn generator_column_kind(graph: &PlanGraph, id: ExpressionId) -> u8 {
@@ -5056,24 +5028,16 @@ fn generator_column_kind(graph: &PlanGraph, id: ExpressionId) -> u8 {
     let Deferred::Pending(syntax) = &call.function else {
         return 0;
     };
-    if syntax.name.len() != 1 {
-        return 0;
-    }
-    let Some(name) = graph.symbols().get(syntax.name[0]) else {
+    let Deferred::Ready(caps) = syntax.capabilities else {
         return 0;
     };
-    if name.eq_ignore_ascii_case("posexplode") || name.eq_ignore_ascii_case("posexplode_outer") {
-        1
-    } else if name.eq_ignore_ascii_case("variant_explode")
-        || name.eq_ignore_ascii_case("variant_explode_outer")
-    {
-        2
-    } else if name.eq_ignore_ascii_case("window") {
-        3
-    } else if name.eq_ignore_ascii_case("json_tuple") {
-        4
-    } else {
-        0
+    match caps.generator_shape {
+        sail_plan_core::graph::GeneratorOutputShape::PosExplode => 1,
+        sail_plan_core::graph::GeneratorOutputShape::VariantExplode => 2,
+        sail_plan_core::graph::GeneratorOutputShape::TimeWindow => 3,
+        sail_plan_core::graph::GeneratorOutputShape::JsonTuple => 4,
+        sail_plan_core::graph::GeneratorOutputShape::None
+        | sail_plan_core::graph::GeneratorOutputShape::SingleColumn => 0,
     }
 }
 
@@ -6818,111 +6782,6 @@ fn append_desugar_arg_name(graph: &PlanGraph, expr_id: ExpressionId, out: &mut S
     }
 }
 
-fn is_basic_aggregate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("count")
-        || name.eq_ignore_ascii_case("sum")
-        || name.eq_ignore_ascii_case("avg")
-        || name.eq_ignore_ascii_case("mean")
-        || name.eq_ignore_ascii_case("min")
-        || name.eq_ignore_ascii_case("max")
-        || name.eq_ignore_ascii_case("first")
-        || name.eq_ignore_ascii_case("first_value")
-        || name.eq_ignore_ascii_case("last")
-        || name.eq_ignore_ascii_case("last_value")
-        || name.eq_ignore_ascii_case("any_value")
-        || name.eq_ignore_ascii_case("count_if")
-}
-
-fn is_collection_aggregate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("collect_list")
-        || name.eq_ignore_ascii_case("collect_set")
-        || name.eq_ignore_ascii_case("array_agg")
-        || name.eq_ignore_ascii_case("string_agg")
-        || name.eq_ignore_ascii_case("listagg")
-        || name.eq_ignore_ascii_case("group_concat")
-        || name.eq_ignore_ascii_case("max_by")
-        || name.eq_ignore_ascii_case("min_by")
-        || name.eq_ignore_ascii_case("median")
-        || name.eq_ignore_ascii_case("mode")
-        || name.eq_ignore_ascii_case("product")
-        || name.eq_ignore_ascii_case("try_sum")
-        || name.eq_ignore_ascii_case("try_avg")
-}
-
-fn is_stat_aggregate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("stddev")
-        || name.eq_ignore_ascii_case("stddev_samp")
-        || name.eq_ignore_ascii_case("stddev_pop")
-        || name.eq_ignore_ascii_case("std")
-        || name.eq_ignore_ascii_case("variance")
-        || name.eq_ignore_ascii_case("var_samp")
-        || name.eq_ignore_ascii_case("var_pop")
-        || name.eq_ignore_ascii_case("covar_samp")
-        || name.eq_ignore_ascii_case("covar_pop")
-        || name.eq_ignore_ascii_case("corr")
-        || name.eq_ignore_ascii_case("skewness")
-        || name.eq_ignore_ascii_case("kurtosis")
-}
-
-fn is_misc_aggregate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("percentile")
-        || name.eq_ignore_ascii_case("percentile_approx")
-        || name.eq_ignore_ascii_case("approx_percentile")
-        || name.eq_ignore_ascii_case("approx_count_distinct")
-        || name.eq_ignore_ascii_case("bool_and")
-        || name.eq_ignore_ascii_case("every")
-        || name.eq_ignore_ascii_case("bool_or")
-        || name.eq_ignore_ascii_case("some")
-        || name.eq_ignore_ascii_case("bit_and")
-        || name.eq_ignore_ascii_case("bit_or")
-        || name.eq_ignore_ascii_case("bit_xor")
-        || name.eq_ignore_ascii_case("grouping")
-        || name.eq_ignore_ascii_case("grouping_id")
-}
-
-fn is_sketch_and_variant_aggregate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("schema_of_variant_agg")
-        || name.eq_ignore_ascii_case("theta_sketch_agg")
-        || name.eq_ignore_ascii_case("theta_union_agg")
-        || name.eq_ignore_ascii_case("theta_intersection_agg")
-        || name.eq_ignore_ascii_case("hll_sketch_agg")
-        || name.eq_ignore_ascii_case("hll_union_agg")
-        || name.eq_ignore_ascii_case("count_min_sketch")
-        || name.eq_ignore_ascii_case("histogram_numeric")
-}
-
-fn is_bitmap_and_vector_aggregate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("bitmap_and_agg")
-        || name.eq_ignore_ascii_case("bitmap_construct_agg")
-        || name.eq_ignore_ascii_case("bitmap_or_agg")
-        || name.eq_ignore_ascii_case("vector_sum")
-        || name.eq_ignore_ascii_case("vector_avg")
-        || name.eq_ignore_ascii_case("percentile_cont")
-        || name.eq_ignore_ascii_case("percentile_disc")
-}
-
-fn is_regr_aggregate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("regr_avgx")
-        || name.eq_ignore_ascii_case("regr_avgy")
-        || name.eq_ignore_ascii_case("regr_count")
-        || name.eq_ignore_ascii_case("regr_intercept")
-        || name.eq_ignore_ascii_case("regr_r2")
-        || name.eq_ignore_ascii_case("regr_slope")
-        || name.eq_ignore_ascii_case("regr_sxx")
-        || name.eq_ignore_ascii_case("regr_sxy")
-        || name.eq_ignore_ascii_case("regr_syy")
-}
-
-fn is_aggregate_function_name(name: &str) -> bool {
-    is_basic_aggregate_name(name)
-        || is_collection_aggregate_name(name)
-        || is_stat_aggregate_name(name)
-        || is_misc_aggregate_name(name)
-        || is_sketch_and_variant_aggregate_name(name)
-        || is_bitmap_and_vector_aggregate_name(name)
-        || is_regr_aggregate_name(name)
-}
-
 fn is_aggregate_call(graph: &PlanGraph, id: ExpressionId) -> bool {
     let Some(expr) = graph.expression(id) else {
         return false;
@@ -6942,13 +6801,7 @@ fn is_aggregate_call(graph: &PlanGraph, id: ExpressionId) -> bool {
     if syntax.is_distinct || syntax.filter.is_some() || !syntax.order_by.is_empty() {
         return true;
     }
-    if syntax.name.len() != 1 {
-        return false;
-    }
-    match graph.symbols().get(syntax.name[0]) {
-        Some(name) => is_aggregate_function_name(name),
-        None => false,
-    }
+    matches!(syntax.capabilities, Deferred::Ready(caps) if caps.is_aggregate)
 }
 
 fn all_bare_aggregate_calls(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
@@ -9730,20 +9583,17 @@ fn extract_partition_ops_from_aggregate(
     Ok((input, out_grouping, out_aggs, extracted_ops))
 }
 
-fn is_window_generator_call(graph: &PlanGraph, call: &FunctionCall) -> bool {
+fn is_window_generator_call(_graph: &PlanGraph, call: &FunctionCall) -> bool {
     if call.arguments.len() < 2 || call.arguments.len() > 4 {
         return false;
     }
     let Deferred::Pending(ref syntax) = call.function else {
         return false;
     };
-    if syntax.name.len() != 1 {
-        return false;
-    }
-    let Some(name) = graph.symbols().get(syntax.name[0]) else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("window")
+    matches!(
+        syntax.capabilities,
+        Deferred::Ready(caps) if caps.generator_shape == sail_plan_core::graph::GeneratorOutputShape::TimeWindow
+    )
 }
 
 fn intern_window_gen_column_name(graph: &mut PlanGraph, index: usize) -> PlanResult<SymbolId> {

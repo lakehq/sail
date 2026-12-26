@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use sail_plan_analyzer::analysis::{ExternalFunctionBinding, ResolvedSourcePayload};
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CommandId, DataType, ExpressionFragment, ExpressionId, Field, Origin, RelationId, SiteId,
-    SymbolTable, TypedValue, ValueStore,
+    CommandId, DataType, ExpressionFragment, ExpressionId, Field, FunctionInvocationCapabilities,
+    Origin, RelationId, SiteId, SymbolTable, TypedValue, ValueStore,
 };
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
@@ -25,6 +25,7 @@ pub struct ScopeId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
     ResolveSource,
+    DiscoverFunction,
     BindFunction,
     PlanScanRead,
 }
@@ -108,6 +109,20 @@ pub struct FunctionBindArgumentDescriptor {
     pub constant_fragment: Option<ExpressionFragment>,
 }
 
+/// Request payload asking the service to discover invocation capabilities for one pending call
+/// before desugaring (D06, D07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDiscoverLookupRequest {
+    pub site: SiteId,
+    pub expression: ExpressionId,
+    pub origin: Origin,
+    pub name: Vec<String>,
+    pub inline_id: Option<u32>,
+    pub inline_is_aggregate: bool,
+    pub is_user_defined: bool,
+    pub is_internal: Option<bool>,
+}
+
 /// Request payload asking the service to bind one function call contract against `sail-plan-function`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionBindLookupRequest {
@@ -148,6 +163,7 @@ pub struct ScanReadLookupRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestPayload {
     ResolveSource(SourceLookupRequest),
+    DiscoverFunction(FunctionDiscoverLookupRequest),
     BindFunction(FunctionBindLookupRequest),
     PlanScanRead(ScanReadLookupRequest),
 }
@@ -173,6 +189,7 @@ pub struct ScanReadLookupResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponsePayload {
     SourceResolved(ResolvedSourcePayload),
+    FunctionDiscovered(FunctionInvocationCapabilities),
     FunctionBound(ExternalFunctionBinding),
     ScanReadPlanned(ScanReadLookupResponse),
 }
@@ -362,6 +379,9 @@ fn is_matching_response(
         (
             RequestKind::ResolveSource,
             ResponsePayload::SourceResolved(_)
+        ) | (
+            RequestKind::DiscoverFunction,
+            ResponsePayload::FunctionDiscovered(_)
         ) | (RequestKind::BindFunction, ResponsePayload::FunctionBound(_))
             | (
                 RequestKind::PlanScanRead,

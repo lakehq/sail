@@ -18,7 +18,8 @@ use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::window::WindowExpr;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use sail_plan_core::graph::{
-    ExpressionProperties, FunctionDefinition, FunctionKind, FunctionOptions,
+    ExpressionProperties, FunctionDefinition, FunctionInvocationCapabilities, FunctionKind,
+    FunctionOptions, SemanticOptions,
 };
 
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -565,6 +566,63 @@ impl BoundFunctionLookup for ExecutionLease {
     }
 }
 
+/// Operation-scoped Spark function policy options carried into binding and execution factories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionPolicyOptions {
+    pub map_key_dedup_policy_last_win: bool,
+    pub legacy_size_of_null: bool,
+    pub json_generator_ignore_null_fields: bool,
+    pub legacy_allow_parameterless_count: bool,
+}
+
+impl Default for FunctionPolicyOptions {
+    fn default() -> Self {
+        Self {
+            map_key_dedup_policy_last_win: false,
+            legacy_size_of_null: true,
+            json_generator_ignore_null_fields: true,
+            legacy_allow_parameterless_count: false,
+        }
+    }
+}
+
+impl FunctionPolicyOptions {
+    pub fn from_semantic(semantic: &SemanticOptions) -> Self {
+        Self {
+            map_key_dedup_policy_last_win: semantic.map_key_dedup_policy_last_win,
+            legacy_size_of_null: semantic.legacy_size_of_null,
+            json_generator_ignore_null_fields: semantic.json_generator_ignore_null_fields,
+            legacy_allow_parameterless_count: semantic.legacy_allow_parameterless_count,
+        }
+    }
+}
+
+/// Explicit evaluation stability classification (D02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionStability {
+    Immutable,
+    QueryStable,
+    Volatile,
+}
+
+/// Namespace resolution policy for a function reference (D07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionNamespace {
+    SystemBuiltin,
+    Default,
+}
+
+/// Built-in or resolved function discovery metadata returned by `FunctionKernels::discover_function`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredFunction {
+    pub canonical_name: String,
+    pub namespace: FunctionNamespace,
+    pub capabilities: FunctionInvocationCapabilities,
+    pub stability: FunctionStability,
+    pub foldable_at_plan_time: bool,
+    pub is_public: bool,
+}
+
 /// Inputs passed to `FunctionKernels::bind_function` during analysis.
 pub struct FunctionBindInput<'a> {
     pub session: &'a SessionContext,
@@ -589,6 +647,7 @@ pub struct FunctionBindInput<'a> {
     pub default_catalog: Option<String>,
     pub default_database: Option<Vec<String>>,
     pub session_user_id: String,
+    pub policy_options: FunctionPolicyOptions,
 }
 
 /// Result returned by `FunctionKernels::bind_function` for import into `PlanGraph`.
@@ -618,6 +677,7 @@ pub struct ScalarFunctionKernelContext {
     pub ansi_mode: bool,
     pub session_timezone: String,
     pub operation_timestamp_microseconds: i64,
+    pub policy_options: FunctionPolicyOptions,
     pub bound_function: Option<BoundFunctionImplementation>,
 }
 
@@ -640,6 +700,7 @@ pub struct AggregateFunctionKernelContext {
     pub order_by: Vec<PhysicalSortExpr>,
     pub ansi_mode: bool,
     pub session_timezone: String,
+    pub policy_options: FunctionPolicyOptions,
     pub bound_function: Option<BoundFunctionImplementation>,
 }
 
@@ -666,6 +727,7 @@ pub struct WindowFunctionKernelContext {
     pub ignore_nulls: Option<bool>,
     pub ansi_mode: bool,
     pub session_timezone: String,
+    pub policy_options: FunctionPolicyOptions,
     pub bound_function: Option<BoundFunctionImplementation>,
 }
 
@@ -678,6 +740,16 @@ pub struct WindowFunctionKernel {
 /// Backend kernel lookup interface implemented by `FunctionPrimitiveRegistry` in `sail-plan-function`.
 pub trait FunctionKernels: Send + Sync {
     fn supports_primitive(&self, name: &str, version: u32) -> bool;
+
+    /// Discovers built-in function capabilities, evaluation stability, and namespace policy for
+    /// `name` without mutating session state (D02, D06, D07, D09).
+    fn discover_function(
+        &self,
+        _name: &[String],
+        _is_internal: Option<bool>,
+    ) -> Option<DiscoveredFunction> {
+        None
+    }
 
     fn bind_function(
         &self,

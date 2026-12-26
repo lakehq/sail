@@ -1590,6 +1590,7 @@ fn import_function_call(
             ignore_nulls: syntax.ignore_nulls,
             filter: remap_opt_expr(syntax.filter, expr_map, origin)?,
             order_by: remap_sort_orders_full(syntax.order_by.as_slice(), expr_map, origin)?,
+            capabilities: syntax.capabilities,
         }),
     };
     Ok(FunctionCall {

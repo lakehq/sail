@@ -5,9 +5,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{
-    BindScopes, BoundFunctionEntry, CheckTypes, DesugarPlan, ImportBoundFunctions,
-    ImportResolvedSources, PendingFunctionItem, PendingSourceItem, PropagateTypes, ResolveColumns,
-    ResolveFunctions, ResolvedSourceEntry, collect_pending_functions, collect_pending_sources,
+    BindScopes, BoundFunctionEntry, CheckTypes, DesugarPlan, DiscoveredFunctionEntry,
+    ImportBoundFunctions, ImportDiscoveredFunctions, ImportResolvedSources,
+    PendingFunctionDiscoveryItem, PendingFunctionItem, PendingSourceItem, PropagateTypes,
+    ResolveColumns, ResolveFunctions, ResolvedSourceEntry, collect_pending_function_discoveries,
+    collect_pending_functions, collect_pending_sources,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
@@ -26,8 +28,9 @@ use sail_plan_optimizer::physical::{
 use crate::computation::{Computation, Either, LoopControl, LoopOutcome, Progress, PureStep};
 use crate::runtime::{
     DecodedSourceOption, FunctionBindArgumentDescriptor, FunctionBindLookupRequest,
-    PlanningRuntime, RequestKind, RequestPayload, RequestSlot, ResponseBatch, ResponsePayload,
-    ScanReadLookupRequest, SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
+    FunctionDiscoverLookupRequest, PlanningRuntime, RequestKind, RequestPayload, RequestSlot,
+    ResponseBatch, ResponsePayload, ScanReadLookupRequest, SnapshotLookupSelector,
+    SourceLookupRequest, SourceLookupSyntax,
 };
 use crate::schedule::markers::{
     AnalyzedMarker, AnalyzedPlan, Apply, ColumnsResolvedMarker, DispatchPlan, InputValidatedMarker,
@@ -159,21 +162,24 @@ impl PureStep<(Plan<InputValidatedMarker>, Vec<ResolvedSourceEntry>), PlanningRu
     }
 }
 
-pub(crate) struct AcceptSourcesAndResolveColumnsStep;
+pub(crate) struct AcceptSourcesAndCollectDiscoveriesStep;
 
 impl
     PureStep<
         LoopOutcome<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>,
         PlanningRuntime,
         PlanError,
-    > for AcceptSourcesAndResolveColumnsStep
+    > for AcceptSourcesAndCollectDiscoveriesStep
 {
-    type Output = Plan<ColumnsResolvedMarker>;
+    type Output = (
+        Plan<InputValidatedMarker>,
+        Vec<(PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest)>,
+    );
 
     fn run(
         &self,
         outcome: LoopOutcome<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>,
-        runtime: &mut PlanningRuntime,
+        _runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
         let plan = match outcome {
             LoopOutcome::Completed(plan) => plan,
@@ -183,6 +189,91 @@ impl
                 });
             }
         };
+        let items = collect_pending_function_discoveries(plan.graph())?;
+        let requests = build_function_discovery_requests(plan.graph(), items)?;
+        Ok((plan, requests))
+    }
+}
+
+pub(crate) struct LookupFunctionDiscovery;
+
+pub(crate) struct LookupFunctionDiscoverySuspension {
+    item: PendingFunctionDiscoveryItem,
+    origin: Origin,
+    slot: RequestSlot,
+}
+
+impl
+    Computation<
+        (PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest),
+        PlanningRuntime,
+        ResponseBatch,
+        PlanError,
+    > for LookupFunctionDiscovery
+{
+    type Output = DiscoveredFunctionEntry;
+    type Suspension = LookupFunctionDiscoverySuspension;
+
+    fn start(
+        &self,
+        input: (PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest),
+        runtime: &mut PlanningRuntime,
+    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
+        let (item, request) = input;
+        let origin = request.origin;
+        let slot = runtime.request(
+            RequestKind::DiscoverFunction,
+            origin,
+            RequestPayload::DiscoverFunction(request),
+        )?;
+        Ok(Progress::Suspended(LookupFunctionDiscoverySuspension {
+            item,
+            origin,
+            slot,
+        }))
+    }
+
+    fn resume(
+        &self,
+        suspension: Self::Suspension,
+        responses: &ResponseBatch,
+        _runtime: &mut PlanningRuntime,
+    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
+        let response = responses.get(suspension.slot)?;
+        match &response.payload {
+            ResponsePayload::FunctionDiscovered(capabilities) => {
+                Ok(Progress::Complete(DiscoveredFunctionEntry {
+                    expression: suspension.item.expression,
+                    site: suspension.item.site,
+                    capabilities: *capabilities,
+                }))
+            }
+            _ => Err(PlanError::InvalidResponse {
+                origin: suspension.origin,
+            }),
+        }
+    }
+}
+
+pub(crate) struct ImportDiscoveriesAndResolveColumnsStep;
+
+impl
+    PureStep<(Plan<InputValidatedMarker>, Vec<DiscoveredFunctionEntry>), PlanningRuntime, PlanError>
+    for ImportDiscoveriesAndResolveColumnsStep
+{
+    type Output = Plan<ColumnsResolvedMarker>;
+
+    fn run(
+        &self,
+        input: (Plan<InputValidatedMarker>, Vec<DiscoveredFunctionEntry>),
+        runtime: &mut PlanningRuntime,
+    ) -> PlanResult<Self::Output> {
+        let (mut plan, discovered) = input;
+        if !discovered.is_empty() {
+            runtime.charge_rewrite()?;
+            plan =
+                summarize_input_validated(plan.apply(&ImportDiscoveredFunctions { discovered })?);
+        }
         runtime.charge_rewrite()?;
         let plan = plan.apply(&DesugarPlan)?;
         runtime.charge_rewrite()?;
@@ -764,6 +855,34 @@ fn build_source_request(
             })
         }
     }
+}
+
+fn build_function_discovery_requests(
+    graph: &PlanGraph,
+    items: Vec<PendingFunctionDiscoveryItem>,
+) -> PlanResult<Vec<(PendingFunctionDiscoveryItem, FunctionDiscoverLookupRequest)>> {
+    let mut pairs = Vec::with_capacity(items.len());
+    for item in items {
+        let request = build_function_discovery_request(graph, &item)?;
+        pairs.push((item, request));
+    }
+    Ok(pairs)
+}
+
+fn build_function_discovery_request(
+    graph: &PlanGraph,
+    item: &PendingFunctionDiscoveryItem,
+) -> PlanResult<FunctionDiscoverLookupRequest> {
+    Ok(FunctionDiscoverLookupRequest {
+        site: item.site,
+        expression: item.expression,
+        origin: item.origin,
+        name: build_symbol_list(graph, item.syntax.name.as_slice())?,
+        inline_id: item.syntax.inline_id,
+        inline_is_aggregate: item.syntax.inline_is_aggregate,
+        is_user_defined: item.syntax.is_user_defined,
+        is_internal: item.syntax.is_internal,
+    })
 }
 
 fn build_function_requests(

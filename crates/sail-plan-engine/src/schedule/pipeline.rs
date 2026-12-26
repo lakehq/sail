@@ -10,12 +10,13 @@ use crate::computation::{Branch, Computation, Loop, Progress, Pure, Then, Traver
 use crate::runtime::{PlanningRuntime, Request, Response, ResponseBatch, ScopeId};
 use crate::schedule::markers::{AnalyzedPlan, DispatchPlan, InputValidatedMarker, Plan};
 use crate::schedule::steps::{
-    AcceptBestEffortLogicalStep, AcceptSourcesAndResolveColumnsStep,
+    AcceptBestEffortLogicalStep, AcceptSourcesAndCollectDiscoveriesStep,
     BindScopesAndCollectSourcesStep, BreakFunctionsLoopStep, BreakSourcesLoopStep,
     CollectScanReadRequestsStep, FinalizeAnalysisStep, FinalizePhysicalAndDispatchStep,
-    FinishAnalyzeStep, ImportFunctionsContinueStep, ImportSourcesContinueStep,
-    LogicalOptimizationRound, LookupFunction, LookupScanRead, LookupSource, PrepareLogicalStep,
-    PropagateAndCollectFunctionsStep, SelectOperationArmStep,
+    FinishAnalyzeStep, ImportDiscoveriesAndResolveColumnsStep, ImportFunctionsContinueStep,
+    ImportSourcesContinueStep, LogicalOptimizationRound, LookupFunction, LookupFunctionDiscovery,
+    LookupScanRead, LookupSource, PrepareLogicalStep, PropagateAndCollectFunctionsStep,
+    SelectOperationArmStep,
 };
 
 const MAX_SOURCE_RESOLUTION_ROUNDS: u32 = 512;
@@ -100,10 +101,18 @@ type FunctionBindingRound = Then<
     >,
 >;
 
+type FunctionDiscoveryAndResolveStage = Then<
+    Pure<AcceptSourcesAndCollectDiscoveriesStep>,
+    Then<
+        WithContext<Traverse<LookupFunctionDiscovery>>,
+        Pure<ImportDiscoveriesAndResolveColumnsStep>,
+    >,
+>;
+
 type ResolveAndAnalyzePipeline = Then<
     Loop<SourceResolutionRound>,
     Then<
-        Pure<AcceptSourcesAndResolveColumnsStep>,
+        FunctionDiscoveryAndResolveStage,
         Then<Loop<FunctionBindingRound>, Pure<FinalizeAnalysisStep>>,
     >,
 >;
@@ -169,7 +178,13 @@ fn build_schedule(operation: ScheduleMode, max_rounds: u32) -> UnifiedSchedule {
         Then(
             source_loop,
             Then(
-                Pure(AcceptSourcesAndResolveColumnsStep),
+                Then(
+                    Pure(AcceptSourcesAndCollectDiscoveriesStep),
+                    Then(
+                        WithContext(Traverse(LookupFunctionDiscovery)),
+                        Pure(ImportDiscoveriesAndResolveColumnsStep),
+                    ),
+                ),
                 Then(function_loop, Pure(FinalizeAnalysisStep)),
             ),
         ),

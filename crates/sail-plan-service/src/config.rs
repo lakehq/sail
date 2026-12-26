@@ -122,6 +122,15 @@ impl ServicePlanConfig {
         self.plan_context_with(operation_id, timestamp)
     }
 
+    pub fn function_policy_options(&self) -> sail_plan_backend::registry::FunctionPolicyOptions {
+        sail_plan_backend::registry::FunctionPolicyOptions {
+            map_key_dedup_policy_last_win: self.map_key_dedup_policy_last_win,
+            legacy_size_of_null: self.legacy_size_of_null,
+            json_generator_ignore_null_fields: self.json_generator_ignore_null_fields,
+            legacy_allow_parameterless_count: self.legacy_allow_parameterless_count,
+        }
+    }
+
     /// Builds a `PlanContext` using an already captured operation ID and timestamp.
     pub fn plan_context_with(
         &self,
@@ -140,6 +149,10 @@ impl ServicePlanConfig {
                 default_timestamp_type_ntz: self.default_timestamp_type_ntz,
                 group_by_aliases: self.group_by_aliases,
                 group_by_ordinal: self.group_by_ordinal,
+                map_key_dedup_policy_last_win: self.map_key_dedup_policy_last_win,
+                legacy_size_of_null: self.legacy_size_of_null,
+                json_generator_ignore_null_fields: self.json_generator_ignore_null_fields,
+                legacy_allow_parameterless_count: self.legacy_allow_parameterless_count,
             },
             planning: PlanningOptions {
                 batch_size: default_planning.batch_size,

@@ -196,6 +196,45 @@ pub struct WindowExpression {
     pub spec: WindowSpec,
 }
 
+/// Relational output shape discovered for generator functions before desugaring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratorOutputShape {
+    None,
+    SingleColumn,
+    PosExplode,
+    VariantExplode,
+    TimeWindow,
+    JsonTuple,
+}
+
+/// Invocation capabilities discovered for a pending function call before desugaring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionInvocationCapabilities {
+    pub is_scalar: bool,
+    pub is_aggregate: bool,
+    pub is_window: bool,
+    pub aggregate_as_window: bool,
+    pub is_generator: bool,
+    pub is_outer_generator: bool,
+    pub generator_shape: GeneratorOutputShape,
+    pub is_volatile: bool,
+}
+
+impl FunctionInvocationCapabilities {
+    pub const fn unknown() -> Self {
+        Self {
+            is_scalar: false,
+            is_aggregate: false,
+            is_window: false,
+            aggregate_as_window: false,
+            is_generator: false,
+            is_outer_generator: false,
+            generator_shape: GeneratorOutputShape::None,
+            is_volatile: false,
+        }
+    }
+}
+
 /// Unresolved function call syntax preserved until function resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSyntax {
@@ -208,6 +247,7 @@ pub struct FunctionSyntax {
     pub ignore_nulls: Option<bool>,
     pub filter: Option<ExpressionId>,
     pub order_by: Vec<SortOrderExpr>,
+    pub capabilities: Deferred<FunctionInvocationCapabilities>,
 }
 
 impl FunctionSyntax {
@@ -222,6 +262,7 @@ impl FunctionSyntax {
             ignore_nulls: None,
             filter: None,
             order_by: Vec::new(),
+            capabilities: Deferred::pending(),
         }
     }
 }

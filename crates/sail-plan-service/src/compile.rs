@@ -24,7 +24,10 @@ use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::{TranslationAttachments, translate_plan_with_attachments};
 use crate::operation::{EvaluationContext, PlanningOperation};
-use crate::services::{bind_function_request, plan_scan_read_request, resolve_source_request};
+use crate::services::{
+    bind_function_request, discover_function_request, plan_scan_read_request,
+    resolve_source_request,
+};
 
 /// Result of compiling a query plan through the unified engine and admitting it in the backend.
 pub struct CompiledPlan {
@@ -184,6 +187,15 @@ async fn fulfill_requests(
                 )
                 .await?;
                 ResponsePayload::SourceResolved(resolved)
+            }
+            RequestPayload::DiscoverFunction(discover_request) => {
+                let capabilities = discover_function_request(
+                    &op.context,
+                    op.kernels.as_ref(),
+                    &op.catalog_state,
+                    discover_request,
+                )?;
+                ResponsePayload::FunctionDiscovered(capabilities)
             }
             RequestPayload::BindFunction(function_request) => {
                 let bound = bind_function_request(
@@ -929,7 +941,7 @@ async fn lower_pivot_to_aggregate(
         ));
     }
     for agg_expr in &pivot.aggregate {
-        check_valid_pivot_aggregate_spec(context, agg_expr)?;
+        check_valid_pivot_aggregate_spec(context, op.kernels.as_ref(), agg_expr)?;
     }
 
     let input_schema = crate::execute::analyze_schema_with_operation(
@@ -1180,6 +1192,7 @@ async fn lower_pivot_to_aggregate(
             let inner = strip_top_spec_alias(agg_expr);
             let filtered = inject_pivot_filter_spec(
                 context,
+                op.kernels.as_ref(),
                 inner.clone(),
                 &predicate,
                 force_first_last_ignore_nulls,
@@ -1246,98 +1259,38 @@ fn strip_top_spec_alias(expr: &spec::Expr) -> &spec::Expr {
     }
 }
 
-fn is_pivot_aggregate_fn(context: &SessionContext, name: &str) -> bool {
+fn is_pivot_aggregate_fn(
+    context: &SessionContext,
+    kernels: &dyn FunctionKernels,
+    name: &str,
+) -> bool {
     let lower = name.to_ascii_lowercase();
     if context.udaf(&lower).is_ok() {
         return true;
     }
-    matches!(
-        lower.as_str(),
-        "sum"
-            | "try_sum"
-            | "count"
-            | "count_if"
-            | "avg"
-            | "mean"
-            | "try_avg"
-            | "min"
-            | "max"
-            | "min_by"
-            | "max_by"
-            | "first"
-            | "first_value"
-            | "last"
-            | "last_value"
-            | "any_value"
-            | "collect_list"
-            | "collect_set"
-            | "array_agg"
-            | "stddev"
-            | "std"
-            | "stddev_samp"
-            | "stddev_pop"
-            | "variance"
-            | "var_samp"
-            | "var_pop"
-            | "covar_samp"
-            | "covar_pop"
-            | "corr"
-            | "approx_count_distinct"
-            | "percentile"
-            | "percentile_approx"
-            | "approx_percentile"
-            | "median"
-            | "mode"
-            | "skewness"
-            | "kurtosis"
-            | "product"
-            | "bit_and"
-            | "bit_or"
-            | "bit_xor"
-            | "bool_and"
-            | "every"
-            | "bool_or"
-            | "some"
-            | "grouping"
-            | "grouping_id"
-            | "string_agg"
-            | "listagg"
-            | "hll_sketch_agg"
-            | "hll_union_agg"
-            | "theta_sketch_agg"
-            | "theta_union_agg"
-            | "count_min_sketch"
-            | "histogram_numeric"
-            | "bitmap_or_agg"
-            | "bitmap_construct_agg"
-            | "regr_avgx"
-            | "regr_avgy"
-            | "regr_count"
-            | "regr_intercept"
-            | "regr_r2"
-            | "regr_slope"
-            | "regr_sxx"
-            | "regr_sxy"
-            | "regr_syy"
-    )
+    let parts = [name.to_string()];
+    kernels
+        .discover_function(parts.as_slice(), None)
+        .is_some_and(|d| d.capabilities.is_aggregate)
 }
 
 fn check_valid_pivot_aggregate_spec(
     context: &SessionContext,
+    kernels: &dyn FunctionKernels,
     expr: &spec::Expr,
 ) -> PlanServiceResult<()> {
     match expr {
         spec::Expr::UnresolvedFunction(f) => {
             if let [single] = f.function_name.parts()
-                && is_pivot_aggregate_fn(context, single.as_ref())
+                && is_pivot_aggregate_fn(context, kernels, single.as_ref())
             {
                 return Ok(());
             }
             for arg in &f.arguments {
-                check_valid_pivot_aggregate_spec(context, arg)?;
+                check_valid_pivot_aggregate_spec(context, kernels, arg)?;
             }
             for (_, arg) in &f.named_arguments {
-                check_valid_pivot_aggregate_spec(context, arg)?;
+                check_valid_pivot_aggregate_spec(context, kernels, arg)?;
             }
             Ok(())
         }
@@ -1349,11 +1302,11 @@ fn check_valid_pivot_aggregate_spec(
             )))
         }
         spec::Expr::Alias { expr: inner, .. } | spec::Expr::Cast { expr: inner, .. } => {
-            check_valid_pivot_aggregate_spec(context, inner)
+            check_valid_pivot_aggregate_spec(context, kernels, inner)
         }
         spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            check_valid_pivot_aggregate_spec(context, child)?;
-            check_valid_pivot_aggregate_spec(context, extraction)
+            check_valid_pivot_aggregate_spec(context, kernels, child)?;
+            check_valid_pivot_aggregate_spec(context, kernels, extraction)
         }
         _ => Ok(()),
     }
@@ -1361,6 +1314,7 @@ fn check_valid_pivot_aggregate_spec(
 
 fn inject_pivot_filter_spec(
     context: &SessionContext,
+    kernels: &dyn FunctionKernels,
     expr: spec::Expr,
     predicate: &spec::Expr,
     force_first_last_ignore_nulls: bool,
@@ -1382,7 +1336,10 @@ fn inject_pivot_filter_spec(
             order_by: None,
         }),
         spec::Expr::UnresolvedFunction(mut f) => {
-            let is_agg = matches!(f.function_name.parts(), [single] if is_pivot_aggregate_fn(context, single.as_ref()));
+            let is_agg = matches!(
+                f.function_name.parts(),
+                [single] if is_pivot_aggregate_fn(context, kernels, single.as_ref())
+            );
             if is_agg {
                 let merged_filter = match f.filter.take() {
                     Some(existing) => make_spec_fn("and", vec![*existing, predicate.clone()]),
@@ -1411,6 +1368,7 @@ fn inject_pivot_filter_spec(
                     .map(|a| {
                         inject_pivot_filter_spec(
                             context,
+                            kernels,
                             a,
                             predicate,
                             force_first_last_ignore_nulls,
@@ -1425,6 +1383,7 @@ fn inject_pivot_filter_spec(
                             k,
                             inject_pivot_filter_spec(
                                 context,
+                                kernels,
                                 a,
                                 predicate,
                                 force_first_last_ignore_nulls,
@@ -1443,6 +1402,7 @@ fn inject_pivot_filter_spec(
         } => spec::Expr::Cast {
             expr: Box::new(inject_pivot_filter_spec(
                 context,
+                kernels,
                 *inner,
                 predicate,
                 force_first_last_ignore_nulls,
@@ -1458,6 +1418,7 @@ fn inject_pivot_filter_spec(
         } => spec::Expr::Alias {
             expr: Box::new(inject_pivot_filter_spec(
                 context,
+                kernels,
                 *inner,
                 predicate,
                 force_first_last_ignore_nulls,

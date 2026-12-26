@@ -147,39 +147,39 @@ pub(crate) fn spec_expr_has_subquery(expr: &spec::Expr) -> bool {
     }
 }
 
-pub(crate) fn spec_expr_is_nondeterministic(expr: &spec::Expr) -> bool {
+pub(crate) fn spec_expr_is_nondeterministic(
+    kernels: &dyn FunctionKernels,
+    expr: &spec::Expr,
+) -> bool {
     match expr {
         spec::Expr::UnresolvedFunction(f) => {
-            if let Some(name) = f.function_name.parts().last() {
-                let lower = name.as_ref().to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "rand"
-                        | "randn"
-                        | "random"
-                        | "random_poisson"
-                        | "randstr"
-                        | "uuid"
-                        | "shuffle"
-                        | "monotonically_increasing_id"
-                        | "spark_partition_id"
-                        | "input_file_name"
-                        | "input_file_block_start"
-                        | "input_file_block_length"
-                ) {
-                    return true;
-                }
+            let parts: Vec<String> = f
+                .function_name
+                .parts()
+                .iter()
+                .map(|p| p.as_ref().to_string())
+                .collect();
+            if kernels
+                .discover_function(parts.as_slice(), f.is_internal)
+                .is_some_and(|d| {
+                    d.stability == sail_plan_backend::registry::FunctionStability::Volatile
+                })
+            {
+                return true;
             }
-            f.arguments.iter().any(spec_expr_is_nondeterministic)
+            f.arguments
+                .iter()
+                .any(|e| spec_expr_is_nondeterministic(kernels, e))
                 || f.named_arguments
                     .iter()
-                    .any(|(_, e)| spec_expr_is_nondeterministic(e))
+                    .any(|(_, e)| spec_expr_is_nondeterministic(kernels, e))
                 || f.filter
                     .as_deref()
-                    .is_some_and(spec_expr_is_nondeterministic)
-                || f.order_by
-                    .as_deref()
-                    .is_some_and(|obs| obs.iter().any(|o| spec_expr_is_nondeterministic(&o.child)))
+                    .is_some_and(|e| spec_expr_is_nondeterministic(kernels, e))
+                || f.order_by.as_deref().is_some_and(|obs| {
+                    obs.iter()
+                        .any(|o| spec_expr_is_nondeterministic(kernels, &o.child))
+                })
         }
         spec::Expr::Alias { expr, .. }
         | spec::Expr::Cast { expr, .. }
@@ -192,53 +192,65 @@ pub(crate) fn spec_expr_is_nondeterministic(expr: &spec::Expr) -> bool {
         | spec::Expr::IsUnknown(expr)
         | spec::Expr::IsNotUnknown(expr)
         | spec::Expr::Table { expr }
-        | spec::Expr::IdentifierClause { expr } => spec_expr_is_nondeterministic(expr),
-        spec::Expr::NamedArgument { value, .. } => spec_expr_is_nondeterministic(value),
-        spec::Expr::SortOrder(s) => spec_expr_is_nondeterministic(&s.child),
-        spec::Expr::LambdaFunction { function, .. } => spec_expr_is_nondeterministic(function),
+        | spec::Expr::IdentifierClause { expr } => spec_expr_is_nondeterministic(kernels, expr),
+        spec::Expr::NamedArgument { value, .. } => spec_expr_is_nondeterministic(kernels, value),
+        spec::Expr::SortOrder(s) => spec_expr_is_nondeterministic(kernels, &s.child),
+        spec::Expr::LambdaFunction { function, .. } => {
+            spec_expr_is_nondeterministic(kernels, function)
+        }
         spec::Expr::Window {
             window_function, ..
-        } => spec_expr_is_nondeterministic(window_function),
+        } => spec_expr_is_nondeterministic(kernels, window_function),
         spec::Expr::UnresolvedExtractValue { child, extraction } => {
-            spec_expr_is_nondeterministic(child) || spec_expr_is_nondeterministic(extraction)
+            spec_expr_is_nondeterministic(kernels, child)
+                || spec_expr_is_nondeterministic(kernels, extraction)
         }
         spec::Expr::UpdateFields {
             struct_expression,
             value_expression,
             ..
         } => {
-            spec_expr_is_nondeterministic(struct_expression)
+            spec_expr_is_nondeterministic(kernels, struct_expression)
                 || value_expression
                     .as_deref()
-                    .is_some_and(spec_expr_is_nondeterministic)
+                    .is_some_and(|e| spec_expr_is_nondeterministic(kernels, e))
         }
         spec::Expr::CallFunction { arguments, .. }
         | spec::Expr::Rollup(arguments)
-        | spec::Expr::Cube(arguments) => arguments.iter().any(spec_expr_is_nondeterministic),
+        | spec::Expr::Cube(arguments) => arguments
+            .iter()
+            .any(|e| spec_expr_is_nondeterministic(kernels, e)),
         spec::Expr::GroupingSets(sets) => sets
             .iter()
-            .any(|s| s.iter().any(spec_expr_is_nondeterministic)),
+            .any(|s| s.iter().any(|e| spec_expr_is_nondeterministic(kernels, e))),
         spec::Expr::InList { expr, list, .. } => {
-            spec_expr_is_nondeterministic(expr) || list.iter().any(spec_expr_is_nondeterministic)
+            spec_expr_is_nondeterministic(kernels, expr)
+                || list
+                    .iter()
+                    .any(|e| spec_expr_is_nondeterministic(kernels, e))
         }
         spec::Expr::Between {
             expr, low, high, ..
         } => {
-            spec_expr_is_nondeterministic(expr)
-                || spec_expr_is_nondeterministic(low)
-                || spec_expr_is_nondeterministic(high)
+            spec_expr_is_nondeterministic(kernels, expr)
+                || spec_expr_is_nondeterministic(kernels, low)
+                || spec_expr_is_nondeterministic(kernels, high)
         }
         spec::Expr::IsDistinctFrom { left, right }
         | spec::Expr::IsNotDistinctFrom { left, right } => {
-            spec_expr_is_nondeterministic(left) || spec_expr_is_nondeterministic(right)
+            spec_expr_is_nondeterministic(kernels, left)
+                || spec_expr_is_nondeterministic(kernels, right)
         }
         spec::Expr::SimilarTo { expr, pattern, .. } => {
-            spec_expr_is_nondeterministic(expr) || spec_expr_is_nondeterministic(pattern)
+            spec_expr_is_nondeterministic(kernels, expr)
+                || spec_expr_is_nondeterministic(kernels, pattern)
         }
-        spec::Expr::InSubquery { expr, .. } => spec_expr_is_nondeterministic(expr),
+        spec::Expr::InSubquery { expr, .. } => spec_expr_is_nondeterministic(kernels, expr),
         spec::Expr::Subquery {
             in_subquery_values, ..
-        } => in_subquery_values.iter().any(spec_expr_is_nondeterministic),
+        } => in_subquery_values
+            .iter()
+            .any(|e| spec_expr_is_nondeterministic(kernels, e)),
         _ => false,
     }
 }
@@ -266,7 +278,7 @@ pub(crate) async fn resolve_delete(
     let resolved = resolve_row_level_target(context, config, table).await?;
     let df_condition = match condition {
         Some(cond) => {
-            if spec_expr_is_nondeterministic(&cond.expr) {
+            if spec_expr_is_nondeterministic(kernels.as_ref(), &cond.expr) {
                 return Err(PlanServiceError::InvalidInput(
                     "Non-deterministic expressions are not allowed in DELETE conditions"
                         .to_string(),
@@ -336,7 +348,7 @@ pub(crate) async fn resolve_update(
     let table_leaf = table.parts().last().map(AsRef::as_ref);
     let df_condition = match condition {
         Some(cond) => {
-            if spec_expr_is_nondeterministic(&cond.expr) {
+            if spec_expr_is_nondeterministic(kernels.as_ref(), &cond.expr) {
                 return Err(PlanServiceError::InvalidInput(
                     "Non-deterministic expressions are not allowed in UPDATE conditions"
                         .to_string(),
@@ -2716,6 +2728,9 @@ fn lower_agg_output_expr(
                 order_by: vec![],
                 ansi_mode: graph.context().semantic.ansi_mode,
                 session_timezone,
+                policy_options: sail_plan_backend::registry::FunctionPolicyOptions::from_semantic(
+                    &graph.context().semantic,
+                ),
                 bound_function,
             };
             let kernel = kernels.build_aggregate_kernel(
@@ -3121,7 +3136,7 @@ pub(crate) async fn resolve_merge(
         .await?;
     }
 
-    if spec_expr_is_nondeterministic(&merge.on_condition.expr) {
+    if spec_expr_is_nondeterministic(kernels.as_ref(), &merge.on_condition.expr) {
         return Err(PlanServiceError::InvalidInput(
             "Non-deterministic expressions are not allowed in MERGE ON condition".to_string(),
         ));
@@ -3188,7 +3203,7 @@ pub(crate) async fn resolve_merge(
             spec::MergeClause::Matched(c) => {
                 let cond = match &c.condition {
                     Some(cond) => {
-                        if spec_expr_is_nondeterministic(&cond.expr) {
+                        if spec_expr_is_nondeterministic(kernels.as_ref(), &cond.expr) {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE MATCHED condition".to_string(),
                             ));
@@ -3269,7 +3284,7 @@ pub(crate) async fn resolve_merge(
             spec::MergeClause::NotMatchedBySource(c) => {
                 let cond = match &c.condition {
                     Some(cond) => {
-                        if spec_expr_is_nondeterministic(&cond.expr) {
+                        if spec_expr_is_nondeterministic(kernels.as_ref(), &cond.expr) {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED BY SOURCE condition".to_string(),
                             ));
@@ -3341,7 +3356,7 @@ pub(crate) async fn resolve_merge(
             spec::MergeClause::NotMatchedByTarget(c) => {
                 let cond = match &c.condition {
                     Some(cond) => {
-                        if spec_expr_is_nondeterministic(&cond.expr) {
+                        if spec_expr_is_nondeterministic(kernels.as_ref(), &cond.expr) {
                             return Err(PlanServiceError::InvalidInput(
                                 "Non-deterministic expressions are not allowed in MERGE NOT MATCHED condition".to_string(),
                             ));

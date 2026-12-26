@@ -1996,6 +1996,7 @@ pub(crate) fn rebuild_expression_with_mapped_children(
                     ignore_nulls: syntax.ignore_nulls,
                     filter: remap_mapped_opt_expr(syntax.filter, mapped, origin)?,
                     order_by: remap_mapped_sort_orders(syntax.order_by.as_slice(), mapped, origin)?,
+                    capabilities: syntax.capabilities,
                 }),
             };
             ExpressionKind::FunctionCall(FunctionCall {

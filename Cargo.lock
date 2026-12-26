@@ -7901,7 +7901,6 @@ dependencies = [
  "sail-sql-analyzer",
  "serde",
  "serde_json",
- "serde_yaml",
  "thiserror",
  "url",
 ]

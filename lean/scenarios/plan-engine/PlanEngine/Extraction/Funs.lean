@@ -1113,7 +1113,7 @@ impl_def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::DecodedSourceOption}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:16-33:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 34:16-34:21
     Visibility: public -/
 def runtime.DecodedSourceOption.Insts.CoreCloneClone.clone
   (self : runtime.DecodedSourceOption) :
@@ -1124,7 +1124,7 @@ def runtime.DecodedSourceOption.Insts.CoreCloneClone.clone
   ok { key := s, value := s1 }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::DecodedSourceOption}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:16-33:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 34:16-34:21 -/
 @[reducible]
 impl_def runtime.DecodedSourceOption.Insts.CoreCloneClone : core.clone.Clone
   runtime.DecodedSourceOption := {
@@ -1134,7 +1134,7 @@ impl_def runtime.DecodedSourceOption.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::DecodedSourceOption> for sail_plan_engine::runtime::DecodedSourceOption}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:23-33:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 34:23-34:32
     Visibility: public -/
 def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption.eq
   (self : runtime.DecodedSourceOption) (other : runtime.DecodedSourceOption) :
@@ -1148,7 +1148,7 @@ def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::DecodedSourceOption> for sail_plan_engine::runtime::DecodedSourceOption}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:23-33:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 34:23-34:32 -/
 @[reducible]
 impl_def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption
   : core.cmp.PartialEq runtime.DecodedSourceOption runtime.DecodedSourceOption
@@ -1160,7 +1160,7 @@ impl_def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupSyntax}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:16-40:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 41:16-41:21
     Visibility: public -/
 def runtime.SourceLookupSyntax.Insts.CoreCloneClone.clone
   (self : runtime.SourceLookupSyntax) : RustM runtime.SourceLookupSyntax := do
@@ -1218,7 +1218,7 @@ def runtime.SourceLookupSyntax.Insts.CoreCloneClone.clone
     ok (runtime.SourceLookupSyntax.CommandAction s ci)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupSyntax}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:16-40:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 41:16-41:21 -/
 @[reducible]
 impl_def runtime.SourceLookupSyntax.Insts.CoreCloneClone : core.clone.Clone
   runtime.SourceLookupSyntax := {
@@ -1228,7 +1228,7 @@ impl_def runtime.SourceLookupSyntax.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupSyntax> for sail_plan_engine::runtime::SourceLookupSyntax}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:23-40:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 41:23-41:32
     Visibility: public -/
 def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
   (self : runtime.SourceLookupSyntax) (other : runtime.SourceLookupSyntax) :
@@ -1376,7 +1376,7 @@ def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupSyntax> for sail_plan_engine::runtime::SourceLookupSyntax}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:23-40:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 41:23-41:32 -/
 @[reducible]
 impl_def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax :
   core.cmp.PartialEq runtime.SourceLookupSyntax runtime.SourceLookupSyntax := {
@@ -1386,7 +1386,7 @@ impl_def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SnapshotLookupSelector}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:16-75:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 76:16-76:21
     Visibility: public -/
 def runtime.SnapshotLookupSelector.Insts.CoreCloneClone.clone
   (self : runtime.SnapshotLookupSelector) :
@@ -1420,7 +1420,7 @@ def runtime.SnapshotLookupSelector.Insts.CoreCloneClone.clone
     ok (runtime.SnapshotLookupSelector.TimestampExpression ei ef)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SnapshotLookupSelector}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:16-75:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 76:16-76:21 -/
 @[reducible]
 impl_def runtime.SnapshotLookupSelector.Insts.CoreCloneClone : core.clone.Clone
   runtime.SnapshotLookupSelector := {
@@ -1430,7 +1430,7 @@ impl_def runtime.SnapshotLookupSelector.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SnapshotLookupSelector> for sail_plan_engine::runtime::SnapshotLookupSelector}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:23-75:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 76:23-76:32
     Visibility: public -/
 def
   runtime.SnapshotLookupSelector.Insts.CoreCmpPartialEqSnapshotLookupSelector.eq
@@ -1506,7 +1506,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SnapshotLookupSelector> for sail_plan_engine::runtime::SnapshotLookupSelector}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:23-75:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 76:23-76:32 -/
 @[reducible]
 impl_def
   runtime.SnapshotLookupSelector.Insts.CoreCmpPartialEqSnapshotLookupSelector :
@@ -1519,7 +1519,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupRequest}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:16-93:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 94:16-94:21
     Visibility: public -/
 def runtime.SourceLookupRequest.Insts.CoreCloneClone.clone
   (self : runtime.SourceLookupRequest) :
@@ -1535,7 +1535,7 @@ def runtime.SourceLookupRequest.Insts.CoreCloneClone.clone
   ok { site := si, origin := o, «syntax» := sls, selector := sls1 }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:16-93:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 94:16-94:21 -/
 @[reducible]
 impl_def runtime.SourceLookupRequest.Insts.CoreCloneClone : core.clone.Clone
   runtime.SourceLookupRequest := {
@@ -1545,7 +1545,7 @@ impl_def runtime.SourceLookupRequest.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupRequest> for sail_plan_engine::runtime::SourceLookupRequest}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:23-93:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 94:23-94:32
     Visibility: public -/
 def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest.eq
   (self : runtime.SourceLookupRequest) (other : runtime.SourceLookupRequest) :
@@ -1573,7 +1573,7 @@ def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupRequest> for sail_plan_engine::runtime::SourceLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:23-93:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 94:23-94:32 -/
 @[reducible]
 impl_def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest
   : core.cmp.PartialEq runtime.SourceLookupRequest runtime.SourceLookupRequest
@@ -1585,7 +1585,7 @@ impl_def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:16-102:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:16-103:21
     Visibility: public -/
 def runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone.clone
   (self : runtime.FunctionBindArgumentDescriptor) :
@@ -1618,7 +1618,7 @@ def runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:16-102:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:16-103:21 -/
 @[reducible]
 impl_def runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone :
   core.clone.Clone runtime.FunctionBindArgumentDescriptor := {
@@ -1628,7 +1628,7 @@ impl_def runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindArgumentDescriptor> for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:23-102:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:23-103:32
     Visibility: public -/
 def
   runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor.eq
@@ -1668,7 +1668,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindArgumentDescriptor> for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:23-102:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:23-103:32 -/
 @[reducible]
 impl_def
   runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor
@@ -1680,8 +1680,119 @@ impl_def
     runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor
 }
 
+/-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionDiscoverLookupRequest}::clone]:
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 114:16-114:21
+    Visibility: public -/
+def runtime.FunctionDiscoverLookupRequest.Insts.CoreCloneClone.clone
+  (self : runtime.FunctionDiscoverLookupRequest) :
+  RustM runtime.FunctionDiscoverLookupRequest
+  := do
+  let si ←
+    sail_plan_core.graph.id.SiteId.Insts.CoreCloneClone.clone self.site
+  let ei ←
+    sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone.clone
+      self.expression
+  let o ←
+    sail_plan_core.graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      alloc.string.String.Insts.CoreCloneClone self.name
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
+      self.inline_id
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.inline_is_aggregate
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.is_user_defined
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      core.Bool.Insts.CoreCloneClone self.is_internal
+  ok
+    {
+      site := si,
+      expression := ei,
+      origin := o,
+      «name» := v,
+      inline_id := o1,
+      inline_is_aggregate := b,
+      is_user_defined := b1,
+      is_internal := o2
+    }
+
+/-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionDiscoverLookupRequest}]
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 114:16-114:21 -/
+@[reducible]
+impl_def runtime.FunctionDiscoverLookupRequest.Insts.CoreCloneClone :
+  core.clone.Clone runtime.FunctionDiscoverLookupRequest := {
+  clone := runtime.FunctionDiscoverLookupRequest.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    runtime.FunctionDiscoverLookupRequest.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionDiscoverLookupRequest> for sail_plan_engine::runtime::FunctionDiscoverLookupRequest}::eq]:
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 114:23-114:32
+    Visibility: public -/
+def
+  runtime.FunctionDiscoverLookupRequest.Insts.CoreCmpPartialEqFunctionDiscoverLookupRequest.eq
+  (self : runtime.FunctionDiscoverLookupRequest)
+  (other : runtime.FunctionDiscoverLookupRequest) :
+  RustM Bool
+  := do
+  if self.inline_is_aggregate = other.inline_is_aggregate
+  then
+    if self.is_user_defined = other.is_user_defined
+    then
+      let b ←
+        sail_plan_core.graph.id.SiteId.Insts.CoreCmpPartialEqSiteId.eq
+          self.site other.site
+      if b
+      then
+        let b1 ←
+          sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+            self.expression other.expression
+        if b1
+        then
+          let b2 ←
+            sail_plan_core.graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq
+              self.origin other.origin
+          if b2
+          then
+            let b3 ←
+              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                alloc.string.String.Insts.CoreCmpPartialEqString self.name
+                other.name
+            if b3
+            then
+              let b4 ←
+                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                  core.U32.Insts.CoreCmpPartialEqU32 self.inline_id
+                  other.inline_id
+              if b4
+              then
+                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                  core.Bool.Insts.CoreCmpPartialEqBool self.is_internal
+                  other.is_internal
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionDiscoverLookupRequest> for sail_plan_engine::runtime::FunctionDiscoverLookupRequest}]
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 114:23-114:32 -/
+@[reducible]
+impl_def
+  runtime.FunctionDiscoverLookupRequest.Insts.CoreCmpPartialEqFunctionDiscoverLookupRequest
+  : core.cmp.PartialEq runtime.FunctionDiscoverLookupRequest
+  runtime.FunctionDiscoverLookupRequest := {
+  eq :=
+    runtime.FunctionDiscoverLookupRequest.Insts.CoreCmpPartialEqFunctionDiscoverLookupRequest.eq
+  ne := core.cmp.PartialEq.ne.default
+    runtime.FunctionDiscoverLookupRequest.Insts.CoreCmpPartialEqFunctionDiscoverLookupRequest
+}
+
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindLookupRequest}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:16-112:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 127:16-127:21
     Visibility: public -/
 def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone.clone
   (self : runtime.FunctionBindLookupRequest) :
@@ -1753,7 +1864,7 @@ def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:16-112:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 127:16-127:21 -/
 @[reducible]
 impl_def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone :
   core.clone.Clone runtime.FunctionBindLookupRequest := {
@@ -1763,7 +1874,7 @@ impl_def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindLookupRequest> for sail_plan_engine::runtime::FunctionBindLookupRequest}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:23-112:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 127:23-127:32
     Visibility: public -/
 def
   runtime.FunctionBindLookupRequest.Insts.CoreCmpPartialEqFunctionBindLookupRequest.eq
@@ -1867,7 +1978,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindLookupRequest> for sail_plan_engine::runtime::FunctionBindLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:23-112:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 127:23-127:32 -/
 @[reducible]
 impl_def
   runtime.FunctionBindLookupRequest.Insts.CoreCmpPartialEqFunctionBindLookupRequest
@@ -1880,7 +1991,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupRequest}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:16-135:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 150:16-150:21
     Visibility: public -/
 def runtime.ScanReadLookupRequest.Insts.CoreCloneClone.clone
   (self : runtime.ScanReadLookupRequest) :
@@ -1919,7 +2030,7 @@ def runtime.ScanReadLookupRequest.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:16-135:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 150:16-150:21 -/
 @[reducible]
 impl_def runtime.ScanReadLookupRequest.Insts.CoreCloneClone : core.clone.Clone
   runtime.ScanReadLookupRequest := {
@@ -1929,7 +2040,7 @@ impl_def runtime.ScanReadLookupRequest.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupRequest> for sail_plan_engine::runtime::ScanReadLookupRequest}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:23-135:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 150:23-150:32
     Visibility: public -/
 def
   runtime.ScanReadLookupRequest.Insts.CoreCmpPartialEqScanReadLookupRequest.eq
@@ -1986,7 +2097,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupRequest> for sail_plan_engine::runtime::ScanReadLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:23-135:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 150:23-150:32 -/
 @[reducible]
 impl_def
   runtime.ScanReadLookupRequest.Insts.CoreCmpPartialEqScanReadLookupRequest :
@@ -1999,7 +2110,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestPayload}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:16-148:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:16-163:21
     Visibility: public -/
 def runtime.RequestPayload.Insts.CoreCloneClone.clone
   (self : runtime.RequestPayload) : RustM runtime.RequestPayload := do
@@ -2007,6 +2118,10 @@ def runtime.RequestPayload.Insts.CoreCloneClone.clone
   | runtime.RequestPayload.ResolveSource __self_0 =>
     let slr ← runtime.SourceLookupRequest.Insts.CoreCloneClone.clone __self_0
     ok (runtime.RequestPayload.ResolveSource slr)
+  | runtime.RequestPayload.DiscoverFunction __self_0 =>
+    let fdlr ←
+      runtime.FunctionDiscoverLookupRequest.Insts.CoreCloneClone.clone __self_0
+    ok (runtime.RequestPayload.DiscoverFunction fdlr)
   | runtime.RequestPayload.BindFunction __self_0 =>
     let fblr ←
       runtime.FunctionBindLookupRequest.Insts.CoreCloneClone.clone __self_0
@@ -2017,7 +2132,7 @@ def runtime.RequestPayload.Insts.CoreCloneClone.clone
     ok (runtime.RequestPayload.PlanScanRead srlr)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestPayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:16-148:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:16-163:21 -/
 @[reducible]
 impl_def runtime.RequestPayload.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestPayload := {
@@ -2027,7 +2142,7 @@ impl_def runtime.RequestPayload.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestPayload> for sail_plan_engine::runtime::RequestPayload}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:23-148:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:23-163:32
     Visibility: public -/
 def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload.eq
   (self : runtime.RequestPayload) (other : runtime.RequestPayload) :
@@ -2043,11 +2158,21 @@ def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload.eq
       | runtime.RequestPayload.ResolveSource __arg1_0 =>
         runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest.eq
           __self_0 __arg1_0
+      | runtime.RequestPayload.DiscoverFunction _ => fail panic
+      | runtime.RequestPayload.BindFunction _ => fail panic
+      | runtime.RequestPayload.PlanScanRead _ => fail panic
+    | runtime.RequestPayload.DiscoverFunction __self_0 =>
+      match other with
+      | runtime.RequestPayload.ResolveSource _ => fail panic
+      | runtime.RequestPayload.DiscoverFunction __arg1_0 =>
+        runtime.FunctionDiscoverLookupRequest.Insts.CoreCmpPartialEqFunctionDiscoverLookupRequest.eq
+          __self_0 __arg1_0
       | runtime.RequestPayload.BindFunction _ => fail panic
       | runtime.RequestPayload.PlanScanRead _ => fail panic
     | runtime.RequestPayload.BindFunction __self_0 =>
       match other with
       | runtime.RequestPayload.ResolveSource _ => fail panic
+      | runtime.RequestPayload.DiscoverFunction _ => fail panic
       | runtime.RequestPayload.BindFunction __arg1_0 =>
         runtime.FunctionBindLookupRequest.Insts.CoreCmpPartialEqFunctionBindLookupRequest.eq
           __self_0 __arg1_0
@@ -2055,6 +2180,7 @@ def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload.eq
     | runtime.RequestPayload.PlanScanRead __self_0 =>
       match other with
       | runtime.RequestPayload.ResolveSource _ => fail panic
+      | runtime.RequestPayload.DiscoverFunction _ => fail panic
       | runtime.RequestPayload.BindFunction _ => fail panic
       | runtime.RequestPayload.PlanScanRead __arg1_0 =>
         runtime.ScanReadLookupRequest.Insts.CoreCmpPartialEqScanReadLookupRequest.eq
@@ -2062,7 +2188,7 @@ def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestPayload> for sail_plan_engine::runtime::RequestPayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:23-148:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:23-163:32 -/
 @[reducible]
 impl_def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload :
   core.cmp.PartialEq runtime.RequestPayload runtime.RequestPayload := {
@@ -2072,7 +2198,7 @@ impl_def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Request}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:16-156:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 172:16-172:21
     Visibility: public -/
 def runtime.Request.Insts.CoreCloneClone.clone
   (self : runtime.Request) : RustM runtime.Request := do
@@ -2084,7 +2210,7 @@ def runtime.Request.Insts.CoreCloneClone.clone
   ok { id := ri, operation_id := i, scope := si, kind := rk, payload := rp }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Request}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:16-156:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 172:16-172:21 -/
 @[reducible]
 impl_def runtime.Request.Insts.CoreCloneClone : core.clone.Clone
   runtime.Request := {
@@ -2094,7 +2220,7 @@ impl_def runtime.Request.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Request> for sail_plan_engine::runtime::Request}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:23-156:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 172:23-172:32
     Visibility: public -/
 def runtime.Request.Insts.CoreCmpPartialEqRequest.eq
   (self : runtime.Request) (other : runtime.Request) : RustM Bool := do
@@ -2121,7 +2247,7 @@ def runtime.Request.Insts.CoreCmpPartialEqRequest.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Request> for sail_plan_engine::runtime::Request}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:23-156:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 172:23-172:32 -/
 @[reducible]
 impl_def runtime.Request.Insts.CoreCmpPartialEqRequest : core.cmp.PartialEq
   runtime.Request runtime.Request := {
@@ -2131,7 +2257,7 @@ impl_def runtime.Request.Insts.CoreCmpPartialEqRequest : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupResponse}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:16-166:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 182:16-182:21
     Visibility: public -/
 def runtime.ScanReadLookupResponse.Insts.CoreCloneClone.clone
   (self : runtime.ScanReadLookupResponse) :
@@ -2145,7 +2271,7 @@ def runtime.ScanReadLookupResponse.Insts.CoreCloneClone.clone
   ok { filter_statuses := v, partition_count := i }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupResponse}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:16-166:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 182:16-182:21 -/
 @[reducible]
 impl_def runtime.ScanReadLookupResponse.Insts.CoreCloneClone : core.clone.Clone
   runtime.ScanReadLookupResponse := {
@@ -2155,7 +2281,7 @@ impl_def runtime.ScanReadLookupResponse.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupResponse> for sail_plan_engine::runtime::ScanReadLookupResponse}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:23-166:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 182:23-182:32
     Visibility: public -/
 def
   runtime.ScanReadLookupResponse.Insts.CoreCmpPartialEqScanReadLookupResponse.eq
@@ -2171,7 +2297,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupResponse> for sail_plan_engine::runtime::ScanReadLookupResponse}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:23-166:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 182:23-182:32 -/
 @[reducible]
 impl_def
   runtime.ScanReadLookupResponse.Insts.CoreCmpPartialEqScanReadLookupResponse :
@@ -2184,7 +2310,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ResponsePayload}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:16-173:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 189:16-189:21
     Visibility: public -/
 def runtime.ResponsePayload.Insts.CoreCloneClone.clone
   (self : runtime.ResponsePayload) : RustM runtime.ResponsePayload := do
@@ -2194,6 +2320,11 @@ def runtime.ResponsePayload.Insts.CoreCloneClone.clone
       sail_plan_analyzer.analysis.source.ResolvedSourcePayload.Insts.CoreCloneClone.clone
         __self_0
     ok (runtime.ResponsePayload.SourceResolved rsp)
+  | runtime.ResponsePayload.FunctionDiscovered __self_0 =>
+    let fic ←
+      sail_plan_core.graph.expression.FunctionInvocationCapabilities.Insts.CoreCloneClone.clone
+        __self_0
+    ok (runtime.ResponsePayload.FunctionDiscovered fic)
   | runtime.ResponsePayload.FunctionBound __self_0 =>
     let efb ←
       sail_plan_analyzer.analysis.resolve_functions.ExternalFunctionBinding.Insts.CoreCloneClone.clone
@@ -2205,7 +2336,7 @@ def runtime.ResponsePayload.Insts.CoreCloneClone.clone
     ok (runtime.ResponsePayload.ScanReadPlanned srlr)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ResponsePayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:16-173:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 189:16-189:21 -/
 @[reducible]
 impl_def runtime.ResponsePayload.Insts.CoreCloneClone : core.clone.Clone
   runtime.ResponsePayload := {
@@ -2215,7 +2346,7 @@ impl_def runtime.ResponsePayload.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ResponsePayload> for sail_plan_engine::runtime::ResponsePayload}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:23-173:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 189:23-189:32
     Visibility: public -/
 def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload.eq
   (self : runtime.ResponsePayload) (other : runtime.ResponsePayload) :
@@ -2231,11 +2362,21 @@ def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload.eq
       | runtime.ResponsePayload.SourceResolved __arg1_0 =>
         sail_plan_analyzer.analysis.source.ResolvedSourcePayload.Insts.CoreCmpPartialEqResolvedSourcePayload.eq
           __self_0 __arg1_0
+      | runtime.ResponsePayload.FunctionDiscovered _ => fail panic
+      | runtime.ResponsePayload.FunctionBound _ => fail panic
+      | runtime.ResponsePayload.ScanReadPlanned _ => fail panic
+    | runtime.ResponsePayload.FunctionDiscovered __self_0 =>
+      match other with
+      | runtime.ResponsePayload.SourceResolved _ => fail panic
+      | runtime.ResponsePayload.FunctionDiscovered __arg1_0 =>
+        sail_plan_core.graph.expression.FunctionInvocationCapabilities.Insts.CoreCmpPartialEqFunctionInvocationCapabilities.eq
+          __self_0 __arg1_0
       | runtime.ResponsePayload.FunctionBound _ => fail panic
       | runtime.ResponsePayload.ScanReadPlanned _ => fail panic
     | runtime.ResponsePayload.FunctionBound __self_0 =>
       match other with
       | runtime.ResponsePayload.SourceResolved _ => fail panic
+      | runtime.ResponsePayload.FunctionDiscovered _ => fail panic
       | runtime.ResponsePayload.FunctionBound __arg1_0 =>
         sail_plan_analyzer.analysis.resolve_functions.ExternalFunctionBinding.Insts.CoreCmpPartialEqExternalFunctionBinding.eq
           __self_0 __arg1_0
@@ -2243,6 +2384,7 @@ def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload.eq
     | runtime.ResponsePayload.ScanReadPlanned __self_0 =>
       match other with
       | runtime.ResponsePayload.SourceResolved _ => fail panic
+      | runtime.ResponsePayload.FunctionDiscovered _ => fail panic
       | runtime.ResponsePayload.FunctionBound _ => fail panic
       | runtime.ResponsePayload.ScanReadPlanned __arg1_0 =>
         runtime.ScanReadLookupResponse.Insts.CoreCmpPartialEqScanReadLookupResponse.eq
@@ -2250,7 +2392,7 @@ def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ResponsePayload> for sail_plan_engine::runtime::ResponsePayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:23-173:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 189:23-189:32 -/
 @[reducible]
 impl_def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload :
   core.cmp.PartialEq runtime.ResponsePayload runtime.ResponsePayload := {
@@ -2260,7 +2402,7 @@ impl_def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Response}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:16-181:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 198:16-198:21
     Visibility: public -/
 def runtime.Response.Insts.CoreCloneClone.clone
   (self : runtime.Response) : RustM runtime.Response := do
@@ -2272,7 +2414,7 @@ def runtime.Response.Insts.CoreCloneClone.clone
   ok { id := ri, operation_id := i, scope := si, kind := rk, payload := rp }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Response}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:16-181:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 198:16-198:21 -/
 @[reducible]
 impl_def runtime.Response.Insts.CoreCloneClone : core.clone.Clone
   runtime.Response := {
@@ -2282,7 +2424,7 @@ impl_def runtime.Response.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Response> for sail_plan_engine::runtime::Response}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:23-181:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 198:23-198:32
     Visibility: public -/
 def runtime.Response.Insts.CoreCmpPartialEqResponse.eq
   (self : runtime.Response) (other : runtime.Response) : RustM Bool := do
@@ -2309,7 +2451,7 @@ def runtime.Response.Insts.CoreCmpPartialEqResponse.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Response> for sail_plan_engine::runtime::Response}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:23-181:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 198:23-198:32 -/
 @[reducible]
 impl_def runtime.Response.Insts.CoreCmpPartialEqResponse : core.cmp.PartialEq
   runtime.Response runtime.Response := {
@@ -2319,7 +2461,7 @@ impl_def runtime.Response.Insts.CoreCmpPartialEqResponse : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::ResponseBatch}::get]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 202:4-215:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:4-232:5 -/
 def runtime.ResponseBatch.get
   (self : runtime.ResponseBatch) (slot : runtime.RequestSlot) :
   RustM (core.result.Result runtime.Response sail_plan_core.error.PlanError)
@@ -2342,14 +2484,14 @@ def runtime.ResponseBatch.get
         (sail_plan_core.error.PlanError.InvalidResponse slot.origin))
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestExpectation}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:16-219:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 236:16-236:21
     Visibility: public -/
 def runtime.RequestExpectation.Insts.CoreCloneClone.clone
   (self : runtime.RequestExpectation) : RustM runtime.RequestExpectation := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestExpectation}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:16-219:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 236:16-236:21 -/
 @[reducible]
 impl_def runtime.RequestExpectation.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestExpectation := {
@@ -2359,7 +2501,7 @@ impl_def runtime.RequestExpectation.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestExpectation> for sail_plan_engine::runtime::RequestExpectation}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:29-219:38
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 236:29-236:38
     Visibility: public -/
 def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation.eq
   (self : runtime.RequestExpectation) (other : runtime.RequestExpectation) :
@@ -2385,7 +2527,7 @@ def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestExpectation> for sail_plan_engine::runtime::RequestExpectation}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:29-219:38 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 236:29-236:38 -/
 @[reducible]
 impl_def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation :
   core.cmp.PartialEq runtime.RequestExpectation runtime.RequestExpectation := {
@@ -2395,7 +2537,7 @@ impl_def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation :
 }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::new]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 240:4-251:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 257:4-268:5 -/
 def runtime.PlanningRuntime.new
   (operation_id : Std.U64) (max_rewrite_steps : Std.U32)
   (max_requests : Std.U32) :
@@ -2417,7 +2559,7 @@ def runtime.PlanningRuntime.new
     }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::charge_rewrite]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 253:4-263:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 270:4-280:5 -/
 def runtime.PlanningRuntime.charge_rewrite
   (self : runtime.PlanningRuntime) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
@@ -2434,7 +2576,7 @@ def runtime.PlanningRuntime.charge_rewrite
       { self with remaining_rewrite_steps := next })
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::request]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 265:4-295:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 282:4-312:5 -/
 def runtime.PlanningRuntime.request
   (self : runtime.PlanningRuntime) (kind : runtime.RequestKind)
   (origin : sail_plan_core.graph.origin.Origin)
@@ -2483,14 +2625,14 @@ def runtime.PlanningRuntime.request
         })
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::has_pending_requests]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 297:4-299:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 314:4-316:5 -/
 def runtime.PlanningRuntime.has_pending_requests
   (self : runtime.PlanningRuntime) : RustM Bool := do
   let b ← alloc.vec.Vec.is_empty self.pending_requests
   ok (¬ b)
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::take_pending_batch]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 301:4-307:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 318:4-324:5 -/
 def runtime.PlanningRuntime.take_pending_batch
   (self : runtime.PlanningRuntime) :
   RustM (((alloc.vec.Vec runtime.Request) × (alloc.vec.Vec runtime.ScopeId))
@@ -2504,7 +2646,7 @@ def runtime.PlanningRuntime.take_pending_batch
     { self with pending_requests := v1, retired_scopes := v3 })
 
 /-- [sail_plan_engine::runtime::is_matching_response]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 348:0-371:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 365:0-391:1 -/
 def runtime.is_matching_response
   (expectation : runtime.RequestExpectation) (response : runtime.Response)
   (operation_id : Std.U64) :
@@ -2538,21 +2680,30 @@ def runtime.is_matching_response
           | runtime.RequestKind.ResolveSource =>
             match response.payload with
             | runtime.ResponsePayload.SourceResolved _ => ok true
+            | runtime.ResponsePayload.FunctionDiscovered _ => ok false
+            | runtime.ResponsePayload.FunctionBound _ => ok false
+            | runtime.ResponsePayload.ScanReadPlanned _ => ok false
+          | runtime.RequestKind.DiscoverFunction =>
+            match response.payload with
+            | runtime.ResponsePayload.SourceResolved _ => ok false
+            | runtime.ResponsePayload.FunctionDiscovered _ => ok true
             | runtime.ResponsePayload.FunctionBound _ => ok false
             | runtime.ResponsePayload.ScanReadPlanned _ => ok false
           | runtime.RequestKind.BindFunction =>
             match response.payload with
             | runtime.ResponsePayload.SourceResolved _ => ok false
+            | runtime.ResponsePayload.FunctionDiscovered _ => ok false
             | runtime.ResponsePayload.FunctionBound _ => ok true
             | runtime.ResponsePayload.ScanReadPlanned _ => ok false
           | runtime.RequestKind.PlanScanRead =>
             match response.payload with
             | runtime.ResponsePayload.SourceResolved _ => ok false
+            | runtime.ResponsePayload.FunctionDiscovered _ => ok false
             | runtime.ResponsePayload.FunctionBound _ => ok false
             | runtime.ResponsePayload.ScanReadPlanned _ => ok true
 
 /-- [sail_plan_engine::runtime::find_response_mismatch_origin]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 340:4-346:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 357:4-363:1 -/
 @[rust_loop_body]
 def runtime.find_response_mismatch_origin_loop.body
   (responses : Slice runtime.Response) (operation_id : Std.U64)
@@ -2577,7 +2728,7 @@ def runtime.find_response_mismatch_origin_loop.body
     else ok (done (core.option.Option.Some expectation.origin))
 
 /-- [sail_plan_engine::runtime::find_response_mismatch_origin]: loop 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 340:4-346:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 357:4-363:1 -/
 @[rust_loop]
 def runtime.find_response_mismatch_origin_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -2591,7 +2742,7 @@ def runtime.find_response_mismatch_origin_loop
     iter
 
 /-- [sail_plan_engine::runtime::find_response_mismatch_origin]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 328:0-346:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 345:0-363:1 -/
 def runtime.find_response_mismatch_origin
   (expectations : Slice runtime.RequestExpectation)
   (responses : Slice runtime.Response) (operation_id : Std.U64) :
@@ -2616,7 +2767,7 @@ def runtime.find_response_mismatch_origin
     runtime.find_response_mismatch_origin_loop iter responses operation_id
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::validate_responses]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 309:4-325:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 326:4-342:5 -/
 def runtime.PlanningRuntime.validate_responses
   (self : runtime.PlanningRuntime) (responses : alloc.vec.Vec runtime.Response)
   :
@@ -2636,7 +2787,7 @@ def runtime.PlanningRuntime.validate_responses
       mismatch_origin), { self with expectations := v1 })
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl sail_plan_engine::computation::Runtime<sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError> for sail_plan_engine::runtime::PlanningRuntime}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 373:0-373:61 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 393:0-393:61 -/
 @[reducible]
 def
   runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
@@ -3233,17 +3384,17 @@ def
 }
 
 /-- [sail_plan_engine::schedule::pipeline::MAX_SOURCE_RESOLUTION_ROUNDS]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 21:0-21:46 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 22:0-22:46 -/
 @[global_simps, irreducible]
 def schedule.pipeline.MAX_SOURCE_RESOLUTION_ROUNDS : Std.U32 := 512#u32
 
 /-- [sail_plan_engine::schedule::pipeline::MAX_FUNCTION_BIND_ROUNDS]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 22:0-22:42 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 23:0-23:42 -/
 @[global_simps, irreducible]
 def schedule.pipeline.MAX_FUNCTION_BIND_ROUNDS : Std.U32 := 256#u32
 
 /-- [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::ScheduleMode}::clone]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:16-25:21
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 26:16-26:21
     Visibility: public -/
 def schedule.pipeline.ScheduleMode.Insts.CoreCloneClone.clone
   (self : schedule.pipeline.ScheduleMode) :
@@ -3252,7 +3403,7 @@ def schedule.pipeline.ScheduleMode.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::ScheduleMode}]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:16-25:21 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 26:16-26:21 -/
 @[reducible]
 impl_def schedule.pipeline.ScheduleMode.Insts.CoreCloneClone : core.clone.Clone
   schedule.pipeline.ScheduleMode := {
@@ -3262,7 +3413,7 @@ impl_def schedule.pipeline.ScheduleMode.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::schedule::pipeline::{impl core::cmp::PartialEq<sail_plan_engine::schedule::pipeline::ScheduleMode> for sail_plan_engine::schedule::pipeline::ScheduleMode}::eq]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:29-25:38
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 26:29-26:38
     Visibility: public -/
 def schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode.eq
   (self : schedule.pipeline.ScheduleMode)
@@ -3274,7 +3425,7 @@ def schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [sail_plan_engine::schedule::pipeline::{impl core::cmp::PartialEq<sail_plan_engine::schedule::pipeline::ScheduleMode> for sail_plan_engine::schedule::pipeline::ScheduleMode}]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:29-25:38 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 26:29-26:38 -/
 @[reducible]
 impl_def schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode :
   core.cmp.PartialEq schedule.pipeline.ScheduleMode
@@ -3285,7 +3436,7 @@ impl_def schedule.pipeline.ScheduleMode.Insts.CoreCmpPartialEqScheduleMode :
 }
 
 /-- [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::PlanningOutput}::clone]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 32:16-32:21
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 33:16-33:21
     Visibility: public -/
 def schedule.pipeline.PlanningOutput.Insts.CoreCloneClone.clone
   (self : schedule.pipeline.PlanningOutput) :
@@ -3302,7 +3453,7 @@ def schedule.pipeline.PlanningOutput.Insts.CoreCloneClone.clone
     ok (schedule.pipeline.PlanningOutput.Dispatch dp)
 
 /-- Trait implementation: [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::PlanningOutput}]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 32:16-32:21 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 33:16-33:21 -/
 @[reducible]
 impl_def schedule.pipeline.PlanningOutput.Insts.CoreCloneClone :
   core.clone.Clone schedule.pipeline.PlanningOutput := {
@@ -3312,7 +3463,7 @@ impl_def schedule.pipeline.PlanningOutput.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<sail_plan_optimizer::physical::reads::ScanReadDecision>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinalizePhysicalAndDispatchStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 572:4-593:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 663:4-684:5
     Visibility: public -/
 def
   schedule.steps.FinalizePhysicalAndDispatchStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanLogicalInvariantVecScanReadDecisionPlanningRuntimePlanErrorPlanningOutput.run
@@ -4204,7 +4355,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<sail_plan_optimizer::physical::reads::ScanReadDecision>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinalizePhysicalAndDispatchStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 567:0-594:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 658:0-685:1 -/
 @[reducible]
 def
   schedule.steps.FinalizePhysicalAndDispatchStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanLogicalInvariantVecScanReadDecisionPlanningRuntimePlanErrorPlanningOutput
@@ -4217,7 +4368,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_optimizer::physical::reads::ScanReadDecision, sail_plan_engine::schedule::steps::LookupScanReadSuspension> for sail_plan_engine::schedule::steps::LookupScanRead}::resume]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 531:4-562:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 622:4-653:5
     Visibility: public -/
 def
   schedule.steps.LookupScanRead.Insts.Sail_plan_engineComputationComputationPairScanReadCandidateScanReadLookupRequestPlanningRuntimeResponseBatchPlanErrorScanReadDecisionLookupScanReadSuspension.resume
@@ -4235,6 +4386,10 @@ def
   | core.ops.control_flow.ControlFlow.Continue val =>
     match val.payload with
     | runtime.ResponsePayload.SourceResolved _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
+    | runtime.ResponsePayload.FunctionDiscovered _ =>
       ok (core.result.Result.Err
         (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
         _runtime)
@@ -4282,7 +4437,7 @@ def
     ok (r1, _runtime)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_optimizer::physical::reads::ScanReadDecision, sail_plan_engine::schedule::steps::LookupScanReadSuspension> for sail_plan_engine::schedule::steps::LookupScanRead}::start]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 512:4-529:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 603:4-620:5
     Visibility: public -/
 def
   schedule.steps.LookupScanRead.Insts.Sail_plan_engineComputationComputationPairScanReadCandidateScanReadLookupRequestPlanningRuntimeResponseBatchPlanErrorScanReadDecisionLookupScanReadSuspension.start
@@ -4313,7 +4468,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_optimizer::physical::reads::ScanReadDecision, sail_plan_engine::schedule::steps::LookupScanReadSuspension> for sail_plan_engine::schedule::steps::LookupScanRead}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 501:0-563:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 592:0-654:1 -/
 @[reducible]
 def
   schedule.steps.LookupScanRead.Insts.Sail_plan_engineComputationComputationPairScanReadCandidateScanReadLookupRequestPlanningRuntimeResponseBatchPlanErrorScanReadDecisionLookupScanReadSuspension
@@ -4332,7 +4487,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::verify_scan_site]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1123:0-1140:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1242:0-1259:1 -/
 def schedule.steps.verify_scan_site
   (graph : sail_plan_core.graph.PlanGraph)
   (candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate) :
@@ -4474,7 +4629,7 @@ def schedule.steps.verify_scan_site
         relation.origin))
 
 /-- [sail_plan_engine::schedule::steps::snapshot_version]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1107:0-1121:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1226:0-1240:1 -/
 def schedule.steps.snapshot_version
   (graph : sail_plan_core.graph.PlanGraph)
   (candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate) :
@@ -4509,7 +4664,7 @@ def schedule.steps.snapshot_version
           sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_request]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1085:8-1087:9 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1204:8-1206:9 -/
 @[rust_loop_body]
 def schedule.steps.build_scan_read_request_loop.body
   (iter : core.ops.range.Range Std.Usize) (indices : alloc.vec.Vec Std.U32) :
@@ -4527,7 +4682,7 @@ def schedule.steps.build_scan_read_request_loop.body
     ok (cont (iter1, indices1))
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_request]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1085:8-1087:9 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1204:8-1206:9 -/
 @[rust_loop]
 def schedule.steps.build_scan_read_request_loop
   (iter : core.ops.range.Range Std.Usize) (indices : alloc.vec.Vec Std.U32) :
@@ -4539,7 +4694,7 @@ def schedule.steps.build_scan_read_request_loop
     (iter, indices)
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1063:0-1105:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1182:0-1224:1 -/
 def schedule.steps.build_scan_read_request
   (graph : sail_plan_core.graph.PlanGraph)
   (candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate) :
@@ -4658,7 +4813,7 @@ def schedule.steps.build_scan_read_request
           sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1056:4-1061:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1175:4-1180:1 -/
 @[rust_loop_body]
 def schedule.steps.build_scan_read_requests_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4693,7 +4848,7 @@ def schedule.steps.build_scan_read_requests_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1056:4-1061:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1175:4-1180:1 -/
 @[rust_loop]
 def schedule.steps.build_scan_read_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -4711,7 +4866,7 @@ def schedule.steps.build_scan_read_requests_loop
     (iter, pairs)
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1051:0-1061:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1170:0-1180:1 -/
 def schedule.steps.build_scan_read_requests
   (graph : sail_plan_core.graph.PlanGraph)
   (candidates : alloc.vec.Vec
@@ -4731,7 +4886,7 @@ def schedule.steps.build_scan_read_requests
   schedule.steps.build_scan_read_requests_loop iter graph pairs
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest)>)> for sail_plan_engine::schedule::steps::CollectScanReadRequestsStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 482:4-490:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 573:4-581:5
     Visibility: public -/
 def
   schedule.steps.CollectScanReadRequestsStep.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorPairPlanLogicalInvariantVecPairScanReadCandidateScanReadLookupRequest.run
@@ -4772,7 +4927,7 @@ def
     ok (r1, _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest)>)> for sail_plan_engine::schedule::steps::CollectScanReadRequestsStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 476:0-491:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 567:0-582:1 -/
 @[reducible]
 def
   schedule.steps.CollectScanReadRequestsStep.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorPairPlanLogicalInvariantVecPairScanReadCandidateScanReadLookupRequest
@@ -4787,7 +4942,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::AcceptBestEffortLogicalStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 461:4-469:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 552:4-560:5
     Visibility: public -/
 def
   schedule.steps.AcceptBestEffortLogicalStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanLogicalInvariantPlanLogicalInvariantPlanningRuntimePlanErrorPlanLogicalInvariant.run
@@ -4806,7 +4961,7 @@ def
     ok (core.result.Result.Ok plan, _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::AcceptBestEffortLogicalStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 452:0-470:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 543:0-561:1 -/
 @[reducible]
 def
   schedule.steps.AcceptBestEffortLogicalStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanLogicalInvariantPlanLogicalInvariantPlanningRuntimePlanErrorPlanLogicalInvariant
@@ -4821,7 +4976,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>> for sail_plan_engine::schedule::steps::LogicalOptimizationRound}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 401:4-447:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 492:4-538:5
     Visibility: public -/
 def
   schedule.steps.LogicalOptimizationRound.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorLoopControlPlanLogicalInvariantPlanLogicalInvariant.run
@@ -5034,7 +5189,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>> for sail_plan_engine::schedule::steps::LogicalOptimizationRound}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 398:0-448:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 489:0-539:1 -/
 @[reducible]
 def
   schedule.steps.LogicalOptimizationRound.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorLoopControlPlanLogicalInvariantPlanLogicalInvariant
@@ -5049,7 +5204,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::PrepareLogicalStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 385:4-393:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 476:4-484:5
     Visibility: public -/
 def
   schedule.steps.PrepareLogicalStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanLogicalInvariant.run
@@ -5112,7 +5267,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::PrepareLogicalStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 382:0-394:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 473:0-485:1 -/
 @[reducible]
 def
   schedule.steps.PrepareLogicalStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanLogicalInvariant
@@ -5125,7 +5280,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinishAnalyzeStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 369:4-375:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 460:4-466:5
     Visibility: public -/
 def
   schedule.steps.FinishAnalyzeStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanningOutput.run
@@ -5146,7 +5301,7 @@ def
     _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinishAnalyzeStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 366:0-376:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 457:0-467:1 -/
 @[reducible]
 def
   schedule.steps.FinishAnalyzeStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanningOutput
@@ -5159,7 +5314,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>>> for sail_plan_engine::schedule::steps::SelectOperationArmStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 352:4-361:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 443:4-452:5
     Visibility: public -/
 def
   schedule.steps.SelectOperationArmStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorEitherPlanAnalyzedMarkerPlanAnalyzedMarker.run
@@ -5178,7 +5333,7 @@ def
     ok (core.result.Result.Ok (computation.Either.Right plan), _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>>> for sail_plan_engine::schedule::steps::SelectOperationArmStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 349:0-362:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 440:0-453:1 -/
 @[reducible]
 def
   schedule.steps.SelectOperationArmStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorEitherPlanAnalyzedMarkerPlanAnalyzedMarker
@@ -5192,7 +5347,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>> for sail_plan_engine::schedule::steps::FinalizeAnalysisStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 329:4-342:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 420:4-433:5
     Visibility: public -/
 def
   schedule.steps.FinalizeAnalysisStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanColumnsResolvedMarkerPlanColumnsResolvedMarkerPlanningRuntimePlanErrorPlanAnalyzedMarker.run
@@ -5298,7 +5453,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>> for sail_plan_engine::schedule::steps::FinalizeAnalysisStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 320:0-343:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 411:0-434:1 -/
 @[reducible]
 def
   schedule.steps.FinalizeAnalysisStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanColumnsResolvedMarkerPlanColumnsResolvedMarkerPlanningRuntimePlanErrorPlanAnalyzedMarker
@@ -5313,7 +5468,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::ImportFunctionsContinueStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 305:4-315:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 396:4-406:5
     Visibility: public -/
 def
   schedule.steps.ImportFunctionsContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanColumnsResolvedMarkerVecBoundFunctionEntryPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker.run
@@ -5371,7 +5526,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::ImportFunctionsContinueStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 300:0-316:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 391:0-407:1 -/
 @[reducible]
 def
   schedule.steps.ImportFunctionsContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanColumnsResolvedMarkerVecBoundFunctionEntryPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker
@@ -5388,7 +5543,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionSuspension> for sail_plan_engine::schedule::steps::LookupFunction}::resume]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 278:4-295:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 369:4-386:5
     Visibility: public -/
 def
   schedule.steps.LookupFunction.Insts.Sail_plan_engineComputationComputationPairPendingFunctionItemFunctionBindLookupRequestPlanningRuntimeResponseBatchPlanErrorBoundFunctionEntryLookupFunctionSuspension.resume
@@ -5406,6 +5561,10 @@ def
   | core.ops.control_flow.ControlFlow.Continue val =>
     match val.payload with
     | runtime.ResponsePayload.SourceResolved _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
+    | runtime.ResponsePayload.FunctionDiscovered _ =>
       ok (core.result.Result.Err
         (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
         _runtime)
@@ -5433,7 +5592,7 @@ def
     ok (r1, _runtime)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionSuspension> for sail_plan_engine::schedule::steps::LookupFunction}::start]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 259:4-276:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 350:4-367:5
     Visibility: public -/
 def
   schedule.steps.LookupFunction.Insts.Sail_plan_engineComputationComputationPairPendingFunctionItemFunctionBindLookupRequestPlanningRuntimeResponseBatchPlanErrorBoundFunctionEntryLookupFunctionSuspension.start
@@ -5464,7 +5623,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionSuspension> for sail_plan_engine::schedule::steps::LookupFunction}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 248:0-296:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 339:0-387:1 -/
 @[reducible]
 def
   schedule.steps.LookupFunction.Insts.Sail_plan_engineComputationComputationPairPendingFunctionItemFunctionBindLookupRequestPlanningRuntimeResponseBatchPlanErrorBoundFunctionEntryLookupFunctionSuspension
@@ -5483,7 +5642,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::BreakFunctionsLoopStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 231:4-237:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 322:4-328:5
     Visibility: public -/
 def
   schedule.steps.BreakFunctionsLoopStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker.run
@@ -5499,7 +5658,7 @@ def
     _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::BreakFunctionsLoopStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 228:0-238:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 319:0-329:1 -/
 @[reducible]
 def
   schedule.steps.BreakFunctionsLoopStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker
@@ -5514,7 +5673,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::build_symbol_list]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1032:4-1036:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1151:4-1155:1 -/
 @[rust_loop_body]
 def schedule.steps.build_symbol_list_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5546,7 +5705,7 @@ def schedule.steps.build_symbol_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_symbol_list]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1032:4-1036:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1151:4-1155:1 -/
 @[rust_loop]
 def schedule.steps.build_symbol_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -5561,7 +5720,7 @@ def schedule.steps.build_symbol_list_loop
     (iter, list)
 
 /-- [sail_plan_engine::schedule::steps::build_symbol_list]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1030:0-1036:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1149:0-1155:1 -/
 def schedule.steps.build_symbol_list
   (graph : sail_plan_core.graph.PlanGraph)
   (symbols : Slice sail_plan_core.graph.id.SymbolId) :
@@ -5576,7 +5735,7 @@ def schedule.steps.build_symbol_list
   schedule.steps.build_symbol_list_loop iter graph list
 
 /-- [sail_plan_engine::schedule::steps::is_expression_used_as_generator]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1020:4-1028:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1139:4-1147:1 -/
 @[rust_loop_body]
 def schedule.steps.is_expression_used_as_generator_loop.body
   (target : sail_plan_core.graph.id.ExpressionId)
@@ -5649,7 +5808,7 @@ def schedule.steps.is_expression_used_as_generator_loop.body
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok (cont iter1)
 
 /-- [sail_plan_engine::schedule::steps::is_expression_used_as_generator]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1020:4-1028:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1139:4-1147:1 -/
 @[rust_loop]
 def schedule.steps.is_expression_used_as_generator_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.Relation)
@@ -5662,7 +5821,7 @@ def schedule.steps.is_expression_used_as_generator_loop
     iter
 
 /-- [sail_plan_engine::schedule::steps::is_expression_used_as_generator]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1019:0-1028:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1138:0-1147:1 -/
 def schedule.steps.is_expression_used_as_generator
   (graph : sail_plan_core.graph.PlanGraph)
   (target : sail_plan_core.graph.id.ExpressionId) :
@@ -5675,7 +5834,7 @@ def schedule.steps.is_expression_used_as_generator
   schedule.steps.is_expression_used_as_generator_loop iter target
 
 /-- [sail_plan_engine::schedule::steps::is_expression_used_as_window]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1009:4-1017:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1128:4-1136:1 -/
 @[rust_loop_body]
 def schedule.steps.is_expression_used_as_window_loop.body
   (target : sail_plan_core.graph.id.ExpressionId)
@@ -5758,7 +5917,7 @@ def schedule.steps.is_expression_used_as_window_loop.body
       ok (cont iter1)
 
 /-- [sail_plan_engine::schedule::steps::is_expression_used_as_window]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1009:4-1017:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1128:4-1136:1 -/
 @[rust_loop]
 def schedule.steps.is_expression_used_as_window_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.Expression)
@@ -5771,7 +5930,7 @@ def schedule.steps.is_expression_used_as_window_loop
     iter
 
 /-- [sail_plan_engine::schedule::steps::is_expression_used_as_window]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1008:0-1017:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1127:0-1136:1 -/
 def schedule.steps.is_expression_used_as_window
   (graph : sail_plan_core.graph.PlanGraph)
   (target : sail_plan_core.graph.id.ExpressionId) :
@@ -5784,7 +5943,7 @@ def schedule.steps.is_expression_used_as_window
   schedule.steps.is_expression_used_as_window_loop iter target
 
 /-- [sail_plan_engine::schedule::steps::collect_order_by_fields]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 867:4-876:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 986:4-995:1 -/
 @[rust_loop_body]
 def schedule.steps.collect_order_by_fields_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5834,7 +5993,7 @@ def schedule.steps.collect_order_by_fields_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_engine::schedule::steps::collect_order_by_fields]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 867:4-876:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 986:4-995:1 -/
 @[rust_loop]
 def schedule.steps.collect_order_by_fields_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5852,7 +6011,7 @@ def schedule.steps.collect_order_by_fields_loop
     (tables, out, i)
 
 /-- [sail_plan_engine::schedule::steps::collect_order_by_fields]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 860:0-876:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 979:0-995:1 -/
 def schedule.steps.collect_order_by_fields
   (graph : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
@@ -5865,7 +6024,7 @@ def schedule.steps.collect_order_by_fields
   schedule.steps.collect_order_by_fields_loop graph tables orders out 0#usize
 
 /-- [sail_plan_engine::schedule::steps::is_node_foldable_constant]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 983:0-1006:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1102:0-1125:1 -/
 def schedule.steps.is_node_foldable_constant
   (expr : sail_plan_core.graph.expression.Expression) : RustM Bool := do
   match expr.kind with
@@ -5925,7 +6084,7 @@ def schedule.steps.is_node_foldable_constant
   | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok true
 
 /-- [sail_plan_engine::schedule::steps::is_foldable_constant_candidate]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 963:4-981:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1082:4-1100:1 -/
 @[rust_loop_body]
 def schedule.steps.is_foldable_constant_candidate_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5967,7 +6126,7 @@ def schedule.steps.is_foldable_constant_candidate_loop.body
           else ok (done false)
 
 /-- [sail_plan_engine::schedule::steps::is_foldable_constant_candidate]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 963:4-981:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1082:4-1100:1 -/
 @[rust_loop]
 def schedule.steps.is_foldable_constant_candidate_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -5981,7 +6140,7 @@ def schedule.steps.is_foldable_constant_candidate_loop
     (stack, visited)
 
 /-- [sail_plan_engine::schedule::steps::is_foldable_constant_candidate]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 960:0-981:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1079:0-1100:1 -/
 def schedule.steps.is_foldable_constant_candidate
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -5997,7 +6156,7 @@ def schedule.steps.is_foldable_constant_candidate
   schedule.steps.is_foldable_constant_candidate_loop ret graph visited
 
 /-- [sail_plan_engine::schedule::steps::collect_lambda_param_names]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 949:4-958:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1068:4-1077:1 -/
 @[rust_loop_body]
 def schedule.steps.collect_lambda_param_names_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -6040,7 +6199,7 @@ def schedule.steps.collect_lambda_param_names_loop.body
   else ok (done (core.result.Result.Ok names))
 
 /-- [sail_plan_engine::schedule::steps::collect_lambda_param_names]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 949:4-958:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1068:4-1077:1 -/
 @[rust_loop]
 def schedule.steps.collect_lambda_param_names_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -6056,7 +6215,7 @@ def schedule.steps.collect_lambda_param_names_loop
     (names, i)
 
 /-- [sail_plan_engine::schedule::steps::collect_lambda_param_names]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 942:0-958:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1061:0-1077:1 -/
 def schedule.steps.collect_lambda_param_names
   (graph : sail_plan_core.graph.PlanGraph)
   (params : Slice sail_plan_core.graph.expression.LambdaParam)
@@ -6070,7 +6229,7 @@ def schedule.steps.collect_lambda_param_names
     0#usize
 
 /-- [sail_plan_engine::schedule::steps::extract_lambda_param_names]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 928:0-940:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1047:0-1059:1 -/
 def schedule.steps.extract_lambda_param_names
   (graph : sail_plan_core.graph.PlanGraph)
   (arg_node : sail_plan_core.graph.expression.Expression) :
@@ -6155,7 +6314,7 @@ def schedule.steps.extract_lambda_param_names
     ok (core.result.Result.Ok core.option.Option.None)
 
 /-- [sail_plan_engine::schedule::steps::build_function_arg_descriptor]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 878:0-926:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 997:0-1045:1 -/
 def schedule.steps.build_function_arg_descriptor
   (graph : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
@@ -8357,7 +8516,7 @@ def schedule.steps.build_function_arg_descriptor
         ok (r1, tables1)
 
 /-- [sail_plan_engine::schedule::steps::build_function_arg_descriptors]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 851:4-858:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 970:4-977:1 -/
 @[rust_loop_body]
 def schedule.steps.build_function_arg_descriptors_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8393,7 +8552,7 @@ def schedule.steps.build_function_arg_descriptors_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_engine::schedule::steps::build_function_arg_descriptors]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 851:4-858:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 970:4-977:1 -/
 @[rust_loop]
 def schedule.steps.build_function_arg_descriptors_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8413,7 +8572,7 @@ def schedule.steps.build_function_arg_descriptors_loop
     (tables, out, i)
 
 /-- [sail_plan_engine::schedule::steps::build_function_arg_descriptors]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 843:0-858:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 962:0-977:1 -/
 def schedule.steps.build_function_arg_descriptors
   (graph : sail_plan_core.graph.PlanGraph)
   (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
@@ -8430,7 +8589,7 @@ def schedule.steps.build_function_arg_descriptors
     out 0#usize
 
 /-- [sail_plan_engine::schedule::steps::extract_call_bind_tables]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 781:0-804:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 900:0-923:1 -/
 def schedule.steps.extract_call_bind_tables
   (graph : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.id.ExpressionId) :
@@ -8580,7 +8739,7 @@ def schedule.steps.extract_call_bind_tables
         expr.origin))
 
 /-- [sail_plan_engine::schedule::steps::build_function_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 806:0-841:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 925:0-960:1 -/
 def schedule.steps.build_function_request
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_analyzer.analysis.resolve_functions.PendingFunctionItem) :
@@ -8672,7 +8831,7 @@ def schedule.steps.build_function_request
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::build_function_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 774:4-779:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 893:4-898:1 -/
 @[rust_loop_body]
 def schedule.steps.build_function_requests_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -8710,7 +8869,7 @@ def schedule.steps.build_function_requests_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_function_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 774:4-779:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 893:4-898:1 -/
 @[rust_loop]
 def schedule.steps.build_function_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -8729,7 +8888,7 @@ def schedule.steps.build_function_requests_loop
     (iter, requests)
 
 /-- [sail_plan_engine::schedule::steps::build_function_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 769:0-779:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 888:0-898:1 -/
 def schedule.steps.build_function_requests
   (graph : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec
@@ -8749,7 +8908,7 @@ def schedule.steps.build_function_requests
   schedule.steps.build_function_requests_loop iter graph requests
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest)>)>> for sail_plan_engine::schedule::steps::PropagateAndCollectFunctionsStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 209:4-223:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 300:4-314:5
     Visibility: public -/
 def
   schedule.steps.PropagateAndCollectFunctionsStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorEitherPlanColumnsResolvedMarkerPairPlanColumnsResolvedMarkerVecPairPendingFunctionItemFunctionBindLookupRequest.run
@@ -8847,7 +9006,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest)>)>> for sail_plan_engine::schedule::steps::PropagateAndCollectFunctionsStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 198:0-224:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 289:0-315:1 -/
 @[reducible]
 def
   schedule.steps.PropagateAndCollectFunctionsStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorEitherPlanColumnsResolvedMarkerPairPlanColumnsResolvedMarkerVecPairPendingFunctionItemFunctionBindLookupRequest
@@ -8863,22 +9022,24 @@ def
     schedule.steps.PropagateAndCollectFunctionsStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorEitherPlanColumnsResolvedMarkerPairPlanColumnsResolvedMarkerVecPairPendingFunctionItemFunctionBindLookupRequest.run
 }
 
-/-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>> for sail_plan_engine::schedule::steps::AcceptSourcesAndResolveColumnsStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 173:4-191:5
+/-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>> for sail_plan_engine::schedule::steps::ImportDiscoveriesAndResolveColumnsStep}::run]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 266:4-282:5
     Visibility: public -/
 def
-  schedule.steps.AcceptSourcesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPlanColumnsResolvedMarker.run
-  (self : schedule.steps.AcceptSourcesAndResolveColumnsStep)
-  (outcome : computation.loop.LoopOutcome (schedule.markers.Plan
-  schedule.markers.InputValidatedMarker) (schedule.markers.Plan
-  schedule.markers.InputValidatedMarker)) (runtime1 : runtime.PlanningRuntime)
-  :
+  schedule.steps.ImportDiscoveriesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecDiscoveredFunctionEntryPlanningRuntimePlanErrorPlanColumnsResolvedMarker.run
+  (self : schedule.steps.ImportDiscoveriesAndResolveColumnsStep)
+  (input : ((schedule.markers.Plan schedule.markers.InputValidatedMarker) ×
+  (alloc.vec.Vec
+  sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry)))
+  (runtime1 : runtime.PlanningRuntime) :
   RustM ((core.result.Result (schedule.markers.Plan
     schedule.markers.ColumnsResolvedMarker) sail_plan_core.error.PlanError) ×
     runtime.PlanningRuntime)
   := do
-  match outcome with
-  | computation.loop.LoopOutcome.Completed plan =>
+  let (plan, discovered) := input
+  let b ← alloc.vec.Vec.is_empty discovered
+  if b
+  then
     let (r, runtime2) ← runtime.PlanningRuntime.charge_rewrite runtime1
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
@@ -8946,28 +9107,407 @@ def
           (schedule.markers.Plan schedule.markers.ColumnsResolvedMarker)
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (r1, runtime2)
+  else
+    let (r, runtime2) ← runtime.PlanningRuntime.charge_rewrite runtime1
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let r1 ←
+        schedule.markers.Plan.apply
+          (sail_plan_analyzer.analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleApplicable
+          schedule.markers.InputValidatedMarker.Insts.Sail_plan_coreRuleSatisfiesInputSyntaxValid)
+          plan { discovered }
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let plan1 ←
+          schedule.markers.summarize_input_validated
+            (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+            sail_plan_core.constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint
+            (sail_plan_analyzer.analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleProvidesMInputSyntaxValid
+            schedule.markers.InputValidatedMarker)) val
+        let (r2, runtime3) ← runtime.PlanningRuntime.charge_rewrite runtime2
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let r3 ←
+            schedule.markers.Plan.apply
+              (sail_plan_analyzer.analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleApplicable
+              schedule.markers.InputValidatedMarker.Insts.Sail_plan_coreRuleSatisfiesInputSyntaxValid)
+              plan1 ()
+          let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let (r4, runtime4) ←
+              runtime.PlanningRuntime.charge_rewrite runtime3
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue _ =>
+              let r5 ←
+                schedule.markers.Plan.apply
+                  (sail_plan_analyzer.analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleApplicable
+                  (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+                  sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+                  (sail_plan_analyzer.analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleProvidesMDesugared
+                  schedule.markers.InputValidatedMarker))) val1 ()
+              let cf5 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+              match cf5 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                let p ←
+                  schedule.markers.summarize_columns_resolved
+                    (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+                    sail_plan_core.constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint
+                    (sail_plan_analyzer.analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleProvidesMDesugared
+                    (sail_plan_core.rule.After
+                    sail_plan_analyzer.analysis.desugar.DesugarPlan
+                    schedule.markers.InputValidatedMarker)))
+                    (sail_plan_core.rule.After.Insts.Sail_plan_coreRuleSatisfies
+                    sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+                    (sail_plan_analyzer.analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
+                    (sail_plan_core.rule.After
+                    sail_plan_analyzer.analysis.desugar.DesugarPlan
+                    schedule.markers.InputValidatedMarker))) val2
+                ok (core.result.Result.Ok p, runtime4)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r6 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (schedule.markers.Plan
+                    schedule.markers.ColumnsResolvedMarker)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r6, runtime4)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (schedule.markers.Plan
+                  schedule.markers.ColumnsResolvedMarker)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, runtime4)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r4 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (schedule.markers.Plan schedule.markers.ColumnsResolvedMarker)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r4, runtime3)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (schedule.markers.Plan schedule.markers.ColumnsResolvedMarker)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r3, runtime3)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (schedule.markers.Plan schedule.markers.ColumnsResolvedMarker)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r2, runtime2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (schedule.markers.Plan schedule.markers.ColumnsResolvedMarker)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, runtime2)
+
+/-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>> for sail_plan_engine::schedule::steps::ImportDiscoveriesAndResolveColumnsStep}]
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 260:0-283:1 -/
+@[reducible]
+def
+  schedule.steps.ImportDiscoveriesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecDiscoveredFunctionEntryPlanningRuntimePlanErrorPlanColumnsResolvedMarker
+  : computation.pure.PureStep
+  schedule.steps.ImportDiscoveriesAndResolveColumnsStep ((schedule.markers.Plan
+  schedule.markers.InputValidatedMarker) × (alloc.vec.Vec
+  sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry))
+  runtime.PlanningRuntime sail_plan_core.error.PlanError (schedule.markers.Plan
+  schedule.markers.ColumnsResolvedMarker) := {
+  run :=
+    schedule.steps.ImportDiscoveriesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecDiscoveredFunctionEntryPlanningRuntimePlanErrorPlanColumnsResolvedMarker.run
+}
+
+/-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem, sail_plan_engine::runtime::FunctionDiscoverLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionDiscoverySuspension> for sail_plan_engine::schedule::steps::LookupFunctionDiscovery}::resume]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 236:4-255:5
+    Visibility: public -/
+def
+  schedule.steps.LookupFunctionDiscovery.Insts.Sail_plan_engineComputationComputationPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequestPlanningRuntimeResponseBatchPlanErrorDiscoveredFunctionEntryLookupFunctionDiscoverySuspension.resume
+  (self : schedule.steps.LookupFunctionDiscovery)
+  (suspension : schedule.steps.LookupFunctionDiscoverySuspension)
+  (responses : runtime.ResponseBatch) (_runtime : runtime.PlanningRuntime) :
+  RustM ((core.result.Result (computation.Progress
+    sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry
+    schedule.steps.LookupFunctionDiscoverySuspension)
+    sail_plan_core.error.PlanError) × runtime.PlanningRuntime)
+  := do
+  let r ← runtime.ResponseBatch.get responses suspension.slot
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val.payload with
+    | runtime.ResponsePayload.SourceResolved _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
+    | runtime.ResponsePayload.FunctionDiscovered capabilities =>
+      ok (core.result.Result.Ok (computation.Progress.Complete
+        {
+          expression := suspension.item.expression,
+          site := suspension.item.site,
+          capabilities
+        }), _runtime)
+    | runtime.ResponsePayload.FunctionBound _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
+    | runtime.ResponsePayload.ScanReadPlanned _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (computation.Progress
+        sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry
+        schedule.steps.LookupFunctionDiscoverySuspension)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, _runtime)
+
+/-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem, sail_plan_engine::runtime::FunctionDiscoverLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionDiscoverySuspension> for sail_plan_engine::schedule::steps::LookupFunctionDiscovery}::start]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 217:4-234:5
+    Visibility: public -/
+def
+  schedule.steps.LookupFunctionDiscovery.Insts.Sail_plan_engineComputationComputationPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequestPlanningRuntimeResponseBatchPlanErrorDiscoveredFunctionEntryLookupFunctionDiscoverySuspension.start
+  (self : schedule.steps.LookupFunctionDiscovery)
+  (input :
+  (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+  × runtime.FunctionDiscoverLookupRequest))
+  (runtime1 : runtime.PlanningRuntime) :
+  RustM ((core.result.Result (computation.Progress
+    sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry
+    schedule.steps.LookupFunctionDiscoverySuspension)
+    sail_plan_core.error.PlanError) × runtime.PlanningRuntime)
+  := do
+  let (item, request) := input
+  let (r, runtime2) ←
+    runtime.PlanningRuntime.request runtime1
+      runtime.RequestKind.DiscoverFunction request.origin
+      (runtime.RequestPayload.DiscoverFunction request)
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    ok (core.result.Result.Ok (computation.Progress.Suspended
+      { item, origin := request.origin, slot := val }), runtime2)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (computation.Progress
+        sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry
+        schedule.steps.LookupFunctionDiscoverySuspension)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, runtime2)
+
+/-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem, sail_plan_engine::runtime::FunctionDiscoverLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionDiscoverySuspension> for sail_plan_engine::schedule::steps::LookupFunctionDiscovery}]
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 206:0-256:1 -/
+@[reducible]
+def
+  schedule.steps.LookupFunctionDiscovery.Insts.Sail_plan_engineComputationComputationPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequestPlanningRuntimeResponseBatchPlanErrorDiscoveredFunctionEntryLookupFunctionDiscoverySuspension
+  : computation.Computation schedule.steps.LookupFunctionDiscovery
+  (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+  × runtime.FunctionDiscoverLookupRequest) runtime.PlanningRuntime
+  runtime.ResponseBatch sail_plan_core.error.PlanError
+  sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry
+  schedule.steps.LookupFunctionDiscoverySuspension := {
+  RuntimeInst :=
+    runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+  start :=
+    schedule.steps.LookupFunctionDiscovery.Insts.Sail_plan_engineComputationComputationPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequestPlanningRuntimeResponseBatchPlanErrorDiscoveredFunctionEntryLookupFunctionDiscoverySuspension.start
+  resume :=
+    schedule.steps.LookupFunctionDiscovery.Insts.Sail_plan_engineComputationComputationPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequestPlanningRuntimeResponseBatchPlanErrorDiscoveredFunctionEntryLookupFunctionDiscoverySuspension.resume
+}
+
+/-- [sail_plan_engine::schedule::steps::build_function_discovery_request]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 872:0-886:1 -/
+def schedule.steps.build_function_discovery_request
+  (graph : sail_plan_core.graph.PlanGraph)
+  (item :
+  sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem) :
+  RustM (core.result.Result runtime.FunctionDiscoverLookupRequest
+    sail_plan_core.error.PlanError)
+  := do
+  let s ← alloc.vec.Vec.as_slice item.syntax.name
+  let r ← schedule.steps.build_symbol_list graph s
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    ok (core.result.Result.Ok
+      {
+        site := item.site,
+        expression := item.expression,
+        origin := item.origin,
+        «name» := val,
+        inline_id := item.syntax.inline_id,
+        inline_is_aggregate := item.syntax.inline_is_aggregate,
+        is_user_defined := item.syntax.is_user_defined,
+        is_internal := item.syntax.is_internal
+      })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      runtime.FunctionDiscoverLookupRequest (core.convert.From.Blanket
+      sail_plan_core.error.PlanError) residual
+
+/-- [sail_plan_engine::schedule::steps::build_function_discovery_requests]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 865:4-870:1 -/
+@[rust_loop_body]
+def schedule.steps.build_function_discovery_requests_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (iter : alloc.vec.into_iter.IntoIter
+  sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem)
+  (pairs : alloc.vec.Vec
+  (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+  × runtime.FunctionDiscoverLookupRequest)) :
+  RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
+    sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem)
+    × (alloc.vec.Vec
+    (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+    × runtime.FunctionDiscoverLookupRequest))) (core.result.Result
+    (alloc.vec.Vec
+    (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+    × runtime.FunctionDiscoverLookupRequest)) sail_plan_core.error.PlanError))
+  := do
+  let (o, iter1) ←
+    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok pairs))
+  | core.option.Option.Some item =>
+    let r ← schedule.steps.build_function_discovery_request graph item
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let pairs1 ← alloc.vec.Vec.push pairs (item, val)
+      ok (cont (iter1, pairs1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec
+          (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+          × runtime.FunctionDiscoverLookupRequest)) (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done r1)
+
+/-- [sail_plan_engine::schedule::steps::build_function_discovery_requests]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 865:4-870:1 -/
+@[rust_loop]
+def schedule.steps.build_function_discovery_requests_loop
+  (iter : alloc.vec.into_iter.IntoIter
+  sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (pairs : alloc.vec.Vec
+  (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+  × runtime.FunctionDiscoverLookupRequest)) :
+  RustM (core.result.Result (alloc.vec.Vec
+    (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+    × runtime.FunctionDiscoverLookupRequest)) sail_plan_core.error.PlanError)
+  := do
+  loop
+    (fun (iter1, pairs1) =>
+      schedule.steps.build_function_discovery_requests_loop.body graph iter1
+      pairs1)
+    (iter, pairs)
+
+/-- [sail_plan_engine::schedule::steps::build_function_discovery_requests]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 860:0-870:1 -/
+def schedule.steps.build_function_discovery_requests
+  (graph : sail_plan_core.graph.PlanGraph)
+  (items : alloc.vec.Vec
+  sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem) :
+  RustM (core.result.Result (alloc.vec.Vec
+    (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+    × runtime.FunctionDiscoverLookupRequest)) sail_plan_core.error.PlanError)
+  := do
+  let i ← alloc.vec.Vec.len items
+  let pairs ←
+    alloc.vec.Vec.with_capacity
+      (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+      × runtime.FunctionDiscoverLookupRequest) i
+  let iter ←
+    alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
+      items
+  schedule.steps.build_function_discovery_requests_loop iter graph pairs
+
+/-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem, sail_plan_engine::runtime::FunctionDiscoverLookupRequest)>)> for sail_plan_engine::schedule::steps::AcceptSourcesAndCollectDiscoveriesStep}::run]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 179:4-195:5
+    Visibility: public -/
+def
+  schedule.steps.AcceptSourcesAndCollectDiscoveriesStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPairPlanInputValidatedMarkerVecPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequest.run
+  (self : schedule.steps.AcceptSourcesAndCollectDiscoveriesStep)
+  (outcome : computation.loop.LoopOutcome (schedule.markers.Plan
+  schedule.markers.InputValidatedMarker) (schedule.markers.Plan
+  schedule.markers.InputValidatedMarker)) (_runtime : runtime.PlanningRuntime)
+  :
+  RustM ((core.result.Result ((schedule.markers.Plan
+    schedule.markers.InputValidatedMarker) × (alloc.vec.Vec
+    (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+    × runtime.FunctionDiscoverLookupRequest))) sail_plan_core.error.PlanError)
+    × runtime.PlanningRuntime)
+  := do
+  match outcome with
+  | computation.loop.LoopOutcome.Completed plan =>
+    let pg ← schedule.markers.Plan.impl.graph plan
+    let r ←
+      sail_plan_analyzer.analysis.resolve_functions.collect_pending_function_discoveries
+        pg
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← schedule.steps.build_function_discovery_requests pg val
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (plan, val1), _runtime)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            ((schedule.markers.Plan schedule.markers.InputValidatedMarker) ×
+            (alloc.vec.Vec
+            (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+            × runtime.FunctionDiscoverLookupRequest)))
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r2, _runtime)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          ((schedule.markers.Plan schedule.markers.InputValidatedMarker) ×
+          (alloc.vec.Vec
+          (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+          × runtime.FunctionDiscoverLookupRequest)))
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (r1, _runtime)
   | computation.loop.LoopOutcome.LimitReached _ =>
     let o ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.ResourceLimit
-      o), runtime1)
+      o), _runtime)
 
-/-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>> for sail_plan_engine::schedule::steps::AcceptSourcesAndResolveColumnsStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 164:0-192:1 -/
+/-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem, sail_plan_engine::runtime::FunctionDiscoverLookupRequest)>)> for sail_plan_engine::schedule::steps::AcceptSourcesAndCollectDiscoveriesStep}]
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 167:0-196:1 -/
 @[reducible]
 def
-  schedule.steps.AcceptSourcesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPlanColumnsResolvedMarker
-  : computation.pure.PureStep schedule.steps.AcceptSourcesAndResolveColumnsStep
+  schedule.steps.AcceptSourcesAndCollectDiscoveriesStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPairPlanInputValidatedMarkerVecPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequest
+  : computation.pure.PureStep
+  schedule.steps.AcceptSourcesAndCollectDiscoveriesStep
   (computation.loop.LoopOutcome (schedule.markers.Plan
   schedule.markers.InputValidatedMarker) (schedule.markers.Plan
   schedule.markers.InputValidatedMarker)) runtime.PlanningRuntime
-  sail_plan_core.error.PlanError (schedule.markers.Plan
-  schedule.markers.ColumnsResolvedMarker) := {
+  sail_plan_core.error.PlanError ((schedule.markers.Plan
+  schedule.markers.InputValidatedMarker) × (alloc.vec.Vec
+  (sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
+  × runtime.FunctionDiscoverLookupRequest))) := {
   run :=
-    schedule.steps.AcceptSourcesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPlanColumnsResolvedMarker.run
+    schedule.steps.AcceptSourcesAndCollectDiscoveriesStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPairPlanInputValidatedMarkerVecPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequest.run
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::source::ResolvedSourceEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>> for sail_plan_engine::schedule::steps::ImportSourcesContinueStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 150:4-159:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 153:4-162:5
     Visibility: public -/
 def
   schedule.steps.ImportSourcesContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecResolvedSourceEntryPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker.run
@@ -9019,7 +9559,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::source::ResolvedSourceEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>> for sail_plan_engine::schedule::steps::ImportSourcesContinueStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 145:0-160:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 148:0-163:1 -/
 @[reducible]
 def
   schedule.steps.ImportSourcesContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecResolvedSourceEntryPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker
@@ -9035,7 +9575,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::pending_source_target]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 598:0-611:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 689:0-702:1 -/
 def schedule.steps.pending_source_target
   (item : sail_plan_analyzer.analysis.source.PendingSourceItem) :
   RustM ((core.option.Option sail_plan_core.graph.id.RelationId) ×
@@ -9057,7 +9597,7 @@ def schedule.steps.pending_source_target
     ok (core.option.Option.None, core.option.Option.Some command, site)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::source::ResolvedSourceEntry, sail_plan_engine::schedule::steps::LookupSourceSuspension> for sail_plan_engine::schedule::steps::LookupSource}::resume]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 119:4-140:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 122:4-143:5
     Visibility: public -/
 def
   schedule.steps.LookupSource.Insts.Sail_plan_engineComputationComputationPairPendingSourceItemSourceLookupRequestPlanningRuntimeResponseBatchPlanErrorResolvedSourceEntryLookupSourceSuspension.resume
@@ -9082,6 +9622,10 @@ def
           payload
       ok (core.result.Result.Ok (computation.Progress.Complete
         { relation, command, site, payload := rsp }), _runtime)
+    | runtime.ResponsePayload.FunctionDiscovered _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
     | runtime.ResponsePayload.FunctionBound _ =>
       ok (core.result.Result.Err
         (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
@@ -9100,7 +9644,7 @@ def
     ok (r1, _runtime)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::source::ResolvedSourceEntry, sail_plan_engine::schedule::steps::LookupSourceSuspension> for sail_plan_engine::schedule::steps::LookupSource}::start]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 100:4-117:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 103:4-120:5
     Visibility: public -/
 def
   schedule.steps.LookupSource.Insts.Sail_plan_engineComputationComputationPairPendingSourceItemSourceLookupRequestPlanningRuntimeResponseBatchPlanErrorResolvedSourceEntryLookupSourceSuspension.start
@@ -9131,7 +9675,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::source::ResolvedSourceEntry, sail_plan_engine::schedule::steps::LookupSourceSuspension> for sail_plan_engine::schedule::steps::LookupSource}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 93:0-141:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 96:0-144:1 -/
 @[reducible]
 def
   schedule.steps.LookupSource.Insts.Sail_plan_engineComputationComputationPairPendingSourceItemSourceLookupRequestPlanningRuntimeResponseBatchPlanErrorResolvedSourceEntryLookupSourceSuspension
@@ -9150,7 +9694,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>> for sail_plan_engine::schedule::steps::BreakSourcesLoopStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 76:4-82:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 79:4-85:5
     Visibility: public -/
 def
   schedule.steps.BreakSourcesLoopStep.Insts.Sail_plan_engineComputationPurePureStepPlanInputValidatedMarkerPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker.run
@@ -9166,7 +9710,7 @@ def
     _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>> for sail_plan_engine::schedule::steps::BreakSourcesLoopStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 73:0-83:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 76:0-86:1 -/
 @[reducible]
 def
   schedule.steps.BreakSourcesLoopStep.Insts.Sail_plan_engineComputationPurePureStepPlanInputValidatedMarkerPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker
@@ -9181,7 +9725,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::build_options]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1043:4-1049:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1162:4-1168:1 -/
 @[rust_loop_body]
 def schedule.steps.build_options_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9228,7 +9772,7 @@ def schedule.steps.build_options_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_options]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1043:4-1049:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1162:4-1168:1 -/
 @[rust_loop]
 def schedule.steps.build_options_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.SourceOption)
@@ -9243,7 +9787,7 @@ def schedule.steps.build_options_loop
     (iter, built)
 
 /-- [sail_plan_engine::schedule::steps::build_options]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1038:0-1049:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1157:0-1168:1 -/
 def schedule.steps.build_options
   (graph : sail_plan_core.graph.PlanGraph)
   (options : Slice sail_plan_core.graph.relation.scan.SourceOption) :
@@ -9258,7 +9802,7 @@ def schedule.steps.build_options
   schedule.steps.build_options_loop iter graph built
 
 /-- [sail_plan_engine::schedule::steps::command_origin]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 632:0-637:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 723:0-728:1 -/
 def schedule.steps.command_origin
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.CommandId) :
@@ -9270,7 +9814,7 @@ def schedule.steps.command_origin
   | core.option.Option.Some c => ok c.origin
 
 /-- [sail_plan_engine::schedule::steps::relation_origin]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 625:0-630:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 716:0-721:1 -/
 def schedule.steps.relation_origin
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId) :
@@ -9282,7 +9826,7 @@ def schedule.steps.relation_origin
   | core.option.Option.Some r => ok r.origin
 
 /-- [sail_plan_engine::schedule::steps::build_source_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 639:0-767:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 730:0-858:1 -/
 def schedule.steps.build_source_request
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_analyzer.analysis.source.PendingSourceItem) :
@@ -10062,7 +10606,7 @@ def schedule.steps.build_source_request
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::build_source_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 618:4-623:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 709:4-714:1 -/
 @[rust_loop_body]
 def schedule.steps.build_source_requests_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10098,7 +10642,7 @@ def schedule.steps.build_source_requests_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_source_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 618:4-623:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 709:4-714:1 -/
 @[rust_loop]
 def schedule.steps.build_source_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -10117,7 +10661,7 @@ def schedule.steps.build_source_requests_loop
     (iter, requests)
 
 /-- [sail_plan_engine::schedule::steps::build_source_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 613:0-623:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 704:0-714:1 -/
 def schedule.steps.build_source_requests
   (graph : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_analyzer.analysis.source.PendingSourceItem)
@@ -10137,7 +10681,7 @@ def schedule.steps.build_source_requests
   schedule.steps.build_source_requests_loop iter graph requests
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest)>)>> for sail_plan_engine::schedule::steps::BindScopesAndCollectSourcesStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 54:4-68:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 57:4-71:5
     Visibility: public -/
 def
   schedule.steps.BindScopesAndCollectSourcesStep.Insts.Sail_plan_engineComputationPurePureStepPlanInputValidatedMarkerPlanningRuntimePlanErrorEitherPlanInputValidatedMarkerPairPlanInputValidatedMarkerVecPairPendingSourceItemSourceLookupRequest.run
@@ -10227,7 +10771,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest)>)>> for sail_plan_engine::schedule::steps::BindScopesAndCollectSourcesStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 43:0-69:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 46:0-72:1 -/
 @[reducible]
 def
   schedule.steps.BindScopesAndCollectSourcesStep.Insts.Sail_plan_engineComputationPurePureStepPlanInputValidatedMarkerPlanningRuntimePlanErrorEitherPlanInputValidatedMarkerPairPlanInputValidatedMarkerVecPairPendingSourceItemSourceLookupRequest
@@ -10243,7 +10787,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::pipeline::finish_schedule_step]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 204:0-239:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 219:0-254:1 -/
 def schedule.pipeline.finish_schedule_step
   (operation : schedule.pipeline.ScheduleMode) (max_rounds : Std.U32)
   (runtime1 : runtime.PlanningRuntime)
@@ -10255,9 +10799,13 @@ def schedule.pipeline.finish_schedule_step
   (alloc.vec.Vec (computation.Progress
   sail_plan_analyzer.analysis.source.ResolvedSourceEntry
   schedule.steps.LookupSourceSuspension))) computation.Never))))
-  (computation.Either computation.Never (computation.Either
-  (computation.loop.LoopSuspension (computation.Either computation.Never
-  (computation.Either computation.Never (computation.Either
+  (computation.Either (computation.Either computation.Never (computation.Either
+  ((schedule.markers.Plan schedule.markers.InputValidatedMarker) ×
+  (alloc.vec.Vec (computation.Progress
+  sail_plan_analyzer.analysis.resolve_functions.DiscoveredFunctionEntry
+  schedule.steps.LookupFunctionDiscoverySuspension))) computation.Never))
+  (computation.Either (computation.loop.LoopSuspension (computation.Either
+  computation.Never (computation.Either computation.Never (computation.Either
   ((schedule.markers.Plan schedule.markers.ColumnsResolvedMarker) ×
   (alloc.vec.Vec (computation.Progress
   sail_plan_analyzer.analysis.resolve_functions.BoundFunctionEntry
@@ -10301,7 +10849,7 @@ def schedule.pipeline.finish_schedule_step
     ok (schedule.pipeline.PlanningStep.Failed error)
 
 /-- [sail_plan_engine::schedule::pipeline::build_schedule]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 141:0-202:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 150:0-217:1 -/
 def schedule.pipeline.build_schedule
   (operation : schedule.pipeline.ScheduleMode) (max_rounds : Std.U32) :
   RustM (computation.then.Then (computation.then.Then (computation.loop.Loop
@@ -10311,19 +10859,24 @@ def schedule.pipeline.build_schedule
     (computation.then.Then (computation.with_context.WithContext
     (computation.traverse.Traverse schedule.steps.LookupSource))
     (computation.pure.Pure schedule.steps.ImportSourcesContinueStep)))))
-    (computation.then.Then (computation.pure.Pure
-    schedule.steps.AcceptSourcesAndResolveColumnsStep) (computation.then.Then
-    (computation.loop.Loop (computation.then.Then (computation.pure.Pure
-    schedule.steps.PropagateAndCollectFunctionsStep) (computation.branch.Branch
-    (computation.pure.Pure schedule.steps.BreakFunctionsLoopStep)
-    (computation.then.Then (computation.with_context.WithContext
-    (computation.traverse.Traverse schedule.steps.LookupFunction))
-    (computation.pure.Pure schedule.steps.ImportFunctionsContinueStep)))))
-    (computation.pure.Pure schedule.steps.FinalizeAnalysisStep))))
-    (computation.then.Then (computation.pure.Pure
-    schedule.steps.SelectOperationArmStep) (computation.branch.Branch
-    (computation.pure.Pure schedule.steps.FinishAnalyzeStep)
     (computation.then.Then (computation.then.Then (computation.pure.Pure
+    schedule.steps.AcceptSourcesAndCollectDiscoveriesStep)
+    (computation.then.Then (computation.with_context.WithContext
+    (computation.traverse.Traverse schedule.steps.LookupFunctionDiscovery))
+    (computation.pure.Pure
+    schedule.steps.ImportDiscoveriesAndResolveColumnsStep)))
+    (computation.then.Then (computation.loop.Loop (computation.then.Then
+    (computation.pure.Pure schedule.steps.PropagateAndCollectFunctionsStep)
+    (computation.branch.Branch (computation.pure.Pure
+    schedule.steps.BreakFunctionsLoopStep) (computation.then.Then
+    (computation.with_context.WithContext (computation.traverse.Traverse
+    schedule.steps.LookupFunction)) (computation.pure.Pure
+    schedule.steps.ImportFunctionsContinueStep))))) (computation.pure.Pure
+    schedule.steps.FinalizeAnalysisStep)))) (computation.then.Then
+    (computation.pure.Pure schedule.steps.SelectOperationArmStep)
+    (computation.branch.Branch (computation.pure.Pure
+    schedule.steps.FinishAnalyzeStep) (computation.then.Then
+    (computation.then.Then (computation.pure.Pure
     schedule.steps.PrepareLogicalStep) (computation.then.Then
     (computation.loop.Loop (computation.pure.Pure
     schedule.steps.LogicalOptimizationRound)) (computation.pure.Pure
@@ -10338,7 +10891,7 @@ def schedule.pipeline.build_schedule
     (({
         body := ((), ((), ((), ()))),
         max_iterations := schedule.pipeline.MAX_SOURCE_RESOLUTION_ROUNDS
-      }, ((),
+      }, (((), ((), ())),
     ({
        body := ((), ((), ((), ()))),
        max_iterations := schedule.pipeline.MAX_FUNCTION_BIND_ROUNDS
@@ -10346,7 +10899,7 @@ def schedule.pipeline.build_schedule
     ({ body := (), max_iterations := max_rounds }, ())), ((), ((), ()))))))
 
 /-- [sail_plan_engine::schedule::pipeline::start]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 57:0-71:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 58:0-72:1
     Visibility: public -/
 def schedule.pipeline.start
   (operation : schedule.pipeline.ScheduleMode)
@@ -10393,9 +10946,22 @@ def schedule.pipeline.start
         schedule.steps.ImportSourcesContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecResolvedSourceEntryPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker)))))
         (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
         runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
         (computation.pure.Pure.Insts.Sail_plan_engineComputationComputationIRRespErrClause1_OutputNever
         runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
-        schedule.steps.AcceptSourcesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPlanColumnsResolvedMarker)
+        schedule.steps.AcceptSourcesAndCollectDiscoveriesStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPairPlanInputValidatedMarkerVecPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequest)
+        (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        (computation.with_context.WithContext.Insts.Sail_plan_engineComputationComputationPairRRespErrPairPair
+        (schedule.markers.Plan schedule.markers.InputValidatedMarker)
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        (computation.traverse.Traverse.Insts.Sail_plan_engineComputationComputationVecRRespErrVecVecProgress
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        schedule.steps.LookupFunctionDiscovery.Insts.Sail_plan_engineComputationComputationPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequestPlanningRuntimeResponseBatchPlanErrorDiscoveredFunctionEntryLookupFunctionDiscoverySuspension))
+        (computation.pure.Pure.Insts.Sail_plan_engineComputationComputationIRRespErrClause1_OutputNever
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        schedule.steps.ImportDiscoveriesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecDiscoveredFunctionEntryPlanningRuntimePlanErrorPlanColumnsResolvedMarker)))
         (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
         runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
         (computation.loop.Loop.Insts.Sail_plan_engineComputationComputationSRRespErrLoopOutcomeLoopSuspension
@@ -10474,7 +11040,7 @@ def schedule.pipeline.start
     ok (schedule.pipeline.PlanningStep.Failed error)
 
 /-- [sail_plan_engine::schedule::pipeline::resume]:
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 74:0-84:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 75:0-85:1
     Visibility: public -/
 def schedule.pipeline.resume
   (state : schedule.pipeline.Continuation)
@@ -10517,9 +11083,22 @@ def schedule.pipeline.resume
         schedule.steps.ImportSourcesContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecResolvedSourceEntryPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker)))))
         (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
         runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
         (computation.pure.Pure.Insts.Sail_plan_engineComputationComputationIRRespErrClause1_OutputNever
         runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
-        schedule.steps.AcceptSourcesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPlanColumnsResolvedMarker)
+        schedule.steps.AcceptSourcesAndCollectDiscoveriesStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPairPlanInputValidatedMarkerVecPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequest)
+        (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        (computation.with_context.WithContext.Insts.Sail_plan_engineComputationComputationPairRRespErrPairPair
+        (schedule.markers.Plan schedule.markers.InputValidatedMarker)
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        (computation.traverse.Traverse.Insts.Sail_plan_engineComputationComputationVecRRespErrVecVecProgress
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        schedule.steps.LookupFunctionDiscovery.Insts.Sail_plan_engineComputationComputationPairPendingFunctionDiscoveryItemFunctionDiscoverLookupRequestPlanningRuntimeResponseBatchPlanErrorDiscoveredFunctionEntryLookupFunctionDiscoverySuspension))
+        (computation.pure.Pure.Insts.Sail_plan_engineComputationComputationIRRespErrClause1_OutputNever
+        runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
+        schedule.steps.ImportDiscoveriesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecDiscoveredFunctionEntryPlanningRuntimePlanErrorPlanColumnsResolvedMarker)))
         (computation.then.Then.Insts.Sail_plan_engineComputationComputationIRRespErrClause2_OutputEither
         runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
         (computation.loop.Loop.Insts.Sail_plan_engineComputationComputationSRRespErrLoopOutcomeLoopSuspension
