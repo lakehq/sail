@@ -5435,6 +5435,30 @@ async fn prepare_physical_writer(
                             false,
                         )
                         .await?;
+                        let (input, target_columns) = if format.eq_ignore_ascii_case("delta")
+                            && let spec::InsertMode::ReplaceUsing { columns, by_name } = &mode
+                        {
+                            let col_names: Vec<String> =
+                                columns.iter().map(|c| c.as_ref().to_string()).collect();
+                            let rm_ctx =
+                                crate::services::replace_matching::ReplaceMatchingContext {
+                                    session_ctx,
+                                    state: &state,
+                                    config,
+                                    target_columns: &target_columns,
+                                    table_properties: &props,
+                                    partition_by: &part_by,
+                                    columns: &col_names,
+                                    by_name: *by_name,
+                                    sql_insert: true,
+                                    merge_schema: false,
+                                };
+                            crate::services::replace_matching::prepare_replace_matching_input(
+                                &rm_ctx, input,
+                            )?
+                        } else {
+                            (input, target_columns)
+                        };
                         let (aligned, tracked) = align_input_to_table_columns(
                             session_ctx,
                             config,
@@ -5474,11 +5498,12 @@ async fn prepare_physical_writer(
                         let col_names: Vec<String> =
                             columns.iter().map(|c| c.as_ref().to_string()).collect();
                         let source_keys = if *by_name {
-                            capture_replace_using_source_keys(
+                            crate::services::replace_matching::capture_replace_using_source_keys_aligned(
                                 &col_names,
                                 raw_input_schema.as_ref(),
+                                aligned_input.schema().as_ref(),
                                 config.case_sensitive,
-                            )
+                            )?
                         } else {
                             Vec::new()
                         };
@@ -5742,6 +5767,27 @@ async fn prepare_physical_writer(
                 is_listing_table,
             )
             .await?;
+            let (input, target_columns) = if format.eq_ignore_ascii_case("delta")
+                && let spec::InsertMode::ReplaceUsing { columns, by_name } = &mode
+            {
+                let col_names: Vec<String> =
+                    columns.iter().map(|c| c.as_ref().to_string()).collect();
+                let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                    session_ctx,
+                    state: &state,
+                    config,
+                    target_columns: &target_columns,
+                    table_properties: &table_props,
+                    partition_by: &partition_by,
+                    columns: &col_names,
+                    by_name: *by_name,
+                    sql_insert: true,
+                    merge_schema: false,
+                };
+                crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
+            } else {
+                (input, target_columns)
+            };
             let (aligned_input, identity_to_track) = align_input_to_table_columns(
                 session_ctx,
                 config,
@@ -5769,11 +5815,12 @@ async fn prepare_physical_writer(
                 let col_names: Vec<String> =
                     columns.iter().map(|c| c.as_ref().to_string()).collect();
                 let source_keys = if *by_name {
-                    capture_replace_using_source_keys(
+                    crate::services::replace_matching::capture_replace_using_source_keys_aligned(
                         &col_names,
                         raw_input_schema.as_ref(),
+                        aligned_input.schema().as_ref(),
                         config.case_sensitive,
-                    )
+                    )?
                 } else {
                     Vec::new()
                 };
@@ -5856,14 +5903,21 @@ async fn prepare_physical_writer(
                     let has_selective_overwrite = has_replace_matching_options(&write.options)
                         || find_option_ci(&write.options, &["replaceWhere", "replace_where"])
                             .is_some();
-                    let inferred_cols =
+                    let inferred =
                         if format.eq_ignore_ascii_case("delta") && has_selective_overwrite {
-                            infer_lake_path_metadata(session_ctx, &state, config, &format, p)
-                                .await
-                                .map(|(cols, _, _)| cols)
+                            infer_lake_path_metadata(session_ctx, &state, config, &format, p).await
                         } else {
                             None
                         };
+                    let inferred_cols = inferred.as_ref().map(|(cols, _, _)| cols.clone());
+                    let inferred_parts = inferred
+                        .as_ref()
+                        .map(|(_, parts, _)| parts.clone())
+                        .unwrap_or_default();
+                    let inferred_props = inferred
+                        .as_ref()
+                        .map(|(_, _, props)| props.clone())
+                        .unwrap_or_default();
                     if format.eq_ignore_ascii_case("delta")
                         && matches!(sink_mode, SinkMode::Overwrite)
                         && find_option_ci(&write.options, &["replaceOn", "replace_on"]).is_some()
@@ -5888,7 +5942,7 @@ async fn prepare_physical_writer(
                     let overwrite_schema =
                         find_option_ci(&write.options, &["overwriteSchema", "overwrite_schema"])
                             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    let (sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
+                    let (mut sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
                         session_ctx,
                         config,
                         Arc::clone(&kernels),
@@ -5908,17 +5962,51 @@ async fn prepare_physical_writer(
                         )
                         && !overwrite_schema
                     {
+                        let (pre_input, effective_cols) =
+                            if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
+                                let rm_ctx =
+                                    crate::services::replace_matching::ReplaceMatchingContext {
+                                        session_ctx,
+                                        state: &state,
+                                        config,
+                                        target_columns,
+                                        table_properties: &inferred_props,
+                                        partition_by: &inferred_parts,
+                                        columns,
+                                        by_name: true,
+                                        sql_insert: false,
+                                        merge_schema,
+                                    };
+                                crate::services::replace_matching::prepare_replace_matching_input(
+                                    &rm_ctx, input,
+                                )?
+                            } else {
+                                (input, target_columns.to_vec())
+                            };
                         let (aligned, _) = align_delta_save_as_table_input(
                             session_ctx,
                             config,
                             Arc::clone(&kernels),
-                            input,
-                            target_columns,
+                            pre_input,
+                            &effective_cols,
                             merge_schema,
                             true,
                             &replace_on_originals,
                         )
                         .await?;
+                        if let SinkMode::OverwriteUsing {
+                            columns,
+                            case_sensitive,
+                            source_keys,
+                        } = &mut sink_mode
+                        {
+                            *source_keys = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                                columns,
+                                raw_input_schema.as_ref(),
+                                aligned.schema().as_ref(),
+                                *case_sensitive,
+                            )?;
+                        }
                         aligned
                     } else if let Some(target_columns) = inferred_cols.as_deref() {
                         align_delta_path_input_case_insensitive(
@@ -5999,7 +6087,7 @@ async fn prepare_physical_writer(
                                     ))
                                 })
                                 .unwrap_or_else(|| Arc::clone(&raw_input_schema));
-                            let (sink_mode, replace_on_originals) =
+                            let (mut sink_mode, replace_on_originals) =
                                 resolve_effective_overwrite_mode(
                                     session_ctx,
                                     config,
@@ -6013,10 +6101,34 @@ async fn prepare_physical_writer(
                                     None,
                                 )
                                 .await?;
+                            let merge_schema =
+                                find_option_ci(&write.options, &["mergeSchema", "merge_schema"])
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                             let (aligned_input, effective_part_by, table_props, identity_to_track) =
                                 if is_insert
                                     && let Some((target_columns, part_by, props)) = inferred
                                 {
+                                    let (pre_input, effective_cols) =
+                                        if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode
+                                        {
+                                            let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                                            session_ctx,
+                                            state: &state,
+                                            config,
+                                            target_columns: &target_columns,
+                                            table_properties: &props,
+                                            partition_by: &part_by,
+                                            columns,
+                                            by_name: false,
+                                            sql_insert: false,
+                                            merge_schema,
+                                        };
+                                            crate::services::replace_matching::prepare_replace_matching_input(
+                                            &rm_ctx, input,
+                                        )?
+                                        } else {
+                                            (input, target_columns)
+                                        };
                                     let empty_parts = ResolvedInsertPartitions {
                                         static_values: Vec::new(),
                                     };
@@ -6024,8 +6136,8 @@ async fn prepare_physical_writer(
                                         session_ctx,
                                         config,
                                         Arc::clone(&kernels),
-                                        input,
-                                        &target_columns,
+                                        pre_input,
+                                        &effective_cols,
                                         &spec::InsertMode::InsertByPosition { overwrite: false },
                                         &empty_parts,
                                         &format,
@@ -6045,13 +6157,67 @@ async fn prepare_physical_writer(
                                         props,
                                         tracked,
                                     )
-                                } else if let Some((target_columns, _, _)) = inferred {
-                                    let aligned = align_delta_path_input_case_insensitive(
-                                        input,
-                                        &target_columns,
-                                        &replace_on_originals,
-                                    )?;
-                                    (aligned, partition_by, Vec::new(), Vec::new())
+                                } else if let Some((target_columns, part_by, props)) = inferred {
+                                    if matches!(
+                                        sink_mode,
+                                        SinkMode::OverwriteOn { .. }
+                                            | SinkMode::OverwriteUsing { .. }
+                                    ) {
+                                        let (pre_input, effective_cols) =
+                                            if let SinkMode::OverwriteUsing { columns, .. } =
+                                                &sink_mode
+                                            {
+                                                let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                                                    session_ctx,
+                                                    state: &state,
+                                                    config,
+                                                    target_columns: &target_columns,
+                                                    table_properties: &props,
+                                                    partition_by: &part_by,
+                                                    columns,
+                                                    by_name: true,
+                                                    sql_insert: false,
+                                                    merge_schema,
+                                                };
+                                                crate::services::replace_matching::prepare_replace_matching_input(
+                                                    &rm_ctx, input,
+                                                )?
+                                            } else {
+                                                (input, target_columns)
+                                            };
+                                        let (aligned, tracked) = align_delta_save_as_table_input(
+                                            session_ctx,
+                                            config,
+                                            Arc::clone(&kernels),
+                                            pre_input,
+                                            &effective_cols,
+                                            merge_schema,
+                                            true,
+                                            &replace_on_originals,
+                                        )
+                                        .await?;
+                                        if let SinkMode::OverwriteUsing {
+                                            columns,
+                                            case_sensitive,
+                                            source_keys,
+                                        } = &mut sink_mode
+                                        {
+                                            *source_keys = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                                                columns,
+                                                raw_input_schema.as_ref(),
+                                                aligned.schema().as_ref(),
+                                                *case_sensitive,
+                                            )?;
+                                        }
+                                        (aligned, part_by, props, tracked)
+                                    } else {
+                                        let aligned = align_delta_path_input_case_insensitive(
+                                            input,
+                                            &target_columns,
+                                            &replace_on_originals,
+                                        )?;
+                                        (aligned, partition_by, Vec::new(), Vec::new())
+                                    }
                                 } else {
                                     (input, partition_by, Vec::new(), Vec::new())
                                 };
@@ -6135,30 +6301,34 @@ async fn prepare_physical_writer(
                                 &effective_table_parts,
                             )
                             .await;
-                            let target_columns = if let Some((refreshed_cols, _, _)) =
-                                infer_lake_path_metadata_with_ctx(
-                                    session_ctx,
-                                    &state,
-                                    config,
-                                    &format,
-                                    &path,
-                                    lakehouse_table.clone(),
-                                    &table_props,
-                                )
-                                .await
-                            {
-                                if refreshed_cols.is_empty() {
-                                    target_columns
-                                } else {
-                                    merge_refreshed_target_columns(
-                                        refreshed_cols,
-                                        &target_columns,
-                                        config.case_sensitive,
+                            let (target_columns, live_table_props) =
+                                if let Some((refreshed_cols, _, refreshed_props)) =
+                                    infer_lake_path_metadata_with_ctx(
+                                        session_ctx,
+                                        &state,
+                                        config,
+                                        &format,
+                                        &path,
+                                        lakehouse_table.clone(),
+                                        &table_props,
                                     )
-                                }
-                            } else {
-                                target_columns
-                            };
+                                    .await
+                                {
+                                    let mut merged_props = table_props.clone();
+                                    merged_props.extend(refreshed_props);
+                                    let cols = if refreshed_cols.is_empty() {
+                                        target_columns
+                                    } else {
+                                        merge_refreshed_target_columns(
+                                            refreshed_cols,
+                                            &target_columns,
+                                            config.case_sensitive,
+                                        )
+                                    };
+                                    (cols, merged_props)
+                                } else {
+                                    (target_columns, table_props.clone())
+                                };
                             let raw_input_schema = input.schema();
                             let pre_target_schema = if target_columns.is_empty() {
                                 Arc::clone(&raw_input_schema)
@@ -6189,6 +6359,33 @@ async fn prepare_physical_writer(
                                     None,
                                 )
                                 .await?;
+                            let merge_schema = find_option_ci(
+                                &insert_overwrite_options,
+                                &["mergeSchema", "merge_schema"],
+                            )
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                            let (input, target_columns) = if format.eq_ignore_ascii_case("delta")
+                                && let SinkMode::OverwriteUsing { columns, .. } = &sink_mode
+                            {
+                                let rm_ctx =
+                                    crate::services::replace_matching::ReplaceMatchingContext {
+                                        session_ctx,
+                                        state: &state,
+                                        config,
+                                        target_columns: &target_columns,
+                                        table_properties: &live_table_props,
+                                        partition_by: &table_parts_cols,
+                                        columns,
+                                        by_name: false,
+                                        sql_insert: false,
+                                        merge_schema,
+                                    };
+                                crate::services::replace_matching::prepare_replace_matching_input(
+                                    &rm_ctx, input,
+                                )?
+                            } else {
+                                (input, target_columns)
+                            };
                             let empty_parts = ResolvedInsertPartitions {
                                 static_values: Vec::new(),
                             };
@@ -6288,34 +6485,44 @@ async fn prepare_physical_writer(
                                     &table_parts,
                                 )
                                 .await;
-                                let (live_cols, live_parts) =
-                                    if let Some((refreshed_cols, refreshed_parts, _)) =
-                                        infer_lake_path_metadata_with_ctx(
-                                            session_ctx,
-                                            &state,
-                                            config,
-                                            "delta",
-                                            existing_loc,
-                                            lakehouse_table.clone(),
-                                            existing_props,
-                                        )
-                                        .await
-                                    {
-                                        (
-                                            if refreshed_cols.is_empty() {
-                                                existing_cols.clone()
-                                            } else {
-                                                refreshed_cols
-                                            },
-                                            if refreshed_parts.is_empty() {
-                                                existing_parts.clone()
-                                            } else {
-                                                refreshed_parts
-                                            },
-                                        )
-                                    } else {
-                                        (existing_cols.clone(), existing_parts.clone())
-                                    };
+                                let (live_cols, live_parts, live_props) = if let Some((
+                                    refreshed_cols,
+                                    refreshed_parts,
+                                    refreshed_props,
+                                )) =
+                                    infer_lake_path_metadata_with_ctx(
+                                        session_ctx,
+                                        &state,
+                                        config,
+                                        "delta",
+                                        existing_loc,
+                                        lakehouse_table.clone(),
+                                        existing_props,
+                                    )
+                                    .await
+                                {
+                                    let mut merged_props = existing_props.clone();
+                                    merged_props.extend(refreshed_props);
+                                    (
+                                        if refreshed_cols.is_empty() {
+                                            existing_cols.clone()
+                                        } else {
+                                            refreshed_cols
+                                        },
+                                        if refreshed_parts.is_empty() {
+                                            existing_parts.clone()
+                                        } else {
+                                            refreshed_parts
+                                        },
+                                        merged_props,
+                                    )
+                                } else {
+                                    (
+                                        existing_cols.clone(),
+                                        existing_parts.clone(),
+                                        existing_props.clone(),
+                                    )
+                                };
                                 let target_schema = if live_cols.is_empty() {
                                     input.schema()
                                 } else {
@@ -6339,7 +6546,7 @@ async fn prepare_physical_writer(
                                 )
                                 .is_some();
                                 let raw_input_schema = input.schema();
-                                let (effective_sink_mode, replace_on_originals) =
+                                let (mut effective_sink_mode, replace_on_originals) =
                                     if overwrite_schema
                                         && !has_replace_where
                                         && !has_replace_matching_options(&write.options)
@@ -6366,17 +6573,53 @@ async fn prepare_physical_writer(
                                 {
                                     (input, Vec::new())
                                 } else {
-                                    align_delta_save_as_table_input(
+                                    let (pre_input, effective_cols) =
+                                        if let SinkMode::OverwriteUsing { columns, .. } =
+                                            &effective_sink_mode
+                                        {
+                                            let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+                                                session_ctx,
+                                                state: &state,
+                                                config,
+                                                target_columns: &live_cols,
+                                                table_properties: &live_props,
+                                                partition_by: &live_parts,
+                                                columns,
+                                                by_name: true,
+                                                sql_insert: false,
+                                                merge_schema,
+                                            };
+                                            crate::services::replace_matching::prepare_replace_matching_input(
+                                                &rm_ctx, input,
+                                            )?
+                                        } else {
+                                            (input, live_cols)
+                                        };
+                                    let (aligned, tracked) = align_delta_save_as_table_input(
                                         session_ctx,
                                         config,
                                         Arc::clone(&kernels),
-                                        input,
-                                        &live_cols,
+                                        pre_input,
+                                        &effective_cols,
                                         merge_schema,
                                         has_replace_where,
                                         &replace_on_originals,
                                     )
-                                    .await?
+                                    .await?;
+                                    if let SinkMode::OverwriteUsing {
+                                        columns,
+                                        case_sensitive,
+                                        source_keys,
+                                    } = &mut effective_sink_mode
+                                    {
+                                        *source_keys = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                                            columns,
+                                            raw_input_schema.as_ref(),
+                                            aligned.schema().as_ref(),
+                                            *case_sensitive,
+                                        )?;
+                                    }
+                                    (aligned, tracked)
                                 };
                                 let out_parts = if partition_by.is_empty() {
                                     live_parts
@@ -6676,16 +6919,23 @@ async fn prepare_physical_writer(
                     let has_selective_overwrite = has_replace_matching_options(&write.options)
                         || find_option_ci(&write.options, &["replaceWhere", "replace_where"])
                             .is_some();
-                    let inferred_cols = if format.eq_ignore_ascii_case("delta")
+                    let inferred = if format.eq_ignore_ascii_case("delta")
                         && !path.is_empty()
                         && has_selective_overwrite
                     {
-                        infer_lake_path_metadata(session_ctx, &state, config, &format, &path)
-                            .await
-                            .map(|(cols, _, _)| cols)
+                        infer_lake_path_metadata(session_ctx, &state, config, &format, &path).await
                     } else {
                         None
                     };
+                    let inferred_cols = inferred.as_ref().map(|(cols, _, _)| cols.clone());
+                    let inferred_parts = inferred
+                        .as_ref()
+                        .map(|(_, parts, _)| parts.clone())
+                        .unwrap_or_default();
+                    let inferred_props = inferred
+                        .as_ref()
+                        .map(|(_, _, props)| props.clone())
+                        .unwrap_or_default();
                     if format.eq_ignore_ascii_case("delta")
                         && matches!(sink_mode, SinkMode::Overwrite)
                         && find_option_ci(&write.options, &["replaceOn", "replace_on"]).is_some()
@@ -6710,7 +6960,7 @@ async fn prepare_physical_writer(
                     let overwrite_schema =
                         find_option_ci(&write.options, &["overwriteSchema", "overwrite_schema"])
                             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    let (sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
+                    let (mut sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
                         session_ctx,
                         config,
                         Arc::clone(&kernels),
@@ -6730,17 +6980,51 @@ async fn prepare_physical_writer(
                         )
                         && !overwrite_schema
                     {
+                        let (pre_input, effective_cols) =
+                            if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
+                                let rm_ctx =
+                                    crate::services::replace_matching::ReplaceMatchingContext {
+                                        session_ctx,
+                                        state: &state,
+                                        config,
+                                        target_columns,
+                                        table_properties: &inferred_props,
+                                        partition_by: &inferred_parts,
+                                        columns,
+                                        by_name: true,
+                                        sql_insert: false,
+                                        merge_schema,
+                                    };
+                                crate::services::replace_matching::prepare_replace_matching_input(
+                                    &rm_ctx, input,
+                                )?
+                            } else {
+                                (input, target_columns.to_vec())
+                            };
                         let (aligned, _) = align_delta_save_as_table_input(
                             session_ctx,
                             config,
                             Arc::clone(&kernels),
-                            input,
-                            target_columns,
+                            pre_input,
+                            &effective_cols,
                             merge_schema,
                             true,
                             &replace_on_originals,
                         )
                         .await?;
+                        if let SinkMode::OverwriteUsing {
+                            columns,
+                            case_sensitive,
+                            source_keys,
+                        } = &mut sink_mode
+                        {
+                            *source_keys = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                                columns,
+                                raw_input_schema.as_ref(),
+                                aligned.schema().as_ref(),
+                                *case_sensitive,
+                            )?;
+                        }
                         aligned
                     } else if let Some(target_columns) = inferred_cols.as_deref() {
                         align_delta_path_input_case_insensitive(

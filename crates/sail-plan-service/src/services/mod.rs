@@ -5,6 +5,7 @@ mod dml;
 mod function;
 mod procedure;
 mod pushdown;
+mod replace_matching;
 mod source;
 
 pub use crate::services::command::resolve_command_action;
