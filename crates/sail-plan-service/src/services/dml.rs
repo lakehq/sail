@@ -1075,7 +1075,12 @@ async fn resolve_row_level_target(
                 .map(|fields| fields.into_iter().map(|f| f.column).collect::<Vec<_>>())
                 .filter(|v| !v.is_empty())
                 .unwrap_or(partition_cols);
-            (metadata.schema, metadata.properties, parts)
+            let merged_schema = merge_catalog_default_metadata(
+                &metadata.schema,
+                &catalog_schema,
+                config.case_sensitive,
+            );
+            (merged_schema, metadata.properties, parts)
         }
         Err(_) => (catalog_schema, catalog_properties, partition_cols),
     };
@@ -1840,9 +1845,13 @@ pub(crate) async fn resolve_merge(
                                 } else {
                                     spec::Expr::Literal(spec::Literal::Null)
                                 }
-                            } else if spec_expr_contains_default(v) {
+                            } else if spec_expr_contains_unshadowed_default(
+                                v,
+                                &[source_schema.as_ref()],
+                                config.case_sensitive,
+                            ) {
                                 return Err(PlanServiceError::InvalidInput(
-                                    "DEFAULT must be a standalone MERGE assignment value"
+                                    "DEFAULT can only be used as a standalone expression, not inside a complex expression"
                                         .to_string(),
                                 ));
                             } else {
@@ -2134,6 +2143,119 @@ fn validate_merge_clause_order(clauses: &[spec::MergeClause]) -> PlanServiceResu
         }
     }
     Ok(())
+}
+
+fn merge_catalog_default_metadata(
+    inferred: &Arc<arrow_schema::Schema>,
+    catalog: &Arc<arrow_schema::Schema>,
+    case_sensitive: bool,
+) -> Arc<arrow_schema::Schema> {
+    let mut changed = false;
+    let fields: Vec<Arc<arrow_schema::Field>> = inferred
+        .fields()
+        .iter()
+        .map(|field| {
+            let features =
+                sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
+            if features.current_default().is_some() {
+                return Arc::clone(field);
+            }
+            let catalog_field = catalog.fields().iter().find(|cf| {
+                if case_sensitive {
+                    cf.name() == field.name()
+                } else {
+                    cf.name().eq_ignore_ascii_case(field.name())
+                }
+            });
+            let Some(cf) = catalog_field else {
+                return Arc::clone(field);
+            };
+            let cf_features =
+                sail_common_datafusion::column_features::ColumnFeatures::from_field(cf);
+            if cf_features.current_default().is_none() {
+                return Arc::clone(field);
+            }
+            let mut merged_meta: HashMap<String, String> = field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (k, v) in cf.metadata() {
+                merged_meta.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            changed = true;
+            Arc::new(field.as_ref().clone().with_metadata(merged_meta))
+        })
+        .collect();
+    if changed {
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            inferred.metadata().clone(),
+        ))
+    } else {
+        Arc::clone(inferred)
+    }
+}
+
+fn spec_expr_contains_unshadowed_default(
+    expr: &spec::Expr,
+    scope_schemas: &[&arrow_schema::Schema],
+    case_sensitive: bool,
+) -> bool {
+    if is_default_column_assignment(expr, scope_schemas, case_sensitive) {
+        return true;
+    }
+    match expr {
+        spec::Expr::UnresolvedFunction(f) => {
+            f.arguments
+                .iter()
+                .any(|e| spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive))
+                || f.named_arguments.iter().any(|(_, e)| {
+                    spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive)
+                })
+                || f.filter.as_deref().is_some_and(|e| {
+                    spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive)
+                })
+        }
+        spec::Expr::Alias { expr, .. }
+        | spec::Expr::Cast { expr, .. }
+        | spec::Expr::IsNull(expr)
+        | spec::Expr::IsNotNull(expr)
+        | spec::Expr::IsTrue(expr)
+        | spec::Expr::IsNotTrue(expr)
+        | spec::Expr::IsFalse(expr)
+        | spec::Expr::IsNotFalse(expr)
+        | spec::Expr::IsUnknown(expr)
+        | spec::Expr::IsNotUnknown(expr) => {
+            spec_expr_contains_unshadowed_default(expr, scope_schemas, case_sensitive)
+        }
+        spec::Expr::UnresolvedExtractValue { child, extraction } => {
+            spec_expr_contains_unshadowed_default(child, scope_schemas, case_sensitive)
+                || spec_expr_contains_unshadowed_default(extraction, scope_schemas, case_sensitive)
+        }
+        spec::Expr::InList { expr, list, .. } => {
+            spec_expr_contains_unshadowed_default(expr, scope_schemas, case_sensitive)
+                || list.iter().any(|e| {
+                    spec_expr_contains_unshadowed_default(e, scope_schemas, case_sensitive)
+                })
+        }
+        spec::Expr::Between {
+            expr, low, high, ..
+        } => {
+            spec_expr_contains_unshadowed_default(expr, scope_schemas, case_sensitive)
+                || spec_expr_contains_unshadowed_default(low, scope_schemas, case_sensitive)
+                || spec_expr_contains_unshadowed_default(high, scope_schemas, case_sensitive)
+        }
+        spec::Expr::IsDistinctFrom { left, right }
+        | spec::Expr::IsNotDistinctFrom { left, right } => {
+            spec_expr_contains_unshadowed_default(left, scope_schemas, case_sensitive)
+                || spec_expr_contains_unshadowed_default(right, scope_schemas, case_sensitive)
+        }
+        spec::Expr::LambdaFunction { function, .. } => {
+            spec_expr_contains_unshadowed_default(function, scope_schemas, case_sensitive)
+        }
+        _ => false,
+    }
 }
 
 fn spec_expr_contains_default(expr: &spec::Expr) -> bool {
@@ -3419,9 +3541,14 @@ async fn resolve_merge_update_assignments(
             } else {
                 spec::Expr::Literal(spec::Literal::Null)
             }
-        } else if spec_expr_contains_default(val_expr) {
+        } else if spec_expr_contains_unshadowed_default(
+            val_expr,
+            &scope_schemas,
+            config.case_sensitive,
+        ) {
             return Err(PlanServiceError::InvalidInput(
-                "DEFAULT must be a standalone MERGE assignment value".to_string(),
+                "DEFAULT can only be used as a standalone expression, not inside a complex expression"
+                    .to_string(),
             ));
         } else {
             val_expr.clone()

@@ -37,7 +37,8 @@ use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
-    TableColumnStatus, TableKind, TemporaryViewPlan, UnifiedViewCapturedSource,
+    TableColumnStatus, TableKind, TemporaryViewPlan, TemporaryViewSource,
+    UnifiedViewCapturedSource,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
@@ -301,6 +302,19 @@ pub async fn resolve_command_action(
             definition,
         } => {
             let manager = context.extension::<CatalogManager>()?;
+            let source = match &definition.input.node {
+                spec::QueryNode::Read {
+                    read_type: spec::ReadType::DataSource(data_source),
+                    ..
+                } => data_source
+                    .format
+                    .clone()
+                    .map(|format| TemporaryViewSource {
+                        format,
+                        options: data_source.options.clone(),
+                    }),
+                _ => None,
+            };
             let mut inlined_def = definition.clone();
             let mut captured_sources = Vec::new();
             let inlined_input = inline_temp_views_in_query(
@@ -319,6 +333,7 @@ pub async fn resolve_command_action(
                 is_global: *is_global,
                 definition: inlined_def,
                 captured_sources,
+                source,
             });
             (schema, CommandEffect::SessionState, builder)
         }
@@ -336,7 +351,24 @@ pub async fn resolve_command_action(
             let mut columns = convert_table_columns(&definition.columns)?;
             let (partition_by, extra_part_cols) =
                 convert_partition_columns(&definition.partition_by)?;
-            columns.extend(extra_part_cols);
+            for part_col in extra_part_cols {
+                if let Some(existing) = columns.iter().find(|c| {
+                    if config.case_sensitive {
+                        c.name == part_col.name
+                    } else {
+                        spark_case_insensitive_name_eq(&c.name, &part_col.name)
+                    }
+                }) {
+                    if existing.data_type != part_col.data_type {
+                        return Err(PlanServiceError::InvalidInput(format!(
+                            "partition column '{}' has incompatible type",
+                            part_col.name
+                        )));
+                    }
+                } else {
+                    columns.push(part_col);
+                }
+            }
             for col in &columns {
                 if let Some(identity) = &col.identity {
                     if col.data_type != arrow_schema::DataType::Int64 {
@@ -690,6 +722,35 @@ pub async fn resolve_command_action(
             definition,
             query: _,
         } => {
+            if !definition.columns.is_empty() {
+                return Err(PlanServiceError::InvalidInput(
+                    "Schema may not be specified in a Create Table As Select".to_string(),
+                ));
+            }
+            if definition.row_format.is_some() {
+                return Err(PlanServiceError::InvalidInput(
+                    "ROW FORMAT in CREATE TABLE AS SELECT statement is not supported".to_string(),
+                ));
+            }
+            if !definition.sort_by.is_empty() {
+                return Err(PlanServiceError::InvalidInput(
+                    "SORT_BY in CREATE TABLE AS SELECT statement is not supported".to_string(),
+                ));
+            }
+            if definition.bucket_by.is_some() {
+                return Err(PlanServiceError::InvalidInput(
+                    "BUCKET_BY in CREATE TABLE AS SELECT statement is not supported".to_string(),
+                ));
+            }
+            let format = table_file_format_string(
+                definition.file_format.as_ref(),
+                &config.default_table_file_format,
+            );
+            if definition.cluster_by.is_some() && !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanServiceError::InvalidInput(
+                    "CLUSTER BY is only supported for Delta Lake tables".to_string(),
+                ));
+            }
             let schema = Arc::new(arrow_schema::Schema::empty());
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
                 action: WriteAction::CreateTableAsSelect {
@@ -1215,7 +1276,7 @@ async fn resolve_create_or_replace_location_with_reservation(
     Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
 )> {
     if let Some(loc) = explicit_location {
-        return Ok((normalize_table_location_url(loc)?, None));
+        return Ok((loc.to_string(), None));
     }
     if is_replace
         && let Ok(status) = manager.get_table(table.parts()).await
@@ -2549,6 +2610,7 @@ struct CreateTempViewBuilder {
     is_global: bool,
     definition: spec::TemporaryViewDefinition,
     captured_sources: Vec<UnifiedViewCapturedSource>,
+    source: Option<TemporaryViewSource>,
 }
 
 #[async_trait]
@@ -2629,6 +2691,7 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
             self.definition.replace,
             self.definition.comment.clone(),
             self.definition.properties.clone(),
+            self.source.clone(),
         )))
     }
 }
@@ -2645,6 +2708,7 @@ struct CreateUnifiedTempViewExec {
     replace: bool,
     comment: Option<String>,
     properties: Vec<(String, String)>,
+    source: Option<TemporaryViewSource>,
     output_schema: Arc<arrow_schema::Schema>,
     plan_properties: Arc<PlanProperties>,
 }
@@ -2662,6 +2726,7 @@ impl CreateUnifiedTempViewExec {
         replace: bool,
         comment: Option<String>,
         properties: Vec<(String, String)>,
+        source: Option<TemporaryViewSource>,
     ) -> Self {
         let output_schema = bool_result_schema();
         let plan_properties = Arc::new(PlanProperties::new(
@@ -2681,6 +2746,7 @@ impl CreateUnifiedTempViewExec {
             replace,
             comment,
             properties,
+            source,
             output_schema,
             plan_properties,
         }
@@ -2746,7 +2812,7 @@ impl ExecutionPlan for CreateUnifiedTempViewExec {
             replace: self.replace,
             comment: self.comment.clone(),
             properties: self.properties.clone(),
-            source: None,
+            source: self.source.clone(),
         };
         let output_schema = Arc::clone(&self.output_schema);
         let stream_schema = Arc::clone(&output_schema);
@@ -5229,12 +5295,16 @@ async fn prepare_physical_writer(
                 )
                 .await;
             }
+            let explicit_location = definition
+                .location
+                .as_deref()
+                .or_else(|| find_option_ci(&definition.options, &["path"]));
             let location = resolve_create_or_replace_location(
                 session_ctx,
                 manager.as_ref(),
                 config,
                 &table,
-                definition.location.as_deref(),
+                explicit_location,
                 definition.mode.is_replace(),
             )
             .await
@@ -5289,6 +5359,13 @@ async fn prepare_physical_writer(
             )?;
             let table_parts: Vec<String> = table.into();
             let manager = task_ctx.extension::<CatalogManager>()?;
+            if definition.mode == spec::CreateTableMode::CreateIfNotExists
+                && manager.get_table(&table_parts).await.is_ok()
+            {
+                return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                    Arc::new(arrow_schema::Schema::empty()),
+                )));
+            }
             let create_options = CreateTableOptions {
                 columns,
                 comment: definition.comment,
@@ -5301,7 +5378,11 @@ async fn prepare_physical_writer(
                 cluster_by,
                 mode: definition.mode,
                 properties: properties.clone(),
-                is_external: definition.external,
+                is_external: definition.external
+                    || spec::has_path_or_location(
+                        definition.location.as_deref(),
+                        &definition.options,
+                    ),
                 is_write_precondition: true,
             };
             if format.eq_ignore_ascii_case("iceberg")
@@ -5932,15 +6013,24 @@ async fn prepare_physical_writer(
                         .to_ascii_lowercase();
                     let p = path_arg.as_str();
                     let raw_input_schema = input.schema();
+                    let merge_schema =
+                        find_option_ci(&write.options, &["mergeSchema", "merge_schema"])
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                    let overwrite_schema =
+                        find_option_ci(&write.options, &["overwriteSchema", "overwrite_schema"])
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                     let has_selective_overwrite = has_replace_matching_options(&write.options)
                         || find_option_ci(&write.options, &["replaceWhere", "replace_where"])
                             .is_some();
-                    let inferred =
-                        if format.eq_ignore_ascii_case("delta") && has_selective_overwrite {
-                            infer_lake_path_metadata(session_ctx, &state, config, &format, p).await
-                        } else {
-                            None
-                        };
+                    let inferred = if format.eq_ignore_ascii_case("delta")
+                        && (has_selective_overwrite
+                            || (!overwrite_schema
+                                && matches!(sink_mode, SinkMode::Append | SinkMode::Overwrite)))
+                    {
+                        infer_lake_path_metadata(session_ctx, &state, config, &format, p).await
+                    } else {
+                        None
+                    };
                     let inferred_cols = inferred.as_ref().map(|(cols, _, _)| cols.clone());
                     let inferred_parts = inferred
                         .as_ref()
@@ -5968,12 +6058,6 @@ async fn prepare_physical_writer(
                             ))
                         })
                         .unwrap_or_else(|| Arc::clone(&raw_input_schema));
-                    let merge_schema =
-                        find_option_ci(&write.options, &["mergeSchema", "merge_schema"])
-                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                    let overwrite_schema =
-                        find_option_ci(&write.options, &["overwriteSchema", "overwrite_schema"])
-                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                     let (mut sink_mode, replace_on_originals) = resolve_effective_overwrite_mode(
                         session_ctx,
                         config,
@@ -6040,7 +6124,27 @@ async fn prepare_physical_writer(
                             )?;
                         }
                         aligned
-                    } else if let Some(target_columns) = inferred_cols.as_deref() {
+                    } else if let Some(target_columns) = inferred_cols.as_deref()
+                        && !overwrite_schema
+                        && target_columns
+                            .iter()
+                            .any(|c| c.generated_always_as.is_some())
+                    {
+                        let (aligned, _) = align_delta_save_as_table_input(
+                            session_ctx,
+                            config,
+                            Arc::clone(&kernels),
+                            input,
+                            target_columns,
+                            merge_schema,
+                            has_selective_overwrite,
+                            &replace_on_originals,
+                        )
+                        .await?;
+                        aligned
+                    } else if let Some(target_columns) = inferred_cols.as_deref()
+                        && has_selective_overwrite
+                    {
                         align_delta_path_input_case_insensitive(
                             input,
                             target_columns,
@@ -6315,6 +6419,37 @@ async fn prepare_physical_writer(
                                         partition_by,
                                         properties,
                                     ),
+                                    TableKind::TemporaryView {
+                                        columns,
+                                        source: Some(src),
+                                        ..
+                                    }
+                                    | TableKind::GlobalTemporaryView {
+                                        columns,
+                                        source: Some(src),
+                                        ..
+                                    } => {
+                                        let path = src
+                                            .options
+                                            .iter()
+                                            .rev()
+                                            .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                                            .map(|(_, v)| v.clone())
+                                            .ok_or_else(|| {
+                                                DataFusionError::Plan(
+                                                    "temporary view source has no path option"
+                                                        .to_string(),
+                                                )
+                                            })?;
+                                        effective_options.extend(src.options);
+                                        (
+                                            src.format.to_ascii_lowercase(),
+                                            path,
+                                            columns,
+                                            Vec::new(),
+                                            Vec::new(),
+                                        )
+                                    }
                                     _ => {
                                         return Err(DataFusionError::Plan(
                                             "table does not have a writable location".to_string(),
@@ -7363,6 +7498,36 @@ async fn prepare_physical_writer(
                                 partition_by,
                                 properties,
                             ),
+                            TableKind::TemporaryView {
+                                columns,
+                                source: Some(src),
+                                ..
+                            }
+                            | TableKind::GlobalTemporaryView {
+                                columns,
+                                source: Some(src),
+                                ..
+                            } => {
+                                let path = src
+                                    .options
+                                    .iter()
+                                    .rev()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                                    .map(|(_, v)| v.clone())
+                                    .ok_or_else(|| {
+                                        DataFusionError::Plan(
+                                            "temporary view source has no path option".to_string(),
+                                        )
+                                    })?;
+                                effective_options.extend(src.options);
+                                (
+                                    src.format.to_ascii_lowercase(),
+                                    path,
+                                    columns,
+                                    Vec::new(),
+                                    Vec::new(),
+                                )
+                            }
                             _ => {
                                 return Err(DataFusionError::Plan(
                                     "target table does not have a writable location".to_string(),
@@ -9585,8 +9750,33 @@ pub(crate) async fn lookup_insert_target_columns(
             }
             columns
         }
-        TableKind::TemporaryView { columns, .. }
-        | TableKind::GlobalTemporaryView { columns, .. } => columns,
+        TableKind::TemporaryView {
+            columns, source, ..
+        }
+        | TableKind::GlobalTemporaryView {
+            columns, source, ..
+        } => {
+            if let Some(src) = source
+                && let Some(path) = src
+                    .options
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                    .map(|(_, v)| v.as_str())
+                && let Some((refreshed, _, _)) = infer_lake_path_metadata(
+                    session_ctx,
+                    &state,
+                    config,
+                    &src.format.to_ascii_lowercase(),
+                    path,
+                )
+                .await
+                && !refreshed.is_empty()
+            {
+                return merge_refreshed_target_columns(refreshed, &columns, config.case_sensitive);
+            }
+            columns
+        }
         _ => Vec::new(),
     }
 }

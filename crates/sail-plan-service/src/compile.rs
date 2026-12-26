@@ -34,8 +34,10 @@ pub async fn analyze_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
     let plan_context = config.next_plan_context();
-    let resolved_plan = resolve_insert_defaults_in_plan(context, config, plan).await?;
-    let effective_plan = resolved_plan.as_ref().unwrap_or(plan);
+    let qualified_plan = qualify_write_target_in_plan(context, plan).await;
+    let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
+    let resolved_plan = resolve_insert_defaults_in_plan(context, config, effective_plan).await?;
+    let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
     let resolved_pivots =
         resolve_dynamic_pivots_in_plan(context, config, Arc::clone(&kernels), effective_plan)
             .await?;
@@ -73,8 +75,10 @@ pub async fn compile_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
     let plan_context = config.next_plan_context();
-    let resolved_plan = resolve_insert_defaults_in_plan(context, config, plan).await?;
-    let effective_plan = resolved_plan.as_ref().unwrap_or(plan);
+    let qualified_plan = qualify_write_target_in_plan(context, plan).await;
+    let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
+    let resolved_plan = resolve_insert_defaults_in_plan(context, config, effective_plan).await?;
+    let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
     let resolved_pivots =
         resolve_dynamic_pivots_in_plan(context, config, Arc::clone(&kernels), effective_plan)
             .await?;
@@ -219,6 +223,61 @@ fn collect_reachable_source_keys(
             }
         })
         .collect()
+}
+
+/// Resolves the target table name of `saveAsTable` writes against the session catalog and
+/// database active at statement start, before source resolution can trigger mid-statement
+/// database changes.
+async fn qualify_write_target_in_plan(
+    context: &SessionContext,
+    plan: &spec::Plan,
+) -> Option<spec::Plan> {
+    let spec::Plan::Command(cmd) = plan else {
+        return None;
+    };
+    let spec::CommandNode::Write(write) = &cmd.node else {
+        return None;
+    };
+    let spec::SaveType::Table {
+        table,
+        save_method: spec::TableSaveMethod::SaveAsTable,
+    } = &write.save_type
+    else {
+        return None;
+    };
+    let manager = sail_common_datafusion::extension::SessionExtensionAccessor::extension::<
+        sail_catalog::manager::CatalogManager,
+    >(context)
+    .ok()?;
+    let is_path_table = manager
+        .delta_table_path(table.parts())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+        || (table.parts().len() == 2
+            && sail_common_datafusion::extension::SessionExtensionAccessor::extension::<
+                sail_common_datafusion::datasource::DataSourceRegistry,
+            >(context)
+            .ok()
+            .and_then(|reg| {
+                reg.get_lake_source(&table.parts()[0].as_ref().to_ascii_lowercase())
+                    .ok()
+            })
+            .is_some());
+    if is_path_table {
+        return None;
+    }
+    let parts: Vec<String> = table.clone().into();
+    let fqn = manager.resolve_fully_qualified_object_name(&parts).ok()?;
+    let mut cloned = plan.clone();
+    if let spec::Plan::Command(ref mut cloned_cmd) = cloned
+        && let spec::CommandNode::Write(ref mut cloned_write) = cloned_cmd.node
+        && let spec::SaveType::Table { ref mut table, .. } = cloned_write.save_type
+    {
+        *table = spec::ObjectName::from(fqn);
+    }
+    Some(cloned)
 }
 
 /// Resolves `spec::Expr::DefaultColumnValue` inside `INSERT INTO ... VALUES` / `Project` inputs

@@ -1485,6 +1485,11 @@ fn build_positional_struct_rename_type(
     from: &arrow_schema::DataType,
     to: &arrow_schema::DataType,
 ) -> arrow_schema::DataType {
+    if sail_common_datafusion::variant::is_marked_variant_storage_type(from)
+        && sail_common_datafusion::variant::is_marked_variant_storage_type(to)
+    {
+        return from.clone();
+    }
     match (from, to) {
         (
             arrow_schema::DataType::Struct(src_fields),
@@ -2116,6 +2121,105 @@ fn build_physical_cast_with_interval_meta(
                         arrow_schema::DataType::Date32,
                         Some(options),
                     )))
+                };
+            }
+            (
+                from,
+                arrow_schema::DataType::Timestamp(time_unit, _)
+                | arrow_schema::DataType::Duration(time_unit),
+            ) if from.is_numeric() => {
+                let multiplier = match time_unit {
+                    arrow_schema::TimeUnit::Second => 1_i64,
+                    arrow_schema::TimeUnit::Millisecond => 1_000_i64,
+                    arrow_schema::TimeUnit::Microsecond => 1_000_000_i64,
+                    arrow_schema::TimeUnit::Nanosecond => 1_000_000_000_i64,
+                };
+                let scaled: Arc<dyn PhysicalExpr> = if from.is_integer() {
+                    let as_i64: Arc<dyn PhysicalExpr> =
+                        if matches!(from, arrow_schema::DataType::Int64) {
+                            child
+                        } else {
+                            Arc::new(CastExpr::new(child, arrow_schema::DataType::Int64, None))
+                        };
+                    if multiplier == 1 {
+                        as_i64
+                    } else {
+                        Arc::new(BinaryExpr::new(
+                            as_i64,
+                            Operator::Multiply,
+                            Arc::new(Literal::new(ScalarValue::Int64(Some(multiplier)))),
+                        ))
+                    }
+                } else {
+                    let as_f64: Arc<dyn PhysicalExpr> =
+                        if matches!(from, arrow_schema::DataType::Float64) {
+                            child
+                        } else {
+                            Arc::new(CastExpr::new(child, arrow_schema::DataType::Float64, None))
+                        };
+                    let prod: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                        as_f64,
+                        Operator::Multiply,
+                        Arc::new(Literal::new(ScalarValue::Float64(Some(multiplier as f64)))),
+                    ));
+                    Arc::new(CastExpr::new(prod, arrow_schema::DataType::Int64, None))
+                };
+                return if is_try || !ansi_mode {
+                    Ok(Arc::new(TryCastExpr::new(scaled, target_type)))
+                } else {
+                    let options = CastOptions {
+                        safe: false,
+                        ..CastOptions::default()
+                    };
+                    Ok(Arc::new(CastExpr::new(scaled, target_type, Some(options))))
+                };
+            }
+            (
+                arrow_schema::DataType::Timestamp(time_unit, _)
+                | arrow_schema::DataType::Duration(time_unit),
+                to,
+            ) if to.is_numeric() => {
+                let multiplier = match time_unit {
+                    arrow_schema::TimeUnit::Second => 1_i64,
+                    arrow_schema::TimeUnit::Millisecond => 1_000_i64,
+                    arrow_schema::TimeUnit::Microsecond => 1_000_000_i64,
+                    arrow_schema::TimeUnit::Nanosecond => 1_000_000_000_i64,
+                };
+                let raw_i64: Arc<dyn PhysicalExpr> =
+                    Arc::new(CastExpr::new(child, arrow_schema::DataType::Int64, None));
+                let seconds: Arc<dyn PhysicalExpr> = if to.is_integer() {
+                    if multiplier == 1 {
+                        raw_i64
+                    } else {
+                        Arc::new(BinaryExpr::new(
+                            raw_i64,
+                            Operator::Divide,
+                            Arc::new(Literal::new(ScalarValue::Int64(Some(multiplier)))),
+                        ))
+                    }
+                } else {
+                    let raw_f64: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+                        raw_i64,
+                        arrow_schema::DataType::Float64,
+                        None,
+                    ));
+                    Arc::new(BinaryExpr::new(
+                        raw_f64,
+                        Operator::Divide,
+                        Arc::new(Literal::new(ScalarValue::Float64(Some(multiplier as f64)))),
+                    ))
+                };
+                if seconds.data_type(schema).ok().as_ref() == Some(&target_type) {
+                    return Ok(seconds);
+                }
+                return if is_try || !ansi_mode {
+                    Ok(Arc::new(TryCastExpr::new(seconds, target_type)))
+                } else {
+                    let options = CastOptions {
+                        safe: false,
+                        ..CastOptions::default()
+                    };
+                    Ok(Arc::new(CastExpr::new(seconds, target_type, Some(options))))
                 };
             }
             (

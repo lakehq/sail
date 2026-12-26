@@ -654,7 +654,16 @@ fn replace_matching_cast(
                 Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
                 vec![value, Expr::Lambda(Lambda::new(vec![parameter], body))],
             ));
-            cast(transformed, to.clone())
+            let cast_target = match to {
+                DataType::List(t_elem) if !t_elem.is_nullable() => {
+                    DataType::List(Arc::new(t_elem.as_ref().clone().with_nullable(true)))
+                }
+                DataType::LargeList(t_elem) if !t_elem.is_nullable() => {
+                    DataType::LargeList(Arc::new(t_elem.as_ref().clone().with_nullable(true)))
+                }
+                other => other.clone(),
+            };
+            cast(transformed, cast_target)
         }
         (DataType::Map(s, _), DataType::Map(t, _)) => {
             let entries = ScalarUDF::from(MapEntries::new()).call(vec![value]);
@@ -665,7 +674,7 @@ fn replace_matching_cast(
             );
             let t_list = Field::new(
                 "entries",
-                DataType::List(Arc::clone(t)),
+                DataType::List(Arc::new(t.as_ref().clone().with_nullable(true))),
                 to_field.is_nullable(),
             );
             let Some(converted) = replace_matching_cast(ctx, entries, &s_list, &t_list)? else {
@@ -1250,6 +1259,11 @@ fn unique_struct_field_names(data_type: &DataType) -> DataType {
 }
 
 fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
+    if sail_common_datafusion::variant::is_marked_variant_storage_type(from)
+        && sail_common_datafusion::variant::is_marked_variant_storage_type(to)
+    {
+        return from.clone();
+    }
     match (from, to) {
         (DataType::Struct(src), DataType::Struct(dst)) if src.len() == dst.len() => {
             let fields = src
