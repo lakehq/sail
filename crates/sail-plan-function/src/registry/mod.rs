@@ -615,7 +615,8 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             context.input_schema.as_ref(),
             &plan_config.session_timezone,
             Arc::new(ConfigOptions::default()),
-        );
+        )
+        .with_operation_timestamp_microseconds(context.operation_timestamp_microseconds);
         let expression = recipe.to_physical_expr(&phys_ctx)?;
         Ok(ScalarFunctionKernel { expression })
     }

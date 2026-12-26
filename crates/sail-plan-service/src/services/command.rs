@@ -616,8 +616,10 @@ pub async fn resolve_command_action(
             let target = if let Some(delta_path) = manager.delta_table_path(table.parts()).await? {
                 CloneTarget::Path(delta_path.to_string())
             } else {
-                let default_location =
-                    resolve_default_table_location(context, config, table).await?;
+                let default_location = match &definition.location {
+                    Some(loc) => loc.clone(),
+                    None => resolve_default_table_location(context, config, table).await?,
+                };
                 CloneTarget::Table {
                     name: table.clone().into(),
                     default_location,
@@ -1497,8 +1499,10 @@ async fn resolve_default_table_location_with_reservation(
         return Ok((unique_location()?, None));
     };
     if occupied {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{raw_location}'."
+        return Err(PlanServiceError::DataFusion(DataFusionError::Plan(
+            format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{raw_location}'."
+            ),
         )));
     }
     Ok((normalized_location, Some(reservation)))
@@ -2777,20 +2781,28 @@ impl PinnedPlanBuilder for CreateTempViewBuilder {
         };
         let stored_query = if !orig_schema.fields().is_empty()
             && has_unique_case_insensitive_fields(orig_schema.as_ref())
-            && query_may_change_output_columns(&self.definition.input)
+            && (query_may_change_output_columns(&self.definition.input)
+                || !self.captured_sources.is_empty())
         {
             let expressions = orig_schema
                 .fields()
                 .iter()
                 .zip(schema.fields().iter())
-                .map(|(orig_f, out_f)| spec::Expr::Alias {
-                    expr: Box::new(spec::Expr::UnresolvedAttribute {
-                        name: spec::ObjectName::bare(orig_f.name().clone()),
-                        plan_id: None,
-                        is_metadata_column: false,
-                    }),
-                    name: vec![spec::Identifier::from(out_f.name().clone())],
-                    metadata: None,
+                .map(|(orig_f, out_f)| {
+                    let metadata = out_f
+                        .metadata()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Vec<_>>();
+                    spec::Expr::Alias {
+                        expr: Box::new(spec::Expr::UnresolvedAttribute {
+                            name: spec::ObjectName::bare(orig_f.name().clone()),
+                            plan_id: None,
+                            is_metadata_column: false,
+                        }),
+                        name: vec![spec::Identifier::from(out_f.name().clone())],
+                        metadata: Some(metadata),
+                    }
                 })
                 .collect();
             spec::QueryPlan::new(spec::QueryNode::Project {
@@ -4003,14 +4015,27 @@ impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
             spec::CreateTableMode::Create => SinkMode::ErrorIfExists,
             spec::CreateTableMode::CreateIfNotExists => SinkMode::IgnoreIfExists,
             spec::CreateTableMode::Replace | spec::CreateTableMode::CreateOrReplace => {
-                SinkMode::Overwrite
+                SinkMode::ReplaceTableDefinition(Box::new(TableDefinitionReplace {
+                    columns: self
+                        .columns
+                        .iter()
+                        .map(LakeSourceCreateTableColumn::from)
+                        .collect(),
+                    comment: self.comment.clone(),
+                    properties: self.properties.clone(),
+                    partition_by: self.partition_by.clone(),
+                    replace_metadata: true,
+                    existing_catalog_schema: None,
+                }))
             }
         };
         let mut properties = self.properties.clone();
-        if let Some(comment) = &self.comment {
+        if !self.mode.is_replace()
+            && let Some(comment) = &self.comment
+        {
             properties.push(("comment".to_string(), comment.clone()));
         }
-        let writer = build_streaming_writer(
+        let writer = build_streaming_writer_metadata_only(
             &self.context,
             state,
             &ServicePlanConfig::default(),
@@ -7251,8 +7276,12 @@ async fn prepare_physical_writer(
                                 SinkMode::ErrorIfExists => SinkMode::Append,
                                 other => other,
                             };
+                            let iceberg_merge_schema =
+                                find_option_ci(&write.options, &["mergeSchema", "merge_schema"])
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                             let input = if matches!(write.mode, Some(spec::SaveMode::Append))
                                 && out_fmt.eq_ignore_ascii_case("iceberg")
+                                && !iceberg_merge_schema
                                 && let Some(existing_status) = existing_table.as_ref()
                                 && let TableKind::Table {
                                     columns: existing_cols,
@@ -8236,6 +8265,58 @@ async fn build_streaming_writer_with_identities(
         None,
     )
     .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn build_streaming_writer_metadata_only(
+    context: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    input: Arc<dyn ExecutionPlan>,
+    format: String,
+    path: String,
+    mode: SinkMode,
+    table_properties: Vec<(String, String)>,
+    mut options: Vec<(String, String)>,
+    partition_by: Vec<CatalogPartitionField>,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+    sql_insert: bool,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let registry = context.extension::<DataSourceRegistry>()?;
+    let data_source = registry.get_data_source(&format)?;
+    if !options.iter().any(|(k, _)| k.eq_ignore_ascii_case("path")) {
+        options.push(("path".to_string(), path.clone()));
+    }
+    let mut option_layers = vec![OptionLayer::TableLocation { value: path }];
+    if !table_properties.is_empty() {
+        option_layers.push(OptionLayer::TablePropertyList {
+            items: table_properties,
+        });
+    }
+    if !config.lakehouse_options.is_empty() {
+        option_layers.push(OptionLayer::OptionList {
+            items: config.lakehouse_options.clone(),
+        });
+    }
+    option_layers.push(OptionLayer::OptionList { items: options });
+    let sink_info = PhysicalSinkInfo {
+        input,
+        identity_columns_to_track: Vec::new(),
+        sql_insert,
+        metadata_only: true,
+        mode,
+        delta_append_predicate: None,
+        partition_by,
+        bucket_by: None,
+        sort_order: Vec::new(),
+        cluster_by: None,
+        options: option_layers,
+        lakehouse_table,
+        snapshot_pins: None,
+        overwrite_static_partition: Vec::new(),
+        catalog_commit: None,
+    };
+    data_source.create_physical_writer(state, sink_info).await
 }
 
 #[expect(clippy::too_many_arguments)]

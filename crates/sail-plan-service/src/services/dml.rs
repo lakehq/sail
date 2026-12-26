@@ -1080,7 +1080,10 @@ async fn resolve_row_level_target(
     table: &spec::ObjectName,
 ) -> PlanServiceResult<ResolvedRowLevelTarget> {
     let registry = context.extension::<DataSourceRegistry>()?;
-    if let [format_part, path_part] = table.parts() {
+    let manager = context.extension::<CatalogManager>()?;
+    let table_parts: Vec<String> = table.clone().into();
+    let exists_in_catalog = manager.get_table(&table_parts).await.is_ok();
+    if !exists_in_catalog && let [format_part, path_part] = table.parts() {
         let format = format_part.as_ref().to_ascii_lowercase();
         if let Ok(lake_source) = registry.get_lake_source(&format) {
             let location = path_part.as_ref().to_string();
@@ -1135,8 +1138,6 @@ async fn resolve_row_level_target(
         }
     }
 
-    let manager = context.extension::<CatalogManager>()?;
-    let table_parts: Vec<String> = table.clone().into();
     let fqn = manager.resolve_fully_qualified_object_name(&table_parts)?;
     let ((status, resolved), effective_fqn, lake_relation_options) = match manager
         .get_lakehouse_table(
@@ -5814,6 +5815,142 @@ async fn resolve_merge_source_only_expr(
     })
 }
 
+fn disambiguate_merge_unqualified_plan_ids(
+    expr: spec::Expr,
+    target_schema: &arrow_schema::Schema,
+    source_schema: &arrow_schema::Schema,
+    target_plan_id: i64,
+    source_plan_id: i64,
+    case_sensitive: bool,
+) -> spec::Expr {
+    let has_field = |schema: &arrow_schema::Schema, name: &str| {
+        schema.fields().iter().any(|f| {
+            if case_sensitive {
+                f.name() == name
+            } else {
+                f.name().eq_ignore_ascii_case(name)
+            }
+        })
+    };
+    let rec = |e: spec::Expr| {
+        disambiguate_merge_unqualified_plan_ids(
+            e,
+            target_schema,
+            source_schema,
+            target_plan_id,
+            source_plan_id,
+            case_sensitive,
+        )
+    };
+    match expr {
+        spec::Expr::UnresolvedAttribute {
+            name,
+            plan_id: None,
+            is_metadata_column: false,
+        } => {
+            let assigned = if let [first, ..] = name.parts() {
+                let in_target = has_field(target_schema, first.as_ref());
+                let in_source = has_field(source_schema, first.as_ref());
+                if in_target {
+                    Some(target_plan_id)
+                } else if in_source {
+                    Some(source_plan_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            spec::Expr::UnresolvedAttribute {
+                name,
+                plan_id: assigned,
+                is_metadata_column: false,
+            }
+        }
+        spec::Expr::UnresolvedFunction(mut f) => {
+            f.arguments = f.arguments.into_iter().map(rec).collect();
+            f.named_arguments = f
+                .named_arguments
+                .into_iter()
+                .map(|(k, v)| (k, rec(v)))
+                .collect();
+            f.filter = f.filter.map(|b| Box::new(rec(*b)));
+            f.order_by = f.order_by.map(|obs| {
+                obs.into_iter()
+                    .map(|mut o| {
+                        o.child = Box::new(rec(*o.child));
+                        o
+                    })
+                    .collect()
+            });
+            spec::Expr::UnresolvedFunction(f)
+        }
+        spec::Expr::Alias {
+            expr,
+            name,
+            metadata,
+        } => spec::Expr::Alias {
+            expr: Box::new(rec(*expr)),
+            name,
+            metadata,
+        },
+        spec::Expr::Cast {
+            expr,
+            cast_to_type,
+            naming,
+            is_try,
+        } => spec::Expr::Cast {
+            expr: Box::new(rec(*expr)),
+            cast_to_type,
+            naming,
+            is_try,
+        },
+        spec::Expr::IsNull(e) => spec::Expr::IsNull(Box::new(rec(*e))),
+        spec::Expr::IsNotNull(e) => spec::Expr::IsNotNull(Box::new(rec(*e))),
+        spec::Expr::IsTrue(e) => spec::Expr::IsTrue(Box::new(rec(*e))),
+        spec::Expr::IsNotTrue(e) => spec::Expr::IsNotTrue(Box::new(rec(*e))),
+        spec::Expr::IsFalse(e) => spec::Expr::IsFalse(Box::new(rec(*e))),
+        spec::Expr::IsNotFalse(e) => spec::Expr::IsNotFalse(Box::new(rec(*e))),
+        spec::Expr::IsUnknown(e) => spec::Expr::IsUnknown(Box::new(rec(*e))),
+        spec::Expr::IsNotUnknown(e) => spec::Expr::IsNotUnknown(Box::new(rec(*e))),
+        spec::Expr::IsDistinctFrom { left, right } => spec::Expr::IsDistinctFrom {
+            left: Box::new(rec(*left)),
+            right: Box::new(rec(*right)),
+        },
+        spec::Expr::IsNotDistinctFrom { left, right } => spec::Expr::IsNotDistinctFrom {
+            left: Box::new(rec(*left)),
+            right: Box::new(rec(*right)),
+        },
+        spec::Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => spec::Expr::Between {
+            expr: Box::new(rec(*expr)),
+            negated,
+            low: Box::new(rec(*low)),
+            high: Box::new(rec(*high)),
+        },
+        spec::Expr::InList {
+            expr,
+            list,
+            negated,
+        } => spec::Expr::InList {
+            expr: Box::new(rec(*expr)),
+            list: list.into_iter().map(rec).collect(),
+            negated,
+        },
+        spec::Expr::UnresolvedExtractValue { child, extraction } => {
+            spec::Expr::UnresolvedExtractValue {
+                child: Box::new(rec(*child)),
+                extraction: Box::new(rec(*extraction)),
+            }
+        }
+        other => other,
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn resolve_merge_expr(
     context: &SessionContext,
@@ -5845,18 +5982,26 @@ pub(crate) async fn resolve_merge_expr(
             })
             .collect()
     };
-    let mut target_rel = spec::QueryPlan::new(spec::QueryNode::LocalRelation {
-        data: None,
-        schema: Some(spec::Schema {
-            fields: to_spec_fields(target_schema)?.into(),
-        }),
-    });
+    const MERGE_TARGET_DEFAULT_PLAN_ID: i64 = i64::MIN + 4242;
+    let target_plan_id = source_plan_id.map(|_| MERGE_TARGET_DEFAULT_PLAN_ID);
+    let mut target_rel = spec::QueryPlan {
+        node: spec::QueryNode::LocalRelation {
+            data: None,
+            schema: Some(spec::Schema {
+                fields: to_spec_fields(target_schema)?.into(),
+            }),
+        },
+        plan_id: target_plan_id,
+    };
     if let Some(alias) = target_alias {
-        target_rel = spec::QueryPlan::new(spec::QueryNode::SubqueryAlias {
-            input: Box::new(target_rel),
-            alias: spec::Identifier::from(alias),
-            qualifier: Vec::new(),
-        });
+        target_rel = spec::QueryPlan {
+            node: spec::QueryNode::SubqueryAlias {
+                input: Box::new(target_rel),
+                alias: spec::Identifier::from(alias),
+                qualifier: Vec::new(),
+            },
+            plan_id: target_plan_id,
+        };
     }
     let mut source_rel = spec::QueryPlan {
         node: spec::QueryNode::LocalRelation {
@@ -5877,6 +6022,18 @@ pub(crate) async fn resolve_merge_expr(
             plan_id: source_plan_id,
         };
     }
+    let effective_expr = if let Some(src_pid) = source_plan_id {
+        disambiguate_merge_unqualified_plan_ids(
+            expr.clone(),
+            target_schema,
+            source_schema,
+            MERGE_TARGET_DEFAULT_PLAN_ID,
+            src_pid,
+            config.case_sensitive,
+        )
+    } else {
+        expr.clone()
+    };
     let joined = spec::QueryPlan::new(spec::QueryNode::Join(spec::Join {
         left: Box::new(target_rel),
         right: Box::new(source_rel),
@@ -5886,7 +6043,7 @@ pub(crate) async fn resolve_merge_expr(
     }));
     let proj_query = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
         input: Some(Box::new(joined)),
-        expressions: vec![expr.clone()],
+        expressions: vec![effective_expr],
     }));
     let compiled = Box::pin(compile_spec(
         context,

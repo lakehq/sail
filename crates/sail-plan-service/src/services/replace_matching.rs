@@ -436,7 +436,9 @@ fn align_replace_matching_columns(
             && requires_nested_struct_cast(&current_type, target_field.data_type())
             && nested_struct_fields_subset(&current_type, target_field.data_type())
         {
-            value = cast(value, target_field.data_type().clone());
+            let cast_target =
+                relax_struct_nullability_for_cast(&current_type, target_field.data_type());
+            value = cast(value, cast_target);
             col_changed = true;
         }
 
@@ -1258,6 +1260,61 @@ fn unique_struct_field_names(data_type: &DataType) -> DataType {
     }
 }
 
+fn relax_struct_nullability_for_cast(from: &DataType, to: &DataType) -> DataType {
+    if sail_common_datafusion::variant::is_marked_variant_storage_type(from)
+        && sail_common_datafusion::variant::is_marked_variant_storage_type(to)
+    {
+        return from.clone();
+    }
+    match (from, to) {
+        (DataType::Struct(src), DataType::Struct(dst)) => {
+            let fields = dst
+                .iter()
+                .map(|t| {
+                    if let Some(s) = src.iter().find(|sf| sf.name() == t.name()) {
+                        let dt = relax_struct_nullability_for_cast(s.data_type(), t.data_type());
+                        let nullable = s.is_nullable() || t.is_nullable();
+                        Arc::new(
+                            t.as_ref()
+                                .clone()
+                                .with_data_type(dt)
+                                .with_nullable(nullable),
+                        )
+                    } else {
+                        Arc::new(t.as_ref().clone().with_nullable(true))
+                    }
+                })
+                .collect();
+            DataType::Struct(fields)
+        }
+        (DataType::List(s), DataType::List(t)) => {
+            let dt = relax_struct_nullability_for_cast(s.data_type(), t.data_type());
+            let nullable = s.is_nullable() || t.is_nullable();
+            DataType::List(Arc::new(
+                t.as_ref()
+                    .clone()
+                    .with_data_type(dt)
+                    .with_nullable(nullable),
+            ))
+        }
+        (DataType::LargeList(s), DataType::LargeList(t)) => {
+            let dt = relax_struct_nullability_for_cast(s.data_type(), t.data_type());
+            let nullable = s.is_nullable() || t.is_nullable();
+            DataType::LargeList(Arc::new(
+                t.as_ref()
+                    .clone()
+                    .with_data_type(dt)
+                    .with_nullable(nullable),
+            ))
+        }
+        (DataType::Map(s, sorted), DataType::Map(t, _)) => {
+            let dt = relax_struct_nullability_for_cast(s.data_type(), t.data_type());
+            DataType::Map(Arc::new(t.as_ref().clone().with_data_type(dt)), *sorted)
+        }
+        _ => to.clone(),
+    }
+}
+
 fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
     if sail_common_datafusion::variant::is_marked_variant_storage_type(from)
         && sail_common_datafusion::variant::is_marked_variant_storage_type(to)
@@ -1299,7 +1356,7 @@ fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
 }
 
 fn cast_struct_positionally(expr: Expr, from: &DataType, to: &DataType, is_try: bool) -> Expr {
-    let target = unique_struct_field_names(to);
+    let target = relax_struct_nullability_for_cast(from, &unique_struct_field_names(to));
     let renamed_type = build_rename_target_type(from, &target);
     let prepare_for_cast = &target != to && renamed_type != target;
     let renamed = if &renamed_type != from || prepare_for_cast {

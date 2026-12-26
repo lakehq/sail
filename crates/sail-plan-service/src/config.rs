@@ -45,6 +45,7 @@ pub struct ServicePlanConfig {
     pub max_rewrite_steps: u32,
     pub max_requests: u32,
     pub max_optimization_rounds: u32,
+    pub operation_timestamp_microseconds: Option<i64>,
 }
 
 impl Default for ServicePlanConfig {
@@ -78,6 +79,7 @@ impl Default for ServicePlanConfig {
             max_rewrite_steps: planning.max_rewrite_steps,
             max_requests: planning.max_requests,
             max_optimization_rounds: planning.max_optimization_rounds,
+            operation_timestamp_microseconds: None,
         }
     }
 }
@@ -110,7 +112,9 @@ impl ServicePlanConfig {
             semantic: SemanticOptions {
                 ansi_mode: self.ansi_mode,
                 case_sensitive: self.case_sensitive,
-                operation_timestamp_microseconds: 0,
+                operation_timestamp_microseconds: self
+                    .operation_timestamp_microseconds
+                    .unwrap_or(0),
                 session_timezone: self.session_timezone.clone(),
                 default_timestamp_type_ntz: self.default_timestamp_type_ntz,
                 group_by_aliases: self.group_by_aliases,

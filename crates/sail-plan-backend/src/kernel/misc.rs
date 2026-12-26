@@ -616,13 +616,13 @@ pub fn build_sample_execution_plan(
             sail_function::scalar::math::rand_poisson::RandPoisson::new(),
         ));
         let rand_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-            "rand_poisson",
+            "random_poisson",
             poisson_udf,
             vec![
                 Arc::new(Literal::new(ScalarValue::Float64(Some(fraction.max(0.0))))),
                 Arc::new(Literal::new(ScalarValue::Int64(Some(seed)))),
             ],
-            Arc::new(Field::new("rand_poisson", DataType::Int64, false)),
+            Arc::new(Field::new("random_poisson", DataType::Int64, false)),
             Arc::new(datafusion::config::ConfigOptions::default()),
         ));
         let rand_col_name = format!("__sail_sample_count_{orig_len}");

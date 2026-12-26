@@ -375,6 +375,7 @@ pub struct ScalarFunctionKernelContext {
     pub return_field: Arc<arrow_schema::Field>,
     pub ansi_mode: bool,
     pub session_timezone: String,
+    pub operation_timestamp_microseconds: i64,
 }
 
 /// Executable physical scalar function kernel built from a versioned primitive.

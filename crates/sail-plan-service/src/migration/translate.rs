@@ -268,6 +268,42 @@ impl SpecTranslator {
                         });
                     return self.translate_command(&rewritten);
                 }
+                if let spec::CommandNode::MergeInto(merge) = &root.node {
+                    let mut wrapped = merge.clone();
+                    wrapped.source = match wrapped.source {
+                        spec::MergeSource::Query { input, alias } => spec::MergeSource::Query {
+                            input: Box::new(spec::QueryPlan::new(spec::QueryNode::WithRelations {
+                                root: input,
+                                references: references.clone(),
+                            })),
+                            alias,
+                        },
+                        spec::MergeSource::Table { name, alias } => {
+                            let read = spec::QueryPlan::new(spec::QueryNode::Read {
+                                read_type: spec::ReadType::NamedTable(Box::new(
+                                    spec::ReadNamedTable {
+                                        name,
+                                        temporal: None,
+                                        sample: None,
+                                        options: Vec::new(),
+                                    },
+                                )),
+                                is_streaming: false,
+                            });
+                            spec::MergeSource::Query {
+                                input: Box::new(spec::QueryPlan::new(
+                                    spec::QueryNode::WithRelations {
+                                        root: Box::new(read),
+                                        references: references.clone(),
+                                    },
+                                )),
+                                alias,
+                            }
+                        }
+                    };
+                    let rewritten = spec::CommandPlan::new(spec::CommandNode::MergeInto(wrapped));
+                    return self.translate_command(&rewritten);
+                }
                 let origin = self.origins.record("CommandWithRelations", plan_id);
                 let mut ref_rels = Vec::with_capacity(references.len());
                 for r in references {

@@ -87,6 +87,7 @@ pub struct PhysicalEvalContext<'a> {
     pub session_timezone: &'a str,
     pub config_options: Arc<ConfigOptions>,
     pub lambda_vars: Vec<(String, usize, FieldRef)>,
+    pub operation_timestamp_microseconds: i64,
 }
 
 impl<'a> PhysicalEvalContext<'a> {
@@ -108,7 +109,13 @@ impl<'a> PhysicalEvalContext<'a> {
             session_timezone,
             config_options,
             lambda_vars: Vec::new(),
+            operation_timestamp_microseconds: 0,
         }
+    }
+
+    pub fn with_operation_timestamp_microseconds(mut self, micros: i64) -> Self {
+        self.operation_timestamp_microseconds = micros;
+        self
     }
 
     pub fn type_ctx(&self) -> TypeEvalContext<'a> {
@@ -1342,22 +1349,52 @@ impl FunctionExpr {
                     .inner()
                     .downcast_ref::<sail_function::scalar::datetime::timestamp_now::TimestampNow>()
                 {
-                    let elapsed = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default();
                     let tz: Option<Arc<str>> = Some(Arc::from(ts_now.session_timezone()));
-                    let scalar = match ts_now.time_unit() {
-                        arrow::datatypes::TimeUnit::Second => {
-                            ScalarValue::TimestampSecond(Some(elapsed.as_secs() as i64), tz)
+                    let scalar = if ctx.operation_timestamp_microseconds > 0 {
+                        let micros = ctx.operation_timestamp_microseconds;
+                        match ts_now.time_unit() {
+                            arrow::datatypes::TimeUnit::Second => {
+                                ScalarValue::TimestampSecond(Some(micros / 1_000_000), tz)
+                            }
+                            arrow::datatypes::TimeUnit::Millisecond => {
+                                ScalarValue::TimestampMillisecond(Some(micros / 1_000), tz)
+                            }
+                            arrow::datatypes::TimeUnit::Microsecond => {
+                                ScalarValue::TimestampMicrosecond(Some(micros), tz)
+                            }
+                            arrow::datatypes::TimeUnit::Nanosecond => {
+                                ScalarValue::TimestampNanosecond(
+                                    Some(micros.saturating_mul(1_000)),
+                                    tz,
+                                )
+                            }
                         }
-                        arrow::datatypes::TimeUnit::Millisecond => {
-                            ScalarValue::TimestampMillisecond(Some(elapsed.as_millis() as i64), tz)
-                        }
-                        arrow::datatypes::TimeUnit::Microsecond => {
-                            ScalarValue::TimestampMicrosecond(Some(elapsed.as_micros() as i64), tz)
-                        }
-                        arrow::datatypes::TimeUnit::Nanosecond => {
-                            ScalarValue::TimestampNanosecond(Some(elapsed.as_nanos() as i64), tz)
+                    } else {
+                        let elapsed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default();
+                        match ts_now.time_unit() {
+                            arrow::datatypes::TimeUnit::Second => {
+                                ScalarValue::TimestampSecond(Some(elapsed.as_secs() as i64), tz)
+                            }
+                            arrow::datatypes::TimeUnit::Millisecond => {
+                                ScalarValue::TimestampMillisecond(
+                                    Some(elapsed.as_millis() as i64),
+                                    tz,
+                                )
+                            }
+                            arrow::datatypes::TimeUnit::Microsecond => {
+                                ScalarValue::TimestampMicrosecond(
+                                    Some(elapsed.as_micros() as i64),
+                                    tz,
+                                )
+                            }
+                            arrow::datatypes::TimeUnit::Nanosecond => {
+                                ScalarValue::TimestampNanosecond(
+                                    Some(elapsed.as_nanos() as i64),
+                                    tz,
+                                )
+                            }
                         }
                     };
                     return Ok(Arc::new(Literal::new(scalar)));

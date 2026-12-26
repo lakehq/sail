@@ -969,6 +969,10 @@ fn build_physical_expression_inner(
                 return_field,
                 ansi_mode: graph.context().semantic.ansi_mode,
                 session_timezone,
+                operation_timestamp_microseconds: graph
+                    .context()
+                    .semantic
+                    .operation_timestamp_microseconds,
             };
             let kernel = kernels.build_scalar_kernel(
                 &primitive_name,

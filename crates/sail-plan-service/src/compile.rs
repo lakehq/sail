@@ -87,6 +87,15 @@ pub async fn compile_spec(
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
+    let mut pinned_config = config.clone();
+    if pinned_config.operation_timestamp_microseconds.is_none() {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as i64;
+        pinned_config.operation_timestamp_microseconds = Some(micros);
+    }
+    let config = &pinned_config;
     let plan_context = config.next_plan_context();
     let qualified_plan = qualify_write_target_in_plan(context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
