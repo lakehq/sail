@@ -16,9 +16,8 @@ pub use crate::analysis::pivot::{
 };
 pub use crate::analysis::resolve_columns::ResolveColumns;
 pub use crate::analysis::resolve_functions::{
-    BoundFunctionEntry, BuiltinPrimitive, DiscoveredFunctionEntry, ExternalFunctionBinding,
-    FunctionResolverRegistry, ImportBoundFunctions, ImportDiscoveredFunctions,
-    PendingFunctionDiscoveryItem, PendingFunctionItem, ResolveFunctions,
+    BoundFunctionEntry, DiscoveredFunctionEntry, ExternalFunctionBinding, ImportBoundFunctions,
+    ImportDiscoveredFunctions, PendingFunctionDiscoveryItem, PendingFunctionItem, ResolveFunctions,
     collect_pending_function_discoveries, collect_pending_functions, has_any_pending_function,
 };
 pub use crate::analysis::source::{

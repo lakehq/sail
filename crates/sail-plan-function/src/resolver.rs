@@ -7,7 +7,7 @@ use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{DiscoveredFunction, FunctionNamespace, FunctionStability};
 use sail_plan_core::graph::{FunctionInvocationCapabilities, GeneratorOutputShape};
 
-use crate::catalog::{
+use crate::builtin::{
     BUILT_IN_GENERATOR_FUNCTIONS, BUILT_IN_SCALAR_FUNCTIONS,
     list_built_in_aggregate_function_names, list_built_in_window_function_names,
 };

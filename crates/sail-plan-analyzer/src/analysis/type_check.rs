@@ -3,7 +3,6 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sail_plan_core::builtin::PrimitiveFunctionNames;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, BinaryOperatorKind, CallArgument,
@@ -2633,9 +2632,12 @@ impl TypeCheckRelationRewriter {
             });
         };
 
-        // If `ImportBoundFunctions` already provided a ready `Field` and `ExpressionProperties`,
-        // preserve them and remap the child arguments.
+        // Every bound function call carries its ready `Field` and `ExpressionProperties` from the
+        // unified function binder (D05, D09).
         if let (Deferred::Ready(field), Deferred::Ready(props)) = (existing_field, existing_props) {
+            if graph.resources().function(function_id).is_none() {
+                return Err(PlanError::UnresolvedFunction { origin });
+            }
             let remapped_args =
                 remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
             return graph.add_expression(Expression {
@@ -2654,60 +2656,7 @@ impl TypeCheckRelationRewriter {
             });
         }
 
-        let Some(definition) = graph.resources().function(function_id) else {
-            return Err(PlanError::UnresolvedFunction { origin });
-        };
-        let definition = *definition;
-        let primitive_name = graph.require_symbol_owned(definition.primitive.name, origin)?;
-        let (mut typed_arguments, argument_fields, arguments) =
-            collect_typed_call_arguments(graph, call.arguments.as_slice(), mapped, origin)?;
-        let volatile = !definition.options.deterministic || arguments.volatile;
-        let fallible = definition.options.fallible || arguments.fallible;
-        let constant = definition.options.deterministic && arguments.constant;
-
-        let primitive_name = primitive_name.as_str();
-        let (result_type, result_nullable) = if primitive_name == PrimitiveFunctionNames::ABS
-            || primitive_name == PrimitiveFunctionNames::LOWER
-            || primitive_name == PrimitiveFunctionNames::UPPER
-        {
-            if argument_fields.len() != 1 {
-                return Err(PlanError::InvalidArity { origin });
-            }
-            (argument_fields[0].data_type, argument_fields[0].nullable)
-        } else if primitive_name == PrimitiveFunctionNames::LENGTH {
-            if argument_fields.len() != 1 {
-                return Err(PlanError::InvalidArity { origin });
-            }
-            let int32_type = graph.add_data_type(DataType::Int32)?;
-            (int32_type, argument_fields[0].nullable)
-        } else if primitive_name == PrimitiveFunctionNames::COALESCE {
-            let (common, all_nullable) =
-                compute_coalesce_type(graph, argument_fields.as_slice(), origin)?;
-            typed_arguments =
-                coerce_call_arguments(graph, typed_arguments, common, self.default_name, origin)?;
-            (common, all_nullable)
-        } else {
-            return Err(PlanError::UnresolvedFunction { origin });
-        };
-
-        graph.add_expression(Expression {
-            kind: ExpressionKind::FunctionCall(FunctionCall {
-                site: call.site,
-                function: Deferred::Ready(function_id),
-                arguments: typed_arguments,
-                is_distinct: call.is_distinct,
-                ignore_nulls: call.ignore_nulls,
-                filter,
-                order_by,
-            }),
-            field: Deferred::Ready(Field::new(self.default_name, result_type, result_nullable)),
-            properties: Deferred::Ready(ExpressionProperties {
-                volatile,
-                fallible,
-                constant,
-            }),
-            origin,
-        })
+        Err(PlanError::UnresolvedFunction { origin })
     }
 
     fn coerce_to_boolean(
@@ -4820,75 +4769,6 @@ fn widen_spark_compatible(left: &DataType, right: &DataType, ansi_mode: bool) ->
         return Some(widen_utf8_with_other(left, ansi_mode));
     }
     None
-}
-
-type TypedCallArguments = (Vec<CallArgument>, Vec<Field>, ExpressionProperties);
-
-fn collect_typed_call_arguments(
-    graph: &PlanGraph,
-    arguments: &[CallArgument],
-    mapped: &[Option<ExpressionId>],
-    origin: Origin,
-) -> PlanResult<TypedCallArguments> {
-    let mut typed_arguments = Vec::with_capacity(arguments.len());
-    let mut argument_fields = Vec::with_capacity(arguments.len());
-    let mut combined = ExpressionProperties::constant_total();
-    for argument in arguments {
-        let mapped_argument = require_mapped_expression(mapped, argument.expression, origin)?;
-        let (field, properties) =
-            graph.require_expression_field_and_properties(mapped_argument, origin)?;
-        combined = combined.combine(properties);
-        argument_fields.push(field.clone());
-        typed_arguments.push(CallArgument {
-            name: None,
-            expression: mapped_argument,
-        });
-    }
-    Ok((typed_arguments, argument_fields, combined))
-}
-
-fn compute_coalesce_type(
-    graph: &mut PlanGraph,
-    argument_fields: &[Field],
-    origin: Origin,
-) -> PlanResult<(DataTypeId, bool)> {
-    if argument_fields.is_empty() {
-        return Err(PlanError::InvalidArity { origin });
-    }
-    let mut common = argument_fields[0].data_type;
-    let mut all_nullable = argument_fields[0].nullable;
-    for field in &argument_fields[1..] {
-        let Some(next_common) = find_common_type(graph, common, field.data_type)? else {
-            return Err(PlanError::TypeMismatch { origin });
-        };
-        common = next_common;
-        all_nullable = all_nullable && field.nullable;
-    }
-    Ok((common, all_nullable))
-}
-
-fn coerce_call_arguments(
-    graph: &mut PlanGraph,
-    typed_arguments: Vec<CallArgument>,
-    target_type: DataTypeId,
-    default_name: SymbolId,
-    origin: Origin,
-) -> PlanResult<Vec<CallArgument>> {
-    let mut coerced = Vec::with_capacity(typed_arguments.len());
-    for argument in typed_arguments {
-        let expression = wrap_cast(
-            graph,
-            argument.expression,
-            target_type,
-            default_name,
-            origin,
-        )?;
-        coerced.push(CallArgument {
-            name: argument.name,
-            expression,
-        });
-    }
-    Ok(coerced)
 }
 
 #[expect(clippy::manual_map)]

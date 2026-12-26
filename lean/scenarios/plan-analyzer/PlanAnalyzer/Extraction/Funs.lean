@@ -90291,166 +90291,8 @@ def
     sail_plan_core.constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
 }
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:16-23:21
-    Visibility: public -/
-def analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCloneClone.clone
-  (self : analysis.resolve_functions.BuiltinPrimitive) :
-  RustM analysis.resolve_functions.BuiltinPrimitive
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:16-23:21 -/
-@[reducible]
-impl_def analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCloneClone :
-  core.clone.Clone analysis.resolve_functions.BuiltinPrimitive := {
-  clone :=
-    analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive> for sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:29-23:38
-    Visibility: public -/
-def
-  analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCmpPartialEqBuiltinPrimitive.eq
-  (self : analysis.resolve_functions.BuiltinPrimitive)
-  (other : analysis.resolve_functions.BuiltinPrimitive) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive> for sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:29-23:38 -/
-@[reducible]
-impl_def
-  analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCmpPartialEqBuiltinPrimitive
-  : core.cmp.PartialEq analysis.resolve_functions.BuiltinPrimitive
-  analysis.resolve_functions.BuiltinPrimitive := {
-  eq :=
-    analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCmpPartialEqBuiltinPrimitive.eq
-  ne := core.cmp.PartialEq.ne.default
-    analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCmpPartialEqBuiltinPrimitive
-}
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive}::primitive_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 33:4-41:5
-    Visibility: public -/
-def analysis.resolve_functions.BuiltinPrimitive.primitive_name
-  (self : analysis.resolve_functions.BuiltinPrimitive) : RustM Str := do
-  match self with
-  | analysis.resolve_functions.BuiltinPrimitive.Abs =>
-    ok sail_plan_core.builtin.PrimitiveFunctionNames.ABS
-  | analysis.resolve_functions.BuiltinPrimitive.Lower =>
-    ok sail_plan_core.builtin.PrimitiveFunctionNames.LOWER
-  | analysis.resolve_functions.BuiltinPrimitive.Upper =>
-    ok sail_plan_core.builtin.PrimitiveFunctionNames.UPPER
-  | analysis.resolve_functions.BuiltinPrimitive.Length =>
-    ok sail_plan_core.builtin.PrimitiveFunctionNames.LENGTH
-  | analysis.resolve_functions.BuiltinPrimitive.Coalesce =>
-    ok sail_plan_core.builtin.PrimitiveFunctionNames.COALESCE
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive}::options]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 43:4-52:5
-    Visibility: public -/
-def analysis.resolve_functions.BuiltinPrimitive.options
-  (self : analysis.resolve_functions.BuiltinPrimitive) :
-  RustM sail_plan_core.graph.resources.FunctionOptions
-  := do
-  match self with
-  | analysis.resolve_functions.BuiltinPrimitive.Abs =>
-    sail_plan_core.graph.resources.FunctionOptions.pure_total
-  | analysis.resolve_functions.BuiltinPrimitive.Lower =>
-    sail_plan_core.graph.resources.FunctionOptions.pure_total
-  | analysis.resolve_functions.BuiltinPrimitive.Upper =>
-    sail_plan_core.graph.resources.FunctionOptions.pure_total
-  | analysis.resolve_functions.BuiltinPrimitive.Length =>
-    sail_plan_core.graph.resources.FunctionOptions.pure_total
-  | analysis.resolve_functions.BuiltinPrimitive.Coalesce =>
-    ok { deterministic := true, strict := false, fallible := false }
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::FunctionResolverRegistry}::find_builtin]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 59:4-76:5
-    Visibility: public -/
-def analysis.resolve_functions.FunctionResolverRegistry.find_builtin
-  («name» : Str) :
-  RustM (core.option.Option analysis.resolve_functions.BuiltinPrimitive)
-  := do
-  let b ← core.str.Str.eq_ignore_ascii_case «name» (toStr "abs")
-  if b
-  then
-    ok (core.option.Option.Some
-      analysis.resolve_functions.BuiltinPrimitive.Abs)
-  else
-    let b1 ← core.str.Str.eq_ignore_ascii_case «name» (toStr "lower")
-    if b1
-    then
-      ok (core.option.Option.Some
-        analysis.resolve_functions.BuiltinPrimitive.Lower)
-    else
-      let b2 ← core.str.Str.eq_ignore_ascii_case «name» (toStr "lcase")
-      if b2
-      then
-        ok (core.option.Option.Some
-          analysis.resolve_functions.BuiltinPrimitive.Lower)
-      else
-        let b3 ← core.str.Str.eq_ignore_ascii_case «name» (toStr "upper")
-        if b3
-        then
-          ok (core.option.Option.Some
-            analysis.resolve_functions.BuiltinPrimitive.Upper)
-        else
-          let b4 ← core.str.Str.eq_ignore_ascii_case «name» (toStr "ucase")
-          if b4
-          then
-            ok (core.option.Option.Some
-              analysis.resolve_functions.BuiltinPrimitive.Upper)
-          else
-            let b5 ←
-              core.str.Str.eq_ignore_ascii_case «name» (toStr "length")
-            if b5
-            then
-              ok (core.option.Option.Some
-                analysis.resolve_functions.BuiltinPrimitive.Length)
-            else
-              let b6 ←
-                core.str.Str.eq_ignore_ascii_case «name» (toStr
-                  "char_length")
-              if b6
-              then
-                ok (core.option.Option.Some
-                  analysis.resolve_functions.BuiltinPrimitive.Length)
-              else
-                let b7 ←
-                  core.str.Str.eq_ignore_ascii_case «name» (toStr
-                    "character_length")
-                if b7
-                then
-                  ok (core.option.Option.Some
-                    analysis.resolve_functions.BuiltinPrimitive.Length)
-                else
-                  let b8 ←
-                    core.str.Str.eq_ignore_ascii_case «name» (toStr
-                      "coalesce")
-                  if b8
-                  then
-                    ok (core.option.Option.Some
-                      analysis.resolve_functions.BuiltinPrimitive.Coalesce)
-                  else
-                    let b9 ←
-                      core.str.Str.eq_ignore_ascii_case «name» (toStr "nvl")
-                    if b9
-                    then
-                      ok (core.option.Option.Some
-                        analysis.resolve_functions.BuiltinPrimitive.Coalesce)
-                    else ok core.option.Option.None
-
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:16-80:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:16-23:21
     Visibility: public -/
 def
   analysis.resolve_functions.PendingFunctionDiscoveryItem.Insts.CoreCloneClone.clone
@@ -90470,7 +90312,7 @@ def
   ok { expression := ei, site := si, origin := o, «syntax» := fs }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:16-80:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:16-23:21 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.PendingFunctionDiscoveryItem.Insts.CoreCloneClone
@@ -90483,7 +90325,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem> for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:23-80:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:23-23:32
     Visibility: public -/
 def
   analysis.resolve_functions.PendingFunctionDiscoveryItem.Insts.CoreCmpPartialEqPendingFunctionDiscoveryItem.eq
@@ -90513,7 +90355,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem> for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:23-80:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:23-23:32 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.PendingFunctionDiscoveryItem.Insts.CoreCmpPartialEqPendingFunctionDiscoveryItem
@@ -90526,7 +90368,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 89:16-89:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 32:16-32:21
     Visibility: public -/
 def
   analysis.resolve_functions.DiscoveredFunctionEntry.Insts.CoreCloneClone.clone
@@ -90544,7 +90386,7 @@ def
   ok { expression := ei, site := si, capabilities := fic }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 89:16-89:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 32:16-32:21 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.DiscoveredFunctionEntry.Insts.CoreCloneClone :
@@ -90556,7 +90398,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry> for sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 89:23-89:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 32:23-32:32
     Visibility: public -/
 def
   analysis.resolve_functions.DiscoveredFunctionEntry.Insts.CoreCmpPartialEqDiscoveredFunctionEntry.eq
@@ -90580,7 +90422,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry> for sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 89:23-89:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 32:23-32:32 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.DiscoveredFunctionEntry.Insts.CoreCmpPartialEqDiscoveredFunctionEntry
@@ -90593,7 +90435,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::maybe_push_pending_discovery]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 119:0-135:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 62:0-78:1 -/
 def analysis.resolve_functions.maybe_push_pending_discovery
   (expr : sail_plan_core.graph.expression.Expression)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -90668,7 +90510,7 @@ def analysis.resolve_functions.maybe_push_pending_discovery
   | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok pending
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_pending_function_discoveries]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 110:4-115:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 53:4-58:5
     Visibility: public -/
 @[rust_loop_body]
 def analysis.resolve_functions.collect_pending_function_discoveries_loop.body
@@ -90704,7 +90546,7 @@ def analysis.resolve_functions.collect_pending_function_discoveries_loop.body
   else ok (done pending)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_pending_function_discoveries]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 110:4-115:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 53:4-58:5
     Visibility: public -/
 @[rust_loop]
 def analysis.resolve_functions.collect_pending_function_discoveries_loop
@@ -90721,7 +90563,7 @@ def analysis.resolve_functions.collect_pending_function_discoveries_loop
     (pending, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_pending_function_discoveries]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 98:0-117:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 41:0-60:1
     Visibility: public -/
 def analysis.resolve_functions.collect_pending_function_discoveries
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -90747,7 +90589,7 @@ def analysis.resolve_functions.collect_pending_function_discoveries
       o))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 138:0-143:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule.preserves
@@ -90758,7 +90600,7 @@ def
   ok true
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 138:0-143:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule.ensures
@@ -90767,7 +90609,7 @@ def
     graph
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 138:0-143:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule.requires
@@ -90776,7 +90618,7 @@ def
     graph
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_one_discovered_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 159:0-180:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 102:0-123:1 -/
 def analysis.resolve_functions.import_one_discovered_function
   (graph : sail_plan_core.graph.PlanGraph)
   (entry : analysis.resolve_functions.DiscoveredFunctionEntry) :
@@ -90963,7 +90805,7 @@ def analysis.resolve_functions.import_one_discovered_function
         (sail_plan_core.error.PlanError.InvalidResponse expr.origin), graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::run]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 151:8-156:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 94:8-99:5 -/
 @[rust_loop_body]
 def analysis.resolve_functions.ImportDiscoveredFunctions.run_loop.body
   (self : analysis.resolve_functions.ImportDiscoveredFunctions)
@@ -90995,7 +90837,7 @@ def analysis.resolve_functions.ImportDiscoveredFunctions.run_loop.body
   else ok (done (core.result.Result.Ok graph))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::run]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 151:8-156:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 94:8-99:5 -/
 @[rust_loop]
 def analysis.resolve_functions.ImportDiscoveredFunctions.run_loop
   (self : analysis.resolve_functions.ImportDiscoveredFunctions)
@@ -91010,7 +90852,7 @@ def analysis.resolve_functions.ImportDiscoveredFunctions.run_loop
     (graph, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 149:4-156:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 92:4-99:5 -/
 @[reducible]
 def analysis.resolve_functions.ImportDiscoveredFunctions.run
   (self : analysis.resolve_functions.ImportDiscoveredFunctions)
@@ -91022,7 +90864,7 @@ def analysis.resolve_functions.ImportDiscoveredFunctions.run
     0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 138:0-143:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule.apply
@@ -91034,7 +90876,7 @@ def
   analysis.resolve_functions.ImportDiscoveredFunctions.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 138:0-143:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleRule
@@ -91051,7 +90893,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 138:0-143:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleApplicable
@@ -91065,7 +90907,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::InputSyntaxValid> for sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 138:0-143:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ImportDiscoveredFunctions.Insts.Sail_plan_coreRuleProvidesMInputSyntaxValid
@@ -91079,7 +90921,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 183:16-183:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 126:16-126:21
     Visibility: public -/
 def analysis.resolve_functions.PendingFunctionItem.Insts.CoreCloneClone.clone
   (self : analysis.resolve_functions.PendingFunctionItem) :
@@ -91116,7 +90958,7 @@ def analysis.resolve_functions.PendingFunctionItem.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 183:16-183:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 126:16-126:21 -/
 @[reducible]
 impl_def analysis.resolve_functions.PendingFunctionItem.Insts.CoreCloneClone :
   core.clone.Clone analysis.resolve_functions.PendingFunctionItem := {
@@ -91127,7 +90969,7 @@ impl_def analysis.resolve_functions.PendingFunctionItem.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem> for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 183:23-183:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 126:23-126:32
     Visibility: public -/
 def
   analysis.resolve_functions.PendingFunctionItem.Insts.CoreCmpPartialEqPendingFunctionItem.eq
@@ -91174,7 +91016,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem> for sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 183:23-183:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 126:23-126:32 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.PendingFunctionItem.Insts.CoreCmpPartialEqPendingFunctionItem
@@ -91187,7 +91029,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 196:16-196:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 139:16-139:21
     Visibility: public -/
 def
   analysis.resolve_functions.ExternalFunctionBinding.Insts.CoreCloneClone.clone
@@ -91231,6 +91073,11 @@ def
     core.option.Option.Insts.CoreCloneClone.clone
       sail_plan_core.graph.value.TypedValue.Insts.CoreCloneClone
       self.folded_literal
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.Box.Insts.CoreCloneClone
+      sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone)
+      self.expansion
   ok
     {
       symbols := st,
@@ -91245,11 +91092,12 @@ def
       coercions := v1,
       return_field := f,
       properties := ep,
-      folded_literal := o
+      folded_literal := o,
+      expansion := o1
     }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 196:16-196:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 139:16-139:21 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.ExternalFunctionBinding.Insts.CoreCloneClone :
@@ -91261,7 +91109,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding> for sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 196:23-196:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 139:23-139:32
     Visibility: public -/
 def
   analysis.resolve_functions.ExternalFunctionBinding.Insts.CoreCmpPartialEqExternalFunctionBinding.eq
@@ -91326,9 +91174,17 @@ def
                             self.properties other.properties
                         if b9
                         then
-                          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                            sail_plan_core.graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue
-                            self.folded_literal other.folded_literal
+                          let b10 ←
+                            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                              sail_plan_core.graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue
+                              self.folded_literal other.folded_literal
+                          if b10
+                          then
+                            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                              (alloc.Box.Insts.CoreCmpPartialEqBox
+                              sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment)
+                              self.expansion other.expansion
+                          else ok false
                         else ok false
                       else ok false
                     else ok false
@@ -91343,7 +91199,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding> for sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 196:23-196:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 139:23-139:32 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.ExternalFunctionBinding.Insts.CoreCmpPartialEqExternalFunctionBinding
@@ -91356,7 +91212,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 214:16-214:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 158:16-158:21
     Visibility: public -/
 def analysis.resolve_functions.BoundFunctionEntry.Insts.CoreCloneClone.clone
   (self : analysis.resolve_functions.BoundFunctionEntry) :
@@ -91373,7 +91229,7 @@ def analysis.resolve_functions.BoundFunctionEntry.Insts.CoreCloneClone.clone
   ok { expression := ei, site := si, binding := efb }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::clone::Clone for sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 214:16-214:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 158:16-158:21 -/
 @[reducible]
 impl_def analysis.resolve_functions.BoundFunctionEntry.Insts.CoreCloneClone :
   core.clone.Clone analysis.resolve_functions.BoundFunctionEntry := {
@@ -91384,7 +91240,7 @@ impl_def analysis.resolve_functions.BoundFunctionEntry.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry> for sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 214:23-214:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 158:23-158:32
     Visibility: public -/
 def
   analysis.resolve_functions.BoundFunctionEntry.Insts.CoreCmpPartialEqBoundFunctionEntry.eq
@@ -91408,7 +91264,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry> for sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 214:23-214:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 158:23-158:32 -/
 @[reducible]
 impl_def
   analysis.resolve_functions.BoundFunctionEntry.Insts.CoreCmpPartialEqBoundFunctionEntry
@@ -91421,7 +91277,7 @@ impl_def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::has_any_pending_function]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 226:4-237:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 170:4-181:1
     Visibility: public -/
 @[rust_loop_body]
 def analysis.resolve_functions.has_any_pending_function_loop.body
@@ -91555,7 +91411,7 @@ def analysis.resolve_functions.has_any_pending_function_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::has_any_pending_function]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 226:4-237:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 170:4-181:1
     Visibility: public -/
 @[rust_loop]
 def analysis.resolve_functions.has_any_pending_function_loop
@@ -91570,7 +91426,7 @@ def analysis.resolve_functions.has_any_pending_function_loop
     i
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::has_any_pending_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 222:0-237:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 166:0-181:1
     Visibility: public -/
 def analysis.resolve_functions.has_any_pending_function
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -91581,7 +91437,7 @@ def analysis.resolve_functions.has_any_pending_function
     expressions 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::are_call_argument_types_ready]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 426:4-438:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 370:4-382:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.are_call_argument_types_ready_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -91664,7 +91520,7 @@ def analysis.resolve_functions.are_call_argument_types_ready_loop.body
         else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::are_call_argument_types_ready]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 426:4-438:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 370:4-382:1 -/
 @[rust_loop]
 def analysis.resolve_functions.are_call_argument_types_ready_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -91678,7 +91534,7 @@ def analysis.resolve_functions.are_call_argument_types_ready_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::are_call_argument_types_ready]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 425:0-438:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 369:0-382:1 -/
 def analysis.resolve_functions.are_call_argument_types_ready
   (graph : sail_plan_core.graph.PlanGraph)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument) :
@@ -91690,7 +91546,7 @@ def analysis.resolve_functions.are_call_argument_types_ready
   analysis.resolve_functions.are_call_argument_types_ready_loop iter graph
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::pending_function_from_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 399:0-423:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 343:0-367:1 -/
 def analysis.resolve_functions.pending_function_from_expression
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -91819,7 +91675,7 @@ def analysis.resolve_functions.pending_function_from_expression
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::push_unique_pending_function]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 391:4-397:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 335:4-341:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.push_unique_pending_function_loop.body
   (pending : alloc.vec.Vec analysis.resolve_functions.PendingFunctionItem)
@@ -91845,7 +91701,7 @@ def analysis.resolve_functions.push_unique_pending_function_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::push_unique_pending_function]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 391:4-397:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 335:4-341:1 -/
 @[rust_loop]
 def analysis.resolve_functions.push_unique_pending_function_loop
   (iter : core.slice.iter.Iter analysis.resolve_functions.PendingFunctionItem)
@@ -91860,7 +91716,7 @@ def analysis.resolve_functions.push_unique_pending_function_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::push_unique_pending_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 390:0-397:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 334:0-341:1 -/
 def analysis.resolve_functions.push_unique_pending_function
   (pending : alloc.vec.Vec analysis.resolve_functions.PendingFunctionItem)
   (item : analysis.resolve_functions.PendingFunctionItem) :
@@ -91872,7 +91728,7 @@ def analysis.resolve_functions.push_unique_pending_function
     item
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_relation_pending_functions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 374:4-387:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 318:4-331:5 -/
 @[rust_loop_body]
 def analysis.resolve_functions.collect_relation_pending_functions_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -91929,7 +91785,7 @@ def analysis.resolve_functions.collect_relation_pending_functions_loop.body
           ok (cont (stack2, pending1, visited1))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_relation_pending_functions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 374:4-387:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 318:4-331:5 -/
 @[rust_loop]
 def analysis.resolve_functions.collect_relation_pending_functions_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -91945,7 +91801,7 @@ def analysis.resolve_functions.collect_relation_pending_functions_loop
     (stack, pending, visited)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_relation_pending_functions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 366:0-388:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 310:0-332:1 -/
 def analysis.resolve_functions.collect_relation_pending_functions
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.RelationKind)
@@ -91962,7 +91818,7 @@ def analysis.resolve_functions.collect_relation_pending_functions
     graph pending visited
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::relation_has_pending_function]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 348:4-364:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 292:4-308:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.relation_has_pending_function_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (max_visits : Std.Usize)
@@ -92157,7 +92013,7 @@ def analysis.resolve_functions.relation_has_pending_function_loop.body
           ok (cont (stack2, visits1))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::relation_has_pending_function]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 348:4-364:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 292:4-308:1 -/
 @[rust_loop]
 def analysis.resolve_functions.relation_has_pending_function_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -92172,7 +92028,7 @@ def analysis.resolve_functions.relation_has_pending_function_loop
     (stack, visits)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::relation_has_pending_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 340:0-364:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 284:0-308:1 -/
 def analysis.resolve_functions.relation_has_pending_function
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.RelationKind) :
@@ -92188,7 +92044,7 @@ def analysis.resolve_functions.relation_has_pending_function
     max_visits 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::any_subquery_expression_blocked]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 314:4-338:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 258:4-282:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.any_subquery_expression_blocked_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (rel_has_pending : Slice Bool)
@@ -92318,7 +92174,7 @@ def analysis.resolve_functions.any_subquery_expression_blocked_loop.body
             ok (cont (stack2, visits1))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::any_subquery_expression_blocked]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 314:4-338:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 258:4-282:1 -/
 @[rust_loop]
 def analysis.resolve_functions.any_subquery_expression_blocked_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -92333,7 +92189,7 @@ def analysis.resolve_functions.any_subquery_expression_blocked_loop
     (stack, visits)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::any_subquery_expression_blocked]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 304:0-338:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 248:0-282:1 -/
 def analysis.resolve_functions.any_subquery_expression_blocked
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.RelationKind)
@@ -92350,7 +92206,7 @@ def analysis.resolve_functions.any_subquery_expression_blocked
     rel_has_pending rel_blocked max_visits 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::any_child_blocked]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 295:4-302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 239:4-246:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.any_child_blocked_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -92384,7 +92240,7 @@ def analysis.resolve_functions.any_child_blocked_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::any_child_blocked]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 295:4-302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 239:4-246:1 -/
 @[rust_loop]
 def analysis.resolve_functions.any_child_blocked_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -92399,7 +92255,7 @@ def analysis.resolve_functions.any_child_blocked_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::any_child_blocked]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 287:0-302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 231:0-246:1 -/
 def analysis.resolve_functions.any_child_blocked
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.RelationKind)
@@ -92416,7 +92272,7 @@ def analysis.resolve_functions.any_child_blocked
     rel_has_pending rel_blocked
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::step_collect_pending_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 270:0-285:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 214:0-229:1 -/
 def analysis.resolve_functions.step_collect_pending_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.RelationKind) (index : Std.Usize)
@@ -92452,7 +92308,7 @@ def analysis.resolve_functions.step_collect_pending_relation
     ok (rel_has_pending1, rel_blocked1, pending)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_pending_functions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 254:4-266:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 198:4-210:5
     Visibility: public -/
 @[rust_loop_body]
 def analysis.resolve_functions.collect_pending_functions_loop.body
@@ -92499,7 +92355,7 @@ def analysis.resolve_functions.collect_pending_functions_loop.body
   else ok (done pending)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_pending_functions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 254:4-266:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 198:4-210:5
     Visibility: public -/
 @[rust_loop]
 def analysis.resolve_functions.collect_pending_functions_loop
@@ -92518,7 +92374,7 @@ def analysis.resolve_functions.collect_pending_functions_loop
     (rel_has_pending, rel_blocked, pending, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::collect_pending_functions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 242:0-268:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 186:0-212:1
     Visibility: public -/
 def analysis.resolve_functions.collect_pending_functions
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -92549,7 +92405,7 @@ def analysis.resolve_functions.collect_pending_functions
       o))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleRule.preserves
@@ -92560,7 +92416,7 @@ def
   ok true
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleRule.ensures
@@ -92575,7 +92431,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleRule.requires
@@ -92590,7 +92446,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::extract_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 765:0-771:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 753:0-759:1 -/
 def analysis.resolve_functions.extract_function_call
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -92677,7 +92533,7 @@ def analysis.resolve_functions.extract_function_call
       sail_plan_core.graph.origin.Origin) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::expression_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 651:0-656:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 663:0-668:1 -/
 def analysis.resolve_functions.expression_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -92691,7 +92547,7 @@ def analysis.resolve_functions.expression_data_type
     ok (core.option.Option.Some field.data_type)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::coerce_single_call_argument]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 658:0-693:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 670:0-705:1 -/
 def analysis.resolve_functions.coerce_single_call_argument
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -92753,7 +92609,7 @@ def analysis.resolve_functions.coerce_single_call_argument
           ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::apply_argument_coercions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 629:4-648:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 641:4-660:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.apply_argument_coercions_loop.body
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -92797,7 +92653,7 @@ def analysis.resolve_functions.apply_argument_coercions_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::apply_argument_coercions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 629:4-648:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 641:4-660:1 -/
 @[rust_loop]
 def analysis.resolve_functions.apply_argument_coercions_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -92818,7 +92674,7 @@ def analysis.resolve_functions.apply_argument_coercions_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::apply_argument_coercions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 621:0-648:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 633:0-660:1 -/
 def analysis.resolve_functions.apply_argument_coercions
   (graph : sail_plan_core.graph.PlanGraph)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -92837,7 +92693,7 @@ def analysis.resolve_functions.apply_argument_coercions
     origin out
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::remap_coercion_targets]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 612:4-619:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 624:4-631:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.remap_coercion_targets_loop.body
   (type_map : Slice sail_plan_core.graph.id.DataTypeId)
@@ -92876,7 +92732,7 @@ def analysis.resolve_functions.remap_coercion_targets_loop.body
         ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::remap_coercion_targets]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 612:4-619:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 624:4-631:1 -/
 @[rust_loop]
 def analysis.resolve_functions.remap_coercion_targets_loop
   (iter : core.slice.iter.Iter (core.option.Option
@@ -92894,7 +92750,7 @@ def analysis.resolve_functions.remap_coercion_targets_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::remap_coercion_targets]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 607:0-619:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 619:0-631:1 -/
 def analysis.resolve_functions.remap_coercion_targets
   (coercions : Slice (core.option.Option sail_plan_core.graph.id.DataTypeId))
   (type_map : Slice sail_plan_core.graph.id.DataTypeId) :
@@ -92911,7 +92767,7 @@ def analysis.resolve_functions.remap_coercion_targets
   analysis.resolve_functions.remap_coercion_targets_loop iter type_map out
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::copy_pending_call_modifiers]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 573:0-586:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 585:0-598:1 -/
 def analysis.resolve_functions.copy_pending_call_modifiers
   (call_mut : sail_plan_core.graph.expression.FunctionCall) :
   RustM sail_plan_core.graph.expression.FunctionCall
@@ -92964,7 +92820,7 @@ def analysis.resolve_functions.copy_pending_call_modifiers
   | sail_plan_core.graph.deferred.Deferred.Ready _ => ok call_mut
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::apply_bound_call_to_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 588:0-605:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 600:0-617:1 -/
 def analysis.resolve_functions.apply_bound_call_to_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -93068,7 +92924,7 @@ def analysis.resolve_functions.apply_bound_call_to_expr
       ok (expression_mut_back o)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_bound_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 526:0-571:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 538:0-583:1 -/
 def analysis.resolve_functions.import_bound_call
   (graph : sail_plan_core.graph.PlanGraph)
   (entry : analysis.resolve_functions.BoundFunctionEntry)
@@ -93170,7 +93026,7 @@ def analysis.resolve_functions.import_bound_call
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_folded_literal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 507:0-524:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 519:0-536:1 -/
 def analysis.resolve_functions.import_folded_literal
   (graph : sail_plan_core.graph.PlanGraph)
   (entry : analysis.resolve_functions.BoundFunctionEntry)
@@ -93226,13 +93082,156 @@ def analysis.resolve_functions.import_folded_literal
         residual
     ok (r1, graph1)
 
+/-- [sail_plan_analyzer::analysis::resolve_functions::collect_call_arg_expr_ids]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 481:4-484:5 -/
+@[rust_loop_body]
+def analysis.resolve_functions.collect_call_arg_expr_ids_loop.body
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    Std.Usize) (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
+  := do
+  let i1 ← core.slice.Slice.len arguments
+  if i < i1
+  then
+    let ca ← Slice.index_usize arguments i
+    let ids1 ← alloc.vec.Vec.push ids ca.expression
+    let i2 ← i + 1#usize
+    ok (cont (ids1, i2))
+  else ok (done ids)
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::collect_call_arg_expr_ids]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 481:4-484:5 -/
+@[rust_loop]
+def analysis.resolve_functions.collect_call_arg_expr_ids_loop
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
+  (ids : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  := do
+  loop
+    (fun (ids1, i1) =>
+      analysis.resolve_functions.collect_call_arg_expr_ids_loop.body arguments
+      ids1 i1)
+    (ids, i)
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::collect_call_arg_expr_ids]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 478:0-486:1 -/
+def analysis.resolve_functions.collect_call_arg_expr_ids
+  (arguments : Slice sail_plan_core.graph.expression.CallArgument) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  := do
+  let i ← core.slice.Slice.len arguments
+  let ids ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.id.ExpressionId i
+  analysis.resolve_functions.collect_call_arg_expr_ids_loop arguments ids
+    0#usize
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::import_expanded_fragment]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 488:0-517:1 -/
+def analysis.resolve_functions.import_expanded_fragment
+  (graph : sail_plan_core.graph.PlanGraph)
+  (entry : analysis.resolve_functions.BoundFunctionEntry)
+  (call : sail_plan_core.graph.expression.FunctionCall)
+  (expansion : sail_plan_core.graph.expr_fragment.ExpressionFragment)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (return_field : sail_plan_core.graph.data_type.Field)
+  (type_map : Slice sail_plan_core.graph.id.DataTypeId) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let s ← alloc.vec.Vec.as_slice entry.binding.coercions
+  let r ← analysis.resolve_functions.remap_coercion_targets s type_map
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, graph1) ←
+      sail_plan_core.graph.builder.PlanGraph.intern_symbol graph (toStr "cast")
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let s1 ← alloc.vec.Vec.as_slice call.arguments
+      let s2 ← alloc.vec.Vec.as_slice val
+      let (r2, graph2) ←
+        analysis.resolve_functions.apply_argument_coercions graph1 s1 s2 val1
+          origin
+      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let s3 ← alloc.vec.Vec.as_slice val2
+        let arg_ids ← analysis.resolve_functions.collect_call_arg_expr_ids s3
+        let s4 ← alloc.vec.Vec.as_slice arg_ids
+        let (r3, graph3) ←
+          sail_plan_core.graph.expr_fragment.PlanGraph.import_expression_fragment
+            graph2 expansion s4 (core.option.Option.Some origin)
+        let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let i ← alloc.vec.Vec.len val3
+          if i != 1#usize
+          then
+            ok (core.result.Result.Err
+              (sail_plan_core.error.PlanError.InvalidFragment origin), graph3)
+          else
+            let root ←
+              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                sail_plan_core.graph.id.ExpressionId) val3 0#usize
+            let (o, expression_mut_back) ←
+              sail_plan_core.graph.access.PlanGraph.expression_mut graph3 root
+            match o with
+            | core.option.Option.None =>
+              let graph4 := expression_mut_back core.option.Option.None
+              ok (core.result.Result.Ok root, graph4)
+            | core.option.Option.Some expr =>
+              let graph4 :=
+                expression_mut_back (core.option.Option.Some
+                  {
+                    expr
+                      with
+                      field :=
+                        (sail_plan_core.graph.deferred.Deferred.Ready
+                          return_field),
+                      properties :=
+                        (sail_plan_core.graph.deferred.Deferred.Ready
+                          entry.binding.properties)
+                  })
+              ok (core.result.Result.Ok root, graph4)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r4 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r4, graph3)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r3 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r3, graph2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r2 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r2, graph1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, graph)
+
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_bound_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 465:0-505:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 418:0-476:1 -/
 def analysis.resolve_functions.import_bound_function
   (graph : sail_plan_core.graph.PlanGraph)
-  (entry : analysis.resolve_functions.BoundFunctionEntry) :
+  (entry : analysis.resolve_functions.BoundFunctionEntry)
+  (replacements : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+  sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    (sail_plan_core.graph.id.ExpressionId ×
+    sail_plan_core.graph.id.ExpressionId)))
   := do
   let (r, graph1) ←
     analysis.source.remap_symbol_table graph entry.binding.symbols
@@ -93257,7 +93256,8 @@ def analysis.resolve_functions.import_bound_function
         | core.option.Option.None =>
           let o1 ← sail_plan_core.graph.origin.Origin.none
           ok (core.result.Result.Err
-            (sail_plan_core.error.PlanError.InvalidResponse o1), graph2)
+            (sail_plan_core.error.PlanError.InvalidResponse o1), graph2,
+            replacements)
         | core.option.Option.Some p =>
           let (call, origin) := p
           let b ←
@@ -93267,110 +93267,161 @@ def analysis.resolve_functions.import_bound_function
           if b
           then
             ok (core.result.Result.Err
-              (sail_plan_core.error.PlanError.InvalidResponse origin), graph2)
+              (sail_plan_core.error.PlanError.InvalidResponse origin), graph2,
+              replacements)
           else
-            match entry.binding.folded_literal with
+            match entry.binding.expansion with
             | core.option.Option.None =>
-              analysis.resolve_functions.import_bound_call graph2 entry call
-                origin val2 s1 s2
-            | core.option.Option.Some folded_literal =>
-              analysis.resolve_functions.import_folded_literal graph2 entry
-                folded_literal val2 s1 s2
+              match entry.binding.folded_literal with
+              | core.option.Option.None =>
+                let (r3, graph3) ←
+                  analysis.resolve_functions.import_bound_call graph2 entry
+                    call origin val2 s1 s2
+                ok (r3, graph3, replacements)
+              | core.option.Option.Some folded_literal =>
+                let (r3, graph3) ←
+                  analysis.resolve_functions.import_folded_literal graph2 entry
+                    folded_literal val2 s1 s2
+                ok (r3, graph3, replacements)
+            | core.option.Option.Some expansion =>
+              let (r3, graph3) ←
+                analysis.resolve_functions.import_expanded_fragment graph2
+                  entry call expansion origin val2 s2
+              let cf3 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let replacements1 ←
+                  alloc.vec.Vec.push replacements (entry.expression, val3)
+                ok (core.result.Result.Ok (), graph3, replacements1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    Unit (core.convert.From.Blanket
+                    sail_plan_core.error.PlanError) residual
+                ok (r4, graph3, replacements)
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r3 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
             Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
             residual
-        ok (r3, graph2)
+        ok (r3, graph2, replacements)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r2 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
           residual
-      ok (r2, graph2)
+      ok (r2, graph2, replacements)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
         residual
-    ok (r1, graph1)
+    ok (r1, graph1, replacements)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_bound_functions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 459:4-463:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 412:4-416:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.import_bound_functions_loop.body
   (iter : core.slice.iter.Iter analysis.resolve_functions.BoundFunctionEntry)
-  (graph : sail_plan_core.graph.PlanGraph) :
+  (graph : sail_plan_core.graph.PlanGraph)
+  (replacements : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+  sail_plan_core.graph.id.ExpressionId)) :
   RustM (ControlFlow ((core.slice.iter.Iter
     analysis.resolve_functions.BoundFunctionEntry) ×
-    sail_plan_core.graph.PlanGraph) ((core.result.Result Unit
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    (sail_plan_core.graph.id.ExpressionId ×
+    sail_plan_core.graph.id.ExpressionId))) ((core.result.Result Unit
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph ×
+    (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    sail_plan_core.graph.id.ExpressionId))))
   := do
   let (o, iter1) ←
     core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
   match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok (), graph))
+  | core.option.Option.None =>
+    ok (done (core.result.Result.Ok (), graph, replacements))
   | core.option.Option.Some entry =>
-    let (r, graph1) ←
-      analysis.resolve_functions.import_bound_function graph entry
+    let (r, graph1, replacements1) ←
+      analysis.resolve_functions.import_bound_function graph entry replacements
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
-    | core.ops.control_flow.ControlFlow.Continue _ => ok (cont (iter1, graph1))
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (cont (iter1, graph1, replacements1))
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
           residual
-      ok (done (r1, graph1))
+      ok (done (r1, graph1, replacements1))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_bound_functions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 459:4-463:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 412:4-416:1 -/
 @[rust_loop]
 def analysis.resolve_functions.import_bound_functions_loop
   (iter : core.slice.iter.Iter analysis.resolve_functions.BoundFunctionEntry)
-  (graph : sail_plan_core.graph.PlanGraph) :
+  (graph : sail_plan_core.graph.PlanGraph)
+  (replacements : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+  sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    (sail_plan_core.graph.id.ExpressionId ×
+    sail_plan_core.graph.id.ExpressionId)))
   := do
   loop
-    (fun (iter1, graph1) =>
-      analysis.resolve_functions.import_bound_functions_loop.body iter1 graph1)
-    (iter, graph)
+    (fun (iter1, graph1, replacements1) =>
+      analysis.resolve_functions.import_bound_functions_loop.body iter1 graph1
+      replacements1)
+    (iter, graph, replacements)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::import_bound_functions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 458:0-463:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 407:0-416:1 -/
 def analysis.resolve_functions.import_bound_functions
   (graph : sail_plan_core.graph.PlanGraph)
-  (entries : Slice analysis.resolve_functions.BoundFunctionEntry) :
+  (entries : Slice analysis.resolve_functions.BoundFunctionEntry)
+  (replacements : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+  sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    (sail_plan_core.graph.id.ExpressionId ×
+    sail_plan_core.graph.id.ExpressionId)))
   := do
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       entries
   analysis.resolve_functions.import_bound_functions_loop iter graph
+    replacements
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 452:4-455:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 396:4-404:5 -/
 def analysis.resolve_functions.ImportBoundFunctions.run
   (self : analysis.resolve_functions.ImportBoundFunctions)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
+  let replacements ←
+    alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId ×
+      sail_plan_core.graph.id.ExpressionId)
   let s ← alloc.vec.Vec.as_slice self.bound
-  let (r, graph1) ← analysis.resolve_functions.import_bound_functions graph s
+  let (r, graph1, replacements1) ←
+    analysis.resolve_functions.import_bound_functions graph s replacements
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
-    ok (core.result.Result.Ok graph1)
+    let b ← alloc.vec.Vec.is_empty replacements1
+    if b
+    then ok (core.result.Result.Ok graph1)
+    else
+      let s1 ← alloc.vec.Vec.as_slice replacements1
+      sail_plan_core.graph.compact.PlanGraph.replace_expressions graph1 s1
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       sail_plan_core.graph.PlanGraph (core.convert.From.Blanket
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2
     Visibility: public -/
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleRule.apply
@@ -93382,7 +93433,7 @@ def
   analysis.resolve_functions.ImportBoundFunctions.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleRule
@@ -93399,7 +93450,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleApplicable
@@ -93415,7 +93466,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -93429,7 +93480,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 441:0-446:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 385:0-390:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ImportBoundFunctions.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -93443,7 +93494,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.preserves
@@ -93454,7 +93505,7 @@ def
   ok true
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.ensures
@@ -93475,7 +93526,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.requires
@@ -93489,274 +93540,22 @@ def
       graph
   else ok false
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 723:0-763:1 -/
-def analysis.resolve_functions.resolve_function_call
+/-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_call]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 737:0-751:1 -/
+def analysis.resolve_functions.validate_resolved_function_call
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+  RustM (core.result.Result Unit sail_plan_core.error.PlanError)
   := do
   let o ← analysis.resolve_functions.extract_function_call graph id
   match o with
-  | core.option.Option.None => ok (core.result.Result.Ok (), graph)
+  | core.option.Option.None => ok (core.result.Result.Ok ())
   | core.option.Option.Some p =>
     let (call, origin) := p
     match call.function with
-    | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
-      if «syntax».is_distinct
-      then
-        ok (core.result.Result.Err
-          (sail_plan_core.error.PlanError.UnresolvedFunction origin), graph)
-      else
-        let i ← alloc.vec.Vec.len «syntax».name
-        if i != 1#usize
-        then
-          ok (core.result.Result.Err
-            (sail_plan_core.error.PlanError.UnresolvedFunction origin), graph)
-        else
-          let si ←
-            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-              sail_plan_core.graph.id.SymbolId) «syntax».name 0#usize
-          let r ←
-            sail_plan_core.graph.access.PlanGraph.require_symbol graph si
-              origin
-          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue val =>
-            let o1 ←
-              analysis.resolve_functions.FunctionResolverRegistry.find_builtin
-                val
-            match o1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Err
-                (sail_plan_core.error.PlanError.UnresolvedFunction origin),
-                graph)
-            | core.option.Option.Some primitive =>
-              let s ←
-                analysis.resolve_functions.BuiltinPrimitive.primitive_name
-                  primitive
-              let (r1, graph1) ←
-                sail_plan_core.graph.builder.PlanGraph.intern_symbol graph s
-              let cf1 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-              match cf1 with
-              | core.ops.control_flow.ControlFlow.Continue val1 =>
-                let (pr, resources_mut_back) ←
-                  sail_plan_core.graph.access.PlanGraph.resources_mut graph1
-                let fo ←
-                  analysis.resolve_functions.BuiltinPrimitive.options primitive
-                let (r2, pr1) ←
-                  sail_plan_core.graph.resources.PlanResources.add_function pr
-                    {
-                      key :=
-                        {
-                          «name» := val1,
-                          version :=
-                            sail_plan_core.builtin.BUILTIN_PRIMITIVE_VERSION
-                        },
-                      primitive :=
-                        {
-                          «name» := val1,
-                          version :=
-                            sail_plan_core.builtin.BUILTIN_PRIMITIVE_VERSION
-                        },
-                      kind :=
-                        sail_plan_core.graph.resources.FunctionKind.Scalar,
-                      options := fo
-                    }
-                let cf2 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-                match cf2 with
-                | core.ops.control_flow.ControlFlow.Continue val2 =>
-                  let graph2 := resources_mut_back pr1
-                  let (o2, expression_mut_back) ←
-                    sail_plan_core.graph.access.PlanGraph.expression_mut graph2
-                      id
-                  match o2 with
-                  | core.option.Option.None =>
-                    let graph3 := expression_mut_back core.option.Option.None
-                    ok (core.result.Result.Ok (), graph3)
-                  | core.option.Option.Some expression =>
-                    match expression.kind with
-                    | sail_plan_core.graph.expression.ExpressionKind.Literal _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Column _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.InList _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.GetStructField
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.ExtractValue
-                      _ _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.UpdateFields
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                      call1 =>
-                      let graph3 :=
-                        expression_mut_back (core.option.Option.Some
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                  {
-                                    call1
-                                      with
-                                      function :=
-                                        (sail_plan_core.graph.deferred.Deferred.Ready
-                                          val2)
-                                  })
-                          })
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Window _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Lambda _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.LambdaVariable
-                      _ _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.GroupingSet
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.InSubquery
-                      _ _ _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.TableArgument
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.Between _
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.SubqueryRef
-                      _ _ _ _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                      _ _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.Placeholder
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                      =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    |
-                      sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                      _ _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                    | sail_plan_core.graph.expression.ExpressionKind.SortOrder
-                      _ =>
-                      let graph3 := expression_mut_back o2
-                      ok (core.result.Result.Ok (), graph3)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r3 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      Unit (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  let graph2 := resources_mut_back pr1
-                  ok (r3, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r2 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    Unit (core.convert.From.Blanket
-                    sail_plan_core.error.PlanError) residual
-                ok (r2, graph1)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r1 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r1, graph)
+    | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+      ok (core.result.Result.Err
+        (sail_plan_core.error.PlanError.UnresolvedFunction origin))
     | sail_plan_core.graph.deferred.Deferred.Ready function_id =>
       let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
       let o1 ←
@@ -93765,147 +93564,20 @@ def analysis.resolve_functions.resolve_function_call
       if b
       then
         ok (core.result.Result.Err
-          (sail_plan_core.error.PlanError.UnresolvedFunction origin), graph)
-      else
-        let (o2, expression_mut_back) ←
-          sail_plan_core.graph.access.PlanGraph.expression_mut graph id
-        match o2 with
-        | core.option.Option.None =>
-          let graph1 := expression_mut_back core.option.Option.None
-          ok (core.result.Result.Ok (), graph1)
-        | core.option.Option.Some expression =>
-          match expression.kind with
-          | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call1
-            =>
-            let graph1 :=
-              expression_mut_back (core.option.Option.Some
-                {
-                  expression
-                    with
-                    kind :=
-                      (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                        { call1 with function := call.function })
-                })
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
-            =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _
-            =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _
-            =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-            =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
-            =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _
-            _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
-          | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-            let graph1 := expression_mut_back o2
-            ok (core.result.Result.Ok (), graph1)
+          (sail_plan_core.error.PlanError.UnresolvedFunction origin))
+      else ok (core.result.Result.Ok ())
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_calls]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 715:4-721:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_calls]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 728:4-735:1 -/
 @[rust_loop_body]
-def analysis.resolve_functions.resolve_function_calls_loop.body
-  (reachable : alloc.vec.Vec Bool) (iter : core.ops.range.Range Std.Usize)
-  (graph : sail_plan_core.graph.PlanGraph) :
-  RustM (ControlFlow ((core.ops.range.Range Std.Usize) ×
-    sail_plan_core.graph.PlanGraph) ((core.result.Result Unit
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+def analysis.resolve_functions.validate_resolved_function_calls_loop.body
+  (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (count : Std.Usize) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result Unit
+    sail_plan_core.error.PlanError))
   := do
-  let (o, iter1) ←
-    core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next
-      core.Usize.Insts.CoreIterRangeStep iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok (), graph))
-  | core.option.Option.Some i =>
+  if i < count
+  then
     let i1 ← alloc.vec.Vec.len reachable
     if i < i1
     then
@@ -93915,70 +93587,72 @@ def analysis.resolve_functions.resolve_function_calls_loop.body
       if b
       then
         let i2 ← lift (UScalar.cast .U32 i)
-        let (r, graph1) ←
-          analysis.resolve_functions.resolve_function_call graph i2
+        let r ←
+          analysis.resolve_functions.validate_resolved_function_call graph i2
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue _ =>
-          ok (cont (iter1, graph1))
+          let i3 ← i + 1#usize
+          ok (cont i3)
         | core.ops.control_flow.ControlFlow.Break residual =>
           let r1 ←
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
               Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
               residual
-          ok (done (r1, graph1))
-      else ok (cont (iter1, graph))
-    else ok (cont (iter1, graph))
+          ok (done r1)
+      else let i2 ← i + 1#usize
+           ok (cont i2)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done (core.result.Result.Ok ()))
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_calls]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 715:4-721:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_calls]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 728:4-735:1 -/
 @[rust_loop]
-def analysis.resolve_functions.resolve_function_calls_loop
-  (iter : core.ops.range.Range Std.Usize)
-  (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+def analysis.resolve_functions.validate_resolved_function_calls_loop
+  (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
+  (count : Std.Usize) (i : Std.Usize) :
+  RustM (core.result.Result Unit sail_plan_core.error.PlanError)
   := do
   loop
-    (fun (iter1, graph1) =>
-      analysis.resolve_functions.resolve_function_calls_loop.body reachable
-      iter1 graph1)
-    (iter, graph)
+    (fun i1 =>
+      analysis.resolve_functions.validate_resolved_function_calls_loop.body
+      graph reachable count i1)
+    i
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_calls]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 712:0-721:1 -/
-def analysis.resolve_functions.resolve_function_calls
+/-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_calls]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 724:0-735:1 -/
+def analysis.resolve_functions.validate_resolved_function_calls
   (graph : sail_plan_core.graph.PlanGraph) :
-  RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
+  RustM (core.result.Result Unit sail_plan_core.error.PlanError)
   := do
   let reachable ←
     sail_plan_core.graph.compact.PlanGraph.reachable_expressions graph
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
   let count ← core.slice.Slice.len s
-  analysis.resolve_functions.resolve_function_calls_loop
-    { start := 0#usize, «end» := count } graph reachable
+  analysis.resolve_functions.validate_resolved_function_calls_loop graph
+    reachable count 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 706:4-709:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 718:4-721:5 -/
 def analysis.resolve_functions.ResolveFunctions.run
   (self : analysis.resolve_functions.ResolveFunctions)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  let (r, graph1) ← analysis.resolve_functions.resolve_function_calls graph
+  let r ← analysis.resolve_functions.validate_resolved_function_calls graph
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
-    ok (core.result.Result.Ok graph1)
+    ok (core.result.Result.Ok graph)
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       sail_plan_core.graph.PlanGraph (core.convert.From.Blanket
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.apply
@@ -93990,7 +93664,7 @@ def
   analysis.resolve_functions.ResolveFunctions.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2 -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.resolve_functions.ResolveFunctions := {
@@ -94005,7 +93679,7 @@ def analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleApplicable
@@ -94021,7 +93695,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -94035,7 +93709,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -94049,7 +93723,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 697:0-702:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 709:0-714:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -98178,7 +97852,7 @@ def analysis.source.collect_pending_sources
       o))
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::PropagateTypes}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2
     Visibility: public -/
 def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
@@ -98188,7 +97862,7 @@ def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.preserves
   ok true
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::PropagateTypes}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2
     Visibility: public -/
 def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.ensures
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -98202,7 +97876,7 @@ def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.ensures
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::PropagateTypes}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2
     Visibility: public -/
 def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.requires
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -98216,7 +97890,7 @@ def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_lambda_param]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 520:4-526:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 519:4-525:5 -/
 @[rust_loop_body]
 def analysis.type_check.upsert_known_lambda_param_loop.body
   (id : sail_plan_core.graph.id.LambdaId)
@@ -98262,7 +97936,7 @@ def analysis.type_check.upsert_known_lambda_param_loop.body
   else ok (done (known, found))
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_lambda_param]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 520:4-526:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 519:4-525:5 -/
 @[rust_loop]
 def analysis.type_check.upsert_known_lambda_param_loop
   (known : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
@@ -98280,7 +97954,7 @@ def analysis.type_check.upsert_known_lambda_param_loop
     (known, i, found)
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 517:0-530:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 516:0-529:1 -/
 def analysis.type_check.upsert_known_lambda_param
   (known : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
   sail_plan_core.graph.data_type.Field))
@@ -98297,7 +97971,7 @@ def analysis.type_check.upsert_known_lambda_param
   else alloc.vec.Vec.push known1 (id, field)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_lambda_param_update]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 716:8-728:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 715:8-727:9 -/
 @[rust_loop_body]
 def analysis.type_check.apply_lambda_param_update_loop.body
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -98359,7 +98033,7 @@ def analysis.type_check.apply_lambda_param_update_loop.body
   else ok (done (known, changed, lambda.parameters, lambda.body))
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_lambda_param_update]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 716:8-728:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 715:8-727:9 -/
 @[rust_loop]
 def analysis.type_check.apply_lambda_param_update_loop
   (param_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -98378,7 +98052,7 @@ def analysis.type_check.apply_lambda_param_update_loop
     (known, changed, lambda, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_lambda_param_update]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 705:0-731:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 704:0-730:1 -/
 def analysis.type_check.apply_lambda_param_update
   (graph : sail_plan_core.graph.PlanGraph)
   (lambda_expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -98509,7 +98183,7 @@ def analysis.type_check.apply_lambda_param_update
       ok (false, graph1, known)
 
 /-- [sail_plan_analyzer::analysis::type_check::classify_hof_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 601:0-623:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 600:0-622:1 -/
 def analysis.type_check.classify_hof_kind
   (raw_name : Str) :
   RustM (core.option.Option analysis.type_check.HofKind)
@@ -98596,7 +98270,7 @@ def analysis.type_check.classify_hof_kind
                         else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::clone_opt_expr_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 583:0-588:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 582:0-587:1 -/
 def analysis.type_check.clone_opt_expr_field
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -98612,7 +98286,7 @@ def analysis.type_check.clone_opt_expr_field
     ok (core.option.Option.Some f1)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_call_name_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 569:0-580:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 568:0-579:1 -/
 def analysis.type_check.extract_call_name_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -98634,7 +98308,7 @@ def analysis.type_check.extract_call_name_symbol
       ok (core.option.Option.Some «def».key.name)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_map_kv_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 559:0-566:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 558:0-565:1 -/
 def analysis.type_check.extract_map_kv_fields
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -98738,7 +98412,7 @@ def analysis.type_check.extract_map_kv_fields
       sail_plan_core.graph.data_type.Field) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_list_element_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 548:0-557:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 547:0-556:1 -/
 def analysis.type_check.extract_list_element_field
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -98841,7 +98515,7 @@ def analysis.type_check.extract_list_element_field
       sail_plan_core.graph.data_type.Field residual
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_hof_updates_for_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 625:0-703:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 624:0-702:1 -/
 def analysis.type_check.collect_hof_updates_for_call
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -99085,7 +98759,7 @@ def analysis.type_check.collect_hof_updates_for_call
           else ok updates
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 741:4-746:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 740:4-745:5 -/
 @[rust_loop_body]
 def analysis.type_check.infer_lambda_parameter_fields_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99164,7 +98838,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop0.body
   else ok (done updates)
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 741:4-746:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 740:4-745:5 -/
 @[rust_loop]
 def analysis.type_check.infer_lambda_parameter_fields_loop0
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99182,7 +98856,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop0
     (updates, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 749:4-755:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 748:4-754:5 -/
 @[rust_loop_body]
 def analysis.type_check.infer_lambda_parameter_fields_loop1.body
   (updates : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
@@ -99216,7 +98890,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop1.body
   else ok (done (changed, graph, known))
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 749:4-755:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 748:4-754:5 -/
 @[rust_loop]
 def analysis.type_check.infer_lambda_parameter_fields_loop1
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99236,7 +98910,7 @@ def analysis.type_check.infer_lambda_parameter_fields_loop1
     (graph, known, changed, u)
 
 /-- [sail_plan_analyzer::analysis::type_check::infer_lambda_parameter_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 733:0-757:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 732:0-756:1 -/
 def analysis.type_check.infer_lambda_parameter_fields
   (graph : sail_plan_core.graph.PlanGraph)
   (int32_type : sail_plan_core.graph.id.DataTypeId)
@@ -99257,7 +98931,7 @@ def analysis.type_check.infer_lambda_parameter_fields
     false 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_lambda_expr_params]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 491:4-501:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 490:4-500:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_lambda_expr_params_loop.body
   (params : Slice sail_plan_core.graph.expression.LambdaParam)
@@ -99291,7 +98965,7 @@ def analysis.type_check.collect_lambda_expr_params_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_lambda_expr_params]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 491:4-501:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 490:4-500:5 -/
 @[rust_loop]
 def analysis.type_check.collect_lambda_expr_params_loop
   (params : Slice sail_plan_core.graph.expression.LambdaParam)
@@ -99306,7 +98980,7 @@ def analysis.type_check.collect_lambda_expr_params_loop
     (out, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_lambda_expr_params]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 489:0-502:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 488:0-501:1 -/
 @[reducible]
 def analysis.type_check.collect_lambda_expr_params
   (params : Slice sail_plan_core.graph.expression.LambdaParam)
@@ -99318,7 +98992,7 @@ def analysis.type_check.collect_lambda_expr_params
   analysis.type_check.collect_lambda_expr_params_loop params out 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_lambda_params]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 508:4-513:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 507:4-512:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_known_lambda_params_loop.body
   (exprs : Slice sail_plan_core.graph.expression.Expression)
@@ -99389,7 +99063,7 @@ def analysis.type_check.collect_known_lambda_params_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_lambda_params]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 508:4-513:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 507:4-512:5 -/
 @[rust_loop]
 def analysis.type_check.collect_known_lambda_params_loop
   (out : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
@@ -99404,7 +99078,7 @@ def analysis.type_check.collect_known_lambda_params_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_lambda_params]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 504:0-515:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 503:0-514:1 -/
 def analysis.type_check.collect_known_lambda_params
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
@@ -99417,7 +99091,7 @@ def analysis.type_check.collect_known_lambda_params
   analysis.type_check.collect_known_lambda_params_loop out exprs 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::is_null_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 197:0-199:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 196:0-198:1 -/
 def analysis.type_check.is_null_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (dt : sail_plan_core.graph.id.DataTypeId) :
@@ -99466,7 +99140,7 @@ def analysis.type_check.is_null_data_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_schema_has_null_attr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 435:4-442:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 434:4-441:1 -/
 @[rust_loop_body]
 def analysis.type_check.relation_schema_has_null_attr_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99488,7 +99162,7 @@ def analysis.type_check.relation_schema_has_null_attr_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_schema_has_null_attr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 435:4-442:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 434:4-441:1 -/
 @[rust_loop]
 def analysis.type_check.relation_schema_has_null_attr_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99501,7 +99175,7 @@ def analysis.type_check.relation_schema_has_null_attr_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_schema_has_null_attr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 430:0-442:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 429:0-441:1 -/
 def analysis.type_check.relation_schema_has_null_attr
   (graph : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.relation.Relation) :
@@ -99513,7 +99187,7 @@ def analysis.type_check.relation_schema_has_null_attr
     analysis.type_check.relation_schema_has_null_attr_loop graph schema 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::relation_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 413:0-428:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 412:0-427:1 -/
 def analysis.type_check.relation_needs_full_propagate
   (graph : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.relation.Relation) :
@@ -99569,7 +99243,7 @@ def analysis.type_check.relation_needs_full_propagate
     | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_rel_needs_full_propagate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 355:4-365:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 354:4-364:1 -/
 @[rust_loop_body]
 def analysis.type_check.any_reachable_rel_needs_full_propagate_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99602,7 +99276,7 @@ def analysis.type_check.any_reachable_rel_needs_full_propagate_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_rel_needs_full_propagate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 355:4-365:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 354:4-364:1 -/
 @[rust_loop]
 def analysis.type_check.any_reachable_rel_needs_full_propagate_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99617,7 +99291,7 @@ def analysis.type_check.any_reachable_rel_needs_full_propagate_loop
     r
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_rel_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 351:0-365:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 350:0-364:1 -/
 def analysis.type_check.any_reachable_rel_needs_full_propagate
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable_rels ←
@@ -99627,7 +99301,7 @@ def analysis.type_check.any_reachable_rel_needs_full_propagate
     reachable_rels relations 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::all_expr_children_have_ready_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 400:4-411:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 399:4-410:1 -/
 @[rust_loop_body]
 def analysis.type_check.all_expr_children_have_ready_field_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99654,7 +99328,7 @@ def analysis.type_check.all_expr_children_have_ready_field_loop.body
   else ok (done true)
 
 /-- [sail_plan_analyzer::analysis::type_check::all_expr_children_have_ready_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 400:4-411:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 399:4-410:1 -/
 @[rust_loop]
 def analysis.type_check.all_expr_children_have_ready_field_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99668,7 +99342,7 @@ def analysis.type_check.all_expr_children_have_ready_field_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::all_expr_children_have_ready_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 396:0-411:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 395:0-410:1 -/
 def analysis.type_check.all_expr_children_have_ready_field
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression) :
@@ -99681,7 +99355,7 @@ def analysis.type_check.all_expr_children_have_ready_field
     0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::has_pending_lambda_param]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 369:4-376:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 368:4-375:1 -/
 @[rust_loop_body]
 def analysis.type_check.has_pending_lambda_param_loop.body
   (params : Slice sail_plan_core.graph.expression.LambdaParam) (p : Std.Usize)
@@ -99700,7 +99374,7 @@ def analysis.type_check.has_pending_lambda_param_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::has_pending_lambda_param]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 369:4-376:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 368:4-375:1 -/
 @[rust_loop]
 def analysis.type_check.has_pending_lambda_param_loop
   (params : Slice sail_plan_core.graph.expression.LambdaParam) (p : Std.Usize)
@@ -99713,7 +99387,7 @@ def analysis.type_check.has_pending_lambda_param_loop
     p
 
 /-- [sail_plan_analyzer::analysis::type_check::has_pending_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 367:0-376:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 366:0-375:1 -/
 @[reducible]
 def analysis.type_check.has_pending_lambda_param
   (params : Slice sail_plan_core.graph.expression.LambdaParam) :
@@ -99722,7 +99396,7 @@ def analysis.type_check.has_pending_lambda_param
   analysis.type_check.has_pending_lambda_param_loop params 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::expr_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 378:0-394:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 377:0-393:1 -/
 def analysis.type_check.expr_needs_full_propagate
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression) :
@@ -99882,7 +99556,7 @@ def analysis.type_check.expr_needs_full_propagate
     else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_expr_needs_full_propagate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 339:4-349:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 338:4-348:1 -/
 @[rust_loop_body]
 def analysis.type_check.any_reachable_expr_needs_full_propagate_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99916,7 +99590,7 @@ def analysis.type_check.any_reachable_expr_needs_full_propagate_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_expr_needs_full_propagate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 339:4-349:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 338:4-348:1 -/
 @[rust_loop]
 def analysis.type_check.any_reachable_expr_needs_full_propagate_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -99932,7 +99606,7 @@ def analysis.type_check.any_reachable_expr_needs_full_propagate_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::any_reachable_expr_needs_full_propagate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 335:0-349:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 334:0-348:1 -/
 def analysis.type_check.any_reachable_expr_needs_full_propagate
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable_exprs ←
@@ -99942,7 +99616,7 @@ def analysis.type_check.any_reachable_expr_needs_full_propagate
     reachable_exprs expressions 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::needs_full_propagate_pass]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 331:0-333:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 330:0-332:1 -/
 def analysis.type_check.needs_full_propagate_pass
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ← analysis.type_check.any_reachable_expr_needs_full_propagate graph
@@ -99951,7 +99625,7 @@ def analysis.type_check.needs_full_propagate_pass
   else analysis.type_check.any_reachable_rel_needs_full_propagate graph
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_attribute]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 799:4-801:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 798:4-800:5 -/
 @[rust_loop_body]
 def analysis.type_check.upsert_known_attribute_loop.body
   (idx : Std.Usize)
@@ -99969,7 +99643,7 @@ def analysis.type_check.upsert_known_attribute_loop.body
   else ok (done known)
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_attribute]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 799:4-801:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 798:4-800:5 -/
 @[rust_loop]
 def analysis.type_check.upsert_known_attribute_loop
   (known : alloc.vec.Vec (core.option.Option
@@ -99983,7 +99657,7 @@ def analysis.type_check.upsert_known_attribute_loop
     known
 
 /-- [sail_plan_analyzer::analysis::type_check::upsert_known_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 797:0-803:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 796:0-802:1 -/
 def analysis.type_check.upsert_known_attribute
   (known : alloc.vec.Vec (core.option.Option
   sail_plan_core.graph.data_type.Field))
@@ -100001,7 +99675,7 @@ def analysis.type_check.upsert_known_attribute
   ok (index_mut_back (core.option.Option.Some field))
 
 /-- [sail_plan_analyzer::analysis::type_check::record_schema_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 765:4-773:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 764:4-772:5 -/
 @[rust_loop_body]
 def analysis.type_check.record_schema_attributes_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100043,7 +99717,7 @@ def analysis.type_check.record_schema_attributes_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::record_schema_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 765:4-773:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 764:4-772:5 -/
 @[rust_loop]
 def analysis.type_check.record_schema_attributes_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100059,7 +99733,7 @@ def analysis.type_check.record_schema_attributes_loop
     (out, a)
 
 /-- [sail_plan_analyzer::analysis::type_check::record_schema_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 759:0-774:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 758:0-773:1 -/
 @[reducible]
 def analysis.type_check.record_schema_attributes
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100072,7 +99746,7 @@ def analysis.type_check.record_schema_attributes
   analysis.type_check.record_schema_attributes_loop graph schema out 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 780:4-785:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 779:4-784:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_known_attributes_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100097,7 +99771,7 @@ def analysis.type_check.collect_known_attributes_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 780:4-785:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 779:4-784:5 -/
 @[rust_loop]
 def analysis.type_check.collect_known_attributes_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100113,7 +99787,7 @@ def analysis.type_check.collect_known_attributes_loop
     (out, r)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_known_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 776:0-787:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 775:0-786:1 -/
 def analysis.type_check.collect_known_attributes
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec (core.option.Option
@@ -100125,7 +99799,7 @@ def analysis.type_check.collect_known_attributes
   analysis.type_check.collect_known_attributes_loop graph out relations 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::record_relation_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 789:0-795:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 788:0-794:1 -/
 def analysis.type_check.record_relation_attributes
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -100144,7 +99818,7 @@ def analysis.type_check.record_relation_attributes
       analysis.type_check.record_schema_attributes graph schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::passthrough_attr_update]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 292:0-307:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 291:0-306:1 -/
 def analysis.type_check.passthrough_attr_update
   (graph : sail_plan_core.graph.PlanGraph)
   (child_attr : sail_plan_core.graph.data_type.Attribute)
@@ -100172,7 +99846,7 @@ def analysis.type_check.passthrough_attr_update
       else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_passthrough_schema_updates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 320:4-327:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 319:4-326:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_passthrough_schema_updates_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100204,7 +99878,7 @@ def analysis.type_check.collect_passthrough_schema_updates_loop.body
   else ok (done updates)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_passthrough_schema_updates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 320:4-327:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 319:4-326:5 -/
 @[rust_loop]
 def analysis.type_check.collect_passthrough_schema_updates_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100222,7 +99896,7 @@ def analysis.type_check.collect_passthrough_schema_updates_loop
     (updates, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_passthrough_schema_updates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 309:0-329:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 308:0-328:1 -/
 def analysis.type_check.collect_passthrough_schema_updates
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -100252,7 +99926,7 @@ def analysis.type_check.collect_passthrough_schema_updates
       residual
 
 /-- [sail_plan_analyzer::analysis::type_check::project_item_schema_update]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 254:0-271:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 253:0-270:1 -/
 def analysis.type_check.project_item_schema_update
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -100289,7 +99963,7 @@ def analysis.type_check.project_item_schema_update
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_project_schema_updates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 283:4-288:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 282:4-287:5 -/
 @[rust_loop_body]
 def analysis.type_check.collect_project_schema_updates_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100318,7 +99992,7 @@ def analysis.type_check.collect_project_schema_updates_loop.body
   else ok (done updates)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_project_schema_updates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 283:4-288:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 282:4-287:5 -/
 @[rust_loop]
 def analysis.type_check.collect_project_schema_updates_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100336,7 +100010,7 @@ def analysis.type_check.collect_project_schema_updates_loop
     (updates, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_project_schema_updates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 273:0-290:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 272:0-289:1 -/
 def analysis.type_check.collect_project_schema_updates
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -100358,7 +100032,7 @@ def analysis.type_check.collect_project_schema_updates
     ok (core.option.Option.Some updates1)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_schema_attr_updates]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 244:4-251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 243:4-250:5 -/
 @[rust_loop_body]
 def analysis.type_check.apply_schema_attr_updates_loop.body
   (updates : Slice (Std.Usize × sail_plan_core.graph.id.DataTypeId × Bool))
@@ -100390,7 +100064,7 @@ def analysis.type_check.apply_schema_attr_updates_loop.body
   else ok (done attributes)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_schema_attr_updates]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 244:4-251:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 243:4-250:5 -/
 @[rust_loop]
 def analysis.type_check.apply_schema_attr_updates_loop
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -100405,7 +100079,7 @@ def analysis.type_check.apply_schema_attr_updates_loop
     (attributes, u)
 
 /-- [sail_plan_analyzer::analysis::type_check::apply_schema_attr_updates]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 242:0-252:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 241:0-251:1 -/
 @[reducible]
 def analysis.type_check.apply_schema_attr_updates
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -100415,7 +100089,7 @@ def analysis.type_check.apply_schema_attr_updates
   analysis.type_check.apply_schema_attr_updates_loop attributes updates 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::update_simple_relation_schema_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 208:0-240:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 207:0-239:1 -/
 def analysis.type_check.update_simple_relation_schema_in_place
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -100597,7 +100271,7 @@ def analysis.type_check.update_simple_relation_schema_in_place
               }))
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 805:0-812:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 804:0-811:1 -/
 def analysis.type_check.lookup_known_attribute
   (known : Slice (core.option.Option sail_plan_core.graph.data_type.Field))
   (id : sail_plan_core.graph.id.AttributeId) :
@@ -100613,7 +100287,7 @@ def analysis.type_check.lookup_known_attribute
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::push_expr_slice]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 191:4-194:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 190:4-193:5 -/
 @[rust_loop_body]
 def analysis.type_check.push_expr_slice_loop.body
   (roots : Slice sail_plan_core.graph.id.ExpressionId)
@@ -100632,7 +100306,7 @@ def analysis.type_check.push_expr_slice_loop.body
   else ok (done stack)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_expr_slice]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 191:4-194:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 190:4-193:5 -/
 @[rust_loop]
 def analysis.type_check.push_expr_slice_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -100645,7 +100319,7 @@ def analysis.type_check.push_expr_slice_loop
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::push_expr_slice]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 189:0-195:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 188:0-194:1 -/
 @[reducible]
 def analysis.type_check.push_expr_slice
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -100655,7 +100329,7 @@ def analysis.type_check.push_expr_slice
   analysis.type_check.push_expr_slice_loop stack roots 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::is_expr_field_unset_or_null]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 201:0-206:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 200:0-205:1 -/
 def analysis.type_check.is_expr_field_unset_or_null
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression) :
@@ -100667,7 +100341,7 @@ def analysis.type_check.is_expr_field_unset_or_null
     analysis.type_check.is_null_data_type graph f.data_type
 
 /-- [sail_plan_analyzer::analysis::type_check::inspect_expr_for_propagation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 143:0-158:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 142:0-157:1 -/
 def analysis.type_check.inspect_expr_for_propagation
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -100767,7 +100441,7 @@ def analysis.type_check.inspect_expr_for_propagation
     ok (o1, stack)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_exprs_in_place]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 169:4-186:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 168:4-185:5 -/
 @[rust_loop_body]
 def analysis.type_check.propagate_exprs_in_place_loop.body
   (known_attributes : Slice (core.option.Option
@@ -100837,7 +100511,7 @@ def analysis.type_check.propagate_exprs_in_place_loop.body
               ok (cont (stack2, graph1, visited1))
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_exprs_in_place]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 169:4-186:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 168:4-185:5 -/
 @[rust_loop]
 def analysis.type_check.propagate_exprs_in_place_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -100853,7 +100527,7 @@ def analysis.type_check.propagate_exprs_in_place_loop
     (stack, graph, visited)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_exprs_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 160:0-187:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 159:0-186:1 -/
 def analysis.type_check.propagate_exprs_in_place
   (graph : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId)
@@ -100873,7 +100547,7 @@ def analysis.type_check.propagate_exprs_in_place
     known_attributes visited
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_relation_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 128:0-141:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 127:0-140:1 -/
 def analysis.type_check.propagate_relation_in_place
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -100901,7 +100575,7 @@ def analysis.type_check.propagate_relation_in_place
     ok (graph2, known_attributes1)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 122:4-125:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 121:4-124:5 -/
 @[rust_loop_body]
 def analysis.type_check.propagate_ready_in_place_loop.body
   (rel_count : Std.Usize) (graph : sail_plan_core.graph.PlanGraph)
@@ -100921,7 +100595,7 @@ def analysis.type_check.propagate_ready_in_place_loop.body
   else ok (done graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 122:4-125:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 121:4-124:5 -/
 @[rust_loop]
 def analysis.type_check.propagate_ready_in_place_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -100937,7 +100611,7 @@ def analysis.type_check.propagate_ready_in_place_loop
     (graph, known_attributes, r)
 
 /-- [sail_plan_analyzer::analysis::type_check::propagate_ready_in_place]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 118:0-126:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 117:0-125:1 -/
 def analysis.type_check.propagate_ready_in_place
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM sail_plan_core.graph.PlanGraph
@@ -100949,7 +100623,7 @@ def analysis.type_check.propagate_ready_in_place
     rel_count 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::refresh_appended_column_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4934:0-4944:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4814:0-4824:1 -/
 def analysis.type_check.refresh_appended_column_schema
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
   (existing : sail_plan_core.graph.data_type.RelationSchema)
@@ -100972,7 +100646,7 @@ def analysis.type_check.refresh_appended_column_schema
     ok (core.result.Result.Ok { child_schema with attributes := v })
 
 /-- [sail_plan_analyzer::analysis::type_check::make_nullable_attrs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3780:4-3790:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3729:4-3739:5 -/
 @[rust_loop_body]
 def analysis.type_check.make_nullable_attrs_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -100996,7 +100670,7 @@ def analysis.type_check.make_nullable_attrs_loop.body
     ok (cont (iter1, out1))
 
 /-- [sail_plan_analyzer::analysis::type_check::make_nullable_attrs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3780:4-3790:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3729:4-3739:5 -/
 @[rust_loop]
 def analysis.type_check.make_nullable_attrs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -101009,7 +100683,7 @@ def analysis.type_check.make_nullable_attrs_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::make_nullable_attrs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3778:0-3792:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3727:0-3741:1 -/
 def analysis.type_check.make_nullable_attrs
   (attrs : Slice sail_plan_core.graph.data_type.Attribute) :
   RustM (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -101023,7 +100697,7 @@ def analysis.type_check.make_nullable_attrs
   analysis.type_check.make_nullable_attrs_loop iter out
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3769:4-3771:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3718:4-3720:5 -/
 @[rust_loop_body]
 def analysis.type_check.concat_schemas_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -101044,7 +100718,7 @@ def analysis.type_check.concat_schemas_loop0.body
     ok (cont (iter1, attrs1))
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3769:4-3771:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3718:4-3720:5 -/
 @[rust_loop]
 def analysis.type_check.concat_schemas_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -101057,7 +100731,7 @@ def analysis.type_check.concat_schemas_loop0
     (iter, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3772:4-3774:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3721:4-3723:5 -/
 @[rust_loop_body]
 def analysis.type_check.concat_schemas_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -101078,7 +100752,7 @@ def analysis.type_check.concat_schemas_loop1.body
     ok (cont (iter1, attrs1))
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3772:4-3774:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3721:4-3723:5 -/
 @[rust_loop]
 def analysis.type_check.concat_schemas_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -101091,7 +100765,7 @@ def analysis.type_check.concat_schemas_loop1
     (iter, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::concat_schemas]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3767:0-3776:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3716:0-3725:1 -/
 def analysis.type_check.concat_schemas
   (left : sail_plan_core.graph.data_type.RelationSchema)
   (right : sail_plan_core.graph.data_type.RelationSchema) :
@@ -101113,7 +100787,7 @@ def analysis.type_check.concat_schemas
   sail_plan_core.graph.data_type.RelationSchema.new attrs2
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_join_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3794:0-3817:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3743:0-3766:1 -/
 def analysis.type_check.compute_join_schema
   (kind : sail_plan_core.graph.relation.join.JoinKind)
   (left : sail_plan_core.graph.data_type.RelationSchema)
@@ -101163,7 +100837,7 @@ def analysis.type_check.compute_join_schema
       right
 
 /-- [sail_plan_analyzer::analysis::type_check::clone_expression_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4895:0-4900:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4775:0-4780:1 -/
 def analysis.type_check.clone_expression_field
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -101178,7 +100852,7 @@ def analysis.type_check.clone_expression_field
     ok (core.option.Option.Some f)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_struct_generator_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3710:4-3713:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3659:4-3662:5 -/
 @[rust_loop_body]
 def analysis.type_check.extract_struct_generator_fields_loop.body
   (force_nullable : Bool)
@@ -101204,7 +100878,7 @@ def analysis.type_check.extract_struct_generator_fields_loop.body
     ok (cont (iter1, out1))
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_struct_generator_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3710:4-3713:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3659:4-3662:5 -/
 @[rust_loop]
 def analysis.type_check.extract_struct_generator_fields_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.data_type.Field)
@@ -101221,7 +100895,7 @@ def analysis.type_check.extract_struct_generator_fields_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_struct_generator_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3701:0-3715:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3650:0-3664:1 -/
 def analysis.type_check.extract_struct_generator_fields
   (graph : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) (force_nullable : Bool) :
@@ -101320,7 +100994,7 @@ def analysis.type_check.extract_struct_generator_fields
       ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::classify_generator_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3665:0-3679:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3614:0-3628:1 -/
 def analysis.type_check.classify_generator_name
   («name» : Str) : RustM Std.U8 := do
   let b ← core.str.Str.eq_ignore_ascii_case «name» (toStr "posexplode")
@@ -101366,7 +101040,7 @@ def analysis.type_check.classify_generator_name
                 else ok 0#u8
 
 /-- [sail_plan_analyzer::analysis::type_check::generator_call_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3640:0-3663:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3589:0-3612:1 -/
 def analysis.type_check.generator_call_name
   (graph : sail_plan_core.graph.PlanGraph)
   (function : sail_plan_core.graph.deferred.Deferred
@@ -101405,7 +101079,7 @@ def analysis.type_check.generator_call_name
       | core.option.Option.Some s => ok s
 
 /-- [sail_plan_analyzer::analysis::type_check::generator_call_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3682:0-3699:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3631:0-3648:1 -/
 def analysis.type_check.generator_call_kind
   (graph : sail_plan_core.graph.PlanGraph)
   (generator : sail_plan_core.graph.id.ExpressionId) :
@@ -101501,7 +101175,7 @@ def analysis.type_check.generator_call_kind
       ok (0#u8, core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_generator_output_types]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3717:0-3765:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3666:0-3714:1 -/
 def analysis.type_check.compute_generator_output_types
   (graph : sail_plan_core.graph.PlanGraph)
   (generator : sail_plan_core.graph.id.ExpressionId) (outer : Bool) :
@@ -102243,7 +101917,7 @@ def analysis.type_check.compute_generator_output_types
           ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::is_type_metadata_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4570:0-4575:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4519:0-4524:1 -/
 def analysis.type_check.is_type_metadata_key (key : Str) : RustM Bool := do
   let b ←
     core.Str.Insts.CoreCmpPartialEqStr.eq key (toStr "SAIL::spark::interval")
@@ -102265,7 +101939,7 @@ def analysis.type_check.is_type_metadata_key (key : Str) : RustM Bool := do
           "ARROW:extension:metadata")
 
 /-- [sail_plan_analyzer::analysis::type_check::strip_column_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4579:4-4585:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4528:4-4534:5 -/
 @[rust_loop_body]
 def analysis.type_check.strip_column_metadata_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102294,7 +101968,7 @@ def analysis.type_check.strip_column_metadata_loop.body
       else ok (cont (iter1, entries))
 
 /-- [sail_plan_analyzer::analysis::type_check::strip_column_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4579:4-4585:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4528:4-4534:5 -/
 @[rust_loop]
 def analysis.type_check.strip_column_metadata_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.metadata.MetadataEntry)
@@ -102308,7 +101982,7 @@ def analysis.type_check.strip_column_metadata_loop
     (iter, entries)
 
 /-- [sail_plan_analyzer::analysis::type_check::strip_column_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4577:0-4587:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4526:0-4536:1 -/
 def analysis.type_check.strip_column_metadata
   (graph : sail_plan_core.graph.PlanGraph)
   (metadata : sail_plan_core.graph.metadata.Metadata) :
@@ -102323,7 +101997,7 @@ def analysis.type_check.strip_column_metadata
   ok { entries := entries1 }
 
 /-- [sail_plan_analyzer::analysis::type_check::update_attr_from_expr_opt]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3573:0-3603:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3522:0-3552:1 -/
 def analysis.type_check.update_attr_from_expr_opt
   (graph : sail_plan_core.graph.PlanGraph)
   (attr : sail_plan_core.graph.data_type.Attribute)
@@ -102372,7 +102046,7 @@ def analysis.type_check.update_attr_from_expr_opt
           }
 
 /-- [sail_plan_analyzer::analysis::type_check::update_generate_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3617:4-3635:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3566:4-3584:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_generate_schema_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102422,7 +102096,7 @@ def analysis.type_check.update_generate_schema_loop.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_generate_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3617:4-3635:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3566:4-3584:5 -/
 @[rust_loop]
 def analysis.type_check.update_generate_schema_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102440,7 +102114,7 @@ def analysis.type_check.update_generate_schema_loop
     (attrs, j, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_generate_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3605:0-3637:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3554:0-3586:1 -/
 def analysis.type_check.update_generate_schema
   (graph : sail_plan_core.graph.PlanGraph)
   (generator : sail_plan_core.graph.id.ExpressionId) (outer : Bool)
@@ -102472,7 +102146,7 @@ def analysis.type_check.update_generate_schema
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::resolved_exprs_structurally_equal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3521:0-3527:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3470:0-3476:1 -/
 def analysis.type_check.resolved_exprs_structurally_equal
   (graph : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -102482,7 +102156,7 @@ def analysis.type_check.resolved_exprs_structurally_equal
   sail_plan_core.graph.compare.exprs_equal_bound graph left right
 
 /-- [sail_plan_analyzer::analysis::type_check::typed_grouping_contains_expr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3512:4-3519:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3461:4-3468:1 -/
 @[rust_loop_body]
 def analysis.type_check.typed_grouping_contains_expr_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102503,7 +102177,7 @@ def analysis.type_check.typed_grouping_contains_expr_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::type_check::typed_grouping_contains_expr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3512:4-3519:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3461:4-3468:1 -/
 @[rust_loop]
 def analysis.type_check.typed_grouping_contains_expr_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102517,7 +102191,7 @@ def analysis.type_check.typed_grouping_contains_expr_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::typed_grouping_contains_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3506:0-3519:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3455:0-3468:1 -/
 @[reducible]
 def analysis.type_check.typed_grouping_contains_expr
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102529,7 +102203,7 @@ def analysis.type_check.typed_grouping_contains_expr
     0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::append_unique_typed_exprs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3497:4-3503:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3446:4-3452:5 -/
 @[rust_loop_body]
 def analysis.type_check.append_unique_typed_exprs_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102555,7 +102229,7 @@ def analysis.type_check.append_unique_typed_exprs_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_unique_typed_exprs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3497:4-3503:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3446:4-3452:5 -/
 @[rust_loop]
 def analysis.type_check.append_unique_typed_exprs_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102570,7 +102244,7 @@ def analysis.type_check.append_unique_typed_exprs_loop
     (out, j)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_unique_typed_exprs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3491:0-3504:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3440:0-3453:1 -/
 @[reducible]
 def analysis.type_check.append_unique_typed_exprs
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102581,7 +102255,7 @@ def analysis.type_check.append_unique_typed_exprs
   analysis.type_check.append_unique_typed_exprs_loop graph set out 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::append_typed_grouping_set_exprs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3476:12-3479:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3425:12-3428:13 -/
 @[rust_loop_body]
 def analysis.type_check.append_typed_grouping_set_exprs_loop0.body
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -102604,7 +102278,7 @@ def analysis.type_check.append_typed_grouping_set_exprs_loop0.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_typed_grouping_set_exprs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3476:12-3479:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3425:12-3428:13 -/
 @[rust_loop]
 def analysis.type_check.append_typed_grouping_set_exprs_loop0
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -102619,7 +102293,7 @@ def analysis.type_check.append_typed_grouping_set_exprs_loop0
     (out, j)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_typed_grouping_set_exprs]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3476:12-3479:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3425:12-3428:13 -/
 @[rust_loop_body]
 def analysis.type_check.append_typed_grouping_set_exprs_loop1.body
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -102642,7 +102316,7 @@ def analysis.type_check.append_typed_grouping_set_exprs_loop1.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_typed_grouping_set_exprs]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3476:12-3479:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3425:12-3428:13 -/
 @[rust_loop]
 def analysis.type_check.append_typed_grouping_set_exprs_loop1
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -102657,7 +102331,7 @@ def analysis.type_check.append_typed_grouping_set_exprs_loop1
     (out, j)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_typed_grouping_set_exprs]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3483:12-3486:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3432:12-3435:13 -/
 @[rust_loop_body]
 def analysis.type_check.append_typed_grouping_set_exprs_loop2.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102682,7 +102356,7 @@ def analysis.type_check.append_typed_grouping_set_exprs_loop2.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_typed_grouping_set_exprs]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3483:12-3486:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3432:12-3435:13 -/
 @[rust_loop]
 def analysis.type_check.append_typed_grouping_set_exprs_loop2
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102698,7 +102372,7 @@ def analysis.type_check.append_typed_grouping_set_exprs_loop2
     (out, s)
 
 /-- [sail_plan_analyzer::analysis::type_check::append_typed_grouping_set_exprs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3468:0-3489:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3417:0-3438:1 -/
 def analysis.type_check.append_typed_grouping_set_exprs
   (graph : sail_plan_core.graph.PlanGraph)
   (gs : sail_plan_core.graph.expression.GroupingSetExpr)
@@ -102715,7 +102389,7 @@ def analysis.type_check.append_typed_grouping_set_exprs
       0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::typed_grouping_set_clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3437:0-3445:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3386:0-3394:1 -/
 def analysis.type_check.typed_grouping_set_clone
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -102797,7 +102471,7 @@ def analysis.type_check.typed_grouping_set_clone
       ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::flatten_typed_grouping]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3453:4-3464:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3402:4-3413:5 -/
 @[rust_loop_body]
 def analysis.type_check.flatten_typed_grouping_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102823,7 +102497,7 @@ def analysis.type_check.flatten_typed_grouping_loop.body
   else ok (done out)
 
 /-- [sail_plan_analyzer::analysis::type_check::flatten_typed_grouping]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3453:4-3464:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3402:4-3413:5 -/
 @[rust_loop]
 def analysis.type_check.flatten_typed_grouping_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102838,7 +102512,7 @@ def analysis.type_check.flatten_typed_grouping_loop
     (out, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::flatten_typed_grouping]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3447:0-3466:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3396:0-3415:1 -/
 def analysis.type_check.flatten_typed_grouping
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -102848,7 +102522,7 @@ def analysis.type_check.flatten_typed_grouping
   analysis.type_check.flatten_typed_grouping_loop graph grouping out 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3542:8-3545:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3491:8-3494:9 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop0.body
   (flat : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -102871,7 +102545,7 @@ def analysis.type_check.update_aggregate_schema_loop0.body
   else ok (done exprs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3542:8-3545:9 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3491:8-3494:9 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop0
   (exprs : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -102885,7 +102559,7 @@ def analysis.type_check.update_aggregate_schema_loop0
     (exprs, j)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3548:4-3551:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3497:4-3500:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop1.body
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -102905,7 +102579,7 @@ def analysis.type_check.update_aggregate_schema_loop1.body
   else ok (done exprs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3548:4-3551:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3497:4-3500:5 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop1
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -102919,7 +102593,7 @@ def analysis.type_check.update_aggregate_schema_loop1
     (exprs, k)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3554:4-3569:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3503:4-3518:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop2.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102960,7 +102634,7 @@ def analysis.type_check.update_aggregate_schema_loop2.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3554:4-3569:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3503:4-3518:5 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop2
   (graph : sail_plan_core.graph.PlanGraph)
@@ -102977,7 +102651,7 @@ def analysis.type_check.update_aggregate_schema_loop2
     (attrs, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3548:4-3551:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3497:4-3500:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop3.body
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -102997,7 +102671,7 @@ def analysis.type_check.update_aggregate_schema_loop3.body
   else ok (done exprs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3548:4-3551:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3497:4-3500:5 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop3
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -103011,7 +102685,7 @@ def analysis.type_check.update_aggregate_schema_loop3
     (exprs, k)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop body 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3554:4-3569:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3503:4-3518:5 -/
 @[rust_loop_body]
 def analysis.type_check.update_aggregate_schema_loop4.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -103051,7 +102725,7 @@ def analysis.type_check.update_aggregate_schema_loop4.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]: loop 4:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3554:4-3569:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3503:4-3518:5 -/
 @[rust_loop]
 def analysis.type_check.update_aggregate_schema_loop4
   (graph : sail_plan_core.graph.PlanGraph)
@@ -103067,7 +102741,7 @@ def analysis.type_check.update_aggregate_schema_loop4
     (attrs, i)
 
 /-- [sail_plan_analyzer::analysis::type_check::update_aggregate_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3529:0-3571:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3478:0-3520:1 -/
 def analysis.type_check.update_aggregate_schema
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
@@ -103103,7 +102777,7 @@ def analysis.type_check.update_aggregate_schema
       attrs 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_relation_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3039:4-3043:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2988:4-2992:1 -/
 @[rust_loop_body]
 def analysis.type_check.remap_relation_list_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -103135,7 +102809,7 @@ def analysis.type_check.remap_relation_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_relation_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3039:4-3043:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2988:4-2992:1 -/
 @[rust_loop]
 def analysis.type_check.remap_relation_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -103151,7 +102825,7 @@ def analysis.type_check.remap_relation_list_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_relation_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3033:0-3043:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2982:0-2992:1 -/
 def analysis.type_check.remap_relation_list
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (ids : Slice sail_plan_core.graph.id.RelationId)
@@ -103167,7 +102841,7 @@ def analysis.type_check.remap_relation_list
   analysis.type_check.remap_relation_list_loop iter mapped origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_typecheck_subquery]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4927:0-4932:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4807:0-4812:1 -/
 def analysis.type_check.remap_typecheck_subquery
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (id : sail_plan_core.graph.id.RelationId) :
@@ -103184,5661 +102858,8 @@ def analysis.type_check.remap_typecheck_subquery
     | core.option.Option.None => ok id
     | core.option.Option.Some remapped => ok remapped
 
-/-- [sail_plan_analyzer::analysis::type_check::cast_may_produce_null]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3879:0-3898:1 -/
-def analysis.type_check.cast_may_produce_null
-  (graph : sail_plan_core.graph.PlanGraph)
-  («from» : sail_plan_core.graph.id.DataTypeId)
-  («to» : sail_plan_core.graph.id.DataTypeId) :
-  RustM Bool
-  := do
-  let o ← sail_plan_core.graph.access.PlanGraph.data_type graph «from»
-  match o with
-  | core.option.Option.None => ok false
-  | core.option.Option.Some from_dt =>
-    let o1 ← sail_plan_core.graph.access.PlanGraph.data_type graph «to»
-    match o1 with
-    | core.option.Option.None => ok false
-    | core.option.Option.Some to_dt =>
-      let b ←
-        match from_dt with
-        | sail_plan_core.graph.data_type.DataType.Null => ok false
-        | sail_plan_core.graph.data_type.DataType.Boolean => ok false
-        | sail_plan_core.graph.data_type.DataType.Int8 => ok false
-        | sail_plan_core.graph.data_type.DataType.Int16 => ok false
-        | sail_plan_core.graph.data_type.DataType.Int32 => ok false
-        | sail_plan_core.graph.data_type.DataType.Int64 => ok false
-        | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
-        | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
-        | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
-        | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
-        | sail_plan_core.graph.data_type.DataType.Float16 => ok false
-        | sail_plan_core.graph.data_type.DataType.Float32 => ok false
-        | sail_plan_core.graph.data_type.DataType.Float64 => ok false
-        | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Utf8 => ok true
-        | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok true
-        | sail_plan_core.graph.data_type.DataType.Utf8View => ok true
-        | sail_plan_core.graph.data_type.DataType.Binary => ok false
-        | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
-        | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
-        | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Date32 => ok false
-        | sail_plan_core.graph.data_type.DataType.Date64 => ok false
-        | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-        | sail_plan_core.graph.data_type.DataType.List _ => ok false
-        | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-        | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-        | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-      if b
-      then
-        let b1 ←
-          match to_dt with
-          | sail_plan_core.graph.data_type.DataType.Null => ok false
-          | sail_plan_core.graph.data_type.DataType.Boolean => ok false
-          | sail_plan_core.graph.data_type.DataType.Int8 => ok false
-          | sail_plan_core.graph.data_type.DataType.Int16 => ok false
-          | sail_plan_core.graph.data_type.DataType.Int32 => ok false
-          | sail_plan_core.graph.data_type.DataType.Int64 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
-          | sail_plan_core.graph.data_type.DataType.Float16 => ok false
-          | sail_plan_core.graph.data_type.DataType.Float32 => ok false
-          | sail_plan_core.graph.data_type.DataType.Float64 => ok false
-          | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Utf8 => ok true
-          | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok true
-          | sail_plan_core.graph.data_type.DataType.Utf8View => ok true
-          | sail_plan_core.graph.data_type.DataType.Binary => ok true
-          | sail_plan_core.graph.data_type.DataType.LargeBinary => ok true
-          | sail_plan_core.graph.data_type.DataType.BinaryView => ok true
-          | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-            ok false
-          | sail_plan_core.graph.data_type.DataType.Date32 => ok false
-          | sail_plan_core.graph.data_type.DataType.Date64 => ok false
-          | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-          | sail_plan_core.graph.data_type.DataType.List _ => ok false
-          | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-          | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-            ok false
-          | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-        ok (¬ b1)
-      else ok false
-
-/-- [sail_plan_analyzer::analysis::type_check::wrap_cast]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3900:0-3931:1 -/
-def analysis.type_check.wrap_cast
-  (graph : sail_plan_core.graph.PlanGraph)
-  (child : sail_plan_core.graph.id.ExpressionId)
-  (target_type : sail_plan_core.graph.id.DataTypeId)
-  (default_name : sail_plan_core.graph.id.SymbolId)
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let r ←
-    sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
-      graph child origin
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue p =>
-    let (child_field, child_properties) := p
-    let b ←
-      sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-        child_field.data_type target_type
-    if b
-    then ok (core.result.Result.Ok child, graph)
-    else
-      let nullable ←
-        if child_field.nullable
-        then ok true
-        else
-          analysis.type_check.cast_may_produce_null graph child_field.data_type
-            target_type
-      let m ← sail_plan_core.graph.metadata.Metadata.empty
-      sail_plan_core.graph.builder.PlanGraph.add_expression graph
-        {
-          kind :=
-            (sail_plan_core.graph.expression.ExpressionKind.Cast
-              {
-                expression := child,
-                target_type,
-                naming := sail_plan_core.graph.expression.CastNaming.Cast,
-                is_try := false
-              }),
-          field :=
-            (sail_plan_core.graph.deferred.Deferred.Ready
-              {
-                «name» := default_name,
-                data_type := target_type,
-                nullable,
-                metadata := m
-              }),
-          properties :=
-            (sail_plan_core.graph.deferred.Deferred.Ready child_properties),
-          origin
-        }
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
-    ok (r1, graph)
-
-/-- [sail_plan_analyzer::analysis::type_check::coerce_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4878:4-4892:1 -/
-@[rust_loop_body]
-def analysis.type_check.coerce_call_arguments_loop.body
-  (target_type : sail_plan_core.graph.id.DataTypeId)
-  (default_name : sail_plan_core.graph.id.SymbolId)
-  (origin : sail_plan_core.graph.origin.Origin)
-  (iter : alloc.vec.into_iter.IntoIter
-  sail_plan_core.graph.expression.CallArgument)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (coerced : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
-  RustM (ControlFlow ((alloc.vec.into_iter.IntoIter
-    sail_plan_core.graph.expression.CallArgument) ×
-    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument)) ((core.result.Result
-    (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    alloc.vec.into_iter.IntoIter.Insts.CoreIterTraitsIteratorIterator.next iter
-  match o with
-  | core.option.Option.None => ok (done (core.result.Result.Ok coerced, graph))
-  | core.option.Option.Some argument =>
-    let (r, graph1) ←
-      analysis.type_check.wrap_cast graph argument.expression target_type
-        default_name origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let coerced1 ←
-        alloc.vec.Vec.push coerced { argument with expression := val }
-      ok (cont (iter1, graph1, coerced1))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::type_check::coerce_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4878:4-4892:1 -/
-@[rust_loop]
-def analysis.type_check.coerce_call_arguments_loop
-  (iter : alloc.vec.into_iter.IntoIter
-  sail_plan_core.graph.expression.CallArgument)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (target_type : sail_plan_core.graph.id.DataTypeId)
-  (default_name : sail_plan_core.graph.id.SymbolId)
-  (origin : sail_plan_core.graph.origin.Origin)
-  (coerced : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, coerced1) =>
-      analysis.type_check.coerce_call_arguments_loop.body target_type
-      default_name origin iter1 graph1 coerced1)
-    (iter, graph, coerced)
-
-/-- [sail_plan_analyzer::analysis::type_check::coerce_call_arguments]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4870:0-4892:1 -/
-def analysis.type_check.coerce_call_arguments
-  (graph : sail_plan_core.graph.PlanGraph)
-  (typed_arguments : alloc.vec.Vec
-  sail_plan_core.graph.expression.CallArgument)
-  (target_type : sail_plan_core.graph.id.DataTypeId)
-  (default_name : sail_plan_core.graph.id.SymbolId)
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM ((core.result.Result (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← alloc.vec.Vec.len typed_arguments
-  let coerced ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
-  let iter ←
-    alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
-      typed_arguments
-  analysis.type_check.coerce_call_arguments_loop iter graph target_type
-    default_name origin coerced
-
-/-- [sail_plan_analyzer::analysis::type_check::normalize_timestamp_zone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4758:0-4764:1 -/
-def analysis.type_check.normalize_timestamp_zone
-  (zone : sail_plan_core.graph.data_type.TimestampZone) :
-  RustM sail_plan_core.graph.data_type.TimestampZone
-  := do
-  let b ←
-    sail_plan_core.graph.data_type.TimestampZone.Insts.CoreCmpPartialEqTimestampZone.eq
-      zone sail_plan_core.graph.data_type.TimestampZone.None
-  if b
-  then ok sail_plan_core.graph.data_type.TimestampZone.None
-  else ok sail_plan_core.graph.data_type.TimestampZone.Local
-
-/-- [sail_plan_analyzer::analysis::type_check::extract_timestamp_parts]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4751:0-4756:1 -/
-def analysis.type_check.extract_timestamp_parts
-  (data_type : sail_plan_core.graph.data_type.DataType) :
-  RustM (core.option.Option (sail_plan_core.graph.data_type.TimeUnit ×
-    sail_plan_core.graph.data_type.TimestampZone))
-  := do
-  match data_type with
-  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int16 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int32 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int64 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Timestamp unit zone =>
-    ok (core.option.Option.Some (unit, zone))
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.List _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Struct _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok core.option.Option.None
-
-/-- [sail_plan_analyzer::analysis::type_check::is_date_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4747:0-4749:1 -/
-def analysis.type_check.is_date_data_type
-  (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
-  match data_type with
-  | sail_plan_core.graph.data_type.DataType.Null => ok false
-  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
-  | sail_plan_core.graph.data_type.DataType.Int8 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int16 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int64 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
-  | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
-  | sail_plan_core.graph.data_type.DataType.Binary => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
-  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Date32 => ok true
-  | sail_plan_core.graph.data_type.DataType.Date64 => ok true
-  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-  | sail_plan_core.graph.data_type.DataType.List _ => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-
-/-- [sail_plan_analyzer::analysis::type_check::is_integer_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4701:0-4713:1 -/
-def analysis.type_check.is_integer_data_type
-  (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
-  match dt with
-  | sail_plan_core.graph.data_type.DataType.Null => ok false
-  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
-  | sail_plan_core.graph.data_type.DataType.Int8 => ok true
-  | sail_plan_core.graph.data_type.DataType.Int16 => ok true
-  | sail_plan_core.graph.data_type.DataType.Int32 => ok true
-  | sail_plan_core.graph.data_type.DataType.Int64 => ok true
-  | sail_plan_core.graph.data_type.DataType.UInt8 => ok true
-  | sail_plan_core.graph.data_type.DataType.UInt16 => ok true
-  | sail_plan_core.graph.data_type.DataType.UInt32 => ok true
-  | sail_plan_core.graph.data_type.DataType.UInt64 => ok true
-  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
-  | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
-  | sail_plan_core.graph.data_type.DataType.Binary => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
-  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Date32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Date64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-  | sail_plan_core.graph.data_type.DataType.List _ => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-
-/-- [sail_plan_analyzer::analysis::type_check::is_numeric_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4715:0-4725:1 -/
-def analysis.type_check.is_numeric_data_type
-  (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
-  let b ← analysis.type_check.is_integer_data_type dt
-  if b
-  then ok true
-  else
-    match dt with
-    | sail_plan_core.graph.data_type.DataType.Null => ok false
-    | sail_plan_core.graph.data_type.DataType.Boolean => ok false
-    | sail_plan_core.graph.data_type.DataType.Int8 => ok false
-    | sail_plan_core.graph.data_type.DataType.Int16 => ok false
-    | sail_plan_core.graph.data_type.DataType.Int32 => ok false
-    | sail_plan_core.graph.data_type.DataType.Int64 => ok false
-    | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
-    | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
-    | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
-    | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
-    | sail_plan_core.graph.data_type.DataType.Float16 => ok true
-    | sail_plan_core.graph.data_type.DataType.Float32 => ok true
-    | sail_plan_core.graph.data_type.DataType.Float64 => ok true
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok true
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok true
-    | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
-    | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
-    | sail_plan_core.graph.data_type.DataType.Binary => ok false
-    | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
-    | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Date32 => ok false
-    | sail_plan_core.graph.data_type.DataType.Date64 => ok false
-    | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-    | sail_plan_core.graph.data_type.DataType.List _ => ok false
-    | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_utf8_with_other]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4766:0-4789:1 -/
-def analysis.type_check.widen_utf8_with_other
-  (other : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
-  RustM sail_plan_core.graph.data_type.DataType
-  := do
-  if ansi_mode
-  then
-    let b ← analysis.type_check.is_integer_data_type other
-    if b
-    then ok sail_plan_core.graph.data_type.DataType.Int64
-    else
-      let b1 ← analysis.type_check.is_numeric_data_type other
-      if b1
-      then ok sail_plan_core.graph.data_type.DataType.Float64
-      else
-        let b2 ←
-          match other with
-          | sail_plan_core.graph.data_type.DataType.Null => ok false
-          | sail_plan_core.graph.data_type.DataType.Boolean => ok true
-          | sail_plan_core.graph.data_type.DataType.Int8 => ok false
-          | sail_plan_core.graph.data_type.DataType.Int16 => ok false
-          | sail_plan_core.graph.data_type.DataType.Int32 => ok false
-          | sail_plan_core.graph.data_type.DataType.Int64 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
-          | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
-          | sail_plan_core.graph.data_type.DataType.Float16 => ok false
-          | sail_plan_core.graph.data_type.DataType.Float32 => ok false
-          | sail_plan_core.graph.data_type.DataType.Float64 => ok false
-          | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
-          | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
-          | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
-          | sail_plan_core.graph.data_type.DataType.Binary => ok false
-          | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
-          | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
-          | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-            ok false
-          | sail_plan_core.graph.data_type.DataType.Date32 => ok false
-          | sail_plan_core.graph.data_type.DataType.Date64 => ok false
-          | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-          | sail_plan_core.graph.data_type.DataType.List _ => ok false
-          | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-          | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-            ok false
-          | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-          | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-        if b2
-        then ok sail_plan_core.graph.data_type.DataType.Boolean
-        else
-          let b3 ← analysis.type_check.is_date_data_type other
-          if b3
-          then ok sail_plan_core.graph.data_type.DataType.Date32
-          else
-            let o ← analysis.type_check.extract_timestamp_parts other
-            match o with
-            | core.option.Option.None =>
-              ok sail_plan_core.graph.data_type.DataType.Utf8
-            | core.option.Option.Some p =>
-              let (_, zone) := p
-              let tz ← analysis.type_check.normalize_timestamp_zone zone
-              ok (sail_plan_core.graph.data_type.DataType.Timestamp
-                sail_plan_core.graph.data_type.TimeUnit.Microsecond tz)
-  else ok sail_plan_core.graph.data_type.DataType.Utf8
-
-/-- [sail_plan_analyzer::analysis::type_check::is_utf8_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4740:0-4745:1 -/
-def analysis.type_check.is_utf8_data_type
-  (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
-  match data_type with
-  | sail_plan_core.graph.data_type.DataType.Null => ok false
-  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
-  | sail_plan_core.graph.data_type.DataType.Int8 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int16 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int64 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok true
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok true
-  | sail_plan_core.graph.data_type.DataType.Utf8View => ok true
-  | sail_plan_core.graph.data_type.DataType.Binary => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
-  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Date32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Date64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-  | sail_plan_core.graph.data_type.DataType.List _ => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-
-/-- [sail_plan_analyzer::analysis::type_check::time_unit_rank]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4684:0-4691:1 -/
-def analysis.type_check.time_unit_rank
-  (unit : sail_plan_core.graph.data_type.TimeUnit) : RustM Std.U8 := do
-  match unit with
-  | sail_plan_core.graph.data_type.TimeUnit.Second => ok 1#u8
-  | sail_plan_core.graph.data_type.TimeUnit.Millisecond => ok 2#u8
-  | sail_plan_core.graph.data_type.TimeUnit.Microsecond => ok 3#u8
-  | sail_plan_core.graph.data_type.TimeUnit.Nanosecond => ok 4#u8
-
-/-- [sail_plan_analyzer::analysis::type_check::max_time_unit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4693:0-4699:1 -/
-def analysis.type_check.max_time_unit
-  (left : sail_plan_core.graph.data_type.TimeUnit)
-  (right : sail_plan_core.graph.data_type.TimeUnit) :
-  RustM sail_plan_core.graph.data_type.TimeUnit
-  := do
-  let i ← analysis.type_check.time_unit_rank left
-  let i1 ← analysis.type_check.time_unit_rank right
-  if i >= i1
-  then ok left
-  else ok right
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_spark_compatible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4791:0-4823:1 -/
-def analysis.type_check.widen_spark_compatible
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
-  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
-  := do
-  let left_ts ← analysis.type_check.extract_timestamp_parts left
-  let right_ts ← analysis.type_check.extract_timestamp_parts right
-  match left_ts with
-  | core.option.Option.None =>
-    let left_date ← analysis.type_check.is_date_data_type left
-    let right_date ← analysis.type_check.is_date_data_type right
-    if left_date
-    then
-      match right_ts with
-      | core.option.Option.None =>
-        if right_date
-        then
-          match left_ts with
-          | core.option.Option.None =>
-            if left_date
-            then
-              if right_date
-              then
-                let b ←
-                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                    left right
-                if b
-                then
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Date32)
-                else
-                  let b1 ← analysis.type_check.is_utf8_data_type left
-                  if b1
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other right ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else
-                    let b2 ← analysis.type_check.is_utf8_data_type right
-                    if b2
-                    then
-                      let dt ←
-                        analysis.type_check.widen_utf8_with_other left
-                          ansi_mode
-                      ok (core.option.Option.Some dt)
-                    else ok core.option.Option.None
-              else
-                let b ← analysis.type_check.is_utf8_data_type left
-                if b
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other right ansi_mode
-                  ok (core.option.Option.Some dt)
-                else
-                  let b1 ← analysis.type_check.is_utf8_data_type right
-                  if b1
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other left ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else ok core.option.Option.None
-            else
-              let b ← analysis.type_check.is_utf8_data_type left
-              if b
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other right ansi_mode
-                ok (core.option.Option.Some dt)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type right
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other left ansi_mode
-                  ok (core.option.Option.Some dt)
-                else ok core.option.Option.None
-          | core.option.Option.Some p =>
-            let (unit, zone) := p
-            let tz ← analysis.type_check.normalize_timestamp_zone zone
-            ok (core.option.Option.Some
-              (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
-        else
-          if left_date
-          then
-            if right_date
-            then
-              let b ←
-                core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                  left right
-              if b
-              then
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Date32)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type left
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other right ansi_mode
-                  ok (core.option.Option.Some dt)
-                else
-                  let b2 ← analysis.type_check.is_utf8_data_type right
-                  if b2
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other left ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else ok core.option.Option.None
-            else
-              let b ← analysis.type_check.is_utf8_data_type left
-              if b
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other right ansi_mode
-                ok (core.option.Option.Some dt)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type right
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other left ansi_mode
-                  ok (core.option.Option.Some dt)
-                else ok core.option.Option.None
-          else
-            let b ← analysis.type_check.is_utf8_data_type left
-            if b
-            then
-              let dt ←
-                analysis.type_check.widen_utf8_with_other right ansi_mode
-              ok (core.option.Option.Some dt)
-            else
-              let b1 ← analysis.type_check.is_utf8_data_type right
-              if b1
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other left ansi_mode
-                ok (core.option.Option.Some dt)
-              else ok core.option.Option.None
-      | core.option.Option.Some p =>
-        let (unit, zone) := p
-        let tz ← analysis.type_check.normalize_timestamp_zone zone
-        ok (core.option.Option.Some
-          (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
-    else
-      if right_date
-      then
-        match left_ts with
-        | core.option.Option.None =>
-          if left_date
-          then
-            if right_date
-            then
-              let b ←
-                core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                  left right
-              if b
-              then
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Date32)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type left
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other right ansi_mode
-                  ok (core.option.Option.Some dt)
-                else
-                  let b2 ← analysis.type_check.is_utf8_data_type right
-                  if b2
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other left ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else ok core.option.Option.None
-            else
-              let b ← analysis.type_check.is_utf8_data_type left
-              if b
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other right ansi_mode
-                ok (core.option.Option.Some dt)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type right
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other left ansi_mode
-                  ok (core.option.Option.Some dt)
-                else ok core.option.Option.None
-          else
-            let b ← analysis.type_check.is_utf8_data_type left
-            if b
-            then
-              let dt ←
-                analysis.type_check.widen_utf8_with_other right ansi_mode
-              ok (core.option.Option.Some dt)
-            else
-              let b1 ← analysis.type_check.is_utf8_data_type right
-              if b1
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other left ansi_mode
-                ok (core.option.Option.Some dt)
-              else ok core.option.Option.None
-        | core.option.Option.Some p =>
-          let (unit, zone) := p
-          let tz ← analysis.type_check.normalize_timestamp_zone zone
-          ok (core.option.Option.Some
-            (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
-      else
-        if left_date
-        then
-          if right_date
-          then
-            let b ←
-              core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                left right
-            if b
-            then
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Date32)
-            else
-              let b1 ← analysis.type_check.is_utf8_data_type left
-              if b1
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other right ansi_mode
-                ok (core.option.Option.Some dt)
-              else
-                let b2 ← analysis.type_check.is_utf8_data_type right
-                if b2
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other left ansi_mode
-                  ok (core.option.Option.Some dt)
-                else ok core.option.Option.None
-          else
-            let b ← analysis.type_check.is_utf8_data_type left
-            if b
-            then
-              let dt ←
-                analysis.type_check.widen_utf8_with_other right ansi_mode
-              ok (core.option.Option.Some dt)
-            else
-              let b1 ← analysis.type_check.is_utf8_data_type right
-              if b1
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other left ansi_mode
-                ok (core.option.Option.Some dt)
-              else ok core.option.Option.None
-        else
-          let b ← analysis.type_check.is_utf8_data_type left
-          if b
-          then
-            let dt ←
-              analysis.type_check.widen_utf8_with_other right ansi_mode
-            ok (core.option.Option.Some dt)
-          else
-            let b1 ← analysis.type_check.is_utf8_data_type right
-            if b1
-            then
-              let dt ←
-                analysis.type_check.widen_utf8_with_other left ansi_mode
-              ok (core.option.Option.Some dt)
-            else ok core.option.Option.None
-  | core.option.Option.Some p =>
-    match right_ts with
-    | core.option.Option.None =>
-      let left_date ← analysis.type_check.is_date_data_type left
-      let right_date ← analysis.type_check.is_date_data_type right
-      if left_date
-      then
-        match right_ts with
-        | core.option.Option.None =>
-          if right_date
-          then
-            match left_ts with
-            | core.option.Option.None =>
-              if left_date
-              then
-                if right_date
-                then
-                  let b ←
-                    core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                      sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                      left right
-                  if b
-                  then
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Date32)
-                  else
-                    let b1 ← analysis.type_check.is_utf8_data_type left
-                    if b1
-                    then
-                      let dt ←
-                        analysis.type_check.widen_utf8_with_other right
-                          ansi_mode
-                      ok (core.option.Option.Some dt)
-                    else
-                      let b2 ← analysis.type_check.is_utf8_data_type right
-                      if b2
-                      then
-                        let dt ←
-                          analysis.type_check.widen_utf8_with_other left
-                            ansi_mode
-                        ok (core.option.Option.Some dt)
-                      else ok core.option.Option.None
-                else
-                  let b ← analysis.type_check.is_utf8_data_type left
-                  if b
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other right ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else
-                    let b1 ← analysis.type_check.is_utf8_data_type right
-                    if b1
-                    then
-                      let dt ←
-                        analysis.type_check.widen_utf8_with_other left
-                          ansi_mode
-                      ok (core.option.Option.Some dt)
-                    else ok core.option.Option.None
-              else
-                let b ← analysis.type_check.is_utf8_data_type left
-                if b
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other right ansi_mode
-                  ok (core.option.Option.Some dt)
-                else
-                  let b1 ← analysis.type_check.is_utf8_data_type right
-                  if b1
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other left ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else ok core.option.Option.None
-            | core.option.Option.Some p1 =>
-              let (unit, zone) := p1
-              let tz ← analysis.type_check.normalize_timestamp_zone zone
-              ok (core.option.Option.Some
-                (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
-          else
-            if left_date
-            then
-              if right_date
-              then
-                let b ←
-                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                    left right
-                if b
-                then
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Date32)
-                else
-                  let b1 ← analysis.type_check.is_utf8_data_type left
-                  if b1
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other right ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else
-                    let b2 ← analysis.type_check.is_utf8_data_type right
-                    if b2
-                    then
-                      let dt ←
-                        analysis.type_check.widen_utf8_with_other left
-                          ansi_mode
-                      ok (core.option.Option.Some dt)
-                    else ok core.option.Option.None
-              else
-                let b ← analysis.type_check.is_utf8_data_type left
-                if b
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other right ansi_mode
-                  ok (core.option.Option.Some dt)
-                else
-                  let b1 ← analysis.type_check.is_utf8_data_type right
-                  if b1
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other left ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else ok core.option.Option.None
-            else
-              let b ← analysis.type_check.is_utf8_data_type left
-              if b
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other right ansi_mode
-                ok (core.option.Option.Some dt)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type right
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other left ansi_mode
-                  ok (core.option.Option.Some dt)
-                else ok core.option.Option.None
-        | core.option.Option.Some p1 =>
-          let (unit, zone) := p1
-          let tz ← analysis.type_check.normalize_timestamp_zone zone
-          ok (core.option.Option.Some
-            (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
-      else
-        if right_date
-        then
-          match left_ts with
-          | core.option.Option.None =>
-            if left_date
-            then
-              if right_date
-              then
-                let b ←
-                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                    left right
-                if b
-                then
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Date32)
-                else
-                  let b1 ← analysis.type_check.is_utf8_data_type left
-                  if b1
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other right ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else
-                    let b2 ← analysis.type_check.is_utf8_data_type right
-                    if b2
-                    then
-                      let dt ←
-                        analysis.type_check.widen_utf8_with_other left
-                          ansi_mode
-                      ok (core.option.Option.Some dt)
-                    else ok core.option.Option.None
-              else
-                let b ← analysis.type_check.is_utf8_data_type left
-                if b
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other right ansi_mode
-                  ok (core.option.Option.Some dt)
-                else
-                  let b1 ← analysis.type_check.is_utf8_data_type right
-                  if b1
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other left ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else ok core.option.Option.None
-            else
-              let b ← analysis.type_check.is_utf8_data_type left
-              if b
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other right ansi_mode
-                ok (core.option.Option.Some dt)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type right
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other left ansi_mode
-                  ok (core.option.Option.Some dt)
-                else ok core.option.Option.None
-          | core.option.Option.Some p1 =>
-            let (unit, zone) := p1
-            let tz ← analysis.type_check.normalize_timestamp_zone zone
-            ok (core.option.Option.Some
-              (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
-        else
-          if left_date
-          then
-            if right_date
-            then
-              let b ←
-                core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-                  left right
-              if b
-              then
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Date32)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type left
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other right ansi_mode
-                  ok (core.option.Option.Some dt)
-                else
-                  let b2 ← analysis.type_check.is_utf8_data_type right
-                  if b2
-                  then
-                    let dt ←
-                      analysis.type_check.widen_utf8_with_other left ansi_mode
-                    ok (core.option.Option.Some dt)
-                  else ok core.option.Option.None
-            else
-              let b ← analysis.type_check.is_utf8_data_type left
-              if b
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other right ansi_mode
-                ok (core.option.Option.Some dt)
-              else
-                let b1 ← analysis.type_check.is_utf8_data_type right
-                if b1
-                then
-                  let dt ←
-                    analysis.type_check.widen_utf8_with_other left ansi_mode
-                  ok (core.option.Option.Some dt)
-                else ok core.option.Option.None
-          else
-            let b ← analysis.type_check.is_utf8_data_type left
-            if b
-            then
-              let dt ←
-                analysis.type_check.widen_utf8_with_other right ansi_mode
-              ok (core.option.Option.Some dt)
-            else
-              let b1 ← analysis.type_check.is_utf8_data_type right
-              if b1
-              then
-                let dt ←
-                  analysis.type_check.widen_utf8_with_other left ansi_mode
-                ok (core.option.Option.Some dt)
-              else ok core.option.Option.None
-    | core.option.Option.Some p1 =>
-      let (u1, z1) := p
-      let (u2, z2) := p1
-      let unit ← analysis.type_check.max_time_unit u1 u2
-      let b ←
-        sail_plan_core.graph.data_type.TimestampZone.Insts.CoreCmpPartialEqTimestampZone.eq
-          z1 z2
-      if b
-      then
-        ok (core.option.Option.Some
-          (sail_plan_core.graph.data_type.DataType.Timestamp unit z1))
-      else
-        ok (core.option.Option.Some
-          (sail_plan_core.graph.data_type.DataType.Timestamp unit
-          sail_plan_core.graph.data_type.TimestampZone.Local))
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_comparison_spark_compatible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4727:0-4738:1 -/
-def analysis.type_check.widen_comparison_spark_compatible
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
-  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
-  := do
-  let b ← analysis.type_check.is_utf8_data_type left
-  if b
-  then
-    let b1 ← analysis.type_check.is_date_data_type right
-    if b1
-    then
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.Date32)
-    else
-      let b2 ← analysis.type_check.is_date_data_type left
-      if b2
-      then
-        let b3 ← analysis.type_check.is_utf8_data_type right
-        if b3
-        then
-          ok (core.option.Option.Some
-            sail_plan_core.graph.data_type.DataType.Date32)
-        else analysis.type_check.widen_spark_compatible left right ansi_mode
-      else analysis.type_check.widen_spark_compatible left right ansi_mode
-  else
-    let b1 ← analysis.type_check.is_date_data_type left
-    if b1
-    then
-      let b2 ← analysis.type_check.is_utf8_data_type right
-      if b2
-      then
-        ok (core.option.Option.Some
-          sail_plan_core.graph.data_type.DataType.Date32)
-      else analysis.type_check.widen_spark_compatible left right ansi_mode
-    else analysis.type_check.widen_spark_compatible left right ansi_mode
-
-/-- [sail_plan_analyzer::analysis::type_check::is_float_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4635:0-4637:1 -/
-def analysis.type_check.is_float_type
-  (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
-  match data_type with
-  | sail_plan_core.graph.data_type.DataType.Null => ok false
-  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
-  | sail_plan_core.graph.data_type.DataType.Int8 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int16 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Int64 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
-  | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
-  | sail_plan_core.graph.data_type.DataType.Float32 => ok true
-  | sail_plan_core.graph.data_type.DataType.Float64 => ok true
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
-  | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
-  | sail_plan_core.graph.data_type.DataType.Binary => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
-  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Date32 => ok false
-  | sail_plan_core.graph.data_type.DataType.Date64 => ok false
-  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
-  | sail_plan_core.graph.data_type.DataType.List _ => ok false
-  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_decimal_pair]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4608:0-4633:1 -/
-def analysis.type_check.widen_decimal_pair
-  (p1 : Std.U8) (s1 : Std.I8) (p2 : Std.U8) (s2 : Std.I8) (is_256 : Bool) :
-  RustM sail_plan_core.graph.data_type.DataType
-  := do
-  let scale ← if s1 >= s2
-                then ok s1
-                else ok s2
-  let i ← lift (UScalar.hcast .I16 p1)
-  let i1 ← lift (IScalar.cast .I16 s1)
-  let int1 ← i - i1
-  let i2 ← lift (UScalar.hcast .I16 p2)
-  let i3 ← lift (IScalar.cast .I16 s2)
-  let int2 ← i2 - i3
-  let max_int ← if int1 >= int2
-                  then ok int1
-                  else ok int2
-  let i4 ← lift (IScalar.cast .I16 scale)
-  let raw_precision ← max_int + i4
-  if is_256
-  then
-    let raw_precision1 ←
-      if raw_precision < 1#i16
-      then ok 1#i16
-      else if raw_precision > 76#i16
-           then ok 76#i16
-           else ok raw_precision
-    let precision ← lift (IScalar.hcast .U8 raw_precision1)
-    ok (sail_plan_core.graph.data_type.DataType.Decimal256 precision scale)
-  else
-    let raw_precision1 ←
-      if raw_precision < 1#i16
-      then ok 1#i16
-      else if raw_precision > 38#i16
-           then ok 38#i16
-           else ok raw_precision
-    let precision ← lift (IScalar.hcast .U8 raw_precision1)
-    ok (sail_plan_core.graph.data_type.DataType.Decimal128 precision scale)
-
-/-- [sail_plan_analyzer::analysis::type_check::integer_decimal_precision]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4597:0-4605:1 -/
-def analysis.type_check.integer_decimal_precision
-  (data_type : sail_plan_core.graph.data_type.DataType) :
-  RustM (core.option.Option Std.U8)
-  := do
-  match data_type with
-  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int8 =>
-    ok (core.option.Option.Some 3#u8)
-  | sail_plan_core.graph.data_type.DataType.Int16 =>
-    ok (core.option.Option.Some 5#u8)
-  | sail_plan_core.graph.data_type.DataType.Int32 =>
-    ok (core.option.Option.Some 10#u8)
-  | sail_plan_core.graph.data_type.DataType.Int64 =>
-    ok (core.option.Option.Some 20#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt8 =>
-    ok (core.option.Option.Some 3#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok (core.option.Option.Some 5#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok (core.option.Option.Some 10#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok (core.option.Option.Some 20#u8)
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.List _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Struct _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok core.option.Option.None
-
-/-- [sail_plan_analyzer::analysis::type_check::decimal_precision_scale]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4589:0-4595:1 -/
-def analysis.type_check.decimal_precision_scale
-  (data_type : sail_plan_core.graph.data_type.DataType) :
-  RustM (core.option.Option (Std.U8 × Std.I8 × Bool))
-  := do
-  match data_type with
-  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int16 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int32 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int64 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal128 precision scale =>
-    ok (core.option.Option.Some (precision, scale, false))
-  | sail_plan_core.graph.data_type.DataType.Decimal256 precision scale =>
-    ok (core.option.Option.Some (precision, scale, true))
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.List _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Struct _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok core.option.Option.None
-
-/-- [sail_plan_analyzer::analysis::type_check::numeric_rank]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4554:0-4568:1 -/
-def analysis.type_check.numeric_rank
-  (data_type : sail_plan_core.graph.data_type.DataType) :
-  RustM (core.option.Option Std.U8)
-  := do
-  match data_type with
-  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int8 =>
-    ok (core.option.Option.Some 1#u8)
-  | sail_plan_core.graph.data_type.DataType.Int16 =>
-    ok (core.option.Option.Some 2#u8)
-  | sail_plan_core.graph.data_type.DataType.Int32 =>
-    ok (core.option.Option.Some 3#u8)
-  | sail_plan_core.graph.data_type.DataType.Int64 =>
-    ok (core.option.Option.Some 4#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt8 =>
-    ok (core.option.Option.Some 2#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok (core.option.Option.Some 3#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok (core.option.Option.Some 4#u8)
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok (core.option.Option.Some 5#u8)
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok (core.option.Option.Some 6#u8)
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok (core.option.Option.Some 6#u8)
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok (core.option.Option.Some 7#u8)
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.List _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Struct _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok core.option.Option.None
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_numeric]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4639:0-4682:1 -/
-def analysis.type_check.widen_numeric
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
-  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
-  := do
-  let left_dec ← analysis.type_check.decimal_precision_scale left
-  let right_dec ← analysis.type_check.decimal_precision_scale right
-  match left_dec with
-  | core.option.Option.None =>
-    let left_rank ← analysis.type_check.numeric_rank left
-    let right_rank ← analysis.type_check.numeric_rank right
-    let b ← core.option.Option.is_some left_dec
-    let decimal_with_numeric ←
-      if b
-      then
-        do
-        let b1 ← core.option.Option.is_some right_rank
-        if b1
-        then ok true
-        else
-          let b2 ← core.option.Option.is_some right_dec
-          if b2
-          then core.option.Option.is_some left_rank
-          else ok false
-      else
-        do
-        let b1 ← core.option.Option.is_some right_dec
-        if b1
-        then core.option.Option.is_some left_rank
-        else ok false
-    if decimal_with_numeric
-    then
-      let b1 ← analysis.type_check.is_float_type left
-      if b1
-      then
-        ok (core.option.Option.Some
-          sail_plan_core.graph.data_type.DataType.Float64)
-      else
-        let b2 ← analysis.type_check.is_float_type right
-        if b2
-        then
-          ok (core.option.Option.Some
-            sail_plan_core.graph.data_type.DataType.Float64)
-        else
-          let o ← analysis.type_check.integer_decimal_precision right
-          match left_dec with
-          | core.option.Option.None =>
-            let o1 ← analysis.type_check.integer_decimal_precision left
-            match o1 with
-            | core.option.Option.None =>
-              ok (core.option.Option.Some
-                (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                10#i8))
-            | core.option.Option.Some p1 =>
-              match right_dec with
-              | core.option.Option.None =>
-                ok (core.option.Option.Some
-                  (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                  10#i8))
-              | core.option.Option.Some t =>
-                let (p2, s2, w2) := t
-                let dt ←
-                  analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
-                ok (core.option.Option.Some dt)
-          | core.option.Option.Some t =>
-            match o with
-            | core.option.Option.None =>
-              let o1 ← analysis.type_check.integer_decimal_precision left
-              match o1 with
-              | core.option.Option.None =>
-                ok (core.option.Option.Some
-                  (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                  10#i8))
-              | core.option.Option.Some p1 =>
-                match right_dec with
-                | core.option.Option.None =>
-                  ok (core.option.Option.Some
-                    (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                    10#i8))
-                | core.option.Option.Some t1 =>
-                  let (p2, s2, w2) := t1
-                  let dt ←
-                    analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
-                  ok (core.option.Option.Some dt)
-            | core.option.Option.Some p2 =>
-              let (p1, s1, w1) := t
-              let dt ←
-                analysis.type_check.widen_decimal_pair p1 s1 p2 0#i8 w1
-              ok (core.option.Option.Some dt)
-    else
-      if ansi_mode
-      then
-        let b1 ← analysis.type_check.is_integer_data_type left
-        if b1
-        then
-          let b2 ←
-            sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-              right sail_plan_core.graph.data_type.DataType.Float32
-          if b2
-          then
-            ok (core.option.Option.Some
-              sail_plan_core.graph.data_type.DataType.Float64)
-          else
-            let b3 ← analysis.type_check.is_integer_data_type right
-            if b3
-            then
-              let b4 ←
-                sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                  left sail_plan_core.graph.data_type.DataType.Float32
-              if b4
-              then
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Float64)
-              else
-                let cf ←
-                  core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-                match cf with
-                | core.ops.control_flow.ControlFlow.Continue val =>
-                  let cf1 ←
-                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                      right_rank
-                  match cf1 with
-                  | core.ops.control_flow.ControlFlow.Continue val1 =>
-                    let max_rank ← if val >= val1
-                                     then ok val
-                                     else ok val1
-                    match max_rank with
-                    | 1#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int8)
-                    | 2#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int16)
-                    | 3#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int32)
-                    | 4#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int64)
-                    | 5#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int64)
-                    | 6#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Float32)
-                    | 7#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Float64)
-                    | _ => ok core.option.Option.None
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                      sail_plan_core.graph.data_type.DataType residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                    sail_plan_core.graph.data_type.DataType residual
-            else
-              let cf ←
-                core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-              match cf with
-              | core.ops.control_flow.ControlFlow.Continue val =>
-                let cf1 ←
-                  core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                    right_rank
-                match cf1 with
-                | core.ops.control_flow.ControlFlow.Continue val1 =>
-                  let max_rank ← if val >= val1
-                                   then ok val
-                                   else ok val1
-                  match max_rank with
-                  | 1#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int8)
-                  | 2#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int16)
-                  | 3#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int32)
-                  | 4#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int64)
-                  | 5#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int64)
-                  | 6#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Float32)
-                  | 7#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Float64)
-                  | _ => ok core.option.Option.None
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                    sail_plan_core.graph.data_type.DataType residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                  sail_plan_core.graph.data_type.DataType residual
-        else
-          let b2 ← analysis.type_check.is_integer_data_type right
-          if b2
-          then
-            let b3 ←
-              sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                left sail_plan_core.graph.data_type.DataType.Float32
-            if b3
-            then
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Float64)
-            else
-              let cf ←
-                core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-              match cf with
-              | core.ops.control_flow.ControlFlow.Continue val =>
-                let cf1 ←
-                  core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                    right_rank
-                match cf1 with
-                | core.ops.control_flow.ControlFlow.Continue val1 =>
-                  let max_rank ← if val >= val1
-                                   then ok val
-                                   else ok val1
-                  match max_rank with
-                  | 1#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int8)
-                  | 2#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int16)
-                  | 3#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int32)
-                  | 4#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int64)
-                  | 5#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int64)
-                  | 6#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Float32)
-                  | 7#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Float64)
-                  | _ => ok core.option.Option.None
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                    sail_plan_core.graph.data_type.DataType residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                  sail_plan_core.graph.data_type.DataType residual
-          else
-            let cf ←
-              core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-            match cf with
-            | core.ops.control_flow.ControlFlow.Continue val =>
-              let cf1 ←
-                core.option.Option.Insts.CoreOpsTry_traitTry.branch right_rank
-              match cf1 with
-              | core.ops.control_flow.ControlFlow.Continue val1 =>
-                let max_rank ← if val >= val1
-                                 then ok val
-                                 else ok val1
-                match max_rank with
-                | 1#uscalar =>
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Int8)
-                | 2#uscalar =>
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Int16)
-                | 3#uscalar =>
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Int32)
-                | 4#uscalar =>
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Int64)
-                | 5#uscalar =>
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Int64)
-                | 6#uscalar =>
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Float32)
-                | 7#uscalar =>
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Float64)
-                | _ => ok core.option.Option.None
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                  sail_plan_core.graph.data_type.DataType residual
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                sail_plan_core.graph.data_type.DataType residual
-      else
-        let cf ←
-          core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          let cf1 ←
-            core.option.Option.Insts.CoreOpsTry_traitTry.branch right_rank
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            let max_rank ← if val >= val1
-                             then ok val
-                             else ok val1
-            match max_rank with
-            | 1#uscalar =>
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Int8)
-            | 2#uscalar =>
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Int16)
-            | 3#uscalar =>
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Int32)
-            | 4#uscalar =>
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Int64)
-            | 5#uscalar =>
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Int64)
-            | 6#uscalar =>
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Float32)
-            | 7#uscalar =>
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Float64)
-            | _ => ok core.option.Option.None
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-              sail_plan_core.graph.data_type.DataType residual
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-            sail_plan_core.graph.data_type.DataType residual
-  | core.option.Option.Some t =>
-    match right_dec with
-    | core.option.Option.None =>
-      let left_rank ← analysis.type_check.numeric_rank left
-      let right_rank ← analysis.type_check.numeric_rank right
-      let b ← core.option.Option.is_some left_dec
-      let decimal_with_numeric ←
-        if b
-        then
-          do
-          let b1 ← core.option.Option.is_some right_rank
-          if b1
-          then ok true
-          else
-            let b2 ← core.option.Option.is_some right_dec
-            if b2
-            then core.option.Option.is_some left_rank
-            else ok false
-        else
-          do
-          let b1 ← core.option.Option.is_some right_dec
-          if b1
-          then core.option.Option.is_some left_rank
-          else ok false
-      if decimal_with_numeric
-      then
-        let b1 ← analysis.type_check.is_float_type left
-        if b1
-        then
-          ok (core.option.Option.Some
-            sail_plan_core.graph.data_type.DataType.Float64)
-        else
-          let b2 ← analysis.type_check.is_float_type right
-          if b2
-          then
-            ok (core.option.Option.Some
-              sail_plan_core.graph.data_type.DataType.Float64)
-          else
-            let o ← analysis.type_check.integer_decimal_precision right
-            match left_dec with
-            | core.option.Option.None =>
-              let o1 ← analysis.type_check.integer_decimal_precision left
-              match o1 with
-              | core.option.Option.None =>
-                ok (core.option.Option.Some
-                  (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                  10#i8))
-              | core.option.Option.Some p1 =>
-                match right_dec with
-                | core.option.Option.None =>
-                  ok (core.option.Option.Some
-                    (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                    10#i8))
-                | core.option.Option.Some t1 =>
-                  let (p2, s2, w2) := t1
-                  let dt ←
-                    analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
-                  ok (core.option.Option.Some dt)
-            | core.option.Option.Some t1 =>
-              match o with
-              | core.option.Option.None =>
-                let o1 ← analysis.type_check.integer_decimal_precision left
-                match o1 with
-                | core.option.Option.None =>
-                  ok (core.option.Option.Some
-                    (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                    10#i8))
-                | core.option.Option.Some p1 =>
-                  match right_dec with
-                  | core.option.Option.None =>
-                    ok (core.option.Option.Some
-                      (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
-                      10#i8))
-                  | core.option.Option.Some t2 =>
-                    let (p2, s2, w2) := t2
-                    let dt ←
-                      analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
-                    ok (core.option.Option.Some dt)
-              | core.option.Option.Some p2 =>
-                let (p1, s1, w1) := t1
-                let dt ←
-                  analysis.type_check.widen_decimal_pair p1 s1 p2 0#i8 w1
-                ok (core.option.Option.Some dt)
-      else
-        if ansi_mode
-        then
-          let b1 ← analysis.type_check.is_integer_data_type left
-          if b1
-          then
-            let b2 ←
-              sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                right sail_plan_core.graph.data_type.DataType.Float32
-            if b2
-            then
-              ok (core.option.Option.Some
-                sail_plan_core.graph.data_type.DataType.Float64)
-            else
-              let b3 ← analysis.type_check.is_integer_data_type right
-              if b3
-              then
-                let b4 ←
-                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                    left sail_plan_core.graph.data_type.DataType.Float32
-                if b4
-                then
-                  ok (core.option.Option.Some
-                    sail_plan_core.graph.data_type.DataType.Float64)
-                else
-                  let cf ←
-                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                      left_rank
-                  match cf with
-                  | core.ops.control_flow.ControlFlow.Continue val =>
-                    let cf1 ←
-                      core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                        right_rank
-                    match cf1 with
-                    | core.ops.control_flow.ControlFlow.Continue val1 =>
-                      let max_rank ← if val >= val1
-                                       then ok val
-                                       else ok val1
-                      match max_rank with
-                      | 1#uscalar =>
-                        ok (core.option.Option.Some
-                          sail_plan_core.graph.data_type.DataType.Int8)
-                      | 2#uscalar =>
-                        ok (core.option.Option.Some
-                          sail_plan_core.graph.data_type.DataType.Int16)
-                      | 3#uscalar =>
-                        ok (core.option.Option.Some
-                          sail_plan_core.graph.data_type.DataType.Int32)
-                      | 4#uscalar =>
-                        ok (core.option.Option.Some
-                          sail_plan_core.graph.data_type.DataType.Int64)
-                      | 5#uscalar =>
-                        ok (core.option.Option.Some
-                          sail_plan_core.graph.data_type.DataType.Int64)
-                      | 6#uscalar =>
-                        ok (core.option.Option.Some
-                          sail_plan_core.graph.data_type.DataType.Float32)
-                      | 7#uscalar =>
-                        ok (core.option.Option.Some
-                          sail_plan_core.graph.data_type.DataType.Float64)
-                      | _ => ok core.option.Option.None
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                        sail_plan_core.graph.data_type.DataType residual
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                      sail_plan_core.graph.data_type.DataType residual
-              else
-                let cf ←
-                  core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-                match cf with
-                | core.ops.control_flow.ControlFlow.Continue val =>
-                  let cf1 ←
-                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                      right_rank
-                  match cf1 with
-                  | core.ops.control_flow.ControlFlow.Continue val1 =>
-                    let max_rank ← if val >= val1
-                                     then ok val
-                                     else ok val1
-                    match max_rank with
-                    | 1#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int8)
-                    | 2#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int16)
-                    | 3#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int32)
-                    | 4#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int64)
-                    | 5#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int64)
-                    | 6#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Float32)
-                    | 7#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Float64)
-                    | _ => ok core.option.Option.None
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                      sail_plan_core.graph.data_type.DataType residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                    sail_plan_core.graph.data_type.DataType residual
-          else
-            let b2 ← analysis.type_check.is_integer_data_type right
-            if b2
-            then
-              let b3 ←
-                sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                  left sail_plan_core.graph.data_type.DataType.Float32
-              if b3
-              then
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Float64)
-              else
-                let cf ←
-                  core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-                match cf with
-                | core.ops.control_flow.ControlFlow.Continue val =>
-                  let cf1 ←
-                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                      right_rank
-                  match cf1 with
-                  | core.ops.control_flow.ControlFlow.Continue val1 =>
-                    let max_rank ← if val >= val1
-                                     then ok val
-                                     else ok val1
-                    match max_rank with
-                    | 1#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int8)
-                    | 2#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int16)
-                    | 3#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int32)
-                    | 4#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int64)
-                    | 5#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Int64)
-                    | 6#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Float32)
-                    | 7#uscalar =>
-                      ok (core.option.Option.Some
-                        sail_plan_core.graph.data_type.DataType.Float64)
-                    | _ => ok core.option.Option.None
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                      sail_plan_core.graph.data_type.DataType residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                    sail_plan_core.graph.data_type.DataType residual
-            else
-              let cf ←
-                core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-              match cf with
-              | core.ops.control_flow.ControlFlow.Continue val =>
-                let cf1 ←
-                  core.option.Option.Insts.CoreOpsTry_traitTry.branch
-                    right_rank
-                match cf1 with
-                | core.ops.control_flow.ControlFlow.Continue val1 =>
-                  let max_rank ← if val >= val1
-                                   then ok val
-                                   else ok val1
-                  match max_rank with
-                  | 1#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int8)
-                  | 2#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int16)
-                  | 3#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int32)
-                  | 4#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int64)
-                  | 5#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Int64)
-                  | 6#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Float32)
-                  | 7#uscalar =>
-                    ok (core.option.Option.Some
-                      sail_plan_core.graph.data_type.DataType.Float64)
-                  | _ => ok core.option.Option.None
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                    sail_plan_core.graph.data_type.DataType residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                  sail_plan_core.graph.data_type.DataType residual
-        else
-          let cf ←
-            core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue val =>
-            let cf1 ←
-              core.option.Option.Insts.CoreOpsTry_traitTry.branch right_rank
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let max_rank ← if val >= val1
-                               then ok val
-                               else ok val1
-              match max_rank with
-              | 1#uscalar =>
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Int8)
-              | 2#uscalar =>
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Int16)
-              | 3#uscalar =>
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Int32)
-              | 4#uscalar =>
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Int64)
-              | 5#uscalar =>
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Int64)
-              | 6#uscalar =>
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Float32)
-              | 7#uscalar =>
-                ok (core.option.Option.Some
-                  sail_plan_core.graph.data_type.DataType.Float64)
-              | _ => ok core.option.Option.None
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-                sail_plan_core.graph.data_type.DataType residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
-              sail_plan_core.graph.data_type.DataType residual
-    | core.option.Option.Some t1 =>
-      let (p1, s1, w1) := t
-      let (p2, s2, w2) := t1
-      let w21 ← if w1
-                  then ok true
-                  else ok w2
-      let dt ← analysis.type_check.widen_decimal_pair p1 s1 p2 s2 w21
-      ok (core.option.Option.Some dt)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_string]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4533:0-4552:1 -/
-def analysis.type_check.widen_string
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) :
-  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
-  := do
-  match left with
-  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int16 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int32 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Int64 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt8 => ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8 =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.LargeUtf8)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.Utf8View)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.LargeUtf8)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.Utf8View)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.Utf8View)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.Utf8View)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.LargeBinary)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.BinaryView)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.LargeBinary)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.option.Option.Some
-        sail_plan_core.graph.data_type.DataType.BinaryView)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok core.option.Option.None
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.List _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Struct _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok core.option.Option.None
-
-/-- [sail_plan_analyzer::analysis::type_check::find_common_scalar_type_with_mode]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3976:0-4015:1 -/
-def analysis.type_check.find_common_scalar_type_with_mode
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.id.DataTypeId)
-  (right : sail_plan_core.graph.id.DataTypeId) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let b ←
-    sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq left
-      right
-  if b
-  then ok (core.result.Result.Ok (core.option.Option.Some left), graph)
-  else
-    let o ← sail_plan_core.graph.access.PlanGraph.data_type graph left
-    let o1 ←
-      core.option.OptionShared0T.cloned
-        sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
-    match o1 with
-    | core.option.Option.None =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | core.option.Option.Some left_data_type =>
-      let o2 ← sail_plan_core.graph.access.PlanGraph.data_type graph right
-      let o3 ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o2
-      match o3 with
-      | core.option.Option.None =>
-        ok (core.result.Result.Ok core.option.Option.None, graph)
-      | core.option.Option.Some right_data_type =>
-        let b1 ←
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-            left_data_type sail_plan_core.graph.data_type.DataType.Null
-        if b1
-        then ok (core.result.Result.Ok (core.option.Option.Some right), graph)
-        else
-          let b2 ←
-            sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-              right_data_type sail_plan_core.graph.data_type.DataType.Null
-          if b2
-          then ok (core.result.Result.Ok (core.option.Option.Some left), graph)
-          else
-            let pc ← sail_plan_core.graph.access.PlanGraph.context graph
-            let o4 ←
-              analysis.type_check.widen_string left_data_type right_data_type
-            let common ←
-              match o4 with
-              | core.option.Option.None =>
-                do
-                let o5 ←
-                  analysis.type_check.widen_numeric left_data_type
-                    right_data_type pc.semantic.ansi_mode
-                match o5 with
-                | core.option.Option.None =>
-                  if comparison
-                  then
-                    analysis.type_check.widen_comparison_spark_compatible
-                      left_data_type right_data_type pc.semantic.ansi_mode
-                  else
-                    analysis.type_check.widen_spark_compatible left_data_type
-                      right_data_type pc.semantic.ansi_mode
-                | core.option.Option.Some _ => ok o5
-              | core.option.Option.Some _ => ok o4
-            match common with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph)
-            | core.option.Option.Some data_type =>
-              let (r, graph1) ←
-                sail_plan_core.graph.builder.PlanGraph.add_data_type graph
-                  data_type
-              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-              match cf with
-              | core.ops.control_flow.ControlFlow.Continue val =>
-                ok (core.result.Result.Ok (core.option.Option.Some val),
-                  graph1)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r1 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_field_scalar]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4495:0-4513:1 -/
-def analysis.type_check.widen_field_scalar
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.Field)
-  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let (r, graph1) ←
-    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
-      right.data_type comparison
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    match val with
-    | core.option.Option.None =>
-      ok (core.result.Result.Ok core.option.Option.None, graph1)
-    | core.option.Option.Some dt =>
-      let nullable ← if left.nullable
-                       then ok true
-                       else ok right.nullable
-      let m ←
-        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
-          left.metadata
-      ok (core.result.Result.Ok (core.option.Option.Some
-        { left with data_type := dt, nullable, metadata := m }), graph1)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (core.option.Option sail_plan_core.graph.data_type.Field)
-        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_scalar]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4523:4-4531:1 -/
-@[rust_loop_body]
-def analysis.type_check.widen_struct_fields_scalar_loop.body
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
-    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let i1 ← core.slice.Slice.len left
-  if i < i1
-  then
-    let f ← Slice.index_usize left i
-    let f1 ← Slice.index_usize right i
-    let (r, graph1) ←
-      analysis.type_check.widen_field_scalar graph f f1 comparison
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      match val with
-      | core.option.Option.None =>
-        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
-      | core.option.Option.Some merged =>
-        let out1 ← alloc.vec.Vec.push out merged
-        let i2 ← i + 1#usize
-        ok (cont (graph1, out1, i2))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (core.option.Option (alloc.vec.Vec
-          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_scalar]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4523:4-4531:1 -/
-@[rust_loop]
-def analysis.type_check.widen_struct_fields_scalar_loop
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (graph1, out1, i1) =>
-      analysis.type_check.widen_struct_fields_scalar_loop.body left right
-      comparison graph1 out1 i1)
-    (graph, out, i)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_scalar]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4515:0-4531:1 -/
-def analysis.type_check.widen_struct_fields_scalar
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len left
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
-  analysis.type_check.widen_struct_fields_scalar_loop graph left right
-    comparison out 0#usize
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_container_l4]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4423:0-4493:1 -/
-def analysis.type_check.widen_container_l4
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  match left with
-  | sail_plan_core.graph.data_type.DataType.Null =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.List l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_scalar graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.List common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_scalar graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
-      let i ← alloc.vec.Vec.len l_fields
-      let i1 ← alloc.vec.Vec.len r_fields
-      if i != i1
-      then ok (core.result.Result.Ok core.option.Option.None, graph)
-      else
-        let s ← alloc.vec.Vec.as_slice l_fields
-        let s1 ← alloc.vec.Vec.as_slice r_fields
-        let (r, graph1) ←
-          analysis.type_check.widen_struct_fields_scalar graph s s1 comparison
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          match val with
-          | core.option.Option.None =>
-            ok (core.result.Result.Ok core.option.Option.None, graph1)
-          | core.option.Option.Some merged =>
-            let (r1, graph2) ←
-              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-                (sail_plan_core.graph.data_type.DataType.Struct merged)
-            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r2 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r2, graph2)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (core.option.Option sail_plan_core.graph.id.DataTypeId)
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_scalar graph l_key r_key comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_key =>
-          let (r1, graph2) ←
-            analysis.type_check.widen_field_scalar graph1 l_val r_val
-              comparison
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            match val1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph2)
-            | core.option.Option.Some common_val =>
-              let keys_sorted ← if l_sorted
-                                  then ok r_sorted
-                                  else ok false
-              let (r2, graph3) ←
-                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
-                  (sail_plan_core.graph.data_type.DataType.Map l_entry
-                  common_key common_val keys_sorted)
-              let cf2 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                ok (core.result.Result.Ok (core.option.Option.Some val2),
-                  graph3)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r3 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r3, graph3)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_field_l4]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4371:0-4403:1 -/
-def analysis.type_check.widen_field_l4
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.Field)
-  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let (r, graph1) ←
-    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
-      right.data_type comparison
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    match val with
-    | core.option.Option.None =>
-      let o ←
-        sail_plan_core.graph.access.PlanGraph.data_type graph1 left.data_type
-      let l_dt ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
-      let o1 ←
-        sail_plan_core.graph.access.PlanGraph.data_type graph1 right.data_type
-      let r_dt ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o1
-      match l_dt with
-      | core.option.Option.None =>
-        ok (core.result.Result.Ok core.option.Option.None, graph1)
-      | core.option.Option.Some l =>
-        match r_dt with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some r1 =>
-          let (r2, graph2) ←
-            analysis.type_check.widen_container_l4 graph1 l r1 comparison
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            match val1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph2)
-            | core.option.Option.Some dt =>
-              let nullable ←
-                if left.nullable
-                then ok true
-                else ok right.nullable
-              let m ←
-                sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
-                  left.metadata
-              ok (core.result.Result.Ok (core.option.Option.Some
-                { left with data_type := dt, nullable, metadata := m }),
-                graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.data_type.Field)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r3, graph2)
-    | core.option.Option.Some scalar =>
-      let nullable ← if left.nullable
-                       then ok true
-                       else ok right.nullable
-      let m ←
-        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
-          left.metadata
-      ok (core.result.Result.Ok (core.option.Option.Some
-        { left with data_type := scalar, nullable, metadata := m }), graph1)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (core.option.Option sail_plan_core.graph.data_type.Field)
-        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l4]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4413:4-4421:1 -/
-@[rust_loop_body]
-def analysis.type_check.widen_struct_fields_l4_loop.body
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
-    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let i1 ← core.slice.Slice.len left
-  if i < i1
-  then
-    let f ← Slice.index_usize left i
-    let f1 ← Slice.index_usize right i
-    let (r, graph1) ←
-      analysis.type_check.widen_field_l4 graph f f1 comparison
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      match val with
-      | core.option.Option.None =>
-        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
-      | core.option.Option.Some merged =>
-        let out1 ← alloc.vec.Vec.push out merged
-        let i2 ← i + 1#usize
-        ok (cont (graph1, out1, i2))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (core.option.Option (alloc.vec.Vec
-          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l4]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4413:4-4421:1 -/
-@[rust_loop]
-def analysis.type_check.widen_struct_fields_l4_loop
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (graph1, out1, i1) =>
-      analysis.type_check.widen_struct_fields_l4_loop.body left right
-      comparison graph1 out1 i1)
-    (graph, out, i)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l4]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4405:0-4421:1 -/
-def analysis.type_check.widen_struct_fields_l4
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len left
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
-  analysis.type_check.widen_struct_fields_l4_loop graph left right comparison
-    out 0#usize
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_container_l3]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4299:0-4369:1 -/
-def analysis.type_check.widen_container_l3
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  match left with
-  | sail_plan_core.graph.data_type.DataType.Null =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.List l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l4 graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.List common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l4 graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
-      let i ← alloc.vec.Vec.len l_fields
-      let i1 ← alloc.vec.Vec.len r_fields
-      if i != i1
-      then ok (core.result.Result.Ok core.option.Option.None, graph)
-      else
-        let s ← alloc.vec.Vec.as_slice l_fields
-        let s1 ← alloc.vec.Vec.as_slice r_fields
-        let (r, graph1) ←
-          analysis.type_check.widen_struct_fields_l4 graph s s1 comparison
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          match val with
-          | core.option.Option.None =>
-            ok (core.result.Result.Ok core.option.Option.None, graph1)
-          | core.option.Option.Some merged =>
-            let (r1, graph2) ←
-              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-                (sail_plan_core.graph.data_type.DataType.Struct merged)
-            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r2 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r2, graph2)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (core.option.Option sail_plan_core.graph.id.DataTypeId)
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l4 graph l_key r_key comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_key =>
-          let (r1, graph2) ←
-            analysis.type_check.widen_field_l4 graph1 l_val r_val comparison
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            match val1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph2)
-            | core.option.Option.Some common_val =>
-              let keys_sorted ← if l_sorted
-                                  then ok r_sorted
-                                  else ok false
-              let (r2, graph3) ←
-                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
-                  (sail_plan_core.graph.data_type.DataType.Map l_entry
-                  common_key common_val keys_sorted)
-              let cf2 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                ok (core.result.Result.Ok (core.option.Option.Some val2),
-                  graph3)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r3 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r3, graph3)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_field_l3]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4247:0-4279:1 -/
-def analysis.type_check.widen_field_l3
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.Field)
-  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let (r, graph1) ←
-    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
-      right.data_type comparison
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    match val with
-    | core.option.Option.None =>
-      let o ←
-        sail_plan_core.graph.access.PlanGraph.data_type graph1 left.data_type
-      let l_dt ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
-      let o1 ←
-        sail_plan_core.graph.access.PlanGraph.data_type graph1 right.data_type
-      let r_dt ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o1
-      match l_dt with
-      | core.option.Option.None =>
-        ok (core.result.Result.Ok core.option.Option.None, graph1)
-      | core.option.Option.Some l =>
-        match r_dt with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some r1 =>
-          let (r2, graph2) ←
-            analysis.type_check.widen_container_l3 graph1 l r1 comparison
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            match val1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph2)
-            | core.option.Option.Some dt =>
-              let nullable ←
-                if left.nullable
-                then ok true
-                else ok right.nullable
-              let m ←
-                sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
-                  left.metadata
-              ok (core.result.Result.Ok (core.option.Option.Some
-                { left with data_type := dt, nullable, metadata := m }),
-                graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.data_type.Field)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r3, graph2)
-    | core.option.Option.Some scalar =>
-      let nullable ← if left.nullable
-                       then ok true
-                       else ok right.nullable
-      let m ←
-        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
-          left.metadata
-      ok (core.result.Result.Ok (core.option.Option.Some
-        { left with data_type := scalar, nullable, metadata := m }), graph1)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (core.option.Option sail_plan_core.graph.data_type.Field)
-        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l3]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4289:4-4297:1 -/
-@[rust_loop_body]
-def analysis.type_check.widen_struct_fields_l3_loop.body
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
-    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let i1 ← core.slice.Slice.len left
-  if i < i1
-  then
-    let f ← Slice.index_usize left i
-    let f1 ← Slice.index_usize right i
-    let (r, graph1) ←
-      analysis.type_check.widen_field_l3 graph f f1 comparison
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      match val with
-      | core.option.Option.None =>
-        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
-      | core.option.Option.Some merged =>
-        let out1 ← alloc.vec.Vec.push out merged
-        let i2 ← i + 1#usize
-        ok (cont (graph1, out1, i2))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (core.option.Option (alloc.vec.Vec
-          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l3]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4289:4-4297:1 -/
-@[rust_loop]
-def analysis.type_check.widen_struct_fields_l3_loop
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (graph1, out1, i1) =>
-      analysis.type_check.widen_struct_fields_l3_loop.body left right
-      comparison graph1 out1 i1)
-    (graph, out, i)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l3]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4281:0-4297:1 -/
-def analysis.type_check.widen_struct_fields_l3
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len left
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
-  analysis.type_check.widen_struct_fields_l3_loop graph left right comparison
-    out 0#usize
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_container_l2]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4175:0-4245:1 -/
-def analysis.type_check.widen_container_l2
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  match left with
-  | sail_plan_core.graph.data_type.DataType.Null =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.List l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l3 graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.List common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l3 graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
-      let i ← alloc.vec.Vec.len l_fields
-      let i1 ← alloc.vec.Vec.len r_fields
-      if i != i1
-      then ok (core.result.Result.Ok core.option.Option.None, graph)
-      else
-        let s ← alloc.vec.Vec.as_slice l_fields
-        let s1 ← alloc.vec.Vec.as_slice r_fields
-        let (r, graph1) ←
-          analysis.type_check.widen_struct_fields_l3 graph s s1 comparison
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          match val with
-          | core.option.Option.None =>
-            ok (core.result.Result.Ok core.option.Option.None, graph1)
-          | core.option.Option.Some merged =>
-            let (r1, graph2) ←
-              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-                (sail_plan_core.graph.data_type.DataType.Struct merged)
-            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r2 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r2, graph2)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (core.option.Option sail_plan_core.graph.id.DataTypeId)
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l3 graph l_key r_key comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_key =>
-          let (r1, graph2) ←
-            analysis.type_check.widen_field_l3 graph1 l_val r_val comparison
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            match val1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph2)
-            | core.option.Option.Some common_val =>
-              let keys_sorted ← if l_sorted
-                                  then ok r_sorted
-                                  else ok false
-              let (r2, graph3) ←
-                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
-                  (sail_plan_core.graph.data_type.DataType.Map l_entry
-                  common_key common_val keys_sorted)
-              let cf2 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                ok (core.result.Result.Ok (core.option.Option.Some val2),
-                  graph3)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r3 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r3, graph3)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_field_l2]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4123:0-4155:1 -/
-def analysis.type_check.widen_field_l2
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.Field)
-  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let (r, graph1) ←
-    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
-      right.data_type comparison
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    match val with
-    | core.option.Option.None =>
-      let o ←
-        sail_plan_core.graph.access.PlanGraph.data_type graph1 left.data_type
-      let l_dt ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
-      let o1 ←
-        sail_plan_core.graph.access.PlanGraph.data_type graph1 right.data_type
-      let r_dt ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o1
-      match l_dt with
-      | core.option.Option.None =>
-        ok (core.result.Result.Ok core.option.Option.None, graph1)
-      | core.option.Option.Some l =>
-        match r_dt with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some r1 =>
-          let (r2, graph2) ←
-            analysis.type_check.widen_container_l2 graph1 l r1 comparison
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            match val1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph2)
-            | core.option.Option.Some dt =>
-              let nullable ←
-                if left.nullable
-                then ok true
-                else ok right.nullable
-              let m ←
-                sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
-                  left.metadata
-              ok (core.result.Result.Ok (core.option.Option.Some
-                { left with data_type := dt, nullable, metadata := m }),
-                graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r3 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.data_type.Field)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r3, graph2)
-    | core.option.Option.Some scalar =>
-      let nullable ← if left.nullable
-                       then ok true
-                       else ok right.nullable
-      let m ←
-        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
-          left.metadata
-      ok (core.result.Result.Ok (core.option.Option.Some
-        { left with data_type := scalar, nullable, metadata := m }), graph1)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (core.option.Option sail_plan_core.graph.data_type.Field)
-        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l2]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4165:4-4173:1 -/
-@[rust_loop_body]
-def analysis.type_check.widen_struct_fields_l2_loop.body
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
-    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let i1 ← core.slice.Slice.len left
-  if i < i1
-  then
-    let f ← Slice.index_usize left i
-    let f1 ← Slice.index_usize right i
-    let (r, graph1) ←
-      analysis.type_check.widen_field_l2 graph f f1 comparison
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      match val with
-      | core.option.Option.None =>
-        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
-      | core.option.Option.Some merged =>
-        let out1 ← alloc.vec.Vec.push out merged
-        let i2 ← i + 1#usize
-        ok (cont (graph1, out1, i2))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (core.option.Option (alloc.vec.Vec
-          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l2]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4165:4-4173:1 -/
-@[rust_loop]
-def analysis.type_check.widen_struct_fields_l2_loop
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (graph1, out1, i1) =>
-      analysis.type_check.widen_struct_fields_l2_loop.body left right
-      comparison graph1 out1 i1)
-    (graph, out, i)
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l2]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4157:0-4173:1 -/
-def analysis.type_check.widen_struct_fields_l2
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : Slice sail_plan_core.graph.data_type.Field)
-  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let i ← core.slice.Slice.len left
-  let out ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
-  analysis.type_check.widen_struct_fields_l2_loop graph left right comparison
-    out 0#usize
-
-/-- [sail_plan_analyzer::analysis::type_check::widen_container_l1]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4051:0-4121:1 -/
-def analysis.type_check.widen_container_l1
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.data_type.DataType)
-  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  match left with
-  | sail_plan_core.graph.data_type.DataType.Null =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Boolean =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Int64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.UInt64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float16 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Float64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Utf8View =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Binary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.BinaryView =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date32 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Date64 =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Duration _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Interval _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.List l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l2 graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.List common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l2 graph l_item r_item comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_elem =>
-          let (r1, graph2) ←
-            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
-      let i ← alloc.vec.Vec.len l_fields
-      let i1 ← alloc.vec.Vec.len r_fields
-      if i != i1
-      then ok (core.result.Result.Ok core.option.Option.None, graph)
-      else
-        let s ← alloc.vec.Vec.as_slice l_fields
-        let s1 ← alloc.vec.Vec.as_slice r_fields
-        let (r, graph1) ←
-          analysis.type_check.widen_struct_fields_l2 graph s s1 comparison
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue val =>
-          match val with
-          | core.option.Option.None =>
-            ok (core.result.Result.Ok core.option.Option.None, graph1)
-          | core.option.Option.Some merged =>
-            let (r1, graph2) ←
-              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
-                (sail_plan_core.graph.data_type.DataType.Struct merged)
-            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r2 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r2, graph2)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              (core.option.Option sail_plan_core.graph.id.DataTypeId)
-              (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
-    match right with
-    | sail_plan_core.graph.data_type.DataType.Null =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Boolean =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Int64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.UInt64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float16 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Float64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Utf8View =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Binary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.BinaryView =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date32 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Date64 =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Duration _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Interval _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.List _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Struct _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
-      let (r, graph1) ←
-        analysis.type_check.widen_field_l2 graph l_key r_key comparison
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some common_key =>
-          let (r1, graph2) ←
-            analysis.type_check.widen_field_l2 graph1 l_val r_val comparison
-          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-          match cf1 with
-          | core.ops.control_flow.ControlFlow.Continue val1 =>
-            match val1 with
-            | core.option.Option.None =>
-              ok (core.result.Result.Ok core.option.Option.None, graph2)
-            | core.option.Option.Some common_val =>
-              let keys_sorted ← if l_sorted
-                                  then ok r_sorted
-                                  else ok false
-              let (r2, graph3) ←
-                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
-                  (sail_plan_core.graph.data_type.DataType.Map l_entry
-                  common_key common_val keys_sorted)
-              let cf2 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                ok (core.result.Result.Ok (core.option.Option.Some val2),
-                  graph3)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r3 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r3, graph3)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r2 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                (core.option.Option sail_plan_core.graph.id.DataTypeId)
-                (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (r2, graph2)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (core.option.Option sail_plan_core.graph.id.DataTypeId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (r1, graph1)
-    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-      ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
-    ok (core.result.Result.Ok core.option.Option.None, graph)
-
-/-- [sail_plan_analyzer::analysis::type_check::find_common_type_with_mode]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4033:0-4049:1 -/
-def analysis.type_check.find_common_type_with_mode
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.id.DataTypeId)
-  (right : sail_plan_core.graph.id.DataTypeId) (comparison : Bool) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  let (r, graph1) ←
-    analysis.type_check.find_common_scalar_type_with_mode graph left right
-      comparison
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    match val with
-    | core.option.Option.None =>
-      let o ← sail_plan_core.graph.access.PlanGraph.data_type graph1 left
-      let o1 ←
-        core.option.OptionShared0T.cloned
-          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
-      match o1 with
-      | core.option.Option.None =>
-        ok (core.result.Result.Ok core.option.Option.None, graph1)
-      | core.option.Option.Some left_data_type =>
-        let o2 ← sail_plan_core.graph.access.PlanGraph.data_type graph1 right
-        let o3 ←
-          core.option.OptionShared0T.cloned
-            sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o2
-        match o3 with
-        | core.option.Option.None =>
-          ok (core.result.Result.Ok core.option.Option.None, graph1)
-        | core.option.Option.Some right_data_type =>
-          analysis.type_check.widen_container_l1 graph1 left_data_type
-            right_data_type comparison
-    | core.option.Option.Some _ => ok (core.result.Result.Ok val, graph1)
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    let r1 ←
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        (core.option.Option sail_plan_core.graph.id.DataTypeId)
-        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-    ok (r1, graph1)
-
-/-- [sail_plan_analyzer::analysis::type_check::find_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4017:0-4023:1 -/
-def analysis.type_check.find_common_type
-  (graph : sail_plan_core.graph.PlanGraph)
-  (left : sail_plan_core.graph.id.DataTypeId)
-  (right : sail_plan_core.graph.id.DataTypeId) :
-  RustM ((core.result.Result (core.option.Option
-    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph)
-  := do
-  analysis.type_check.find_common_type_with_mode graph left right false
-
-/-- [sail_plan_analyzer::analysis::type_check::compute_coalesce_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4860:4-4868:1 -/
-@[rust_loop_body]
-def analysis.type_check.compute_coalesce_type_loop.body
-  (origin : sail_plan_core.graph.origin.Origin)
-  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (common : sail_plan_core.graph.id.DataTypeId) (all_nullable : Bool) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.data_type.Field) × sail_plan_core.graph.PlanGraph ×
-    sail_plan_core.graph.id.DataTypeId × Bool) ((core.result.Result
-    (sail_plan_core.graph.id.DataTypeId × Bool)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None =>
-    ok (done (core.result.Result.Ok (common, all_nullable), graph))
-  | core.option.Option.Some field =>
-    let (r, graph1) ←
-      analysis.type_check.find_common_type graph common field.data_type
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      match val with
-      | core.option.Option.None =>
-        ok (done (core.result.Result.Err
-          (sail_plan_core.error.PlanError.TypeMismatch origin), graph1))
-      | core.option.Option.Some next_common =>
-        if all_nullable
-        then ok (cont (iter1, graph1, next_common, field.nullable))
-        else ok (cont (iter1, graph1, next_common, false))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          (sail_plan_core.graph.id.DataTypeId × Bool)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done (r1, graph1))
-
-/-- [sail_plan_analyzer::analysis::type_check::compute_coalesce_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4860:4-4868:1 -/
-@[rust_loop]
-def analysis.type_check.compute_coalesce_type_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (origin : sail_plan_core.graph.origin.Origin)
-  (common : sail_plan_core.graph.id.DataTypeId) (all_nullable : Bool) :
-  RustM ((core.result.Result (sail_plan_core.graph.id.DataTypeId × Bool)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  loop
-    (fun (iter1, graph1, common1, all_nullable1) =>
-      analysis.type_check.compute_coalesce_type_loop.body origin iter1 graph1
-      common1 all_nullable1)
-    (iter, graph, common, all_nullable)
-
-/-- [sail_plan_analyzer::analysis::type_check::compute_coalesce_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4850:0-4868:1 -/
-def analysis.type_check.compute_coalesce_type
-  (graph : sail_plan_core.graph.PlanGraph)
-  (argument_fields : Slice sail_plan_core.graph.data_type.Field)
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM ((core.result.Result (sail_plan_core.graph.id.DataTypeId × Bool)
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
-  := do
-  let b ← core.slice.Slice.is_empty argument_fields
-  if b
-  then
-    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidArity
-      origin), graph)
-  else
-    let f ← Slice.index_usize argument_fields 0#usize
-    let s ←
-      core.Slice.Insts.CoreOpsIndexIndex.index
-        (core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexSliceSlice
-        sail_plan_core.graph.data_type.Field) argument_fields
-        { start := 1#usize }
-    let iter ←
-      core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-        s
-    analysis.type_check.compute_coalesce_type_loop iter graph origin
-      f.data_type f.nullable
-
-/-- [sail_plan_analyzer::analysis::type_check::collect_typed_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4836:4-4848:1 -/
-@[rust_loop_body]
-def analysis.type_check.collect_typed_call_arguments_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
-  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
-  (origin : sail_plan_core.graph.origin.Origin)
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
-  (typed_arguments : alloc.vec.Vec
-  sail_plan_core.graph.expression.CallArgument)
-  (argument_fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
-  (combined : sail_plan_core.graph.expression.ExpressionProperties) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.expression.CallArgument) × (alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument) × (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field) ×
-    sail_plan_core.graph.expression.ExpressionProperties) (core.result.Result
-    ((alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) ×
-    (alloc.vec.Vec sail_plan_core.graph.data_type.Field) ×
-    sail_plan_core.graph.expression.ExpressionProperties)
-    sail_plan_core.error.PlanError))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None =>
-    ok (done (core.result.Result.Ok (typed_arguments, argument_fields,
-      combined)))
-  | core.option.Option.Some argument =>
-    let r ←
-      sail_plan_core.rewrite.expression.require_mapped_expression mapped
-        argument.expression origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let r1 ←
-        sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
-          graph val origin
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue p =>
-        let (field, properties) := p
-        let combined1 ←
-          sail_plan_core.graph.expression.ExpressionProperties.combine combined
-            properties
-        let f ←
-          sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone field
-        let argument_fields1 ← alloc.vec.Vec.push argument_fields f
-        let typed_arguments1 ←
-          alloc.vec.Vec.push typed_arguments
-            ({ «name» := core.option.Option.None, expression := val } :
-            sail_plan_core.graph.expression.CallArgument)
-        ok (cont (iter1, typed_arguments1, argument_fields1, combined1))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            ((alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) ×
-            (alloc.vec.Vec sail_plan_core.graph.data_type.Field) ×
-            sail_plan_core.graph.expression.ExpressionProperties)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (done r2)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          ((alloc.vec.Vec sail_plan_core.graph.expression.CallArgument) ×
-          (alloc.vec.Vec sail_plan_core.graph.data_type.Field) ×
-          sail_plan_core.graph.expression.ExpressionProperties)
-          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-      ok (done r1)
-
-/-- [sail_plan_analyzer::analysis::type_check::collect_typed_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4836:4-4848:1 -/
-@[rust_loop]
-def analysis.type_check.collect_typed_call_arguments_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
-  (origin : sail_plan_core.graph.origin.Origin)
-  (typed_arguments : alloc.vec.Vec
-  sail_plan_core.graph.expression.CallArgument)
-  (argument_fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
-  (combined : sail_plan_core.graph.expression.ExpressionProperties) :
-  RustM (core.result.Result ((alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument) × (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field) ×
-    sail_plan_core.graph.expression.ExpressionProperties)
-    sail_plan_core.error.PlanError)
-  := do
-  loop
-    (fun (iter1, typed_arguments1, argument_fields1, combined1) =>
-      analysis.type_check.collect_typed_call_arguments_loop.body graph mapped
-      origin iter1 typed_arguments1 argument_fields1 combined1)
-    (iter, typed_arguments, argument_fields, combined)
-
-/-- [sail_plan_analyzer::analysis::type_check::collect_typed_call_arguments]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4827:0-4848:1 -/
-def analysis.type_check.collect_typed_call_arguments
-  (graph : sail_plan_core.graph.PlanGraph)
-  (arguments : Slice sail_plan_core.graph.expression.CallArgument)
-  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM (core.result.Result ((alloc.vec.Vec
-    sail_plan_core.graph.expression.CallArgument) × (alloc.vec.Vec
-    sail_plan_core.graph.data_type.Field) ×
-    sail_plan_core.graph.expression.ExpressionProperties)
-    sail_plan_core.error.PlanError)
-  := do
-  let i ← core.slice.Slice.len arguments
-  let typed_arguments ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
-  let argument_fields ←
-    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
-  let combined ←
-    sail_plan_core.graph.expression.ExpressionProperties.constant_total
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      arguments
-  analysis.type_check.collect_typed_call_arguments_loop iter graph mapped
-    origin typed_arguments argument_fields combined
-
 /-- [sail_plan_analyzer::analysis::type_check::remap_call_args_preserve_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3099:4-3106:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3048:4-3055:1 -/
 @[rust_loop_body]
 def analysis.type_check.remap_call_args_preserve_names_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -108872,7 +102893,7 @@ def analysis.type_check.remap_call_args_preserve_names_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_call_args_preserve_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3099:4-3106:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3048:4-3055:1 -/
 @[rust_loop]
 def analysis.type_check.remap_call_args_preserve_names_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -108890,7 +102911,7 @@ def analysis.type_check.remap_call_args_preserve_names_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_call_args_preserve_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3093:0-3106:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3042:0-3055:1 -/
 def analysis.type_check.remap_call_args_preserve_names
   (args : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -108909,7 +102930,7 @@ def analysis.type_check.remap_call_args_preserve_names
     out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2594:4-2711:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2593:4-2660:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_function_call
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -109005,599 +103026,47 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_function_call
       | sail_plan_core.graph.deferred.Deferred.Ready function_id =>
         match existing_field with
         | sail_plan_core.graph.deferred.Deferred.Pending _ =>
-          let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
-          let o ←
-            sail_plan_core.graph.resources.PlanResources.function pr
-              function_id
-          match o with
-          | core.option.Option.None =>
-            ok (core.result.Result.Err
-              (sail_plan_core.error.PlanError.UnresolvedFunction origin),
-              graph)
-          | core.option.Option.Some definition =>
-            let r2 ←
-              sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-                definition.primitive.name origin
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val2 =>
-              let s1 ← alloc.vec.Vec.as_slice call.arguments
-              let r3 ←
-                analysis.type_check.collect_typed_call_arguments graph s1
-                  mapped origin
-              let cf3 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-              match cf3 with
-              | core.ops.control_flow.ControlFlow.Continue val3 =>
-                let (typed_arguments, argument_fields, arguments) := val3
-                let (arguments1, volatile) ←
-                  if definition.options.deterministic
-                  then ok (arguments, arguments.volatile)
-                  else ok (arguments, true)
-                let (arguments2, fallible) ←
-                  if definition.options.fallible
-                  then ok (arguments1, true)
-                  else ok (arguments1, arguments1.fallible)
-                let constant ←
-                  if definition.options.deterministic
-                  then ok arguments2.constant
-                  else ok false
-                let primitive_name ← alloc.string.String.as_str val2
-                let b ←
-                  core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                    sail_plan_core.builtin.PrimitiveFunctionNames.ABS
-                if b
-                then
-                  let i ← alloc.vec.Vec.len argument_fields
-                  if i != 1#usize
-                  then
-                    ok (core.result.Result.Err
-                      (sail_plan_core.error.PlanError.InvalidArity origin),
-                      graph)
-                  else
-                    let f ←
-                      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                        sail_plan_core.graph.data_type.Field) argument_fields
-                        0#usize
-                    let f1 ←
-                      sail_plan_core.graph.data_type.Field.new
-                        self.default_name f.data_type f.nullable
-                    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-                      {
-                        kind :=
-                          (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                            {
-                              call
-                                with
-                                arguments := typed_arguments,
-                                filter := val,
-                                order_by := val1
-                            }),
-                        field :=
-                          (sail_plan_core.graph.deferred.Deferred.Ready f1),
-                        properties :=
-                          (sail_plan_core.graph.deferred.Deferred.Ready
-                            { volatile, fallible, constant }),
-                        origin
-                      }
-                else
-                  let b1 ←
-                    core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                      sail_plan_core.builtin.PrimitiveFunctionNames.LOWER
-                  if b1
-                  then
-                    let i ← alloc.vec.Vec.len argument_fields
-                    if i != 1#usize
-                    then
-                      ok (core.result.Result.Err
-                        (sail_plan_core.error.PlanError.InvalidArity origin),
-                        graph)
-                    else
-                      let f ←
-                        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                          sail_plan_core.graph.data_type.Field) argument_fields
-                          0#usize
-                      let f1 ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name f.data_type f.nullable
-                      sail_plan_core.graph.builder.PlanGraph.add_expression
-                        graph
-                        {
-                          kind :=
-                            (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                              {
-                                call
-                                  with
-                                  arguments := typed_arguments,
-                                  filter := val,
-                                  order_by := val1
-                              }),
-                          field :=
-                            (sail_plan_core.graph.deferred.Deferred.Ready f1),
-                          properties :=
-                            (sail_plan_core.graph.deferred.Deferred.Ready
-                              { volatile, fallible, constant }),
-                          origin
-                        }
-                  else
-                    let b2 ←
-                      core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                        sail_plan_core.builtin.PrimitiveFunctionNames.UPPER
-                    if b2
-                    then
-                      let i ← alloc.vec.Vec.len argument_fields
-                      if i != 1#usize
-                      then
-                        ok (core.result.Result.Err
-                          (sail_plan_core.error.PlanError.InvalidArity origin),
-                          graph)
-                      else
-                        let f ←
-                          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                            sail_plan_core.graph.data_type.Field)
-                            argument_fields 0#usize
-                        let f1 ←
-                          sail_plan_core.graph.data_type.Field.new
-                            self.default_name f.data_type f.nullable
-                        sail_plan_core.graph.builder.PlanGraph.add_expression
-                          graph
-                          {
-                            kind :=
-                              (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                {
-                                  call
-                                    with
-                                    arguments := typed_arguments,
-                                    filter := val,
-                                    order_by := val1
-                                }),
-                            field :=
-                              (sail_plan_core.graph.deferred.Deferred.Ready f1),
-                            properties :=
-                              (sail_plan_core.graph.deferred.Deferred.Ready
-                                { volatile, fallible, constant }),
-                            origin
-                          }
-                    else
-                      let b3 ←
-                        core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                          sail_plan_core.builtin.PrimitiveFunctionNames.LENGTH
-                      if b3
-                      then
-                        let i ← alloc.vec.Vec.len argument_fields
-                        if i != 1#usize
-                        then
-                          ok (core.result.Result.Err
-                            (sail_plan_core.error.PlanError.InvalidArity
-                            origin), graph)
-                        else
-                          let (r4, graph1) ←
-                            sail_plan_core.graph.builder.PlanGraph.add_data_type
-                              graph
-                              sail_plan_core.graph.data_type.DataType.Int32
-                          let cf4 ←
-                            core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                              r4
-                          match cf4 with
-                          | core.ops.control_flow.ControlFlow.Continue val4 =>
-                            let f ←
-                              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                                sail_plan_core.graph.data_type.Field)
-                                argument_fields 0#usize
-                            let f1 ←
-                              sail_plan_core.graph.data_type.Field.new
-                                self.default_name val4 f.nullable
-                            sail_plan_core.graph.builder.PlanGraph.add_expression
-                              graph1
-                              {
-                                kind :=
-                                  (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                    {
-                                      call
-                                        with
-                                        arguments := typed_arguments,
-                                        filter := val,
-                                        order_by := val1
-                                    }),
-                                field :=
-                                  (sail_plan_core.graph.deferred.Deferred.Ready
-                                    f1),
-                                properties :=
-                                  (sail_plan_core.graph.deferred.Deferred.Ready
-                                    { volatile, fallible, constant }),
-                                origin
-                              }
-                          | core.ops.control_flow.ControlFlow.Break residual =>
-                            let r5 ←
-                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                                sail_plan_core.graph.id.ExpressionId
-                                (core.convert.From.Blanket
-                                sail_plan_core.error.PlanError) residual
-                            ok (r5, graph1)
-                      else
-                        let b4 ←
-                          core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                            sail_plan_core.builtin.PrimitiveFunctionNames.COALESCE
-                        if b4
-                        then
-                          let s2 ← alloc.vec.Vec.as_slice argument_fields
-                          let (r4, graph1) ←
-                            analysis.type_check.compute_coalesce_type graph s2
-                              origin
-                          let cf4 ←
-                            core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                              r4
-                          match cf4 with
-                          | core.ops.control_flow.ControlFlow.Continue val4 =>
-                            let (common, all_nullable) := val4
-                            let (r5, graph2) ←
-                              analysis.type_check.coerce_call_arguments graph1
-                                typed_arguments common self.default_name origin
-                            let cf5 ←
-                              core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                                r5
-                            match cf5 with
-                            | core.ops.control_flow.ControlFlow.Continue val5
-                              =>
-                              let f ←
-                                sail_plan_core.graph.data_type.Field.new
-                                  self.default_name common all_nullable
-                              sail_plan_core.graph.builder.PlanGraph.add_expression
-                                graph2
-                                {
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                      {
-                                        call
-                                          with
-                                          arguments := val5,
-                                          filter := val,
-                                          order_by := val1
-                                      }),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      f),
-                                  properties :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      { volatile, fallible, constant }),
-                                  origin
-                                }
-                            | core.ops.control_flow.ControlFlow.Break residual
-                              =>
-                              let r6 ←
-                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                                  sail_plan_core.graph.id.ExpressionId
-                                  (core.convert.From.Blanket
-                                  sail_plan_core.error.PlanError) residual
-                              ok (r6, graph2)
-                          | core.ops.control_flow.ControlFlow.Break residual =>
-                            let r5 ←
-                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                                sail_plan_core.graph.id.ExpressionId
-                                (core.convert.From.Blanket
-                                sail_plan_core.error.PlanError) residual
-                            ok (r5, graph1)
-                        else
-                          ok (core.result.Result.Err
-                            (sail_plan_core.error.PlanError.UnresolvedFunction
-                            origin), graph)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r4 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r4, graph)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r3, graph)
+          ok (core.result.Result.Err
+            (sail_plan_core.error.PlanError.UnresolvedFunction origin), graph)
         | sail_plan_core.graph.deferred.Deferred.Ready _ =>
           match existing_props with
           | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+            ok (core.result.Result.Err
+              (sail_plan_core.error.PlanError.UnresolvedFunction origin),
+              graph)
+          | sail_plan_core.graph.deferred.Deferred.Ready _ =>
             let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
             let o ←
               sail_plan_core.graph.resources.PlanResources.function pr
                 function_id
-            match o with
-            | core.option.Option.None =>
+            let b ← core.option.Option.is_none o
+            if b
+            then
               ok (core.result.Result.Err
                 (sail_plan_core.error.PlanError.UnresolvedFunction origin),
                 graph)
-            | core.option.Option.Some definition =>
+            else
+              let s1 ← alloc.vec.Vec.as_slice call.arguments
               let r2 ←
-                sail_plan_core.graph.access.PlanGraph.require_symbol_owned
-                  graph definition.primitive.name origin
+                analysis.type_check.remap_call_args_preserve_names s1 mapped
+                  origin
               let cf2 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
               match cf2 with
               | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let s1 ← alloc.vec.Vec.as_slice call.arguments
-                let r3 ←
-                  analysis.type_check.collect_typed_call_arguments graph s1
-                    mapped origin
-                let cf3 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-                match cf3 with
-                | core.ops.control_flow.ControlFlow.Continue val3 =>
-                  let (typed_arguments, argument_fields, arguments) := val3
-                  let (arguments1, volatile) ←
-                    if definition.options.deterministic
-                    then ok (arguments, arguments.volatile)
-                    else ok (arguments, true)
-                  let (arguments2, fallible) ←
-                    if definition.options.fallible
-                    then ok (arguments1, true)
-                    else ok (arguments1, arguments1.fallible)
-                  let constant ←
-                    if definition.options.deterministic
-                    then ok arguments2.constant
-                    else ok false
-                  let primitive_name ← alloc.string.String.as_str val2
-                  let b ←
-                    core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                      sail_plan_core.builtin.PrimitiveFunctionNames.ABS
-                  if b
-                  then
-                    let i ← alloc.vec.Vec.len argument_fields
-                    if i != 1#usize
-                    then
-                      ok (core.result.Result.Err
-                        (sail_plan_core.error.PlanError.InvalidArity origin),
-                        graph)
-                    else
-                      let f ←
-                        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                          sail_plan_core.graph.data_type.Field) argument_fields
-                          0#usize
-                      let f1 ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name f.data_type f.nullable
-                      sail_plan_core.graph.builder.PlanGraph.add_expression
-                        graph
+                sail_plan_core.graph.builder.PlanGraph.add_expression graph
+                  {
+                    kind :=
+                      (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
                         {
-                          kind :=
-                            (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                              {
-                                call
-                                  with
-                                  arguments := typed_arguments,
-                                  filter := val,
-                                  order_by := val1
-                              }),
-                          field :=
-                            (sail_plan_core.graph.deferred.Deferred.Ready f1),
-                          properties :=
-                            (sail_plan_core.graph.deferred.Deferred.Ready
-                              { volatile, fallible, constant }),
-                          origin
-                        }
-                  else
-                    let b1 ←
-                      core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                        sail_plan_core.builtin.PrimitiveFunctionNames.LOWER
-                    if b1
-                    then
-                      let i ← alloc.vec.Vec.len argument_fields
-                      if i != 1#usize
-                      then
-                        ok (core.result.Result.Err
-                          (sail_plan_core.error.PlanError.InvalidArity origin),
-                          graph)
-                      else
-                        let f ←
-                          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                            sail_plan_core.graph.data_type.Field)
-                            argument_fields 0#usize
-                        let f1 ←
-                          sail_plan_core.graph.data_type.Field.new
-                            self.default_name f.data_type f.nullable
-                        sail_plan_core.graph.builder.PlanGraph.add_expression
-                          graph
-                          {
-                            kind :=
-                              (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                {
-                                  call
-                                    with
-                                    arguments := typed_arguments,
-                                    filter := val,
-                                    order_by := val1
-                                }),
-                            field :=
-                              (sail_plan_core.graph.deferred.Deferred.Ready f1),
-                            properties :=
-                              (sail_plan_core.graph.deferred.Deferred.Ready
-                                { volatile, fallible, constant }),
-                            origin
-                          }
-                    else
-                      let b2 ←
-                        core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                          sail_plan_core.builtin.PrimitiveFunctionNames.UPPER
-                      if b2
-                      then
-                        let i ← alloc.vec.Vec.len argument_fields
-                        if i != 1#usize
-                        then
-                          ok (core.result.Result.Err
-                            (sail_plan_core.error.PlanError.InvalidArity
-                            origin), graph)
-                        else
-                          let f ←
-                            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                              sail_plan_core.graph.data_type.Field)
-                              argument_fields 0#usize
-                          let f1 ←
-                            sail_plan_core.graph.data_type.Field.new
-                              self.default_name f.data_type f.nullable
-                          sail_plan_core.graph.builder.PlanGraph.add_expression
-                            graph
-                            {
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                  {
-                                    call
-                                      with
-                                      arguments := typed_arguments,
-                                      filter := val,
-                                      order_by := val1
-                                  }),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f1),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  { volatile, fallible, constant }),
-                              origin
-                            }
-                      else
-                        let b3 ←
-                          core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
-                            sail_plan_core.builtin.PrimitiveFunctionNames.LENGTH
-                        if b3
-                        then
-                          let i ← alloc.vec.Vec.len argument_fields
-                          if i != 1#usize
-                          then
-                            ok (core.result.Result.Err
-                              (sail_plan_core.error.PlanError.InvalidArity
-                              origin), graph)
-                          else
-                            let (r4, graph1) ←
-                              sail_plan_core.graph.builder.PlanGraph.add_data_type
-                                graph
-                                sail_plan_core.graph.data_type.DataType.Int32
-                            let cf4 ←
-                              core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                                r4
-                            match cf4 with
-                            | core.ops.control_flow.ControlFlow.Continue val4
-                              =>
-                              let f ←
-                                alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                                  (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                                  sail_plan_core.graph.data_type.Field)
-                                  argument_fields 0#usize
-                              let f1 ←
-                                sail_plan_core.graph.data_type.Field.new
-                                  self.default_name val4 f.nullable
-                              sail_plan_core.graph.builder.PlanGraph.add_expression
-                                graph1
-                                {
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                      {
-                                        call
-                                          with
-                                          arguments := typed_arguments,
-                                          filter := val,
-                                          order_by := val1
-                                      }),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      f1),
-                                  properties :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      { volatile, fallible, constant }),
-                                  origin
-                                }
-                            | core.ops.control_flow.ControlFlow.Break residual
-                              =>
-                              let r5 ←
-                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                                  sail_plan_core.graph.id.ExpressionId
-                                  (core.convert.From.Blanket
-                                  sail_plan_core.error.PlanError) residual
-                              ok (r5, graph1)
-                        else
-                          let b4 ←
-                            core.Str.Insts.CoreCmpPartialEqStr.eq
-                              primitive_name
-                              sail_plan_core.builtin.PrimitiveFunctionNames.COALESCE
-                          if b4
-                          then
-                            let s2 ← alloc.vec.Vec.as_slice argument_fields
-                            let (r4, graph1) ←
-                              analysis.type_check.compute_coalesce_type graph
-                                s2 origin
-                            let cf4 ←
-                              core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                                r4
-                            match cf4 with
-                            | core.ops.control_flow.ControlFlow.Continue val4
-                              =>
-                              let (common, all_nullable) := val4
-                              let (r5, graph2) ←
-                                analysis.type_check.coerce_call_arguments
-                                  graph1 typed_arguments common
-                                  self.default_name origin
-                              let cf5 ←
-                                core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                                  r5
-                              match cf5 with
-                              | core.ops.control_flow.ControlFlow.Continue val5
-                                =>
-                                let f ←
-                                  sail_plan_core.graph.data_type.Field.new
-                                    self.default_name common all_nullable
-                                sail_plan_core.graph.builder.PlanGraph.add_expression
-                                  graph2
-                                  {
-                                    kind :=
-                                      (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                                        {
-                                          call
-                                            with
-                                            arguments := val5,
-                                            filter := val,
-                                            order_by := val1
-                                        }),
-                                    field :=
-                                      (sail_plan_core.graph.deferred.Deferred.Ready
-                                        f),
-                                    properties :=
-                                      (sail_plan_core.graph.deferred.Deferred.Ready
-                                        { volatile, fallible, constant }),
-                                    origin
-                                  }
-                              | core.ops.control_flow.ControlFlow.Break
-                                residual =>
-                                let r6 ←
-                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                                    sail_plan_core.graph.id.ExpressionId
-                                    (core.convert.From.Blanket
-                                    sail_plan_core.error.PlanError) residual
-                                ok (r6, graph2)
-                            | core.ops.control_flow.ControlFlow.Break residual
-                              =>
-                              let r5 ←
-                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                                  sail_plan_core.graph.id.ExpressionId
-                                  (core.convert.From.Blanket
-                                  sail_plan_core.error.PlanError) residual
-                              ok (r5, graph1)
-                          else
-                            ok (core.result.Result.Err
-                              (sail_plan_core.error.PlanError.UnresolvedFunction
-                              origin), graph)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r4 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      sail_plan_core.graph.id.ExpressionId
-                      (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  ok (r4, graph)
+                          call
+                            with
+                            arguments := val2, filter := val, order_by := val1
+                        }),
+                    field := existing_field,
+                    properties := existing_props,
+                    origin
+                  }
               | core.ops.control_flow.ControlFlow.Break residual =>
                 let r3 ←
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -109605,34 +103074,6 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_function_call
                     (core.convert.From.Blanket sail_plan_core.error.PlanError)
                     residual
                 ok (r3, graph)
-          | sail_plan_core.graph.deferred.Deferred.Ready _ =>
-            let s1 ← alloc.vec.Vec.as_slice call.arguments
-            let r2 ←
-              analysis.type_check.remap_call_args_preserve_names s1 mapped
-                origin
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val2 =>
-              sail_plan_core.graph.builder.PlanGraph.add_expression graph
-                {
-                  kind :=
-                    (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
-                      {
-                        call
-                          with
-                          arguments := val2, filter := val, order_by := val1
-                      }),
-                  field := existing_field,
-                  properties := existing_props,
-                  origin
-                }
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r3, graph)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r2 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -109647,7 +103088,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_function_call
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_grouping_set]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2580:16-2592:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2579:16-2591:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set_loop.body
@@ -109700,7 +103141,7 @@ def
       ok (done (r1, graph))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_grouping_set]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2580:16-2592:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2579:16-2591:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set_loop
   (iter : alloc.vec.into_iter.IntoIter (alloc.vec.Vec
@@ -109720,7 +103161,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_grouping_set]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2564:4-2592:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2563:4-2591:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -109797,7 +103238,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_grouping_set
       iter self graph mapped origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2529:4-2562:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2528:4-2561:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_window_expr
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -109967,7 +103408,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_window_expr
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::drop_struct_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3429:4-3433:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3378:4-3382:5 -/
 @[rust_loop_body]
 def analysis.type_check.drop_struct_field_loop.body
   (target_name : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -109993,7 +103434,7 @@ def analysis.type_check.drop_struct_field_loop.body
          ok (cont (iter1, kept1))
 
 /-- [sail_plan_analyzer::analysis::type_check::drop_struct_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3429:4-3433:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3378:4-3382:5 -/
 @[rust_loop]
 def analysis.type_check.drop_struct_field_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.data_type.Field)
@@ -110008,7 +103449,7 @@ def analysis.type_check.drop_struct_field_loop
     (iter, kept)
 
 /-- [sail_plan_analyzer::analysis::type_check::drop_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3421:0-3435:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3370:0-3384:1 -/
 def analysis.type_check.drop_struct_field
   (graph : sail_plan_core.graph.PlanGraph)
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -110026,7 +103467,7 @@ def analysis.type_check.drop_struct_field
     symbols kept
 
 /-- [sail_plan_analyzer::analysis::type_check::replace_or_append_struct_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3407:4-3414:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3356:4-3363:5 -/
 @[rust_loop_body]
 def analysis.type_check.replace_or_append_struct_field_loop.body
   (new_field : sail_plan_core.graph.data_type.Field)
@@ -110065,7 +103506,7 @@ def analysis.type_check.replace_or_append_struct_field_loop.body
         ok (cont (iter1, out1, replaced))
 
 /-- [sail_plan_analyzer::analysis::type_check::replace_or_append_struct_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3407:4-3414:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3356:4-3363:5 -/
 @[rust_loop]
 def analysis.type_check.replace_or_append_struct_field_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.data_type.Field)
@@ -110083,7 +103524,7 @@ def analysis.type_check.replace_or_append_struct_field_loop
     (iter, out, replaced)
 
 /-- [sail_plan_analyzer::analysis::type_check::replace_or_append_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3397:0-3419:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3346:0-3368:1 -/
 def analysis.type_check.replace_or_append_struct_field
   (graph : sail_plan_core.graph.PlanGraph)
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -110107,7 +103548,7 @@ def analysis.type_check.replace_or_append_struct_field
   else alloc.vec.Vec.push out1 new_field
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_updated_struct_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3355:0-3395:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3304:0-3344:1 -/
 def analysis.type_check.compute_updated_struct_fields
   (graph : sail_plan_core.graph.PlanGraph)
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -110150,7 +103591,7 @@ def analysis.type_check.compute_updated_struct_fields
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_update_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2457:4-2527:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2456:4-2526:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_update_fields
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -111387,7 +104828,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_update_fields
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::find_unique_field_by_symbol]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3338:4-3345:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3287:4-3294:5 -/
 @[rust_loop_body]
 def analysis.type_check.find_unique_field_by_symbol_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -111420,7 +104861,7 @@ def analysis.type_check.find_unique_field_by_symbol_loop.body
     else ok (cont (iter1, matched, count))
 
 /-- [sail_plan_analyzer::analysis::type_check::find_unique_field_by_symbol]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3338:4-3345:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3287:4-3294:5 -/
 @[rust_loop]
 def analysis.type_check.find_unique_field_by_symbol_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -111438,7 +104879,7 @@ def analysis.type_check.find_unique_field_by_symbol_loop
     (iter, matched, count)
 
 /-- [sail_plan_analyzer::analysis::type_check::find_unique_field_by_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3330:0-3353:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3279:0-3302:1 -/
 def analysis.type_check.find_unique_field_by_symbol
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -111461,7 +104902,7 @@ def analysis.type_check.find_unique_field_by_symbol
       ok (analysis.type_check.FieldLookupResult.Found field)
 
 /-- [sail_plan_analyzer::analysis::type_check::extract_utf8_literal_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3317:0-3328:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3266:0-3277:1 -/
 def analysis.type_check.extract_utf8_literal_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -111612,7 +105053,7 @@ def analysis.type_check.extract_utf8_literal_symbol
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::type_check::find_struct_member_by_extraction]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3305:0-3315:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3254:0-3264:1 -/
 def analysis.type_check.find_struct_member_by_extraction
   (graph : sail_plan_core.graph.PlanGraph)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -111629,7 +105070,7 @@ def analysis.type_check.find_struct_member_by_extraction
       case_sensitive
 
 /-- [sail_plan_analyzer::analysis::type_check::try_resolve_list_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3167:0-3195:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3116:0-3144:1 -/
 def analysis.type_check.try_resolve_list_struct_field
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.data_type.Field)
@@ -111793,7 +105234,7 @@ def analysis.type_check.try_resolve_list_struct_field
           analysis.type_check.ListStructFieldResult.NotStructField, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::resolve_extract_value_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3197:0-3283:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3146:0-3232:1 -/
 def analysis.type_check.resolve_extract_value_field
   (graph : sail_plan_core.graph.PlanGraph)
   (child_dt : sail_plan_core.graph.data_type.DataType) (child_nullable : Bool)
@@ -112053,7 +105494,7 @@ def analysis.type_check.resolve_extract_value_field
       origin), graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::read_ready_expression_meta]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3108:0-3120:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3057:0-3069:1 -/
 def analysis.type_check.read_ready_expression_meta
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -112080,7 +105521,7 @@ def analysis.type_check.read_ready_expression_meta
       × Bool × sail_plan_core.graph.expression.ExpressionProperties) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_map_extraction_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3122:0-3152:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3071:0-3101:1 -/
 def analysis.type_check.coerce_map_extraction_key
   (graph : sail_plan_core.graph.PlanGraph)
   (child_dt : sail_plan_core.graph.data_type.DataType)
@@ -112214,7 +105655,7 @@ def analysis.type_check.coerce_map_extraction_key
     ok (core.result.Result.Ok extraction, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_extract_value]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2401:4-2455:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2400:4-2454:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_extract_value
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -112431,7 +105872,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_extract_value
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_struct_member]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4911:0-4925:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4791:0-4805:1 -/
 def analysis.type_check.lookup_struct_member
   (graph : sail_plan_core.graph.PlanGraph)
   (struct_type : sail_plan_core.graph.id.DataTypeId) (field_index : Std.U32)
@@ -112568,7 +106009,7 @@ def analysis.type_check.lookup_struct_member
         origin))
 
 /-- [sail_plan_analyzer::analysis::type_check::require_expression_properties]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4902:0-4909:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4782:0-4789:1 -/
 def analysis.type_check.require_expression_properties
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -112591,7 +106032,7 @@ def analysis.type_check.require_expression_properties
       (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_get_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2360:4-2399:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2359:4-2398:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_get_struct_field
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -112667,7 +106108,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_get_struct_field
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_cast]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2314:4-2358:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2313:4-2357:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_cast
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -112739,7 +106180,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_cast
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_like]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2268:4-2312:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2267:4-2311:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_like
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -112853,8 +106294,167 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_like
         sail_plan_core.error.PlanError) residual
     ok (r1, graph)
 
+/-- [sail_plan_analyzer::analysis::type_check::cast_may_produce_null]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3828:0-3847:1 -/
+def analysis.type_check.cast_may_produce_null
+  (graph : sail_plan_core.graph.PlanGraph)
+  («from» : sail_plan_core.graph.id.DataTypeId)
+  («to» : sail_plan_core.graph.id.DataTypeId) :
+  RustM Bool
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.data_type graph «from»
+  match o with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some from_dt =>
+    let o1 ← sail_plan_core.graph.access.PlanGraph.data_type graph «to»
+    match o1 with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some to_dt =>
+      let b ←
+        match from_dt with
+        | sail_plan_core.graph.data_type.DataType.Null => ok false
+        | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+        | sail_plan_core.graph.data_type.DataType.Int8 => ok false
+        | sail_plan_core.graph.data_type.DataType.Int16 => ok false
+        | sail_plan_core.graph.data_type.DataType.Int32 => ok false
+        | sail_plan_core.graph.data_type.DataType.Int64 => ok false
+        | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
+        | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
+        | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
+        | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
+        | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+        | sail_plan_core.graph.data_type.DataType.Float32 => ok false
+        | sail_plan_core.graph.data_type.DataType.Float64 => ok false
+        | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Utf8 => ok true
+        | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok true
+        | sail_plan_core.graph.data_type.DataType.Utf8View => ok true
+        | sail_plan_core.graph.data_type.DataType.Binary => ok false
+        | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+        | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+        | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+        | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+        | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+        | sail_plan_core.graph.data_type.DataType.List _ => ok false
+        | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+        | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+        | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+      if b
+      then
+        let b1 ←
+          match to_dt with
+          | sail_plan_core.graph.data_type.DataType.Null => ok false
+          | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+          | sail_plan_core.graph.data_type.DataType.Int8 => ok false
+          | sail_plan_core.graph.data_type.DataType.Int16 => ok false
+          | sail_plan_core.graph.data_type.DataType.Int32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Int64 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Utf8 => ok true
+          | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok true
+          | sail_plan_core.graph.data_type.DataType.Utf8View => ok true
+          | sail_plan_core.graph.data_type.DataType.Binary => ok true
+          | sail_plan_core.graph.data_type.DataType.LargeBinary => ok true
+          | sail_plan_core.graph.data_type.DataType.BinaryView => ok true
+          | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+            ok false
+          | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+          | sail_plan_core.graph.data_type.DataType.List _ => ok false
+          | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+          | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+            ok false
+          | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+        ok (¬ b1)
+      else ok false
+
+/-- [sail_plan_analyzer::analysis::type_check::wrap_cast]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3849:0-3880:1 -/
+def analysis.type_check.wrap_cast
+  (graph : sail_plan_core.graph.PlanGraph)
+  (child : sail_plan_core.graph.id.ExpressionId)
+  (target_type : sail_plan_core.graph.id.DataTypeId)
+  (default_name : sail_plan_core.graph.id.SymbolId)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let r ←
+    sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
+      graph child origin
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue p =>
+    let (child_field, child_properties) := p
+    let b ←
+      sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+        child_field.data_type target_type
+    if b
+    then ok (core.result.Result.Ok child, graph)
+    else
+      let nullable ←
+        if child_field.nullable
+        then ok true
+        else
+          analysis.type_check.cast_may_produce_null graph child_field.data_type
+            target_type
+      let m ← sail_plan_core.graph.metadata.Metadata.empty
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph
+        {
+          kind :=
+            (sail_plan_core.graph.expression.ExpressionKind.Cast
+              {
+                expression := child,
+                target_type,
+                naming := sail_plan_core.graph.expression.CastNaming.Cast,
+                is_try := false
+              }),
+          field :=
+            (sail_plan_core.graph.deferred.Deferred.Ready
+              {
+                «name» := default_name,
+                data_type := target_type,
+                nullable,
+                metadata := m
+              }),
+          properties :=
+            (sail_plan_core.graph.deferred.Deferred.Ready child_properties),
+          origin
+        }
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, graph)
+
 /-- [sail_plan_analyzer::analysis::type_check::coerce_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3941:4-3945:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3890:4-3894:1 -/
 @[rust_loop_body]
 def analysis.type_check.coerce_expr_list_loop.body
   (target_type : sail_plan_core.graph.id.DataTypeId)
@@ -112889,7 +106489,7 @@ def analysis.type_check.coerce_expr_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3941:4-3945:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3890:4-3894:1 -/
 @[rust_loop]
 def analysis.type_check.coerce_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -112909,7 +106509,7 @@ def analysis.type_check.coerce_expr_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3933:0-3945:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3882:0-3894:1 -/
 def analysis.type_check.coerce_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -112930,7 +106530,7 @@ def analysis.type_check.coerce_expr_list
     origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::all_fields_ready]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3085:4-3091:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3034:4-3040:1 -/
 @[rust_loop_body]
 def analysis.type_check.all_fields_ready_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -112950,7 +106550,7 @@ def analysis.type_check.all_fields_ready_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::all_fields_ready]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3085:4-3091:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3034:4-3040:1 -/
 @[rust_loop]
 def analysis.type_check.all_fields_ready_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -112962,7 +106562,7 @@ def analysis.type_check.all_fields_ready_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::all_fields_ready]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3084:0-3091:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3033:0-3040:1 -/
 def analysis.type_check.all_fields_ready
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -112973,8 +106573,5204 @@ def analysis.type_check.all_fields_ready
       exprs
   analysis.type_check.all_fields_ready_loop iter graph
 
+/-- [sail_plan_analyzer::analysis::type_check::normalize_timestamp_zone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4707:0-4713:1 -/
+def analysis.type_check.normalize_timestamp_zone
+  (zone : sail_plan_core.graph.data_type.TimestampZone) :
+  RustM sail_plan_core.graph.data_type.TimestampZone
+  := do
+  let b ←
+    sail_plan_core.graph.data_type.TimestampZone.Insts.CoreCmpPartialEqTimestampZone.eq
+      zone sail_plan_core.graph.data_type.TimestampZone.None
+  if b
+  then ok sail_plan_core.graph.data_type.TimestampZone.None
+  else ok sail_plan_core.graph.data_type.TimestampZone.Local
+
+/-- [sail_plan_analyzer::analysis::type_check::extract_timestamp_parts]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4700:0-4705:1 -/
+def analysis.type_check.extract_timestamp_parts
+  (data_type : sail_plan_core.graph.data_type.DataType) :
+  RustM (core.option.Option (sail_plan_core.graph.data_type.TimeUnit ×
+    sail_plan_core.graph.data_type.TimestampZone))
+  := do
+  match data_type with
+  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int16 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int32 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int64 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Timestamp unit zone =>
+    ok (core.option.Option.Some (unit, zone))
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.List _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Struct _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok core.option.Option.None
+
+/-- [sail_plan_analyzer::analysis::type_check::is_date_data_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4696:0-4698:1 -/
+def analysis.type_check.is_date_data_type
+  (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
+  match data_type with
+  | sail_plan_core.graph.data_type.DataType.Null => ok false
+  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+  | sail_plan_core.graph.data_type.DataType.Int8 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int16 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int64 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
+  | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
+  | sail_plan_core.graph.data_type.DataType.Binary => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Date32 => ok true
+  | sail_plan_core.graph.data_type.DataType.Date64 => ok true
+  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+  | sail_plan_core.graph.data_type.DataType.List _ => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+
+/-- [sail_plan_analyzer::analysis::type_check::is_integer_data_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4650:0-4662:1 -/
+def analysis.type_check.is_integer_data_type
+  (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
+  match dt with
+  | sail_plan_core.graph.data_type.DataType.Null => ok false
+  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+  | sail_plan_core.graph.data_type.DataType.Int8 => ok true
+  | sail_plan_core.graph.data_type.DataType.Int16 => ok true
+  | sail_plan_core.graph.data_type.DataType.Int32 => ok true
+  | sail_plan_core.graph.data_type.DataType.Int64 => ok true
+  | sail_plan_core.graph.data_type.DataType.UInt8 => ok true
+  | sail_plan_core.graph.data_type.DataType.UInt16 => ok true
+  | sail_plan_core.graph.data_type.DataType.UInt32 => ok true
+  | sail_plan_core.graph.data_type.DataType.UInt64 => ok true
+  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
+  | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
+  | sail_plan_core.graph.data_type.DataType.Binary => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+  | sail_plan_core.graph.data_type.DataType.List _ => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+
+/-- [sail_plan_analyzer::analysis::type_check::is_numeric_data_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4664:0-4674:1 -/
+def analysis.type_check.is_numeric_data_type
+  (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
+  let b ← analysis.type_check.is_integer_data_type dt
+  if b
+  then ok true
+  else
+    match dt with
+    | sail_plan_core.graph.data_type.DataType.Null => ok false
+    | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+    | sail_plan_core.graph.data_type.DataType.Int8 => ok false
+    | sail_plan_core.graph.data_type.DataType.Int16 => ok false
+    | sail_plan_core.graph.data_type.DataType.Int32 => ok false
+    | sail_plan_core.graph.data_type.DataType.Int64 => ok false
+    | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
+    | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
+    | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
+    | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
+    | sail_plan_core.graph.data_type.DataType.Float16 => ok true
+    | sail_plan_core.graph.data_type.DataType.Float32 => ok true
+    | sail_plan_core.graph.data_type.DataType.Float64 => ok true
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok true
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok true
+    | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
+    | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
+    | sail_plan_core.graph.data_type.DataType.Binary => ok false
+    | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+    | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+    | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+    | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+    | sail_plan_core.graph.data_type.DataType.List _ => ok false
+    | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_utf8_with_other]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4715:0-4738:1 -/
+def analysis.type_check.widen_utf8_with_other
+  (other : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
+  RustM sail_plan_core.graph.data_type.DataType
+  := do
+  if ansi_mode
+  then
+    let b ← analysis.type_check.is_integer_data_type other
+    if b
+    then ok sail_plan_core.graph.data_type.DataType.Int64
+    else
+      let b1 ← analysis.type_check.is_numeric_data_type other
+      if b1
+      then ok sail_plan_core.graph.data_type.DataType.Float64
+      else
+        let b2 ←
+          match other with
+          | sail_plan_core.graph.data_type.DataType.Null => ok false
+          | sail_plan_core.graph.data_type.DataType.Boolean => ok true
+          | sail_plan_core.graph.data_type.DataType.Int8 => ok false
+          | sail_plan_core.graph.data_type.DataType.Int16 => ok false
+          | sail_plan_core.graph.data_type.DataType.Int32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Int64 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
+          | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Float64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
+          | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
+          | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
+          | sail_plan_core.graph.data_type.DataType.Binary => ok false
+          | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+          | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+          | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+            ok false
+          | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+          | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+          | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+          | sail_plan_core.graph.data_type.DataType.List _ => ok false
+          | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+          | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+            ok false
+          | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+          | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+        if b2
+        then ok sail_plan_core.graph.data_type.DataType.Boolean
+        else
+          let b3 ← analysis.type_check.is_date_data_type other
+          if b3
+          then ok sail_plan_core.graph.data_type.DataType.Date32
+          else
+            let o ← analysis.type_check.extract_timestamp_parts other
+            match o with
+            | core.option.Option.None =>
+              ok sail_plan_core.graph.data_type.DataType.Utf8
+            | core.option.Option.Some p =>
+              let (_, zone) := p
+              let tz ← analysis.type_check.normalize_timestamp_zone zone
+              ok (sail_plan_core.graph.data_type.DataType.Timestamp
+                sail_plan_core.graph.data_type.TimeUnit.Microsecond tz)
+  else ok sail_plan_core.graph.data_type.DataType.Utf8
+
+/-- [sail_plan_analyzer::analysis::type_check::is_utf8_data_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4689:0-4694:1 -/
+def analysis.type_check.is_utf8_data_type
+  (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
+  match data_type with
+  | sail_plan_core.graph.data_type.DataType.Null => ok false
+  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+  | sail_plan_core.graph.data_type.DataType.Int8 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int16 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int64 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok true
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok true
+  | sail_plan_core.graph.data_type.DataType.Utf8View => ok true
+  | sail_plan_core.graph.data_type.DataType.Binary => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+  | sail_plan_core.graph.data_type.DataType.List _ => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+
+/-- [sail_plan_analyzer::analysis::type_check::time_unit_rank]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4633:0-4640:1 -/
+def analysis.type_check.time_unit_rank
+  (unit : sail_plan_core.graph.data_type.TimeUnit) : RustM Std.U8 := do
+  match unit with
+  | sail_plan_core.graph.data_type.TimeUnit.Second => ok 1#u8
+  | sail_plan_core.graph.data_type.TimeUnit.Millisecond => ok 2#u8
+  | sail_plan_core.graph.data_type.TimeUnit.Microsecond => ok 3#u8
+  | sail_plan_core.graph.data_type.TimeUnit.Nanosecond => ok 4#u8
+
+/-- [sail_plan_analyzer::analysis::type_check::max_time_unit]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4642:0-4648:1 -/
+def analysis.type_check.max_time_unit
+  (left : sail_plan_core.graph.data_type.TimeUnit)
+  (right : sail_plan_core.graph.data_type.TimeUnit) :
+  RustM sail_plan_core.graph.data_type.TimeUnit
+  := do
+  let i ← analysis.type_check.time_unit_rank left
+  let i1 ← analysis.type_check.time_unit_rank right
+  if i >= i1
+  then ok left
+  else ok right
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_spark_compatible]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4740:0-4772:1 -/
+def analysis.type_check.widen_spark_compatible
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
+  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
+  := do
+  let left_ts ← analysis.type_check.extract_timestamp_parts left
+  let right_ts ← analysis.type_check.extract_timestamp_parts right
+  match left_ts with
+  | core.option.Option.None =>
+    let left_date ← analysis.type_check.is_date_data_type left
+    let right_date ← analysis.type_check.is_date_data_type right
+    if left_date
+    then
+      match right_ts with
+      | core.option.Option.None =>
+        if right_date
+        then
+          match left_ts with
+          | core.option.Option.None =>
+            if left_date
+            then
+              if right_date
+              then
+                let b ←
+                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                    left right
+                if b
+                then
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Date32)
+                else
+                  let b1 ← analysis.type_check.is_utf8_data_type left
+                  if b1
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other right ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else
+                    let b2 ← analysis.type_check.is_utf8_data_type right
+                    if b2
+                    then
+                      let dt ←
+                        analysis.type_check.widen_utf8_with_other left
+                          ansi_mode
+                      ok (core.option.Option.Some dt)
+                    else ok core.option.Option.None
+              else
+                let b ← analysis.type_check.is_utf8_data_type left
+                if b
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other right ansi_mode
+                  ok (core.option.Option.Some dt)
+                else
+                  let b1 ← analysis.type_check.is_utf8_data_type right
+                  if b1
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other left ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else ok core.option.Option.None
+            else
+              let b ← analysis.type_check.is_utf8_data_type left
+              if b
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other right ansi_mode
+                ok (core.option.Option.Some dt)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type right
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other left ansi_mode
+                  ok (core.option.Option.Some dt)
+                else ok core.option.Option.None
+          | core.option.Option.Some p =>
+            let (unit, zone) := p
+            let tz ← analysis.type_check.normalize_timestamp_zone zone
+            ok (core.option.Option.Some
+              (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
+        else
+          if left_date
+          then
+            if right_date
+            then
+              let b ←
+                core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                  left right
+              if b
+              then
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Date32)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type left
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other right ansi_mode
+                  ok (core.option.Option.Some dt)
+                else
+                  let b2 ← analysis.type_check.is_utf8_data_type right
+                  if b2
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other left ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else ok core.option.Option.None
+            else
+              let b ← analysis.type_check.is_utf8_data_type left
+              if b
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other right ansi_mode
+                ok (core.option.Option.Some dt)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type right
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other left ansi_mode
+                  ok (core.option.Option.Some dt)
+                else ok core.option.Option.None
+          else
+            let b ← analysis.type_check.is_utf8_data_type left
+            if b
+            then
+              let dt ←
+                analysis.type_check.widen_utf8_with_other right ansi_mode
+              ok (core.option.Option.Some dt)
+            else
+              let b1 ← analysis.type_check.is_utf8_data_type right
+              if b1
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other left ansi_mode
+                ok (core.option.Option.Some dt)
+              else ok core.option.Option.None
+      | core.option.Option.Some p =>
+        let (unit, zone) := p
+        let tz ← analysis.type_check.normalize_timestamp_zone zone
+        ok (core.option.Option.Some
+          (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
+    else
+      if right_date
+      then
+        match left_ts with
+        | core.option.Option.None =>
+          if left_date
+          then
+            if right_date
+            then
+              let b ←
+                core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                  left right
+              if b
+              then
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Date32)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type left
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other right ansi_mode
+                  ok (core.option.Option.Some dt)
+                else
+                  let b2 ← analysis.type_check.is_utf8_data_type right
+                  if b2
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other left ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else ok core.option.Option.None
+            else
+              let b ← analysis.type_check.is_utf8_data_type left
+              if b
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other right ansi_mode
+                ok (core.option.Option.Some dt)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type right
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other left ansi_mode
+                  ok (core.option.Option.Some dt)
+                else ok core.option.Option.None
+          else
+            let b ← analysis.type_check.is_utf8_data_type left
+            if b
+            then
+              let dt ←
+                analysis.type_check.widen_utf8_with_other right ansi_mode
+              ok (core.option.Option.Some dt)
+            else
+              let b1 ← analysis.type_check.is_utf8_data_type right
+              if b1
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other left ansi_mode
+                ok (core.option.Option.Some dt)
+              else ok core.option.Option.None
+        | core.option.Option.Some p =>
+          let (unit, zone) := p
+          let tz ← analysis.type_check.normalize_timestamp_zone zone
+          ok (core.option.Option.Some
+            (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
+      else
+        if left_date
+        then
+          if right_date
+          then
+            let b ←
+              core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                left right
+            if b
+            then
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Date32)
+            else
+              let b1 ← analysis.type_check.is_utf8_data_type left
+              if b1
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other right ansi_mode
+                ok (core.option.Option.Some dt)
+              else
+                let b2 ← analysis.type_check.is_utf8_data_type right
+                if b2
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other left ansi_mode
+                  ok (core.option.Option.Some dt)
+                else ok core.option.Option.None
+          else
+            let b ← analysis.type_check.is_utf8_data_type left
+            if b
+            then
+              let dt ←
+                analysis.type_check.widen_utf8_with_other right ansi_mode
+              ok (core.option.Option.Some dt)
+            else
+              let b1 ← analysis.type_check.is_utf8_data_type right
+              if b1
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other left ansi_mode
+                ok (core.option.Option.Some dt)
+              else ok core.option.Option.None
+        else
+          let b ← analysis.type_check.is_utf8_data_type left
+          if b
+          then
+            let dt ←
+              analysis.type_check.widen_utf8_with_other right ansi_mode
+            ok (core.option.Option.Some dt)
+          else
+            let b1 ← analysis.type_check.is_utf8_data_type right
+            if b1
+            then
+              let dt ←
+                analysis.type_check.widen_utf8_with_other left ansi_mode
+              ok (core.option.Option.Some dt)
+            else ok core.option.Option.None
+  | core.option.Option.Some p =>
+    match right_ts with
+    | core.option.Option.None =>
+      let left_date ← analysis.type_check.is_date_data_type left
+      let right_date ← analysis.type_check.is_date_data_type right
+      if left_date
+      then
+        match right_ts with
+        | core.option.Option.None =>
+          if right_date
+          then
+            match left_ts with
+            | core.option.Option.None =>
+              if left_date
+              then
+                if right_date
+                then
+                  let b ←
+                    core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                      sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                      left right
+                  if b
+                  then
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Date32)
+                  else
+                    let b1 ← analysis.type_check.is_utf8_data_type left
+                    if b1
+                    then
+                      let dt ←
+                        analysis.type_check.widen_utf8_with_other right
+                          ansi_mode
+                      ok (core.option.Option.Some dt)
+                    else
+                      let b2 ← analysis.type_check.is_utf8_data_type right
+                      if b2
+                      then
+                        let dt ←
+                          analysis.type_check.widen_utf8_with_other left
+                            ansi_mode
+                        ok (core.option.Option.Some dt)
+                      else ok core.option.Option.None
+                else
+                  let b ← analysis.type_check.is_utf8_data_type left
+                  if b
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other right ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else
+                    let b1 ← analysis.type_check.is_utf8_data_type right
+                    if b1
+                    then
+                      let dt ←
+                        analysis.type_check.widen_utf8_with_other left
+                          ansi_mode
+                      ok (core.option.Option.Some dt)
+                    else ok core.option.Option.None
+              else
+                let b ← analysis.type_check.is_utf8_data_type left
+                if b
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other right ansi_mode
+                  ok (core.option.Option.Some dt)
+                else
+                  let b1 ← analysis.type_check.is_utf8_data_type right
+                  if b1
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other left ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else ok core.option.Option.None
+            | core.option.Option.Some p1 =>
+              let (unit, zone) := p1
+              let tz ← analysis.type_check.normalize_timestamp_zone zone
+              ok (core.option.Option.Some
+                (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
+          else
+            if left_date
+            then
+              if right_date
+              then
+                let b ←
+                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                    left right
+                if b
+                then
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Date32)
+                else
+                  let b1 ← analysis.type_check.is_utf8_data_type left
+                  if b1
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other right ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else
+                    let b2 ← analysis.type_check.is_utf8_data_type right
+                    if b2
+                    then
+                      let dt ←
+                        analysis.type_check.widen_utf8_with_other left
+                          ansi_mode
+                      ok (core.option.Option.Some dt)
+                    else ok core.option.Option.None
+              else
+                let b ← analysis.type_check.is_utf8_data_type left
+                if b
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other right ansi_mode
+                  ok (core.option.Option.Some dt)
+                else
+                  let b1 ← analysis.type_check.is_utf8_data_type right
+                  if b1
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other left ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else ok core.option.Option.None
+            else
+              let b ← analysis.type_check.is_utf8_data_type left
+              if b
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other right ansi_mode
+                ok (core.option.Option.Some dt)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type right
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other left ansi_mode
+                  ok (core.option.Option.Some dt)
+                else ok core.option.Option.None
+        | core.option.Option.Some p1 =>
+          let (unit, zone) := p1
+          let tz ← analysis.type_check.normalize_timestamp_zone zone
+          ok (core.option.Option.Some
+            (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
+      else
+        if right_date
+        then
+          match left_ts with
+          | core.option.Option.None =>
+            if left_date
+            then
+              if right_date
+              then
+                let b ←
+                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                    left right
+                if b
+                then
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Date32)
+                else
+                  let b1 ← analysis.type_check.is_utf8_data_type left
+                  if b1
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other right ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else
+                    let b2 ← analysis.type_check.is_utf8_data_type right
+                    if b2
+                    then
+                      let dt ←
+                        analysis.type_check.widen_utf8_with_other left
+                          ansi_mode
+                      ok (core.option.Option.Some dt)
+                    else ok core.option.Option.None
+              else
+                let b ← analysis.type_check.is_utf8_data_type left
+                if b
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other right ansi_mode
+                  ok (core.option.Option.Some dt)
+                else
+                  let b1 ← analysis.type_check.is_utf8_data_type right
+                  if b1
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other left ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else ok core.option.Option.None
+            else
+              let b ← analysis.type_check.is_utf8_data_type left
+              if b
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other right ansi_mode
+                ok (core.option.Option.Some dt)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type right
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other left ansi_mode
+                  ok (core.option.Option.Some dt)
+                else ok core.option.Option.None
+          | core.option.Option.Some p1 =>
+            let (unit, zone) := p1
+            let tz ← analysis.type_check.normalize_timestamp_zone zone
+            ok (core.option.Option.Some
+              (sail_plan_core.graph.data_type.DataType.Timestamp unit tz))
+        else
+          if left_date
+          then
+            if right_date
+            then
+              let b ←
+                core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
+                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                  left right
+              if b
+              then
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Date32)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type left
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other right ansi_mode
+                  ok (core.option.Option.Some dt)
+                else
+                  let b2 ← analysis.type_check.is_utf8_data_type right
+                  if b2
+                  then
+                    let dt ←
+                      analysis.type_check.widen_utf8_with_other left ansi_mode
+                    ok (core.option.Option.Some dt)
+                  else ok core.option.Option.None
+            else
+              let b ← analysis.type_check.is_utf8_data_type left
+              if b
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other right ansi_mode
+                ok (core.option.Option.Some dt)
+              else
+                let b1 ← analysis.type_check.is_utf8_data_type right
+                if b1
+                then
+                  let dt ←
+                    analysis.type_check.widen_utf8_with_other left ansi_mode
+                  ok (core.option.Option.Some dt)
+                else ok core.option.Option.None
+          else
+            let b ← analysis.type_check.is_utf8_data_type left
+            if b
+            then
+              let dt ←
+                analysis.type_check.widen_utf8_with_other right ansi_mode
+              ok (core.option.Option.Some dt)
+            else
+              let b1 ← analysis.type_check.is_utf8_data_type right
+              if b1
+              then
+                let dt ←
+                  analysis.type_check.widen_utf8_with_other left ansi_mode
+                ok (core.option.Option.Some dt)
+              else ok core.option.Option.None
+    | core.option.Option.Some p1 =>
+      let (u1, z1) := p
+      let (u2, z2) := p1
+      let unit ← analysis.type_check.max_time_unit u1 u2
+      let b ←
+        sail_plan_core.graph.data_type.TimestampZone.Insts.CoreCmpPartialEqTimestampZone.eq
+          z1 z2
+      if b
+      then
+        ok (core.option.Option.Some
+          (sail_plan_core.graph.data_type.DataType.Timestamp unit z1))
+      else
+        ok (core.option.Option.Some
+          (sail_plan_core.graph.data_type.DataType.Timestamp unit
+          sail_plan_core.graph.data_type.TimestampZone.Local))
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_comparison_spark_compatible]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4676:0-4687:1 -/
+def analysis.type_check.widen_comparison_spark_compatible
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
+  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
+  := do
+  let b ← analysis.type_check.is_utf8_data_type left
+  if b
+  then
+    let b1 ← analysis.type_check.is_date_data_type right
+    if b1
+    then
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Date32)
+    else
+      let b2 ← analysis.type_check.is_date_data_type left
+      if b2
+      then
+        let b3 ← analysis.type_check.is_utf8_data_type right
+        if b3
+        then
+          ok (core.option.Option.Some
+            sail_plan_core.graph.data_type.DataType.Date32)
+        else analysis.type_check.widen_spark_compatible left right ansi_mode
+      else analysis.type_check.widen_spark_compatible left right ansi_mode
+  else
+    let b1 ← analysis.type_check.is_date_data_type left
+    if b1
+    then
+      let b2 ← analysis.type_check.is_utf8_data_type right
+      if b2
+      then
+        ok (core.option.Option.Some
+          sail_plan_core.graph.data_type.DataType.Date32)
+      else analysis.type_check.widen_spark_compatible left right ansi_mode
+    else analysis.type_check.widen_spark_compatible left right ansi_mode
+
+/-- [sail_plan_analyzer::analysis::type_check::is_float_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4584:0-4586:1 -/
+def analysis.type_check.is_float_type
+  (data_type : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
+  match data_type with
+  | sail_plan_core.graph.data_type.DataType.Null => ok false
+  | sail_plan_core.graph.data_type.DataType.Boolean => ok false
+  | sail_plan_core.graph.data_type.DataType.Int8 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int16 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Int64 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt8 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt16 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt32 => ok false
+  | sail_plan_core.graph.data_type.DataType.UInt64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float16 => ok false
+  | sail_plan_core.graph.data_type.DataType.Float32 => ok true
+  | sail_plan_core.graph.data_type.DataType.Float64 => ok true
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 => ok false
+  | sail_plan_core.graph.data_type.DataType.Utf8View => ok false
+  | sail_plan_core.graph.data_type.DataType.Binary => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeBinary => ok false
+  | sail_plan_core.graph.data_type.DataType.BinaryView => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Date32 => ok false
+  | sail_plan_core.graph.data_type.DataType.Date64 => ok false
+  | sail_plan_core.graph.data_type.DataType.Time32 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Time64 _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Duration _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Interval _ => ok false
+  | sail_plan_core.graph.data_type.DataType.List _ => ok false
+  | sail_plan_core.graph.data_type.DataType.LargeList _ => ok false
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Struct _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Union _ _ => ok false
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_decimal_pair]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4557:0-4582:1 -/
+def analysis.type_check.widen_decimal_pair
+  (p1 : Std.U8) (s1 : Std.I8) (p2 : Std.U8) (s2 : Std.I8) (is_256 : Bool) :
+  RustM sail_plan_core.graph.data_type.DataType
+  := do
+  let scale ← if s1 >= s2
+                then ok s1
+                else ok s2
+  let i ← lift (UScalar.hcast .I16 p1)
+  let i1 ← lift (IScalar.cast .I16 s1)
+  let int1 ← i - i1
+  let i2 ← lift (UScalar.hcast .I16 p2)
+  let i3 ← lift (IScalar.cast .I16 s2)
+  let int2 ← i2 - i3
+  let max_int ← if int1 >= int2
+                  then ok int1
+                  else ok int2
+  let i4 ← lift (IScalar.cast .I16 scale)
+  let raw_precision ← max_int + i4
+  if is_256
+  then
+    let raw_precision1 ←
+      if raw_precision < 1#i16
+      then ok 1#i16
+      else if raw_precision > 76#i16
+           then ok 76#i16
+           else ok raw_precision
+    let precision ← lift (IScalar.hcast .U8 raw_precision1)
+    ok (sail_plan_core.graph.data_type.DataType.Decimal256 precision scale)
+  else
+    let raw_precision1 ←
+      if raw_precision < 1#i16
+      then ok 1#i16
+      else if raw_precision > 38#i16
+           then ok 38#i16
+           else ok raw_precision
+    let precision ← lift (IScalar.hcast .U8 raw_precision1)
+    ok (sail_plan_core.graph.data_type.DataType.Decimal128 precision scale)
+
+/-- [sail_plan_analyzer::analysis::type_check::integer_decimal_precision]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4546:0-4554:1 -/
+def analysis.type_check.integer_decimal_precision
+  (data_type : sail_plan_core.graph.data_type.DataType) :
+  RustM (core.option.Option Std.U8)
+  := do
+  match data_type with
+  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int8 =>
+    ok (core.option.Option.Some 3#u8)
+  | sail_plan_core.graph.data_type.DataType.Int16 =>
+    ok (core.option.Option.Some 5#u8)
+  | sail_plan_core.graph.data_type.DataType.Int32 =>
+    ok (core.option.Option.Some 10#u8)
+  | sail_plan_core.graph.data_type.DataType.Int64 =>
+    ok (core.option.Option.Some 20#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt8 =>
+    ok (core.option.Option.Some 3#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok (core.option.Option.Some 5#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok (core.option.Option.Some 10#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok (core.option.Option.Some 20#u8)
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.List _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Struct _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok core.option.Option.None
+
+/-- [sail_plan_analyzer::analysis::type_check::decimal_precision_scale]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4538:0-4544:1 -/
+def analysis.type_check.decimal_precision_scale
+  (data_type : sail_plan_core.graph.data_type.DataType) :
+  RustM (core.option.Option (Std.U8 × Std.I8 × Bool))
+  := do
+  match data_type with
+  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int16 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int32 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int64 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal128 precision scale =>
+    ok (core.option.Option.Some (precision, scale, false))
+  | sail_plan_core.graph.data_type.DataType.Decimal256 precision scale =>
+    ok (core.option.Option.Some (precision, scale, true))
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.List _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Struct _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok core.option.Option.None
+
+/-- [sail_plan_analyzer::analysis::type_check::numeric_rank]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4503:0-4517:1 -/
+def analysis.type_check.numeric_rank
+  (data_type : sail_plan_core.graph.data_type.DataType) :
+  RustM (core.option.Option Std.U8)
+  := do
+  match data_type with
+  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int8 =>
+    ok (core.option.Option.Some 1#u8)
+  | sail_plan_core.graph.data_type.DataType.Int16 =>
+    ok (core.option.Option.Some 2#u8)
+  | sail_plan_core.graph.data_type.DataType.Int32 =>
+    ok (core.option.Option.Some 3#u8)
+  | sail_plan_core.graph.data_type.DataType.Int64 =>
+    ok (core.option.Option.Some 4#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt8 =>
+    ok (core.option.Option.Some 2#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok (core.option.Option.Some 3#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok (core.option.Option.Some 4#u8)
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok (core.option.Option.Some 5#u8)
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok (core.option.Option.Some 6#u8)
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok (core.option.Option.Some 6#u8)
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok (core.option.Option.Some 7#u8)
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.List _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Struct _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok core.option.Option.None
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_numeric]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4588:0-4631:1 -/
+def analysis.type_check.widen_numeric
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
+  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
+  := do
+  let left_dec ← analysis.type_check.decimal_precision_scale left
+  let right_dec ← analysis.type_check.decimal_precision_scale right
+  match left_dec with
+  | core.option.Option.None =>
+    let left_rank ← analysis.type_check.numeric_rank left
+    let right_rank ← analysis.type_check.numeric_rank right
+    let b ← core.option.Option.is_some left_dec
+    let decimal_with_numeric ←
+      if b
+      then
+        do
+        let b1 ← core.option.Option.is_some right_rank
+        if b1
+        then ok true
+        else
+          let b2 ← core.option.Option.is_some right_dec
+          if b2
+          then core.option.Option.is_some left_rank
+          else ok false
+      else
+        do
+        let b1 ← core.option.Option.is_some right_dec
+        if b1
+        then core.option.Option.is_some left_rank
+        else ok false
+    if decimal_with_numeric
+    then
+      let b1 ← analysis.type_check.is_float_type left
+      if b1
+      then
+        ok (core.option.Option.Some
+          sail_plan_core.graph.data_type.DataType.Float64)
+      else
+        let b2 ← analysis.type_check.is_float_type right
+        if b2
+        then
+          ok (core.option.Option.Some
+            sail_plan_core.graph.data_type.DataType.Float64)
+        else
+          let o ← analysis.type_check.integer_decimal_precision right
+          match left_dec with
+          | core.option.Option.None =>
+            let o1 ← analysis.type_check.integer_decimal_precision left
+            match o1 with
+            | core.option.Option.None =>
+              ok (core.option.Option.Some
+                (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                10#i8))
+            | core.option.Option.Some p1 =>
+              match right_dec with
+              | core.option.Option.None =>
+                ok (core.option.Option.Some
+                  (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                  10#i8))
+              | core.option.Option.Some t =>
+                let (p2, s2, w2) := t
+                let dt ←
+                  analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
+                ok (core.option.Option.Some dt)
+          | core.option.Option.Some t =>
+            match o with
+            | core.option.Option.None =>
+              let o1 ← analysis.type_check.integer_decimal_precision left
+              match o1 with
+              | core.option.Option.None =>
+                ok (core.option.Option.Some
+                  (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                  10#i8))
+              | core.option.Option.Some p1 =>
+                match right_dec with
+                | core.option.Option.None =>
+                  ok (core.option.Option.Some
+                    (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                    10#i8))
+                | core.option.Option.Some t1 =>
+                  let (p2, s2, w2) := t1
+                  let dt ←
+                    analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
+                  ok (core.option.Option.Some dt)
+            | core.option.Option.Some p2 =>
+              let (p1, s1, w1) := t
+              let dt ←
+                analysis.type_check.widen_decimal_pair p1 s1 p2 0#i8 w1
+              ok (core.option.Option.Some dt)
+    else
+      if ansi_mode
+      then
+        let b1 ← analysis.type_check.is_integer_data_type left
+        if b1
+        then
+          let b2 ←
+            sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+              right sail_plan_core.graph.data_type.DataType.Float32
+          if b2
+          then
+            ok (core.option.Option.Some
+              sail_plan_core.graph.data_type.DataType.Float64)
+          else
+            let b3 ← analysis.type_check.is_integer_data_type right
+            if b3
+            then
+              let b4 ←
+                sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+                  left sail_plan_core.graph.data_type.DataType.Float32
+              if b4
+              then
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Float64)
+              else
+                let cf ←
+                  core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  let cf1 ←
+                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                      right_rank
+                  match cf1 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    let max_rank ← if val >= val1
+                                     then ok val
+                                     else ok val1
+                    match max_rank with
+                    | 1#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int8)
+                    | 2#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int16)
+                    | 3#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int32)
+                    | 4#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int64)
+                    | 5#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int64)
+                    | 6#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Float32)
+                    | 7#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Float64)
+                    | _ => ok core.option.Option.None
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                      sail_plan_core.graph.data_type.DataType residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                    sail_plan_core.graph.data_type.DataType residual
+            else
+              let cf ←
+                core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                let cf1 ←
+                  core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                    right_rank
+                match cf1 with
+                | core.ops.control_flow.ControlFlow.Continue val1 =>
+                  let max_rank ← if val >= val1
+                                   then ok val
+                                   else ok val1
+                  match max_rank with
+                  | 1#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int8)
+                  | 2#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int16)
+                  | 3#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int32)
+                  | 4#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int64)
+                  | 5#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int64)
+                  | 6#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Float32)
+                  | 7#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Float64)
+                  | _ => ok core.option.Option.None
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                    sail_plan_core.graph.data_type.DataType residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                  sail_plan_core.graph.data_type.DataType residual
+        else
+          let b2 ← analysis.type_check.is_integer_data_type right
+          if b2
+          then
+            let b3 ←
+              sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+                left sail_plan_core.graph.data_type.DataType.Float32
+            if b3
+            then
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Float64)
+            else
+              let cf ←
+                core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                let cf1 ←
+                  core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                    right_rank
+                match cf1 with
+                | core.ops.control_flow.ControlFlow.Continue val1 =>
+                  let max_rank ← if val >= val1
+                                   then ok val
+                                   else ok val1
+                  match max_rank with
+                  | 1#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int8)
+                  | 2#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int16)
+                  | 3#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int32)
+                  | 4#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int64)
+                  | 5#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int64)
+                  | 6#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Float32)
+                  | 7#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Float64)
+                  | _ => ok core.option.Option.None
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                    sail_plan_core.graph.data_type.DataType residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                  sail_plan_core.graph.data_type.DataType residual
+          else
+            let cf ←
+              core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue val =>
+              let cf1 ←
+                core.option.Option.Insts.CoreOpsTry_traitTry.branch right_rank
+              match cf1 with
+              | core.ops.control_flow.ControlFlow.Continue val1 =>
+                let max_rank ← if val >= val1
+                                 then ok val
+                                 else ok val1
+                match max_rank with
+                | 1#uscalar =>
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Int8)
+                | 2#uscalar =>
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Int16)
+                | 3#uscalar =>
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Int32)
+                | 4#uscalar =>
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Int64)
+                | 5#uscalar =>
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Int64)
+                | 6#uscalar =>
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Float32)
+                | 7#uscalar =>
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Float64)
+                | _ => ok core.option.Option.None
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                  sail_plan_core.graph.data_type.DataType residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                sail_plan_core.graph.data_type.DataType residual
+      else
+        let cf ←
+          core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let cf1 ←
+            core.option.Option.Insts.CoreOpsTry_traitTry.branch right_rank
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let max_rank ← if val >= val1
+                             then ok val
+                             else ok val1
+            match max_rank with
+            | 1#uscalar =>
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Int8)
+            | 2#uscalar =>
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Int16)
+            | 3#uscalar =>
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Int32)
+            | 4#uscalar =>
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Int64)
+            | 5#uscalar =>
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Int64)
+            | 6#uscalar =>
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Float32)
+            | 7#uscalar =>
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Float64)
+            | _ => ok core.option.Option.None
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+              sail_plan_core.graph.data_type.DataType residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+            sail_plan_core.graph.data_type.DataType residual
+  | core.option.Option.Some t =>
+    match right_dec with
+    | core.option.Option.None =>
+      let left_rank ← analysis.type_check.numeric_rank left
+      let right_rank ← analysis.type_check.numeric_rank right
+      let b ← core.option.Option.is_some left_dec
+      let decimal_with_numeric ←
+        if b
+        then
+          do
+          let b1 ← core.option.Option.is_some right_rank
+          if b1
+          then ok true
+          else
+            let b2 ← core.option.Option.is_some right_dec
+            if b2
+            then core.option.Option.is_some left_rank
+            else ok false
+        else
+          do
+          let b1 ← core.option.Option.is_some right_dec
+          if b1
+          then core.option.Option.is_some left_rank
+          else ok false
+      if decimal_with_numeric
+      then
+        let b1 ← analysis.type_check.is_float_type left
+        if b1
+        then
+          ok (core.option.Option.Some
+            sail_plan_core.graph.data_type.DataType.Float64)
+        else
+          let b2 ← analysis.type_check.is_float_type right
+          if b2
+          then
+            ok (core.option.Option.Some
+              sail_plan_core.graph.data_type.DataType.Float64)
+          else
+            let o ← analysis.type_check.integer_decimal_precision right
+            match left_dec with
+            | core.option.Option.None =>
+              let o1 ← analysis.type_check.integer_decimal_precision left
+              match o1 with
+              | core.option.Option.None =>
+                ok (core.option.Option.Some
+                  (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                  10#i8))
+              | core.option.Option.Some p1 =>
+                match right_dec with
+                | core.option.Option.None =>
+                  ok (core.option.Option.Some
+                    (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                    10#i8))
+                | core.option.Option.Some t1 =>
+                  let (p2, s2, w2) := t1
+                  let dt ←
+                    analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
+                  ok (core.option.Option.Some dt)
+            | core.option.Option.Some t1 =>
+              match o with
+              | core.option.Option.None =>
+                let o1 ← analysis.type_check.integer_decimal_precision left
+                match o1 with
+                | core.option.Option.None =>
+                  ok (core.option.Option.Some
+                    (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                    10#i8))
+                | core.option.Option.Some p1 =>
+                  match right_dec with
+                  | core.option.Option.None =>
+                    ok (core.option.Option.Some
+                      (sail_plan_core.graph.data_type.DataType.Decimal128 38#u8
+                      10#i8))
+                  | core.option.Option.Some t2 =>
+                    let (p2, s2, w2) := t2
+                    let dt ←
+                      analysis.type_check.widen_decimal_pair p1 0#i8 p2 s2 w2
+                    ok (core.option.Option.Some dt)
+              | core.option.Option.Some p2 =>
+                let (p1, s1, w1) := t1
+                let dt ←
+                  analysis.type_check.widen_decimal_pair p1 s1 p2 0#i8 w1
+                ok (core.option.Option.Some dt)
+      else
+        if ansi_mode
+        then
+          let b1 ← analysis.type_check.is_integer_data_type left
+          if b1
+          then
+            let b2 ←
+              sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+                right sail_plan_core.graph.data_type.DataType.Float32
+            if b2
+            then
+              ok (core.option.Option.Some
+                sail_plan_core.graph.data_type.DataType.Float64)
+            else
+              let b3 ← analysis.type_check.is_integer_data_type right
+              if b3
+              then
+                let b4 ←
+                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+                    left sail_plan_core.graph.data_type.DataType.Float32
+                if b4
+                then
+                  ok (core.option.Option.Some
+                    sail_plan_core.graph.data_type.DataType.Float64)
+                else
+                  let cf ←
+                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                      left_rank
+                  match cf with
+                  | core.ops.control_flow.ControlFlow.Continue val =>
+                    let cf1 ←
+                      core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                        right_rank
+                    match cf1 with
+                    | core.ops.control_flow.ControlFlow.Continue val1 =>
+                      let max_rank ← if val >= val1
+                                       then ok val
+                                       else ok val1
+                      match max_rank with
+                      | 1#uscalar =>
+                        ok (core.option.Option.Some
+                          sail_plan_core.graph.data_type.DataType.Int8)
+                      | 2#uscalar =>
+                        ok (core.option.Option.Some
+                          sail_plan_core.graph.data_type.DataType.Int16)
+                      | 3#uscalar =>
+                        ok (core.option.Option.Some
+                          sail_plan_core.graph.data_type.DataType.Int32)
+                      | 4#uscalar =>
+                        ok (core.option.Option.Some
+                          sail_plan_core.graph.data_type.DataType.Int64)
+                      | 5#uscalar =>
+                        ok (core.option.Option.Some
+                          sail_plan_core.graph.data_type.DataType.Int64)
+                      | 6#uscalar =>
+                        ok (core.option.Option.Some
+                          sail_plan_core.graph.data_type.DataType.Float32)
+                      | 7#uscalar =>
+                        ok (core.option.Option.Some
+                          sail_plan_core.graph.data_type.DataType.Float64)
+                      | _ => ok core.option.Option.None
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                        sail_plan_core.graph.data_type.DataType residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                      sail_plan_core.graph.data_type.DataType residual
+              else
+                let cf ←
+                  core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  let cf1 ←
+                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                      right_rank
+                  match cf1 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    let max_rank ← if val >= val1
+                                     then ok val
+                                     else ok val1
+                    match max_rank with
+                    | 1#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int8)
+                    | 2#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int16)
+                    | 3#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int32)
+                    | 4#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int64)
+                    | 5#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int64)
+                    | 6#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Float32)
+                    | 7#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Float64)
+                    | _ => ok core.option.Option.None
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                      sail_plan_core.graph.data_type.DataType residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                    sail_plan_core.graph.data_type.DataType residual
+          else
+            let b2 ← analysis.type_check.is_integer_data_type right
+            if b2
+            then
+              let b3 ←
+                sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+                  left sail_plan_core.graph.data_type.DataType.Float32
+              if b3
+              then
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Float64)
+              else
+                let cf ←
+                  core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  let cf1 ←
+                    core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                      right_rank
+                  match cf1 with
+                  | core.ops.control_flow.ControlFlow.Continue val1 =>
+                    let max_rank ← if val >= val1
+                                     then ok val
+                                     else ok val1
+                    match max_rank with
+                    | 1#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int8)
+                    | 2#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int16)
+                    | 3#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int32)
+                    | 4#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int64)
+                    | 5#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Int64)
+                    | 6#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Float32)
+                    | 7#uscalar =>
+                      ok (core.option.Option.Some
+                        sail_plan_core.graph.data_type.DataType.Float64)
+                    | _ => ok core.option.Option.None
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                      sail_plan_core.graph.data_type.DataType residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                    sail_plan_core.graph.data_type.DataType residual
+            else
+              let cf ←
+                core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                let cf1 ←
+                  core.option.Option.Insts.CoreOpsTry_traitTry.branch
+                    right_rank
+                match cf1 with
+                | core.ops.control_flow.ControlFlow.Continue val1 =>
+                  let max_rank ← if val >= val1
+                                   then ok val
+                                   else ok val1
+                  match max_rank with
+                  | 1#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int8)
+                  | 2#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int16)
+                  | 3#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int32)
+                  | 4#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int64)
+                  | 5#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Int64)
+                  | 6#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Float32)
+                  | 7#uscalar =>
+                    ok (core.option.Option.Some
+                      sail_plan_core.graph.data_type.DataType.Float64)
+                  | _ => ok core.option.Option.None
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                    sail_plan_core.graph.data_type.DataType residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                  sail_plan_core.graph.data_type.DataType residual
+        else
+          let cf ←
+            core.option.Option.Insts.CoreOpsTry_traitTry.branch left_rank
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let cf1 ←
+              core.option.Option.Insts.CoreOpsTry_traitTry.branch right_rank
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              let max_rank ← if val >= val1
+                               then ok val
+                               else ok val1
+              match max_rank with
+              | 1#uscalar =>
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Int8)
+              | 2#uscalar =>
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Int16)
+              | 3#uscalar =>
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Int32)
+              | 4#uscalar =>
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Int64)
+              | 5#uscalar =>
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Int64)
+              | 6#uscalar =>
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Float32)
+              | 7#uscalar =>
+                ok (core.option.Option.Some
+                  sail_plan_core.graph.data_type.DataType.Float64)
+              | _ => ok core.option.Option.None
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+                sail_plan_core.graph.data_type.DataType residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+              sail_plan_core.graph.data_type.DataType residual
+    | core.option.Option.Some t1 =>
+      let (p1, s1, w1) := t
+      let (p2, s2, w2) := t1
+      let w21 ← if w1
+                  then ok true
+                  else ok w2
+      let dt ← analysis.type_check.widen_decimal_pair p1 s1 p2 s2 w21
+      ok (core.option.Option.Some dt)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_string]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4482:0-4501:1 -/
+def analysis.type_check.widen_string
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) :
+  RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
+  := do
+  match left with
+  | sail_plan_core.graph.data_type.DataType.Null => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int16 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int32 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Int64 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt8 => ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8 =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.LargeUtf8)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Utf8View)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.LargeUtf8)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Utf8View)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Utf8View)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.Utf8View)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.LargeBinary)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.BinaryView)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.LargeBinary)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.option.Option.Some
+        sail_plan_core.graph.data_type.DataType.BinaryView)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.List _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Struct _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok core.option.Option.None
+
+/-- [sail_plan_analyzer::analysis::type_check::find_common_scalar_type_with_mode]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3925:0-3964:1 -/
+def analysis.type_check.find_common_scalar_type_with_mode
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.id.DataTypeId)
+  (right : sail_plan_core.graph.id.DataTypeId) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let b ←
+    sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq left
+      right
+  if b
+  then ok (core.result.Result.Ok (core.option.Option.Some left), graph)
+  else
+    let o ← sail_plan_core.graph.access.PlanGraph.data_type graph left
+    let o1 ←
+      core.option.OptionShared0T.cloned
+        sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
+    match o1 with
+    | core.option.Option.None =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | core.option.Option.Some left_data_type =>
+      let o2 ← sail_plan_core.graph.access.PlanGraph.data_type graph right
+      let o3 ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o2
+      match o3 with
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok core.option.Option.None, graph)
+      | core.option.Option.Some right_data_type =>
+        let b1 ←
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+            left_data_type sail_plan_core.graph.data_type.DataType.Null
+        if b1
+        then ok (core.result.Result.Ok (core.option.Option.Some right), graph)
+        else
+          let b2 ←
+            sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+              right_data_type sail_plan_core.graph.data_type.DataType.Null
+          if b2
+          then ok (core.result.Result.Ok (core.option.Option.Some left), graph)
+          else
+            let pc ← sail_plan_core.graph.access.PlanGraph.context graph
+            let o4 ←
+              analysis.type_check.widen_string left_data_type right_data_type
+            let common ←
+              match o4 with
+              | core.option.Option.None =>
+                do
+                let o5 ←
+                  analysis.type_check.widen_numeric left_data_type
+                    right_data_type pc.semantic.ansi_mode
+                match o5 with
+                | core.option.Option.None =>
+                  if comparison
+                  then
+                    analysis.type_check.widen_comparison_spark_compatible
+                      left_data_type right_data_type pc.semantic.ansi_mode
+                  else
+                    analysis.type_check.widen_spark_compatible left_data_type
+                      right_data_type pc.semantic.ansi_mode
+                | core.option.Option.Some _ => ok o5
+              | core.option.Option.Some _ => ok o4
+            match common with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph)
+            | core.option.Option.Some data_type =>
+              let (r, graph1) ←
+                sail_plan_core.graph.builder.PlanGraph.add_data_type graph
+                  data_type
+              let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue val =>
+                ok (core.result.Result.Ok (core.option.Option.Some val),
+                  graph1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r1 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_field_scalar]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4444:0-4462:1 -/
+def analysis.type_check.widen_field_scalar
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.Field)
+  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let (r, graph1) ←
+    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
+      right.data_type comparison
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val with
+    | core.option.Option.None =>
+      ok (core.result.Result.Ok core.option.Option.None, graph1)
+    | core.option.Option.Some dt =>
+      let nullable ← if left.nullable
+                       then ok true
+                       else ok right.nullable
+      let m ←
+        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
+          left.metadata
+      ok (core.result.Result.Ok (core.option.Option.Some
+        { left with data_type := dt, nullable, metadata := m }), graph1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option sail_plan_core.graph.data_type.Field)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_scalar]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4472:4-4480:1 -/
+@[rust_loop_body]
+def analysis.type_check.widen_struct_fields_scalar_loop.body
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
+    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let i1 ← core.slice.Slice.len left
+  if i < i1
+  then
+    let f ← Slice.index_usize left i
+    let f1 ← Slice.index_usize right i
+    let (r, graph1) ←
+      analysis.type_check.widen_field_scalar graph f f1 comparison
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match val with
+      | core.option.Option.None =>
+        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+      | core.option.Option.Some merged =>
+        let out1 ← alloc.vec.Vec.push out merged
+        let i2 ← i + 1#usize
+        ok (cont (graph1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option (alloc.vec.Vec
+          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_scalar]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4472:4-4480:1 -/
+@[rust_loop]
+def analysis.type_check.widen_struct_fields_scalar_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph1, out1, i1) =>
+      analysis.type_check.widen_struct_fields_scalar_loop.body left right
+      comparison graph1 out1 i1)
+    (graph, out, i)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_scalar]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4464:0-4480:1 -/
+def analysis.type_check.widen_struct_fields_scalar
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len left
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
+  analysis.type_check.widen_struct_fields_scalar_loop graph left right
+    comparison out 0#usize
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_container_l4]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4372:0-4442:1 -/
+def analysis.type_check.widen_container_l4
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  match left with
+  | sail_plan_core.graph.data_type.DataType.Null =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.List l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_scalar graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.List common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_scalar graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
+      let i ← alloc.vec.Vec.len l_fields
+      let i1 ← alloc.vec.Vec.len r_fields
+      if i != i1
+      then ok (core.result.Result.Ok core.option.Option.None, graph)
+      else
+        let s ← alloc.vec.Vec.as_slice l_fields
+        let s1 ← alloc.vec.Vec.as_slice r_fields
+        let (r, graph1) ←
+          analysis.type_check.widen_struct_fields_scalar graph s s1 comparison
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          match val with
+          | core.option.Option.None =>
+            ok (core.result.Result.Ok core.option.Option.None, graph1)
+          | core.option.Option.Some merged =>
+            let (r1, graph2) ←
+              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+                (sail_plan_core.graph.data_type.DataType.Struct merged)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r2 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r2, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (core.option.Option sail_plan_core.graph.id.DataTypeId)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_scalar graph l_key r_key comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_key =>
+          let (r1, graph2) ←
+            analysis.type_check.widen_field_scalar graph1 l_val r_val
+              comparison
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match val1 with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph2)
+            | core.option.Option.Some common_val =>
+              let keys_sorted ← if l_sorted
+                                  then ok r_sorted
+                                  else ok false
+              let (r2, graph3) ←
+                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
+                  (sail_plan_core.graph.data_type.DataType.Map l_entry
+                  common_key common_val keys_sorted)
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                ok (core.result.Result.Ok (core.option.Option.Some val2),
+                  graph3)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, graph3)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_field_l4]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4320:0-4352:1 -/
+def analysis.type_check.widen_field_l4
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.Field)
+  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let (r, graph1) ←
+    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
+      right.data_type comparison
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val with
+    | core.option.Option.None =>
+      let o ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph1 left.data_type
+      let l_dt ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
+      let o1 ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph1 right.data_type
+      let r_dt ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o1
+      match l_dt with
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok core.option.Option.None, graph1)
+      | core.option.Option.Some l =>
+        match r_dt with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some r1 =>
+          let (r2, graph2) ←
+            analysis.type_check.widen_container_l4 graph1 l r1 comparison
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match val1 with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph2)
+            | core.option.Option.Some dt =>
+              let nullable ←
+                if left.nullable
+                then ok true
+                else ok right.nullable
+              let m ←
+                sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
+                  left.metadata
+              ok (core.result.Result.Ok (core.option.Option.Some
+                { left with data_type := dt, nullable, metadata := m }),
+                graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.data_type.Field)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r3, graph2)
+    | core.option.Option.Some scalar =>
+      let nullable ← if left.nullable
+                       then ok true
+                       else ok right.nullable
+      let m ←
+        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
+          left.metadata
+      ok (core.result.Result.Ok (core.option.Option.Some
+        { left with data_type := scalar, nullable, metadata := m }), graph1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option sail_plan_core.graph.data_type.Field)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l4]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4362:4-4370:1 -/
+@[rust_loop_body]
+def analysis.type_check.widen_struct_fields_l4_loop.body
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
+    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let i1 ← core.slice.Slice.len left
+  if i < i1
+  then
+    let f ← Slice.index_usize left i
+    let f1 ← Slice.index_usize right i
+    let (r, graph1) ←
+      analysis.type_check.widen_field_l4 graph f f1 comparison
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match val with
+      | core.option.Option.None =>
+        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+      | core.option.Option.Some merged =>
+        let out1 ← alloc.vec.Vec.push out merged
+        let i2 ← i + 1#usize
+        ok (cont (graph1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option (alloc.vec.Vec
+          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l4]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4362:4-4370:1 -/
+@[rust_loop]
+def analysis.type_check.widen_struct_fields_l4_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph1, out1, i1) =>
+      analysis.type_check.widen_struct_fields_l4_loop.body left right
+      comparison graph1 out1 i1)
+    (graph, out, i)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l4]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4354:0-4370:1 -/
+def analysis.type_check.widen_struct_fields_l4
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len left
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
+  analysis.type_check.widen_struct_fields_l4_loop graph left right comparison
+    out 0#usize
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_container_l3]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4248:0-4318:1 -/
+def analysis.type_check.widen_container_l3
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  match left with
+  | sail_plan_core.graph.data_type.DataType.Null =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.List l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l4 graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.List common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l4 graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
+      let i ← alloc.vec.Vec.len l_fields
+      let i1 ← alloc.vec.Vec.len r_fields
+      if i != i1
+      then ok (core.result.Result.Ok core.option.Option.None, graph)
+      else
+        let s ← alloc.vec.Vec.as_slice l_fields
+        let s1 ← alloc.vec.Vec.as_slice r_fields
+        let (r, graph1) ←
+          analysis.type_check.widen_struct_fields_l4 graph s s1 comparison
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          match val with
+          | core.option.Option.None =>
+            ok (core.result.Result.Ok core.option.Option.None, graph1)
+          | core.option.Option.Some merged =>
+            let (r1, graph2) ←
+              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+                (sail_plan_core.graph.data_type.DataType.Struct merged)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r2 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r2, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (core.option.Option sail_plan_core.graph.id.DataTypeId)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l4 graph l_key r_key comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_key =>
+          let (r1, graph2) ←
+            analysis.type_check.widen_field_l4 graph1 l_val r_val comparison
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match val1 with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph2)
+            | core.option.Option.Some common_val =>
+              let keys_sorted ← if l_sorted
+                                  then ok r_sorted
+                                  else ok false
+              let (r2, graph3) ←
+                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
+                  (sail_plan_core.graph.data_type.DataType.Map l_entry
+                  common_key common_val keys_sorted)
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                ok (core.result.Result.Ok (core.option.Option.Some val2),
+                  graph3)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, graph3)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_field_l3]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4196:0-4228:1 -/
+def analysis.type_check.widen_field_l3
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.Field)
+  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let (r, graph1) ←
+    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
+      right.data_type comparison
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val with
+    | core.option.Option.None =>
+      let o ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph1 left.data_type
+      let l_dt ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
+      let o1 ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph1 right.data_type
+      let r_dt ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o1
+      match l_dt with
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok core.option.Option.None, graph1)
+      | core.option.Option.Some l =>
+        match r_dt with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some r1 =>
+          let (r2, graph2) ←
+            analysis.type_check.widen_container_l3 graph1 l r1 comparison
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match val1 with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph2)
+            | core.option.Option.Some dt =>
+              let nullable ←
+                if left.nullable
+                then ok true
+                else ok right.nullable
+              let m ←
+                sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
+                  left.metadata
+              ok (core.result.Result.Ok (core.option.Option.Some
+                { left with data_type := dt, nullable, metadata := m }),
+                graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.data_type.Field)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r3, graph2)
+    | core.option.Option.Some scalar =>
+      let nullable ← if left.nullable
+                       then ok true
+                       else ok right.nullable
+      let m ←
+        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
+          left.metadata
+      ok (core.result.Result.Ok (core.option.Option.Some
+        { left with data_type := scalar, nullable, metadata := m }), graph1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option sail_plan_core.graph.data_type.Field)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l3]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4238:4-4246:1 -/
+@[rust_loop_body]
+def analysis.type_check.widen_struct_fields_l3_loop.body
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
+    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let i1 ← core.slice.Slice.len left
+  if i < i1
+  then
+    let f ← Slice.index_usize left i
+    let f1 ← Slice.index_usize right i
+    let (r, graph1) ←
+      analysis.type_check.widen_field_l3 graph f f1 comparison
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match val with
+      | core.option.Option.None =>
+        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+      | core.option.Option.Some merged =>
+        let out1 ← alloc.vec.Vec.push out merged
+        let i2 ← i + 1#usize
+        ok (cont (graph1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option (alloc.vec.Vec
+          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l3]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4238:4-4246:1 -/
+@[rust_loop]
+def analysis.type_check.widen_struct_fields_l3_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph1, out1, i1) =>
+      analysis.type_check.widen_struct_fields_l3_loop.body left right
+      comparison graph1 out1 i1)
+    (graph, out, i)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l3]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4230:0-4246:1 -/
+def analysis.type_check.widen_struct_fields_l3
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len left
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
+  analysis.type_check.widen_struct_fields_l3_loop graph left right comparison
+    out 0#usize
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_container_l2]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4124:0-4194:1 -/
+def analysis.type_check.widen_container_l2
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  match left with
+  | sail_plan_core.graph.data_type.DataType.Null =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.List l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l3 graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.List common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l3 graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
+      let i ← alloc.vec.Vec.len l_fields
+      let i1 ← alloc.vec.Vec.len r_fields
+      if i != i1
+      then ok (core.result.Result.Ok core.option.Option.None, graph)
+      else
+        let s ← alloc.vec.Vec.as_slice l_fields
+        let s1 ← alloc.vec.Vec.as_slice r_fields
+        let (r, graph1) ←
+          analysis.type_check.widen_struct_fields_l3 graph s s1 comparison
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          match val with
+          | core.option.Option.None =>
+            ok (core.result.Result.Ok core.option.Option.None, graph1)
+          | core.option.Option.Some merged =>
+            let (r1, graph2) ←
+              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+                (sail_plan_core.graph.data_type.DataType.Struct merged)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r2 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r2, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (core.option.Option sail_plan_core.graph.id.DataTypeId)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l3 graph l_key r_key comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_key =>
+          let (r1, graph2) ←
+            analysis.type_check.widen_field_l3 graph1 l_val r_val comparison
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match val1 with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph2)
+            | core.option.Option.Some common_val =>
+              let keys_sorted ← if l_sorted
+                                  then ok r_sorted
+                                  else ok false
+              let (r2, graph3) ←
+                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
+                  (sail_plan_core.graph.data_type.DataType.Map l_entry
+                  common_key common_val keys_sorted)
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                ok (core.result.Result.Ok (core.option.Option.Some val2),
+                  graph3)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, graph3)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_field_l2]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4072:0-4104:1 -/
+def analysis.type_check.widen_field_l2
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.Field)
+  (right : sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let (r, graph1) ←
+    analysis.type_check.find_common_scalar_type_with_mode graph left.data_type
+      right.data_type comparison
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val with
+    | core.option.Option.None =>
+      let o ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph1 left.data_type
+      let l_dt ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
+      let o1 ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph1 right.data_type
+      let r_dt ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o1
+      match l_dt with
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok core.option.Option.None, graph1)
+      | core.option.Option.Some l =>
+        match r_dt with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some r1 =>
+          let (r2, graph2) ←
+            analysis.type_check.widen_container_l2 graph1 l r1 comparison
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match val1 with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph2)
+            | core.option.Option.Some dt =>
+              let nullable ←
+                if left.nullable
+                then ok true
+                else ok right.nullable
+              let m ←
+                sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
+                  left.metadata
+              ok (core.result.Result.Ok (core.option.Option.Some
+                { left with data_type := dt, nullable, metadata := m }),
+                graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.data_type.Field)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r3, graph2)
+    | core.option.Option.Some scalar =>
+      let nullable ← if left.nullable
+                       then ok true
+                       else ok right.nullable
+      let m ←
+        sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone.clone
+          left.metadata
+      ok (core.result.Result.Ok (core.option.Option.Some
+        { left with data_type := scalar, nullable, metadata := m }), graph1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option sail_plan_core.graph.data_type.Field)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, graph1)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l2]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4114:4-4122:1 -/
+@[rust_loop_body]
+def analysis.type_check.widen_struct_fields_l2_loop.body
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field) × Std.Usize) ((core.result.Result
+    (core.option.Option (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
+  := do
+  let i1 ← core.slice.Slice.len left
+  if i < i1
+  then
+    let f ← Slice.index_usize left i
+    let f1 ← Slice.index_usize right i
+    let (r, graph1) ←
+      analysis.type_check.widen_field_l2 graph f f1 comparison
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match val with
+      | core.option.Option.None =>
+        ok (done (core.result.Result.Ok core.option.Option.None, graph1))
+      | core.option.Option.Some merged =>
+        let out1 ← alloc.vec.Vec.push out merged
+        let i2 ← i + 1#usize
+        ok (cont (graph1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option (alloc.vec.Vec
+          sail_plan_core.graph.data_type.Field)) (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (done (r1, graph1))
+  else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph))
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l2]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4114:4-4122:1 -/
+@[rust_loop]
+def analysis.type_check.widen_struct_fields_l2_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  loop
+    (fun (graph1, out1, i1) =>
+      analysis.type_check.widen_struct_fields_l2_loop.body left right
+      comparison graph1 out1 i1)
+    (graph, out, i)
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_struct_fields_l2]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4106:0-4122:1 -/
+def analysis.type_check.widen_struct_fields_l2
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : Slice sail_plan_core.graph.data_type.Field)
+  (right : Slice sail_plan_core.graph.data_type.Field) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len left
+  let out ←
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.data_type.Field i
+  analysis.type_check.widen_struct_fields_l2_loop graph left right comparison
+    out 0#usize
+
+/-- [sail_plan_analyzer::analysis::type_check::widen_container_l1]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4000:0-4070:1 -/
+def analysis.type_check.widen_container_l1
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  match left with
+  | sail_plan_core.graph.data_type.DataType.Null =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Boolean =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Int64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.UInt64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float16 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Float64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Utf8View =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Binary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.BinaryView =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date32 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Date64 =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Duration _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Interval _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.List l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l2 graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.List common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.LargeList l_item =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList r_item =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l2 graph l_item r_item comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_elem =>
+          let (r1, graph2) ←
+            sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+              (sail_plan_core.graph.data_type.DataType.LargeList common_elem)
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Struct l_fields =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct r_fields =>
+      let i ← alloc.vec.Vec.len l_fields
+      let i1 ← alloc.vec.Vec.len r_fields
+      if i != i1
+      then ok (core.result.Result.Ok core.option.Option.None, graph)
+      else
+        let s ← alloc.vec.Vec.as_slice l_fields
+        let s1 ← alloc.vec.Vec.as_slice r_fields
+        let (r, graph1) ←
+          analysis.type_check.widen_struct_fields_l2 graph s s1 comparison
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          match val with
+          | core.option.Option.None =>
+            ok (core.result.Result.Ok core.option.Option.None, graph1)
+          | core.option.Option.Some merged =>
+            let (r1, graph2) ←
+              sail_plan_core.graph.builder.PlanGraph.add_data_type graph1
+                (sail_plan_core.graph.data_type.DataType.Struct merged)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              ok (core.result.Result.Ok (core.option.Option.Some val1), graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r2 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r2, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (core.option.Option sail_plan_core.graph.id.DataTypeId)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Map _ _ _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Map l_entry l_key l_val l_sorted =>
+    match right with
+    | sail_plan_core.graph.data_type.DataType.Null =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Boolean =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Int64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.UInt64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float16 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Float64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal128 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Decimal256 _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeUtf8 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Utf8View =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Binary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeBinary =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.BinaryView =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeBinary _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date32 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Date64 =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time32 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Time64 _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Timestamp _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Duration _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Interval _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.List _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.LargeList _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.FixedSizeList _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Struct _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Map _ r_key r_val r_sorted =>
+      let (r, graph1) ←
+        analysis.type_check.widen_field_l2 graph l_key r_key comparison
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match val with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some common_key =>
+          let (r1, graph2) ←
+            analysis.type_check.widen_field_l2 graph1 l_val r_val comparison
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match val1 with
+            | core.option.Option.None =>
+              ok (core.result.Result.Ok core.option.Option.None, graph2)
+            | core.option.Option.Some common_val =>
+              let keys_sorted ← if l_sorted
+                                  then ok r_sorted
+                                  else ok false
+              let (r2, graph3) ←
+                sail_plan_core.graph.builder.PlanGraph.add_data_type graph2
+                  (sail_plan_core.graph.data_type.DataType.Map l_entry
+                  common_key common_val keys_sorted)
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                ok (core.result.Result.Ok (core.option.Option.Some val2),
+                  graph3)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, graph3)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (core.option.Option sail_plan_core.graph.id.DataTypeId)
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (core.option.Option sail_plan_core.graph.id.DataTypeId)
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+        ok (r1, graph1)
+    | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+    | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+      ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Union _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+  | sail_plan_core.graph.data_type.DataType.Dictionary _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None, graph)
+
+/-- [sail_plan_analyzer::analysis::type_check::find_common_type_with_mode]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3982:0-3998:1 -/
+def analysis.type_check.find_common_type_with_mode
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.id.DataTypeId)
+  (right : sail_plan_core.graph.id.DataTypeId) (comparison : Bool) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  let (r, graph1) ←
+    analysis.type_check.find_common_scalar_type_with_mode graph left right
+      comparison
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val with
+    | core.option.Option.None =>
+      let o ← sail_plan_core.graph.access.PlanGraph.data_type graph1 left
+      let o1 ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o
+      match o1 with
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok core.option.Option.None, graph1)
+      | core.option.Option.Some left_data_type =>
+        let o2 ← sail_plan_core.graph.access.PlanGraph.data_type graph1 right
+        let o3 ←
+          core.option.OptionShared0T.cloned
+            sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone o2
+        match o3 with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok core.option.Option.None, graph1)
+        | core.option.Option.Some right_data_type =>
+          analysis.type_check.widen_container_l1 graph1 left_data_type
+            right_data_type comparison
+    | core.option.Option.Some _ => ok (core.result.Result.Ok val, graph1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option sail_plan_core.graph.id.DataTypeId)
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    ok (r1, graph1)
+
 /-- [sail_plan_analyzer::analysis::type_check::find_comparison_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4025:0-4031:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3974:0-3980:1 -/
 def analysis.type_check.find_comparison_type
   (graph : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.DataTypeId)
@@ -112986,7 +111782,7 @@ def analysis.type_check.find_comparison_type
   analysis.type_check.find_common_type_with_mode graph left right true
 
 /-- [sail_plan_analyzer::analysis::type_check::step_in_list_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3017:0-3031:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2966:0-2980:1 -/
 def analysis.type_check.step_in_list_common_type
   (graph : sail_plan_core.graph.PlanGraph)
   (common : sail_plan_core.graph.id.DataTypeId) (nullable : Bool)
@@ -113030,7 +111826,7 @@ def analysis.type_check.step_in_list_common_type
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_in_list_common_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3008:4-3015:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2957:4-2964:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_in_list_common_type_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -113065,7 +111861,7 @@ def analysis.type_check.compute_in_list_common_type_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_in_list_common_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3008:4-3015:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2957:4-2964:1 -/
 @[rust_loop]
 def analysis.type_check.compute_in_list_common_type_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -113082,7 +111878,7 @@ def analysis.type_check.compute_in_list_common_type_loop
     (iter, graph, common, nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_in_list_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3001:0-3015:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2950:0-2964:1 -/
 def analysis.type_check.compute_in_list_common_type
   (graph : sail_plan_core.graph.PlanGraph)
   (common : sail_plan_core.graph.id.DataTypeId) (nullable : Bool)
@@ -113098,7 +111894,7 @@ def analysis.type_check.compute_in_list_common_type
     nullable origin
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_in_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2225:4-2266:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2224:4-2265:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_in_list
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113232,8 +112028,20 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_in_list
         sail_plan_core.error.PlanError) residual
     ok (r1, graph)
 
+/-- [sail_plan_analyzer::analysis::type_check::find_common_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3966:0-3972:1 -/
+def analysis.type_check.find_common_type
+  (graph : sail_plan_core.graph.PlanGraph)
+  (left : sail_plan_core.graph.id.DataTypeId)
+  (right : sail_plan_core.graph.id.DataTypeId) :
+  RustM ((core.result.Result (core.option.Option
+    sail_plan_core.graph.id.DataTypeId) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph)
+  := do
+  analysis.type_check.find_common_type_with_mode graph left right false
+
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113261,7 +112069,7 @@ def analysis.type_check.are_case_children_ready_loop0.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop0
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -113275,7 +112083,7 @@ def analysis.type_check.are_case_children_ready_loop0
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop1.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113303,7 +112111,7 @@ def analysis.type_check.are_case_children_ready_loop1.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop1
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -113317,7 +112125,7 @@ def analysis.type_check.are_case_children_ready_loop1
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop2.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113345,7 +112153,7 @@ def analysis.type_check.are_case_children_ready_loop2.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop2
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -113359,7 +112167,7 @@ def analysis.type_check.are_case_children_ready_loop2
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop body 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop_body]
 def analysis.type_check.are_case_children_ready_loop3.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113387,7 +112195,7 @@ def analysis.type_check.are_case_children_ready_loop3.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]: loop 3:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3076:4-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3025:4-3031:1 -/
 @[rust_loop]
 def analysis.type_check.are_case_children_ready_loop3
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -113401,7 +112209,7 @@ def analysis.type_check.are_case_children_ready_loop3
     iter
 
 /-- [sail_plan_analyzer::analysis::type_check::are_case_children_ready]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3060:0-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3009:0-3031:1 -/
 def analysis.type_check.are_case_children_ready
   (graph : sail_plan_core.graph.PlanGraph)
   (operand : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -113453,7 +112261,7 @@ def analysis.type_check.are_case_children_ready
           analysis.type_check.are_case_children_ready_loop3 iter graph
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_case_pairs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3051:4-3058:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3000:4-3007:1 -/
 @[rust_loop_body]
 def analysis.type_check.remap_case_pairs_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -113506,7 +112314,7 @@ def analysis.type_check.remap_case_pairs_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_case_pairs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3051:4-3058:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3000:4-3007:1 -/
 @[rust_loop]
 def analysis.type_check.remap_case_pairs_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -113525,7 +112333,7 @@ def analysis.type_check.remap_case_pairs_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::remap_case_pairs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3045:0-3058:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2994:0-3007:1 -/
 def analysis.type_check.remap_case_pairs
   (pairs : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -113545,7 +112353,7 @@ def analysis.type_check.remap_case_pairs
   analysis.type_check.remap_case_pairs_loop iter mapped origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::step_common_expr_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2984:0-2999:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2933:0-2948:1 -/
 def analysis.type_check.step_common_expr_type
   (graph : sail_plan_core.graph.PlanGraph)
   (common : core.option.Option sail_plan_core.graph.id.DataTypeId)
@@ -113590,7 +112398,7 @@ def analysis.type_check.step_common_expr_type
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_case_then_common_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2975:4-2982:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2924:4-2931:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_case_then_common_type_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -113630,7 +112438,7 @@ def analysis.type_check.compute_case_then_common_type_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_case_then_common_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2975:4-2982:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2924:4-2931:1 -/
 @[rust_loop]
 def analysis.type_check.compute_case_then_common_type_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -113650,7 +112458,7 @@ def analysis.type_check.compute_case_then_common_type_loop
     (iter, graph, common, nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_case_then_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2967:0-2982:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2916:0-2931:1 -/
 def analysis.type_check.compute_case_then_common_type
   (graph : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -113667,7 +112475,7 @@ def analysis.type_check.compute_case_then_common_type
     core.option.Option.None initial_nullable
 
 /-- [sail_plan_analyzer::analysis::type_check::expression_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3864:0-3877:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3813:0-3826:1 -/
 def analysis.type_check.expression_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -113702,7 +112510,7 @@ def analysis.type_check.expression_data_type
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_to_boolean]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2713:4-2727:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2662:4-2676:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_to_boolean
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113730,7 +112538,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_to_boolean
         origin), graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_case_branch]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2192:4-2223:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2191:4-2222:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_single_case_branch
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113874,7 +112682,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_single_case_branch
       ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_case_branches]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2178:8-2190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2177:8-2189:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches_loop.body
@@ -113919,7 +112727,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_case_branches]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2178:8-2190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2177:8-2189:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -113943,7 +112751,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches_loop
     (iter, graph, coerced)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_case_branches]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2169:4-2190:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2168:4-2189:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -113968,7 +112776,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_case_branches
     self graph operand result_type origin coerced
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_case]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2101:4-2167:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2100:4-2166:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_case
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -114226,7 +113034,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_case
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::is_temporal_or_interval]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3963:0-3974:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3912:0-3923:1 -/
 def analysis.type_check.is_temporal_or_interval
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   match dt with
@@ -114268,7 +113076,7 @@ def analysis.type_check.is_temporal_or_interval
   | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::is_integer_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3947:0-3961:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3896:0-3910:1 -/
 def analysis.type_check.is_integer_type
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.DataTypeId) :
@@ -114317,7 +113125,7 @@ def analysis.type_check.is_integer_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_binary]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1941:4-2099:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1940:4-2098:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_binary
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -115571,7 +114379,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_binary
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_unary]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1875:4-1939:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1874:4-1938:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_unary
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -115934,7 +114742,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_unary
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_lambda_param]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 535:4-540:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 534:4-539:5 -/
 @[rust_loop_body]
 def analysis.type_check.lookup_known_lambda_param_loop.body
   (known : Slice (sail_plan_core.graph.id.LambdaId ×
@@ -115956,7 +114764,7 @@ def analysis.type_check.lookup_known_lambda_param_loop.body
   else ok (done found_idx)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_lambda_param]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 535:4-540:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 534:4-539:5 -/
 @[rust_loop]
 def analysis.type_check.lookup_known_lambda_param_loop
   (known : Slice (sail_plan_core.graph.id.LambdaId ×
@@ -115972,7 +114780,7 @@ def analysis.type_check.lookup_known_lambda_param_loop
     (id, i, found_idx)
 
 /-- [sail_plan_analyzer::analysis::type_check::lookup_known_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 532:0-546:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 531:0-545:1 -/
 def analysis.type_check.lookup_known_lambda_param
   (known : Slice (sail_plan_core.graph.id.LambdaId ×
   sail_plan_core.graph.data_type.Field))
@@ -115993,7 +114801,7 @@ def analysis.type_check.lookup_known_lambda_param
   else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}::rewrite]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1746:16-1766:17
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1745:16-1765:17
     Visibility: public -/
 @[rust_loop_body]
 def
@@ -116042,7 +114850,7 @@ def
   else ok (done parameters)
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}::rewrite]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1746:16-1766:17
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1745:16-1765:17
     Visibility: public -/
 @[rust_loop]
 def
@@ -116060,7 +114868,7 @@ def
     (types, parameters, p)
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1643:4-1871:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1642:4-1870:5
     Visibility: public -/
 def
   analysis.type_check.TypeCheckExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -116452,7 +115260,7 @@ def
       self, graph)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1642:0-1872:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1641:0-1871:1 -/
 @[reducible]
 def
   analysis.type_check.TypeCheckExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -116463,7 +115271,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1623:4-1634:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1622:4-1633:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_expression
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -116479,7 +115287,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_expression
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1578:4-1621:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1577:4-1620:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_project_item
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -116569,7 +115377,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_project_item
       (sail_plan_core.error.PlanError.InvalidProjection origin), graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1564:8-1576:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1563:8-1575:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_project_items_loop.body
@@ -116621,7 +115429,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1564:8-1576:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1563:8-1575:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -116646,7 +115454,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items_loop
     (iter, graph, typed_items, typed_attributes)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1551:4-1576:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1550:4-1575:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -116680,7 +115488,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_project_items
       typed_attributes
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1545:8-1549:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1544:8-1548:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list_loop.body
@@ -116716,7 +115524,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1545:8-1549:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1544:8-1548:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -116735,7 +115543,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1538:4-1549:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1537:4-1548:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -116755,7 +115563,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_expr_list
     self graph child_schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1526:8-1536:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1525:8-1535:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders_loop.body
@@ -116792,7 +115600,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1526:8-1536:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1525:8-1535:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -116811,7 +115619,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1519:4-1536:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1518:4-1535:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -116831,7 +115639,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_sort_orders
     iter self graph child_schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::window_item_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3285:0-3303:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3234:0-3252:1 -/
 def analysis.type_check.window_item_type
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -116857,7 +115665,7 @@ def analysis.type_check.window_item_type
     ok (f.data_type, f.nullable, «meta»)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_single_window_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1494:4-1517:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1493:4-1516:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_single_window_item
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -116914,7 +115722,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_single_window_item
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1481:8-1492:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1480:8-1491:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_window_items_loop.body
@@ -116969,7 +115777,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1481:8-1492:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1480:8-1491:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -116994,7 +115802,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items_loop
     (iter, graph, typed, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1471:4-1492:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1470:4-1491:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117025,7 +115833,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_window_items
     existing_attributes typed attrs offset
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1465:8-1469:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1464:8-1468:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows_loop.body
@@ -117064,7 +115872,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1465:8-1469:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1464:8-1468:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -117084,7 +115892,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1458:4-1469:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1457:4-1468:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117105,7 +115913,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_value_rows
     self graph schema out
 
 /-- [sail_plan_analyzer::analysis::type_check::metadata_entries_equal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2900:4-2907:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2849:4-2856:1 -/
 @[rust_loop_body]
 def analysis.type_check.metadata_entries_equal_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
@@ -117142,7 +115950,7 @@ def analysis.type_check.metadata_entries_equal_loop.body
   else ok (done true)
 
 /-- [sail_plan_analyzer::analysis::type_check::metadata_entries_equal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2900:4-2907:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2849:4-2856:1 -/
 @[rust_loop]
 def analysis.type_check.metadata_entries_equal_loop
   (v : alloc.vec.Vec sail_plan_core.graph.metadata.MetadataEntry)
@@ -117155,7 +115963,7 @@ def analysis.type_check.metadata_entries_equal_loop
     i
 
 /-- [sail_plan_analyzer::analysis::type_check::metadata_entries_equal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2895:0-2907:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2844:0-2856:1 -/
 def analysis.type_check.metadata_entries_equal
   (a : sail_plan_core.graph.metadata.Metadata)
   (b : sail_plan_core.graph.metadata.Metadata) :
@@ -117169,7 +115977,7 @@ def analysis.type_check.metadata_entries_equal
     analysis.type_check.metadata_entries_equal_loop a.entries b.entries 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::step_value_column_type_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2924:0-2939:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2873:0-2888:1 -/
 def analysis.type_check.step_value_column_type_metadata
   (candidate : core.option.Option sail_plan_core.graph.metadata.Metadata)
   (conflict : Bool)
@@ -117189,7 +115997,7 @@ def analysis.type_check.step_value_column_type_metadata
         ok (candidate, ¬ b)
 
 /-- [sail_plan_analyzer::analysis::type_check::value_cell_type_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2909:0-2922:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2858:0-2871:1 -/
 def analysis.type_check.value_cell_type_metadata
   (graph : sail_plan_core.graph.PlanGraph)
   (row : Slice sail_plan_core.graph.id.ExpressionId) (col_idx : Std.Usize) :
@@ -117230,7 +116038,7 @@ def analysis.type_check.value_cell_type_metadata
       sail_plan_core.graph.metadata.Metadata residual
 
 /-- [sail_plan_analyzer::analysis::type_check::common_value_column_type_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2949:4-2956:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2898:4-2905:5 -/
 @[rust_loop_body]
 def analysis.type_check.common_value_column_type_metadata_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117259,7 +116067,7 @@ def analysis.type_check.common_value_column_type_metadata_loop.body
   else ok (done (candidate, conflict))
 
 /-- [sail_plan_analyzer::analysis::type_check::common_value_column_type_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2949:4-2956:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2898:4-2905:5 -/
 @[rust_loop]
 def analysis.type_check.common_value_column_type_metadata_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117276,7 +116084,7 @@ def analysis.type_check.common_value_column_type_metadata_loop
     (candidate, conflict, r)
 
 /-- [sail_plan_analyzer::analysis::type_check::common_value_column_type_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2941:0-2965:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2890:0-2914:1 -/
 def analysis.type_check.common_value_column_type_metadata
   (graph : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -117294,7 +116102,7 @@ def analysis.type_check.common_value_column_type_metadata
     | core.option.Option.Some «meta» => ok «meta»
 
 /-- [sail_plan_analyzer::analysis::type_check::build_single_value_row_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2848:0-2870:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2797:0-2819:1 -/
 def analysis.type_check.build_single_value_row_attribute
   (graph : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -117325,7 +116133,7 @@ def analysis.type_check.build_single_value_row_attribute
       }
 
 /-- [sail_plan_analyzer::analysis::type_check::build_value_row_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2881:4-2891:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2830:4-2840:5 -/
 @[rust_loop_body]
 def analysis.type_check.build_value_row_attributes_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117352,7 +116160,7 @@ def analysis.type_check.build_value_row_attributes_loop.body
   else ok (done attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::build_value_row_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2881:4-2891:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2830:4-2840:5 -/
 @[rust_loop]
 def analysis.type_check.build_value_row_attributes_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117371,7 +116179,7 @@ def analysis.type_check.build_value_row_attributes_loop
     (attrs, c)
 
 /-- [sail_plan_analyzer::analysis::type_check::build_value_row_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2872:0-2893:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2821:0-2842:1 -/
 def analysis.type_check.build_value_row_attributes
   (graph : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -117387,7 +116195,7 @@ def analysis.type_check.build_value_row_attributes
     col_types col_nullable attrs 0#usize
 
 /-- [sail_plan_analyzer::analysis::type_check::step_value_column_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2826:0-2846:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2775:0-2795:1 -/
 def analysis.type_check.step_value_column_type
   (graph : sail_plan_core.graph.PlanGraph)
   (row : Slice sail_plan_core.graph.id.ExpressionId) (col_idx : Std.Usize)
@@ -117433,7 +116241,7 @@ def analysis.type_check.step_value_column_type
           ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_value_column_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2817:4-2824:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2766:4-2773:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_single_value_column_type_loop.body
   (col_idx : Std.Usize) (default_type : sail_plan_core.graph.id.DataTypeId)
@@ -117472,7 +116280,7 @@ def analysis.type_check.compute_single_value_column_type_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_value_column_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2817:4-2824:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2766:4-2773:1 -/
 @[rust_loop]
 def analysis.type_check.compute_single_value_column_type_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -117491,7 +116299,7 @@ def analysis.type_check.compute_single_value_column_type_loop
     (iter, graph, common, nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_value_column_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2809:0-2824:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2758:0-2773:1 -/
 def analysis.type_check.compute_single_value_column_type
   (graph : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -117506,7 +116314,7 @@ def analysis.type_check.compute_single_value_column_type
     default_type core.option.Option.None false
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_value_row_column_types]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2800:4-2807:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2749:4-2756:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_value_row_column_types_loop.body
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -117551,7 +116359,7 @@ def analysis.type_check.compute_value_row_column_types_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_value_row_column_types]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2800:4-2807:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2749:4-2756:1 -/
 @[rust_loop]
 def analysis.type_check.compute_value_row_column_types_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -117571,7 +116379,7 @@ def analysis.type_check.compute_value_row_column_types_loop
     (iter, graph, col_types, col_nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_value_row_column_types]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2793:0-2807:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2742:0-2756:1 -/
 def analysis.type_check.compute_value_row_column_types
   (graph : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -117593,7 +116401,7 @@ def analysis.type_check.compute_value_row_column_types
     col_types col_nullable
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_value_row]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1442:8-1456:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1441:8-1455:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row_loop.body
@@ -117651,7 +116459,7 @@ def
       ok (cont (iter1, graph, out1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_value_row]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1442:8-1456:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1441:8-1455:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -117672,7 +116480,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_single_value_row]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1434:4-1456:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1433:4-1455:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117695,7 +116503,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_single_value_row
     iter self graph col_types origin out
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_all_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1423:8-1432:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1422:8-1431:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows_loop.body
@@ -117737,7 +116545,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_all_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1423:8-1432:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1422:8-1431:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows_loop
   (iter : alloc.vec.into_iter.IntoIter (alloc.vec.Vec
@@ -117759,7 +116567,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows_loop
     (iter, graph, coerced_rows)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_all_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1415:4-1432:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1414:4-1431:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117781,7 +116589,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_all_value_rows
     self graph col_types origin coerced_rows
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1395:4-1413:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1394:4-1412:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_value_rows
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -117829,7 +116637,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_value_rows
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast_projection]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3828:4-3862:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3777:4-3811:1 -/
 @[rust_loop_body]
 def analysis.type_check.wrap_cast_projection_loop.body
   (input : sail_plan_core.graph.id.RelationId)
@@ -117966,7 +116774,7 @@ def analysis.type_check.wrap_cast_projection_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast_projection]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3828:4-3862:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3777:4-3811:1 -/
 @[rust_loop]
 def analysis.type_check.wrap_cast_projection_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -117987,7 +116795,7 @@ def analysis.type_check.wrap_cast_projection_loop
     (iter, graph, items, attrs)
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast_projection]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3819:0-3862:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3768:0-3811:1 -/
 def analysis.type_check.wrap_cast_projection
   (graph : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -118013,7 +116821,7 @@ def analysis.type_check.wrap_cast_projection
     origin items attrs
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_single_set_op_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2761:0-2791:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2710:0-2740:1 -/
 def analysis.type_check.compute_single_set_op_column
   (graph : sail_plan_core.graph.PlanGraph)
   (l_attr : sail_plan_core.graph.data_type.Attribute)
@@ -118111,7 +116919,7 @@ def analysis.type_check.compute_single_set_op_column
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_set_op_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2741:4-2759:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2690:4-2708:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_set_op_columns_loop.body
   (left_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -118169,7 +116977,7 @@ def analysis.type_check.compute_set_op_columns_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_set_op_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2741:4-2759:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2690:4-2708:1 -/
 @[rust_loop]
 def analysis.type_check.compute_set_op_columns_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -118194,7 +117002,7 @@ def analysis.type_check.compute_set_op_columns_loop
     (iter, graph, common_types, out_attrs, need_left_cast, need_right_cast)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_set_op_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2730:0-2759:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2679:0-2708:1 -/
 def analysis.type_check.compute_set_op_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (left_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -118216,7 +117024,7 @@ def analysis.type_check.compute_set_op_columns
     existing_attrs origin common_types out_attrs false false
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_set_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1346:4-1393:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1345:4-1392:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_set_op
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -118421,7 +117229,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_set_op
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::coerce_join_key_pair]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1320:4-1344:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1319:4-1343:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.coerce_join_key_pair
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -118498,7 +117306,7 @@ def analysis.type_check.TypeCheckRelationRewriter.coerce_join_key_pair
           ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_single_join_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1302:4-1318:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1301:4-1317:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_single_join_key
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -118549,7 +117357,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_single_join_key
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1294:8-1300:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1293:8-1299:5 -/
 @[rust_loop_body]
 def
   analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys_loop.body
@@ -118589,7 +117397,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1294:8-1300:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1293:8-1299:5 -/
 @[rust_loop]
 def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -118610,7 +117418,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys_loop
     (iter, graph, equi_keys)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1285:4-1300:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1284:4-1299:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -118633,7 +117441,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_join_keys
     self graph left_schema right_schema origin equi_keys
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::ensure_boolean_predicate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1207:4-1235:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1206:4-1234:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.ensure_boolean_predicate
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -118677,7 +117485,7 @@ def analysis.type_check.TypeCheckRelationRewriter.ensure_boolean_predicate
             (sail_plan_core.error.PlanError.InvalidPredicate origin), graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::type_check_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1237:4-1283:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1236:4-1282:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.type_check_join
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -118844,7 +117652,7 @@ def analysis.type_check.TypeCheckRelationRewriter.type_check_join
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::rewrite_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 833:4-1203:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 832:4-1202:5 -/
 def analysis.type_check.TypeCheckRelationRewriter.rewrite_relation
   (self : analysis.type_check.TypeCheckRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -120026,7 +118834,7 @@ def analysis.type_check.TypeCheckRelationRewriter.rewrite_relation
       self, graph)
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 815:4-829:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 814:4-828:5
     Visibility: public -/
 def
   analysis.type_check.TypeCheckRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -120071,7 +118879,7 @@ def
     ok (r1, self1, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 814:0-830:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 813:0-829:1 -/
 @[reducible]
 def
   analysis.type_check.TypeCheckRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -120082,7 +118890,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::type_check::run_propagate_pass]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 40:0-64:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 39:0-63:1 -/
 def analysis.type_check.run_propagate_pass
   (graph : sail_plan_core.graph.PlanGraph)
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -120129,7 +118937,7 @@ def analysis.type_check.run_propagate_pass
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::PropagateTypes}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 67:4-115:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 66:4-114:5 -/
 def analysis.type_check.PropagateTypes.run
   (self : analysis.type_check.PropagateTypes)
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -120247,7 +119055,7 @@ def analysis.type_check.PropagateTypes.run
   else ok (core.result.Result.Ok graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::PropagateTypes}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2
     Visibility: public -/
 def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.type_check.PropagateTypes)
@@ -120258,7 +119066,7 @@ def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule.apply
   analysis.type_check.PropagateTypes.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::PropagateTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2 -/
 @[reducible]
 def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.type_check.PropagateTypes := {
@@ -120273,7 +119081,7 @@ def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::type_check::PropagateTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2 -/
 @[reducible]
 def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleApplicable {M :
   Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
@@ -120286,7 +119094,7 @@ def analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleApplicable {M :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::type_check::PropagateTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2 -/
 @[reducible]
 def
   analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -120299,7 +119107,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_analyzer::analysis::type_check::PropagateTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-37:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 31:0-36:2 -/
 @[reducible]
 def
   analysis.type_check.PropagateTypes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -120312,7 +119120,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
@@ -120322,7 +119130,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.preserves
   ok true
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.ensures
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -120348,7 +119156,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.ensures
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.requires
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -120368,7 +119176,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypes}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 454:4-475:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 453:4-474:5 -/
 def analysis.type_check.CheckTypes.run
   (self : analysis.type_check.CheckTypes)
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -120455,7 +119263,7 @@ def analysis.type_check.CheckTypes.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2
     Visibility: public -/
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.type_check.CheckTypes)
@@ -120466,7 +119274,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.apply
   analysis.type_check.CheckTypes.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.type_check.CheckTypes := {
@@ -120480,7 +119288,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleApplicable {M :
   Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
@@ -120496,7 +119304,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleApplicable {M :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMDesugared
   (M : Type _) : sail_plan_core.rule.Provides analysis.type_check.CheckTypes M
@@ -120507,7 +119315,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMDesugared
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2 -/
 @[reducible]
 def
   analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -120519,7 +119327,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2 -/
 @[reducible]
 def
   analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -120531,7 +119339,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_analyzer::analysis::type_check::CheckTypes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 445:0-450:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 444:0-449:2 -/
 @[reducible]
 def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMWellTyped
   (M : Type _) : sail_plan_core.rule.Provides analysis.type_check.CheckTypes M
@@ -120542,7 +119350,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleProvidesMWellTyped
 }
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl core::clone::Clone for sail_plan_analyzer::analysis::type_check::HofKind}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 590:9-590:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 589:9-589:14
     Visibility: public -/
 def analysis.type_check.HofKind.Insts.CoreCloneClone.clone
   (self : analysis.type_check.HofKind) :
@@ -120551,7 +119359,7 @@ def analysis.type_check.HofKind.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl core::clone::Clone for sail_plan_analyzer::analysis::type_check::HofKind}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 590:9-590:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 589:9-589:14 -/
 @[reducible]
 impl_def analysis.type_check.HofKind.Insts.CoreCloneClone : core.clone.Clone
   analysis.type_check.HofKind := {

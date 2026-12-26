@@ -981,3 +981,151 @@ async fn test_m3_rust_alias_discovery_public_listing_and_system_namespace_isolat
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_m5_portable_expansion_metadata_and_safe_explain()
+-> Result<(), Box<dyn std::error::Error>> {
+    use arrow::array::BooleanArray;
+    use datafusion::physical_plan::execute_stream;
+    use datafusion_expr::ScalarUDF;
+    use sail_plan_backend::datafusion::build_execution_plan;
+    use sail_plan_core::graph::{BinaryOperator, ExpressionKind, UnaryOperator};
+    use sail_plan_service::compile::{analyze_spec, compile_spec};
+    use sail_plan_service::explain::explain_plan;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Safe single-evaluation portable expansions (`isnull`, `isnotnull`, `nvl2`, `equal_null`)
+    //    materialize as native graph nodes without retaining `FunctionCall` wrappers and preserve
+    //    lazy branch evaluation (unreachable divide-by-zero / raise_error does not trigger).
+    let expand_plan = parse_sql(
+        "SELECT isnull(a) AS n1, isnotnull(a) AS n2, equal_null(a, b) AS eq, \
+         nvl2(a, 10, raise_error('unreachable')) AS lazy_ok \
+         FROM VALUES (1, 1), (CAST(NULL AS INT), CAST(NULL AS INT)) AS t(a, b)",
+    )?;
+    let (analyzed, _) = analyze_spec(&session, &config, Arc::clone(&kernels), &expand_plan).await?;
+    let graph = analyzed.graph();
+    let has_is_null = graph.expressions().iter().any(|e| {
+        matches!(
+            e.kind,
+            ExpressionKind::Unary {
+                operator: UnaryOperator::IsNull,
+                ..
+            }
+        )
+    });
+    let has_is_not_null = graph.expressions().iter().any(|e| {
+        matches!(
+            e.kind,
+            ExpressionKind::Unary {
+                operator: UnaryOperator::IsNotNull,
+                ..
+            }
+        )
+    });
+    let has_is_not_distinct = graph.expressions().iter().any(|e| {
+        matches!(
+            e.kind,
+            ExpressionKind::Binary {
+                operator: BinaryOperator::IsNotDistinctFrom,
+                ..
+            }
+        )
+    });
+    let has_case = graph
+        .expressions()
+        .iter()
+        .any(|e| matches!(e.kind, ExpressionKind::Case(_)));
+    assert!(has_is_null);
+    assert!(has_is_not_null);
+    assert!(has_is_not_distinct);
+    assert!(has_case);
+
+    // Execute a query with lazy `nvl2` where the non-taken branch is `raise_error`.
+    let lazy_plan = parse_sql(
+        "SELECT isnull(a) AS n1, isnotnull(a) AS n2, equal_null(a, b) AS eq, \
+         nvl2(a, 10, raise_error('unreachable')) AS lazy_ok \
+         FROM VALUES (1, 1) AS t(a, b)",
+    )?;
+    let compiled = compile_spec(&session, &config, Arc::clone(&kernels), &lazy_plan).await?;
+    let exec = build_execution_plan(&compiled.admitted, &session.state()).await?;
+    let batches: Vec<RecordBatch> = execute_stream(exec, session.task_ctx())?
+        .try_collect()
+        .await?;
+    let n1 = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or("expected BooleanArray")?
+        .value(0);
+    let n2 = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or("expected BooleanArray")?
+        .value(0);
+    let eq = batches[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .ok_or("expected BooleanArray")?
+        .value(0);
+    let lazy_ok = batches[0]
+        .column(3)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("expected Int32Array")?
+        .value(0);
+    assert!(!n1);
+    assert!(n2);
+    assert!(eq);
+    assert_eq!(lazy_ok, 10);
+
+    // 2. Type-preserving aggregates (`min`, `max`, `sum`) preserve Spark interval metadata while
+    //    type-changing aggregates (`count`) do not carry the input interval metadata.
+    let meta_plan = parse_sql(
+        "SELECT min(INTERVAL '1' DAY) AS min_iv, max(INTERVAL '1' DAY) AS max_iv, \
+         count(INTERVAL '1' DAY) AS cnt_iv",
+    )?;
+    let meta_schema = analyze_schema(&session, &config, Arc::clone(&kernels), &meta_plan).await?;
+    assert!(
+        meta_schema
+            .field(0)
+            .metadata()
+            .contains_key(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+    );
+    assert!(
+        meta_schema
+            .field(1)
+            .metadata()
+            .contains_key(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+    );
+    assert!(
+        !meta_schema
+            .field(2)
+            .metadata()
+            .contains_key(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+    );
+
+    // 3. EXPLAIN must never invoke user-defined UDFs during planning (D02).
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    session.register_udf(ScalarUDF::from(CountingScalarUdf::new(
+        "m5_explain_probe",
+        Arc::clone(&calls),
+    )));
+    let probe_plan = parse_sql("SELECT m5_explain_probe(CAST(7 AS BIGINT)) AS v")?;
+    let explained = explain_plan(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &probe_plan,
+        sail_common::spec::ExplainMode::Extended,
+    )
+    .await?;
+    assert!(!explained.is_empty());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    Ok(())
+}

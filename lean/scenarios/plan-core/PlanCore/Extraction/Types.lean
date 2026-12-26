@@ -1862,12 +1862,6 @@ structure graph.fragment.PlanFragment where
   output : graph.fragment.FragmentOutputContract
   graph : graph.PlanGraph
 
-/-- [sail_plan_core::builtin::PrimitiveFunctionNames]
-    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 9:0-9:34
-    Visibility: public -/
-@[reducible]
-def builtin.PrimitiveFunctionNames := Unit
-
 /-- [sail_plan_core::constraint::binding::ColumnSlotsBound]
     Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 13:0-13:28
     Visibility: public -/

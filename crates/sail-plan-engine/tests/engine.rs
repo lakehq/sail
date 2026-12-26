@@ -924,6 +924,7 @@ fn test_m4_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<
                                     fallible: false,
                                 },
                                 folded_literal: None,
+                                expansion: None,
                             })
                         }
                         _ => return Err(invalid()),

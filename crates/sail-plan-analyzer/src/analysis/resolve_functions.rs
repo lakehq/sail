@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sail_plan_core::builtin::{BUILTIN_PRIMITIVE_VERSION, PrimitiveFunctionNames};
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CallArgument, CastExpression, CastNaming, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall, FunctionDefinition,
-    FunctionInvocationCapabilities, FunctionKey, FunctionKind, FunctionOptions,
+    ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall,
+    FunctionDefinition, FunctionInvocationCapabilities, FunctionKey, FunctionKind, FunctionOptions,
     FunctionPrimitiveKey, FunctionSyntax, Metadata, Origin, PlanGraph, SiteId, SymbolId,
     SymbolTable, TypedValue, ValueStore,
 };
@@ -18,63 +18,6 @@ use crate::analysis::source::{
     remap_data_type_table, remap_field, remap_symbol_table, remap_typed_value, remap_value_store,
     require_mapped_data_type, require_mapped_symbol,
 };
-
-/// Built-in surface function mapping resolved synchronously in the analyzer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinPrimitive {
-    Abs,
-    Lower,
-    Upper,
-    Length,
-    Coalesce,
-}
-
-impl BuiltinPrimitive {
-    pub fn primitive_name(self) -> &'static str {
-        match self {
-            Self::Abs => PrimitiveFunctionNames::ABS,
-            Self::Lower => PrimitiveFunctionNames::LOWER,
-            Self::Upper => PrimitiveFunctionNames::UPPER,
-            Self::Length => PrimitiveFunctionNames::LENGTH,
-            Self::Coalesce => PrimitiveFunctionNames::COALESCE,
-        }
-    }
-
-    pub fn options(self) -> FunctionOptions {
-        match self {
-            Self::Coalesce => FunctionOptions {
-                deterministic: true,
-                strict: false,
-                fallible: false,
-            },
-            Self::Abs | Self::Lower | Self::Upper | Self::Length => FunctionOptions::pure_total(),
-        }
-    }
-}
-
-/// Pure built-in function resolver registry mapping surface names to primitives.
-pub struct FunctionResolverRegistry;
-
-impl FunctionResolverRegistry {
-    pub fn find_builtin(name: &str) -> Option<BuiltinPrimitive> {
-        if name.eq_ignore_ascii_case("abs") {
-            Some(BuiltinPrimitive::Abs)
-        } else if name.eq_ignore_ascii_case("lower") || name.eq_ignore_ascii_case("lcase") {
-            Some(BuiltinPrimitive::Lower)
-        } else if name.eq_ignore_ascii_case("upper") || name.eq_ignore_ascii_case("ucase") {
-            Some(BuiltinPrimitive::Upper)
-        } else if name.eq_ignore_ascii_case("length")
-            || name.eq_ignore_ascii_case("char_length")
-            || name.eq_ignore_ascii_case("character_length")
-        {
-            Some(BuiltinPrimitive::Length)
-        } else if name.eq_ignore_ascii_case("coalesce") || name.eq_ignore_ascii_case("nvl") {
-            Some(BuiltinPrimitive::Coalesce)
-        } else {
-            None
-        }
-    }
-}
 
 /// Pending function call awaiting invocation capability discovery before desugaring (D06).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +151,7 @@ pub struct ExternalFunctionBinding {
     pub return_field: Field,
     pub properties: ExpressionProperties,
     pub folded_literal: Option<TypedValue>,
+    pub expansion: Option<Box<ExpressionFragment>>,
 }
 
 /// One resolved function binding paired with its expression and site.
@@ -450,19 +394,32 @@ pub struct ImportBoundFunctions {
 
 impl ImportBoundFunctions {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        import_bound_functions(&mut graph, self.bound.as_slice())?;
-        Ok(graph)
+        let mut replacements = Vec::new();
+        import_bound_functions(&mut graph, self.bound.as_slice(), &mut replacements)?;
+        if replacements.is_empty() {
+            Ok(graph)
+        } else {
+            graph.replace_expressions(replacements.as_slice())
+        }
     }
 }
 
-fn import_bound_functions(graph: &mut PlanGraph, entries: &[BoundFunctionEntry]) -> PlanResult<()> {
+fn import_bound_functions(
+    graph: &mut PlanGraph,
+    entries: &[BoundFunctionEntry],
+    replacements: &mut Vec<(ExpressionId, ExpressionId)>,
+) -> PlanResult<()> {
     for entry in entries {
-        import_bound_function(graph, entry)?;
+        import_bound_function(graph, entry, replacements)?;
     }
     Ok(())
 }
 
-fn import_bound_function(graph: &mut PlanGraph, entry: &BoundFunctionEntry) -> PlanResult<()> {
+fn import_bound_function(
+    graph: &mut PlanGraph,
+    entry: &BoundFunctionEntry,
+    replacements: &mut Vec<(ExpressionId, ExpressionId)>,
+) -> PlanResult<()> {
     let binding = &entry.binding;
     let symbol_map = remap_symbol_table(graph, &binding.symbols)?;
     let type_map =
@@ -481,6 +438,20 @@ fn import_bound_function(graph: &mut PlanGraph, entry: &BoundFunctionEntry) -> P
     };
     if call.site != entry.site {
         return Err(PlanError::InvalidResponse { origin });
+    }
+
+    if let Some(expansion) = &binding.expansion {
+        let expanded_root = import_expanded_fragment(
+            graph,
+            entry,
+            &call,
+            expansion,
+            origin,
+            return_field,
+            type_map.as_slice(),
+        )?;
+        replacements.push((entry.expression, expanded_root));
+        return Ok(());
     }
 
     match binding.folded_literal {
@@ -502,6 +473,47 @@ fn import_bound_function(graph: &mut PlanGraph, entry: &BoundFunctionEntry) -> P
             type_map.as_slice(),
         ),
     }
+}
+
+fn collect_call_arg_expr_ids(arguments: &[CallArgument]) -> Vec<ExpressionId> {
+    let mut ids = Vec::with_capacity(arguments.len());
+    let mut i = 0usize;
+    while i < arguments.len() {
+        ids.push(arguments[i].expression);
+        i += 1;
+    }
+    ids
+}
+
+fn import_expanded_fragment(
+    graph: &mut PlanGraph,
+    entry: &BoundFunctionEntry,
+    call: &FunctionCall,
+    expansion: &ExpressionFragment,
+    origin: Origin,
+    return_field: Field,
+    type_map: &[DataTypeId],
+) -> PlanResult<ExpressionId> {
+    let coerced_targets = remap_coercion_targets(entry.binding.coercions.as_slice(), type_map)?;
+    let default_name = graph.intern_symbol("cast")?;
+    let coerced_args = apply_argument_coercions(
+        graph,
+        call.arguments.as_slice(),
+        coerced_targets.as_slice(),
+        default_name,
+        origin,
+    )?;
+    let arg_ids = collect_call_arg_expr_ids(coerced_args.as_slice());
+    let roots = graph.import_expression_fragment(expansion, arg_ids.as_slice(), Some(origin))?;
+    if roots.len() != 1 {
+        return Err(PlanError::InvalidFragment { origin });
+    }
+    let root = roots[0];
+    if let Some(expr) = graph.expression_mut(root) {
+        expr.field = Deferred::Ready(return_field);
+        expr.properties = Deferred::Ready(entry.binding.properties);
+    }
+    Ok(root)
 }
 
 fn import_folded_literal(
@@ -692,8 +704,8 @@ fn coerce_single_call_argument(
     })
 }
 
-/// Resolves any remaining built-in function calls in reachable expressions to versioned primitive
-/// definitions and verifies all function calls are resolved.
+/// Validates that every reachable function call has been resolved through the unified binder
+/// to a valid `FunctionDefinition` in `graph.resources()`.
 #[rule(
     method = run,
     requires(Desugared, ColumnsResolved),
@@ -703,63 +715,39 @@ fn coerce_single_call_argument(
 pub struct ResolveFunctions;
 
 impl ResolveFunctions {
-    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        resolve_function_calls(&mut graph)?;
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        validate_resolved_function_calls(&graph)?;
         Ok(graph)
     }
 }
 
-fn resolve_function_calls(graph: &mut PlanGraph) -> PlanResult<()> {
+fn validate_resolved_function_calls(graph: &PlanGraph) -> PlanResult<()> {
     let reachable = graph.reachable_expressions();
     let count = graph.expressions().len();
-    for i in 0..count {
+    let mut i = 0usize;
+    while i < count {
         if i < reachable.len() && reachable[i] {
-            resolve_function_call(graph, ExpressionId(i as u32))?;
+            validate_resolved_function_call(graph, ExpressionId(i as u32))?;
         }
+        i += 1;
     }
     Ok(())
 }
 
-fn resolve_function_call(graph: &mut PlanGraph, id: ExpressionId) -> PlanResult<()> {
+fn validate_resolved_function_call(graph: &PlanGraph, id: ExpressionId) -> PlanResult<()> {
     let Some((call, origin)) = extract_function_call(graph, id) else {
         return Ok(());
     };
-    let function_id = match &call.function {
+    match &call.function {
         Deferred::Ready(function_id) => {
             if graph.resources().function(*function_id).is_none() {
-                return Err(PlanError::UnresolvedFunction { origin });
+                Err(PlanError::UnresolvedFunction { origin })
+            } else {
+                Ok(())
             }
-            *function_id
         }
-        Deferred::Pending(syntax) => {
-            if syntax.is_distinct || syntax.name.len() != 1 {
-                return Err(PlanError::UnresolvedFunction { origin });
-            }
-            let name = graph.require_symbol(syntax.name[0], origin)?;
-            let Some(primitive) = FunctionResolverRegistry::find_builtin(name) else {
-                return Err(PlanError::UnresolvedFunction { origin });
-            };
-            let primitive_symbol = graph.intern_symbol(primitive.primitive_name())?;
-            graph.resources_mut().add_function(FunctionDefinition {
-                key: FunctionKey {
-                    name: primitive_symbol,
-                    version: BUILTIN_PRIMITIVE_VERSION,
-                },
-                primitive: FunctionPrimitiveKey {
-                    name: primitive_symbol,
-                    version: BUILTIN_PRIMITIVE_VERSION,
-                },
-                kind: FunctionKind::Scalar,
-                options: primitive.options(),
-            })?
-        }
-    };
-    if let Some(expression) = graph.expression_mut(id)
-        && let ExpressionKind::FunctionCall(call) = &mut expression.kind
-    {
-        call.function = Deferred::Ready(function_id);
+        Deferred::Pending(_) => Err(PlanError::UnresolvedFunction { origin }),
     }
-    Ok(())
 }
 
 fn extract_function_call(graph: &PlanGraph, id: ExpressionId) -> Option<(FunctionCall, Origin)> {

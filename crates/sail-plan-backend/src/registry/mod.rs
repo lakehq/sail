@@ -583,6 +583,7 @@ impl BoundFunctionLookup for ExecutionLease {
 /// Operation-scoped Spark function policy options carried into binding and execution factories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionPolicyOptions {
+    pub case_sensitive: bool,
     pub map_key_dedup_policy_last_win: bool,
     pub legacy_size_of_null: bool,
     pub json_generator_ignore_null_fields: bool,
@@ -592,6 +593,7 @@ pub struct FunctionPolicyOptions {
 impl Default for FunctionPolicyOptions {
     fn default() -> Self {
         Self {
+            case_sensitive: false,
             map_key_dedup_policy_last_win: false,
             legacy_size_of_null: true,
             json_generator_ignore_null_fields: true,
@@ -603,6 +605,7 @@ impl Default for FunctionPolicyOptions {
 impl FunctionPolicyOptions {
     pub fn from_semantic(semantic: &SemanticOptions) -> Self {
         Self {
+            case_sensitive: semantic.case_sensitive,
             map_key_dedup_policy_last_win: semantic.map_key_dedup_policy_last_win,
             legacy_size_of_null: semantic.legacy_size_of_null,
             json_generator_ignore_null_fields: semantic.json_generator_ignore_null_fields,
@@ -676,6 +679,7 @@ pub struct FunctionBindOutput {
     pub return_field: arrow_schema::Field,
     pub properties: ExpressionProperties,
     pub folded_literal: Option<ScalarValue>,
+    pub expansion: Option<Box<sail_plan_core::graph::ExpressionFragment>>,
 }
 
 /// Inputs passed to a scalar function kernel factory during execution plan assembly.

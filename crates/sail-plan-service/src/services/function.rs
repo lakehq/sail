@@ -443,6 +443,7 @@ pub fn bind_function_request(
                 return_field,
                 properties: output.properties,
                 folded_literal,
+                expansion: output.expansion,
             })
         }
         Err(builtin_err) => {
@@ -603,6 +604,7 @@ fn pin_and_encode_dynamic_udf(
         return_field,
         properties,
         folded_literal: None,
+        expansion: None,
     })
 }
 

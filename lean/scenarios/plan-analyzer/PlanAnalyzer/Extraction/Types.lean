@@ -454,25 +454,8 @@ inductive analysis.resolve_columns.LambdaBindAction where
   alloc.vec.Vec sail_plan_core.graph.id.ExpressionId →
   analysis.resolve_columns.LambdaBindAction
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 24:0-30:1
-    Visibility: public -/
-@[discriminant isize]
-inductive analysis.resolve_functions.BuiltinPrimitive where
-| Abs : analysis.resolve_functions.BuiltinPrimitive
-| Lower : analysis.resolve_functions.BuiltinPrimitive
-| Upper : analysis.resolve_functions.BuiltinPrimitive
-| Length : analysis.resolve_functions.BuiltinPrimitive
-| Coalesce : analysis.resolve_functions.BuiltinPrimitive
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::FunctionResolverRegistry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 56:0-56:36
-    Visibility: public -/
-@[reducible]
-def analysis.resolve_functions.FunctionResolverRegistry := Unit
-
 /-- [sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:0-86:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 24:0-29:1
     Visibility: public -/
 structure analysis.resolve_functions.PendingFunctionDiscoveryItem where
   expression : sail_plan_core.graph.id.ExpressionId
@@ -481,7 +464,7 @@ structure analysis.resolve_functions.PendingFunctionDiscoveryItem where
   «syntax» : sail_plan_core.graph.expression.FunctionSyntax
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 90:0-94:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 33:0-37:1
     Visibility: public -/
 structure analysis.resolve_functions.DiscoveredFunctionEntry where
   expression : sail_plan_core.graph.id.ExpressionId
@@ -489,13 +472,13 @@ structure analysis.resolve_functions.DiscoveredFunctionEntry where
   capabilities : sail_plan_core.graph.expression.FunctionInvocationCapabilities
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 144:0-146:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 87:0-89:1
     Visibility: public -/
 structure analysis.resolve_functions.ImportDiscoveredFunctions where
   discovered : alloc.vec.Vec analysis.resolve_functions.DiscoveredFunctionEntry
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 184:0-193:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 127:0-136:1
     Visibility: public -/
 structure analysis.resolve_functions.PendingFunctionItem where
   expression : sail_plan_core.graph.id.ExpressionId
@@ -508,7 +491,7 @@ structure analysis.resolve_functions.PendingFunctionItem where
   has_order_by : Bool
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 197:0-211:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 140:0-155:1
     Visibility: public -/
 structure analysis.resolve_functions.ExternalFunctionBinding where
   symbols : sail_plan_core.graph.symbol.SymbolTable
@@ -525,9 +508,11 @@ structure analysis.resolve_functions.ExternalFunctionBinding where
   return_field : sail_plan_core.graph.data_type.Field
   properties : sail_plan_core.graph.expression.ExpressionProperties
   folded_literal : core.option.Option sail_plan_core.graph.value.TypedValue
+  expansion : core.option.Option
+    sail_plan_core.graph.expr_fragment.ExpressionFragment
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 215:0-219:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 159:0-163:1
     Visibility: public -/
 structure analysis.resolve_functions.BoundFunctionEntry where
   expression : sail_plan_core.graph.id.ExpressionId
@@ -535,13 +520,13 @@ structure analysis.resolve_functions.BoundFunctionEntry where
   binding : analysis.resolve_functions.ExternalFunctionBinding
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 447:0-449:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 391:0-393:1
     Visibility: public -/
 structure analysis.resolve_functions.ImportBoundFunctions where
   bound : alloc.vec.Vec analysis.resolve_functions.BoundFunctionEntry
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 703:0-703:28
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 715:0-715:28
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions := Unit
@@ -647,13 +632,13 @@ structure analysis.source.ReplaceViewRelationsRewriter where
     sail_plan_core.graph.id.RelationId)
 
 /-- [sail_plan_analyzer::analysis::type_check::PropagateTypes]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 38:0-38:26
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 37:0-37:26
     Visibility: public -/
 @[reducible]
 def analysis.type_check.PropagateTypes := Unit
 
 /-- [sail_plan_analyzer::analysis::type_check::HofKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 591:0-599:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 590:0-598:1 -/
 @[discriminant isize]
 inductive analysis.type_check.HofKind where
 | TransformOrFilter : analysis.type_check.HofKind
@@ -665,7 +650,7 @@ inductive analysis.type_check.HofKind where
 | MapZipWith : analysis.type_check.HofKind
 
 /-- [sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 478:0-487:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 477:0-486:1 -/
 structure analysis.type_check.TypeCheckRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   int64_type : sail_plan_core.graph.id.DataTypeId
@@ -680,7 +665,7 @@ structure analysis.type_check.TypeCheckRelationRewriter where
     sail_plan_core.graph.data_type.Field)
 
 /-- [sail_plan_analyzer::analysis::type_check::FieldLookupResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3154:0-3158:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3103:0-3107:1 -/
 @[discriminant isize]
 inductive analysis.type_check.FieldLookupResult where
 | NotFound : analysis.type_check.FieldLookupResult
@@ -690,7 +675,7 @@ inductive analysis.type_check.FieldLookupResult where
   analysis.type_check.FieldLookupResult
 
 /-- [sail_plan_analyzer::analysis::type_check::ListStructFieldResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3160:0-3165:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3109:0-3114:1 -/
 @[discriminant isize]
 inductive analysis.type_check.ListStructFieldResult where
 | NotStructField : analysis.type_check.ListStructFieldResult
@@ -701,13 +686,13 @@ inductive analysis.type_check.ListStructFieldResult where
   analysis.type_check.ListStructFieldResult
 
 /-- [sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1637:0-1640:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1636:0-1639:1 -/
 structure analysis.type_check.TypeCheckExpressionRewriter where
   input_schema : sail_plan_core.graph.data_type.RelationSchema
   types : analysis.type_check.TypeCheckRelationRewriter
 
 /-- [sail_plan_analyzer::analysis::type_check::CheckTypes]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 451:0-451:22
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 450:0-450:22
     Visibility: public -/
 @[reducible]
 def analysis.type_check.CheckTypes := Unit

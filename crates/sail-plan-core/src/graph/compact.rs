@@ -219,6 +219,241 @@ impl PlanGraph {
             next_site_id: self.next_site_id,
         })
     }
+
+    /// Replaces each `(old_expr, new_expr)` pair across the entire graph while preserving strict
+    /// topological expression rank, and compacts the resulting graph.
+    pub fn replace_expressions(
+        &self,
+        replacements: &[(ExpressionId, ExpressionId)],
+    ) -> PlanResult<Self> {
+        if replacements.is_empty() {
+            return Ok(self.clone());
+        }
+        let expr_count = self.expressions.len();
+        let (emit_order, mut expr_map) =
+            compute_replaced_expr_order(self.expressions.as_slice(), replacements);
+        apply_replacement_aliases(replacements, expr_map.as_mut_slice());
+        let rel_map = build_identity_relation_map(self.relations.len());
+        let expressions = emit_ordered_expressions(
+            self.expressions.as_slice(),
+            emit_order.as_slice(),
+            expr_map.as_slice(),
+            rel_map.as_slice(),
+        )?;
+        let relations = remap_all_relations(
+            self.relations.as_slice(),
+            expr_map.as_slice(),
+            rel_map.as_slice(),
+        )?;
+        let rebuilt = PlanGraph {
+            root: self.root,
+            context: self.context.clone(),
+            symbols: self.symbols.clone(),
+            data_types: self.data_types.clone(),
+            values: self.values.clone(),
+            expressions,
+            relations,
+            commands: self.commands.clone(),
+            resources: self.resources.clone(),
+            next_attribute_id: self.next_attribute_id,
+            next_site_id: self.next_site_id,
+        };
+        if expr_count > 0 {
+            rebuilt.compact()
+        } else {
+            Ok(rebuilt)
+        }
+    }
+}
+
+fn find_expr_replacement(
+    replacements: &[(ExpressionId, ExpressionId)],
+    id: ExpressionId,
+) -> Option<ExpressionId> {
+    let mut i = 0usize;
+    while i < replacements.len() {
+        if replacements[i].0 == id {
+            return Some(replacements[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resolve_expr_target(
+    replacements: &[(ExpressionId, ExpressionId)],
+    mut id: ExpressionId,
+) -> ExpressionId {
+    let mut hops = 0usize;
+    let max_hops = replacements.len();
+    let mut done = false;
+    while hops < max_hops && !done {
+        hops += 1;
+        match find_expr_replacement(replacements, id) {
+            Some(next) => id = next,
+            None => done = true,
+        }
+    }
+    id
+}
+
+fn compute_replaced_expr_order(
+    expressions: &[Expression],
+    replacements: &[(ExpressionId, ExpressionId)],
+) -> (Vec<ExpressionId>, Vec<Option<ExpressionId>>) {
+    let count = expressions.len();
+    let mut state = vec![0u8; count];
+    let mut emit_order = Vec::with_capacity(count);
+    let mut expr_map = vec![None; count];
+    let mut i = 0usize;
+    while i < count {
+        let id = resolve_expr_target(replacements, ExpressionId(i as u32));
+        visit_expr_postorder(
+            expressions,
+            replacements,
+            id,
+            state.as_mut_slice(),
+            &mut emit_order,
+            expr_map.as_mut_slice(),
+        );
+        i += 1;
+    }
+    (emit_order, expr_map)
+}
+
+fn visit_expr_postorder(
+    expressions: &[Expression],
+    replacements: &[(ExpressionId, ExpressionId)],
+    start: ExpressionId,
+    state: &mut [u8],
+    emit_order: &mut Vec<ExpressionId>,
+    expr_map: &mut [Option<ExpressionId>],
+) {
+    let start_idx = start.0 as usize;
+    if start_idx >= state.len() || state[start_idx] != 0 {
+        return;
+    }
+    let mut stack: Vec<(ExpressionId, bool)> = vec![(start, false)];
+    while let Some((id, expanded)) = stack.pop() {
+        step_visit_expr_postorder(
+            expressions,
+            replacements,
+            id,
+            expanded,
+            state,
+            emit_order,
+            expr_map,
+            &mut stack,
+        );
+    }
+}
+
+fn step_visit_expr_postorder(
+    expressions: &[Expression],
+    replacements: &[(ExpressionId, ExpressionId)],
+    id: ExpressionId,
+    expanded: bool,
+    state: &mut [u8],
+    emit_order: &mut Vec<ExpressionId>,
+    expr_map: &mut [Option<ExpressionId>],
+    stack: &mut Vec<(ExpressionId, bool)>,
+) {
+    let idx = id.0 as usize;
+    if idx >= state.len() {
+        return;
+    }
+    if expanded {
+        if state[idx] != 2 {
+            state[idx] = 2;
+            let new_id = ExpressionId(emit_order.len() as u32);
+            emit_order.push(id);
+            expr_map[idx] = Some(new_id);
+        }
+    } else if state[idx] == 0 {
+        state[idx] = 1;
+        stack.push((id, true));
+        let mut children = Vec::new();
+        expressions[idx].push_children(&mut children);
+        push_unresolved_expr_children(children.as_slice(), replacements, state, stack);
+    }
+}
+
+fn push_unresolved_expr_children(
+    children: &[ExpressionId],
+    replacements: &[(ExpressionId, ExpressionId)],
+    state: &[u8],
+    stack: &mut Vec<(ExpressionId, bool)>,
+) {
+    let mut i = children.len();
+    while i > 0 {
+        i -= 1;
+        let child = resolve_expr_target(replacements, children[i]);
+        let c_idx = child.0 as usize;
+        if c_idx < state.len() && state[c_idx] == 0 {
+            stack.push((child, false));
+        }
+    }
+}
+
+fn apply_replacement_aliases(
+    replacements: &[(ExpressionId, ExpressionId)],
+    expr_map: &mut [Option<ExpressionId>],
+) {
+    let mut i = 0usize;
+    while i < replacements.len() {
+        let old_idx = replacements[i].0.0 as usize;
+        let target = resolve_expr_target(replacements, replacements[i].1);
+        let t_idx = target.0 as usize;
+        if old_idx < expr_map.len() && t_idx < expr_map.len() {
+            expr_map[old_idx] = expr_map[t_idx];
+        }
+        i += 1;
+    }
+}
+
+fn build_identity_relation_map(count: usize) -> Vec<Option<RelationId>> {
+    let mut map = Vec::with_capacity(count);
+    let mut i = 0usize;
+    while i < count {
+        map.push(Some(RelationId(i as u32)));
+        i += 1;
+    }
+    map
+}
+
+fn emit_ordered_expressions(
+    expressions: &[Expression],
+    emit_order: &[ExpressionId],
+    expr_map: &[Option<ExpressionId>],
+    rel_map: &[Option<RelationId>],
+) -> PlanResult<Vec<Expression>> {
+    let mut out = Vec::with_capacity(emit_order.len());
+    let mut i = 0usize;
+    while i < emit_order.len() {
+        let idx = emit_order[i].0 as usize;
+        if idx >= expressions.len() {
+            return Err(PlanError::InvalidIndex {
+                origin: Origin::none(),
+            });
+        }
+        out.push(remap_expression(&expressions[idx], expr_map, rel_map)?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn remap_all_relations(
+    relations: &[Relation],
+    expr_map: &[Option<ExpressionId>],
+    rel_map: &[Option<RelationId>],
+) -> PlanResult<Vec<Relation>> {
+    let mut out = Vec::with_capacity(relations.len());
+    let mut i = 0usize;
+    while i < relations.len() {
+        out.push(remap_relation(&relations[i], rel_map, expr_map)?);
+        i += 1;
+    }
+    Ok(out)
 }
 
 fn build_relation_index_map(reachable: &[bool]) -> (Vec<Option<RelationId>>, u32) {

@@ -120,6 +120,7 @@ impl ServicePlanConfig {
 
     pub fn function_policy_options(&self) -> sail_plan_backend::registry::FunctionPolicyOptions {
         sail_plan_backend::registry::FunctionPolicyOptions {
+            case_sensitive: self.case_sensitive,
             map_key_dedup_policy_last_win: self.map_key_dedup_policy_last_win,
             legacy_size_of_null: self.legacy_size_of_null,
             json_generator_ignore_null_fields: self.json_generator_ignore_null_fields,
