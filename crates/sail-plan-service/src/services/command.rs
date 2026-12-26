@@ -8942,14 +8942,8 @@ async fn enforce_delta_write_constraints(
     } else {
         let mut props = table_props.to_vec();
         props.extend(options.iter().cloned());
-        let fields = input
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.as_ref().clone())
-            .collect();
         (
-            fields,
+            Vec::new(),
             props,
             partition_by.iter().map(|p| p.column.clone()).collect(),
         )
@@ -10568,80 +10562,15 @@ fn cast_if_needed(
     if src_field.data_type() == target_field.data_type() && !needs_uuid && !needs_variant {
         Ok(expr)
     } else {
-        let relaxed_dt =
-            relax_cast_target_nullability(src_field.data_type(), target_field.data_type());
-        let cast_field = if &relaxed_dt == target_field.data_type() {
-            target_field.clone()
-        } else {
-            target_field.clone().with_data_type(relaxed_dt)
-        };
         build_physical_cast(
             expr,
-            &cast_field,
+            target_field,
             false,
             ansi_mode,
             session_timezone,
             schema,
         )
         .map_err(|e| DataFusionError::Plan(e.to_string()))
-    }
-}
-
-fn relax_cast_target_nullability(
-    from: &arrow_schema::DataType,
-    to: &arrow_schema::DataType,
-) -> arrow_schema::DataType {
-    if sail_common_datafusion::variant::is_marked_variant_storage_type(from)
-        && sail_common_datafusion::variant::is_marked_variant_storage_type(to)
-    {
-        return from.clone();
-    }
-    match (from, to) {
-        (arrow_schema::DataType::Struct(src), arrow_schema::DataType::Struct(dst)) => {
-            let fields = dst
-                .iter()
-                .map(|t| {
-                    if let Some(s) = src.iter().find(|sf| sf.name() == t.name()) {
-                        let dt = relax_cast_target_nullability(s.data_type(), t.data_type());
-                        let nullable = s.is_nullable() || t.is_nullable();
-                        Arc::new(
-                            t.as_ref()
-                                .clone()
-                                .with_data_type(dt)
-                                .with_nullable(nullable),
-                        )
-                    } else {
-                        Arc::new(t.as_ref().clone().with_nullable(true))
-                    }
-                })
-                .collect();
-            arrow_schema::DataType::Struct(fields)
-        }
-        (arrow_schema::DataType::List(s), arrow_schema::DataType::List(t)) => {
-            let dt = relax_cast_target_nullability(s.data_type(), t.data_type());
-            let nullable = s.is_nullable() || t.is_nullable();
-            arrow_schema::DataType::List(Arc::new(
-                t.as_ref()
-                    .clone()
-                    .with_data_type(dt)
-                    .with_nullable(nullable),
-            ))
-        }
-        (arrow_schema::DataType::LargeList(s), arrow_schema::DataType::LargeList(t)) => {
-            let dt = relax_cast_target_nullability(s.data_type(), t.data_type());
-            let nullable = s.is_nullable() || t.is_nullable();
-            arrow_schema::DataType::LargeList(Arc::new(
-                t.as_ref()
-                    .clone()
-                    .with_data_type(dt)
-                    .with_nullable(nullable),
-            ))
-        }
-        (arrow_schema::DataType::Map(s, sorted), arrow_schema::DataType::Map(t, _)) => {
-            let dt = relax_cast_target_nullability(s.data_type(), t.data_type());
-            arrow_schema::DataType::Map(Arc::new(t.as_ref().clone().with_data_type(dt)), *sorted)
-        }
-        _ => to.clone(),
     }
 }
 

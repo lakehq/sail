@@ -5823,14 +5823,18 @@ fn disambiguate_merge_unqualified_plan_ids(
     source_plan_id: i64,
     case_sensitive: bool,
 ) -> spec::Expr {
-    let has_field = |schema: &arrow_schema::Schema, name: &str| {
-        schema.fields().iter().any(|f| {
-            if case_sensitive {
-                f.name() == name
-            } else {
-                f.name().eq_ignore_ascii_case(name)
-            }
-        })
+    let field_count = |schema: &arrow_schema::Schema, name: &str| {
+        schema
+            .fields()
+            .iter()
+            .filter(|f| {
+                if case_sensitive {
+                    f.name() == name
+                } else {
+                    f.name().eq_ignore_ascii_case(name)
+                }
+            })
+            .count()
     };
     let rec = |e: spec::Expr| {
         disambiguate_merge_unqualified_plan_ids(
@@ -5849,11 +5853,11 @@ fn disambiguate_merge_unqualified_plan_ids(
             is_metadata_column: false,
         } => {
             let assigned = if let [first, ..] = name.parts() {
-                let in_target = has_field(target_schema, first.as_ref());
-                let in_source = has_field(source_schema, first.as_ref());
-                if in_target {
+                let in_target = field_count(target_schema, first.as_ref());
+                let in_source = field_count(source_schema, first.as_ref());
+                if in_target == 1 {
                     Some(target_plan_id)
-                } else if in_source {
+                } else if in_target == 0 && in_source == 1 {
                     Some(source_plan_id)
                 } else {
                     None
