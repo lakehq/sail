@@ -1619,3 +1619,164 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_m8_single_operation_explain_metrics_codegen_and_steps()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_common_datafusion::session::job::{JobRunner, JobService};
+    use sail_plan_service::compile::compile_spec_with_metrics;
+    use sail_plan_service::explain::explain_plan_with_metrics;
+
+    struct MockJobRunner {
+        fail_explain: bool,
+    }
+
+    #[async_trait]
+    impl JobRunner for MockJobRunner {
+        async fn execute(
+            &self,
+            _ctx: &SessionContext,
+            _plan: Arc<dyn ExecutionPlan>,
+        ) -> datafusion_common::Result<datafusion::execution::SendableRecordBatchStream> {
+            plan_err!("EXPLAIN must never submit a job to JobRunner::execute")
+        }
+
+        fn explain(&self, _plan: Arc<dyn ExecutionPlan>) -> datafusion_common::Result<String> {
+            if self.fail_explain {
+                plan_err!("mock runner explain failure")
+            } else {
+                Ok("MockDistributedStage[0]\n".to_string())
+            }
+        }
+
+        async fn stop(&self) {}
+    }
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // Create a view backed by VALUES so source lookup, view expansion, function binding,
+    // and optimization all execute during planning.
+    let create_view = parse_sql(
+        "CREATE TEMPORARY VIEW m8_items AS SELECT id, abs(val) AS v FROM VALUES (1, -10), (2, -20) AS t(id, val)",
+    )?;
+    let _ = execute_plan(&session, &config, Arc::clone(&kernels), &create_view)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    let query = parse_sql("SELECT id, v + 1 AS v1 FROM m8_items WHERE id > 0")?;
+
+    // 1. Compare external request counts with tracing OFF vs Simple, Extended, Verbose, Codegen.
+    let (_compiled, base_metrics) =
+        compile_spec_with_metrics(&session, &config, Arc::clone(&kernels), &query).await?;
+    assert!(base_metrics.source_requests > 0);
+    assert!(base_metrics.function_bind_requests > 0);
+
+    let (simple_out, simple_metrics) = explain_plan_with_metrics(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &query,
+        spec::ExplainMode::Simple,
+    )
+    .await?;
+    assert_eq!(simple_metrics, base_metrics);
+    assert!(simple_out.contains("== Unified Physical Plan =="));
+    assert!(simple_out.contains("== Execution Plan =="));
+    assert!(!simple_out.contains("== Analyzed Unified Plan =="));
+
+    let (extended_out, extended_metrics) = explain_plan_with_metrics(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &query,
+        spec::ExplainMode::Extended,
+    )
+    .await?;
+    assert_eq!(
+        extended_metrics, base_metrics,
+        "EXPLAIN EXTENDED must reuse one PlanningOperation with zero duplicate analysis pass"
+    );
+    assert!(extended_out.contains("== Analyzed Unified Plan =="));
+    assert!(extended_out.contains("== Optimized Physical Unified Plan =="));
+    assert!(extended_out.contains("== Execution Plan =="));
+
+    let (verbose_out, verbose_metrics) = explain_plan_with_metrics(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &query,
+        spec::ExplainMode::Verbose,
+    )
+    .await?;
+    assert_eq!(
+        verbose_metrics, base_metrics,
+        "EXPLAIN VERBOSE must not trigger any additional source, pivot, or binding requests"
+    );
+    assert!(verbose_out.contains("== Input Unified Plan =="));
+    assert!(verbose_out.contains("== Planning Steps =="));
+    assert!(verbose_out.contains("-- DesugarPlan (scope="));
+    assert!(verbose_out.contains("-- CheckTypes (scope="));
+    assert!(verbose_out.contains("-- OptimizeProjections (scope="));
+    assert!(verbose_out.contains("-- ValidateExchanges (scope="));
+    assert!(verbose_out.contains("== Backend Physical Optimization =="));
+    assert!(verbose_out.contains("  backend: "));
+
+    // 2. Codegen mode without runner, with healthy runner, and with runner error.
+    let (codegen_no_runner, codegen_metrics) = explain_plan_with_metrics(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &query,
+        spec::ExplainMode::Codegen,
+    )
+    .await?;
+    assert_eq!(codegen_metrics, base_metrics);
+    assert!(codegen_no_runner.contains("Whole-stage codegen is not supported."));
+    assert!(!codegen_no_runner.contains("== Distributed Plan =="));
+
+    let session_ok = create_test_context()?;
+    session_ok
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(JobService::new(Box::new(MockJobRunner {
+            fail_explain: false,
+        }))));
+    let simple_query = parse_sql("SELECT abs(-5) AS v")?;
+    let (codegen_with_runner, _) = explain_plan_with_metrics(
+        &session_ok,
+        &config,
+        Arc::clone(&kernels),
+        &simple_query,
+        spec::ExplainMode::Codegen,
+    )
+    .await?;
+    assert!(codegen_with_runner.contains("Whole-stage codegen is not supported."));
+    assert!(codegen_with_runner.contains("== Distributed Plan =="));
+    assert!(codegen_with_runner.contains("MockDistributedStage[0]"));
+
+    let session_err = create_test_context()?;
+    session_err
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(JobService::new(Box::new(MockJobRunner {
+            fail_explain: true,
+        }))));
+    let (codegen_runner_err, _) = explain_plan_with_metrics(
+        &session_err,
+        &config,
+        Arc::clone(&kernels),
+        &simple_query,
+        spec::ExplainMode::Codegen,
+    )
+    .await?;
+    assert!(codegen_runner_err.contains("== Distributed Plan =="));
+    assert!(codegen_runner_err.contains("Distributed plan error:"));
+    assert!(codegen_runner_err.contains("mock runner explain failure"));
+
+    Ok(())
+}

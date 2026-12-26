@@ -16,8 +16,8 @@ use sail_plan_core::graph::{
 };
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
 use sail_plan_engine::schedule::{
-    AnalyzedPlan, PhysicalPlan, PlanningOutput, PlanningProgress, ScheduleMode, advance, resume,
-    start,
+    AnalyzedPlan, PhysicalPlan, PlanningOutput, PlanningProgress, PlanningStep, ScheduleMode,
+    advance, resume, start, start_observable,
 };
 
 use crate::config::ServicePlanConfig;
@@ -29,6 +29,34 @@ use crate::services::{
     bind_function_request, discover_function_request, plan_scan_read_request,
     resolve_pivot_request, resolve_source_request,
 };
+
+/// External request counts observed during a single `PlanningOperation`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanningMetrics {
+    pub source_requests: usize,
+    pub discovery_requests: usize,
+    pub pivot_requests: usize,
+    pub function_bind_requests: usize,
+    pub scan_read_requests: usize,
+}
+
+/// Observation options controlling which read-only graph snapshots are captured during
+/// single-operation compilation for EXPLAIN or tracing (D16).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExplainObservationOptions {
+    pub capture_input: bool,
+    pub capture_analyzed: bool,
+    pub record_steps: bool,
+}
+
+/// Output of compiling a plan through one observable `PlanningOperation`.
+pub struct ObservedCompiledPlan {
+    pub compiled: CompiledPlan,
+    pub input_graph: Option<String>,
+    pub analyzed_graph: Option<String>,
+    pub steps: Vec<(PlanningStep, String)>,
+    pub metrics: PlanningMetrics,
+}
 
 /// Result of compiling a query plan through the unified engine into an opaque `PhysicalPlan`
 /// paired with its `ExecutionLease` and `FunctionKernels` (D12).
@@ -126,9 +154,31 @@ pub async fn analyze_spec(
 /// Runs the full compilation schedule inside `op` and builds an `ExecutionLease` for reachable
 /// bindings.
 pub async fn compile_spec_with_operation(
-    mut op: PlanningOperation,
+    op: PlanningOperation,
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
+    Ok(compile_spec_observed_with_operation(
+        op,
+        plan,
+        ExplainObservationOptions::default(),
+        crate::explain::format_graph_tree,
+    )
+    .await?
+    .compiled)
+}
+
+/// Runs the full compilation schedule inside one `PlanningOperation`, optionally capturing
+/// read-only intermediate views (`input`, `analyzed`, and per-rule `PlanningStep`s) without
+/// duplicating analysis or external host requests (D16).
+pub async fn compile_spec_observed_with_operation<F>(
+    mut op: PlanningOperation,
+    plan: &spec::Plan,
+    options: ExplainObservationOptions,
+    mut render_graph: F,
+) -> PlanServiceResult<ObservedCompiledPlan>
+where
+    F: FnMut(&PlanGraph) -> String + Send,
+{
     let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
     let resolved_plan =
@@ -137,7 +187,52 @@ pub async fn compile_spec_with_operation(
     let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
     let (graph, origins) =
         translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)?;
-    compile_graph_with_operation(op, origins, graph).await
+    let input_graph = options.capture_input.then(|| render_graph(&graph));
+    let observable = options.capture_analyzed || options.record_steps;
+    let mut analyzed_graph: Option<String> = None;
+    let mut steps: Vec<(PlanningStep, String)> = Vec::new();
+    let mut metrics = PlanningMetrics::default();
+    let output = drive_schedule_observed(
+        &mut op,
+        &origins,
+        ScheduleMode::Compile,
+        observable,
+        graph,
+        &mut metrics,
+        &mut |step, current_graph| {
+            if options.capture_analyzed && step.rule == "CheckTypes" {
+                analyzed_graph = Some(render_graph(current_graph));
+            }
+            if options.record_steps {
+                steps.push((step.clone(), render_graph(current_graph)));
+            }
+        },
+    )
+    .await?;
+    let plan: PhysicalPlan = match output {
+        PlanningOutput::Physical(plan) => plan,
+        PlanningOutput::Analyzed(_) => {
+            return Err(PlanServiceError::InvalidInput(
+                "expected physical plan output from Compile schedule".to_string(),
+            ));
+        }
+    };
+    let reachable = collect_reachable_resources(plan.graph())?;
+    let lease = op.registry.into_execution_lease(&reachable)?;
+    let output_schema = compute_plan_output_schema(&plan, &lease)?;
+    Ok(ObservedCompiledPlan {
+        compiled: CompiledPlan {
+            plan,
+            lease,
+            kernels: op.kernels,
+            output_schema,
+            origins,
+        },
+        input_graph,
+        analyzed_graph,
+        steps,
+        metrics,
+    })
 }
 
 /// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`.
@@ -167,8 +262,26 @@ pub(crate) async fn compile_graph_with_operation(
     })
 }
 
-/// Runs the full compilation schedule on `plan`, builds an `ExecutionLease` for reachable bindings,
-/// and validates the result through `AdmittedPlan::try_new`.
+/// Runs the full compilation schedule on `plan` and returns both the compiled plan and external
+/// request metrics (used by tests comparing traced vs untraced runs).
+pub async fn compile_spec_with_metrics(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<(CompiledPlan, PlanningMetrics)> {
+    let op = PlanningOperation::new(context, config, kernels);
+    let observed = compile_spec_observed_with_operation(
+        op,
+        plan,
+        ExplainObservationOptions::default(),
+        crate::explain::format_graph_tree,
+    )
+    .await?;
+    Ok((observed.compiled, observed.metrics))
+}
+
+/// Runs the full compilation schedule on `plan` and builds an `ExecutionLease` for reachable bindings.
 pub async fn compile_spec(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -188,10 +301,44 @@ fn drive_schedule<'a>(
     Box<dyn std::future::Future<Output = PlanServiceResult<PlanningOutput>> + Send + 'a>,
 > {
     Box::pin(async move {
-        let mut progress = start(mode, graph);
+        let mut metrics = PlanningMetrics::default();
+        drive_schedule_observed(
+            op,
+            origins,
+            mode,
+            false,
+            graph,
+            &mut metrics,
+            &mut |_, _| {},
+        )
+        .await
+    })
+}
+
+fn drive_schedule_observed<'a, F>(
+    op: &'a mut PlanningOperation,
+    origins: &'a OriginMap,
+    mode: ScheduleMode,
+    observable: bool,
+    graph: PlanGraph,
+    metrics: &'a mut PlanningMetrics,
+    on_step: &'a mut F,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = PlanServiceResult<PlanningOutput>> + Send + 'a>,
+>
+where
+    F: FnMut(&PlanningStep, &PlanGraph) + Send,
+{
+    Box::pin(async move {
+        let mut progress = if observable {
+            start_observable(mode, graph)
+        } else {
+            start(mode, graph)
+        };
         loop {
             match progress {
-                PlanningProgress::Advanced { state, .. } => {
+                PlanningProgress::Advanced { state, step } => {
+                    on_step(&step, state.graph());
                     progress = advance(state);
                 }
                 PlanningProgress::Suspended {
@@ -202,7 +349,7 @@ fn drive_schedule<'a>(
                     for scope in retired_scopes {
                         op.retire_scope(scope.0);
                     }
-                    let responses = fulfill_requests(op, requests).await?;
+                    let responses = fulfill_requests(op, requests, metrics).await?;
                     progress = resume(state, responses);
                 }
                 PlanningProgress::Complete(output) => return Ok(output),
@@ -217,11 +364,13 @@ fn drive_schedule<'a>(
 async fn fulfill_requests(
     op: &mut PlanningOperation,
     requests: Vec<Request>,
+    metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<Vec<Response>> {
     let mut responses = Vec::with_capacity(requests.len());
     for request in requests {
         let payload = match &request.payload {
             RequestPayload::ResolveSource(source_request) => {
+                metrics.source_requests += 1;
                 let resolved = resolve_source_request(
                     &op.context,
                     &op.config,
@@ -236,6 +385,7 @@ async fn fulfill_requests(
                 ResponsePayload::SourceResolved(resolved)
             }
             RequestPayload::DiscoverFunction(discover_request) => {
+                metrics.discovery_requests += 1;
                 let capabilities = discover_function_request(
                     &op.context,
                     op.kernels.as_ref(),
@@ -245,10 +395,12 @@ async fn fulfill_requests(
                 ResponsePayload::FunctionDiscovered(capabilities)
             }
             RequestPayload::ResolvePivot(pivot_request) => {
+                metrics.pivot_requests += 1;
                 let resolved = resolve_pivot_request(op, pivot_request).await?;
                 ResponsePayload::PivotResolved(resolved)
             }
             RequestPayload::BindFunction(function_request) => {
+                metrics.function_bind_requests += 1;
                 let bound = bind_function_request(
                     &op.context,
                     &op.config,
@@ -262,6 +414,7 @@ async fn fulfill_requests(
                 ResponsePayload::FunctionBound(bound)
             }
             RequestPayload::PlanScanRead(read_request) => {
+                metrics.scan_read_requests += 1;
                 let planned =
                     plan_scan_read_request(&op.registry, op.kernels.as_ref(), read_request)?;
                 ResponsePayload::ScanReadPlanned(planned)

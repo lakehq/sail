@@ -15,33 +15,65 @@ use sail_plan_backend::datafusion::{
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{Deferred, PlanGraph, PlanRoot, RelationId, RelationKind};
 
-use crate::compile::{analyze_spec_with_operation, compile_spec_with_operation};
+use crate::compile::{
+    ExplainObservationOptions, PlanningMetrics, compile_spec_observed_with_operation,
+};
 use crate::config::ServicePlanConfig;
 use crate::error::PlanServiceResult;
 use crate::execute::optimize_physical_plan;
 use crate::operation::PlanningOperation;
 
-/// Renders human-readable EXPLAIN output for a unified query plan within a single
-/// `PlanningOperation` snapshot without executing the plan.
-pub async fn explain_plan_with_operation(
+/// Renders human-readable EXPLAIN output and returns external request metrics from a single
+/// `PlanningOperation` without duplicating analysis or executing the plan (D16).
+pub async fn explain_plan_with_operation_and_metrics(
     op: PlanningOperation,
     plan: &spec::Plan,
     mode: spec::ExplainMode,
-) -> PlanServiceResult<String> {
+) -> PlanServiceResult<(String, PlanningMetrics)> {
     let context = op.context.clone();
-    let mut analyze_op = op.child();
-    let (analyzed, _origins) = analyze_spec_with_operation(&mut analyze_op, plan).await?;
-    drop(analyze_op);
-    let compiled = compile_spec_with_operation(op, plan).await?;
+    let options = match mode {
+        spec::ExplainMode::Unspecified | spec::ExplainMode::Simple | spec::ExplainMode::Codegen => {
+            ExplainObservationOptions::default()
+        }
+        spec::ExplainMode::Extended
+        | spec::ExplainMode::Cost
+        | spec::ExplainMode::Formatted
+        | spec::ExplainMode::Analyze => ExplainObservationOptions {
+            capture_input: false,
+            capture_analyzed: true,
+            record_steps: false,
+        },
+        spec::ExplainMode::Verbose => ExplainObservationOptions {
+            capture_input: true,
+            capture_analyzed: true,
+            record_steps: true,
+        },
+    };
+    let observed =
+        compile_spec_observed_with_operation(op, plan, options, format_graph_tree).await?;
+    let compiled = observed.compiled;
     let state = context.state();
-    let (execution_plan, exit_schema) = build_execution_plan_for_optimization(
+    let (raw_execution_plan, exit_schema) = build_execution_plan_for_optimization(
         &compiled.plan,
         compiled.lease(),
         compiled.kernels(),
         &state,
     )
     .await?;
-    let execution_plan = optimize_physical_plan(execution_plan, &state)?;
+    let backend_rule_names: Vec<String> = if matches!(mode, spec::ExplainMode::Verbose) {
+        if raw_execution_plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
+            Vec::new()
+        } else {
+            state
+                .physical_optimizers()
+                .iter()
+                .map(|rule| rule.name().to_string())
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    let execution_plan = optimize_physical_plan(raw_execution_plan, &state)?;
     let execution_plan = finalize_execution_plan_output(
         &compiled.plan,
         compiled.output_schema().as_ref(),
@@ -78,17 +110,71 @@ pub async fn explain_plan_with_operation(
         spec::ExplainMode::Extended
         | spec::ExplainMode::Cost
         | spec::ExplainMode::Formatted
-        | spec::ExplainMode::Verbose
         | spec::ExplainMode::Analyze => {
+            let analyzed_display = observed
+                .analyzed_graph
+                .unwrap_or_else(|| format_graph_tree(compiled.graph()));
             let _ = writeln!(output, "== Analyzed Unified Plan ==");
-            let _ = write!(output, "{}", format_graph_tree(analyzed.graph()));
+            let _ = write!(output, "{analyzed_display}");
             let _ = writeln!(output, "\n== Optimized Physical Unified Plan ==");
             let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
             let _ = writeln!(output, "\n== Execution Plan ==");
             let _ = write!(output, "{physical_display}");
         }
+        spec::ExplainMode::Verbose => {
+            if let Some(input_display) = observed.input_graph {
+                let _ = writeln!(output, "== Input Unified Plan ==");
+                let _ = write!(output, "{input_display}");
+            }
+            let _ = writeln!(output, "\n== Planning Steps ==");
+            for (step, rendered) in &observed.steps {
+                let _ = writeln!(output, "-- {} (scope={}) --", step.rule, step.scope.0);
+                let _ = write!(output, "{rendered}");
+            }
+            let analyzed_display = observed
+                .analyzed_graph
+                .unwrap_or_else(|| format_graph_tree(compiled.graph()));
+            let _ = writeln!(output, "\n== Analyzed Unified Plan ==");
+            let _ = write!(output, "{analyzed_display}");
+            let _ = writeln!(output, "\n== Optimized Physical Unified Plan ==");
+            let _ = write!(output, "{}", format_graph_tree(compiled.graph()));
+            let _ = writeln!(output, "\n== Backend Physical Optimization ==");
+            if backend_rule_names.is_empty() {
+                let _ = writeln!(output, "(none)");
+            } else {
+                for rule_name in &backend_rule_names {
+                    let _ = writeln!(output, "  backend: {rule_name}");
+                }
+            }
+            let _ = writeln!(output, "\n== Execution Plan ==");
+            let _ = write!(output, "{physical_display}");
+        }
     }
-    Ok(output)
+    Ok((output, observed.metrics))
+}
+
+/// Renders human-readable EXPLAIN output for a unified query plan within a single
+/// `PlanningOperation` snapshot without duplicating analysis or executing the plan.
+pub async fn explain_plan_with_operation(
+    op: PlanningOperation,
+    plan: &spec::Plan,
+    mode: spec::ExplainMode,
+) -> PlanServiceResult<String> {
+    Ok(explain_plan_with_operation_and_metrics(op, plan, mode)
+        .await?
+        .0)
+}
+
+/// Renders human-readable EXPLAIN output and returns external request metrics without executing.
+pub async fn explain_plan_with_metrics(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+    mode: spec::ExplainMode,
+) -> PlanServiceResult<(String, PlanningMetrics)> {
+    let op = PlanningOperation::new(context, config, kernels);
+    explain_plan_with_operation_and_metrics(op, plan, mode).await
 }
 
 /// Renders human-readable EXPLAIN output for a unified query plan without executing it.
@@ -103,7 +189,7 @@ pub async fn explain_plan(
     explain_plan_with_operation(op, plan, mode).await
 }
 
-fn format_graph_tree(graph: &PlanGraph) -> String {
+pub(crate) fn format_graph_tree(graph: &PlanGraph) -> String {
     let mut output = String::new();
     match graph.root() {
         PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut output),
