@@ -26,13 +26,14 @@ pub struct CompiledPlan {
     pub origins: OriginMap,
 }
 
-/// Runs the analysis-only schedule on `plan`, releasing all provisional resources on completion.
-pub async fn analyze_spec(
+/// Runs the analysis-only schedule on `plan`, returning the analyzed plan, origin map, and
+/// live `ResourceRegistry` containing pinned providers.
+pub(crate) async fn analyze_spec_with_registry(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
-) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
+) -> PlanServiceResult<(AnalyzedPlan, OriginMap, ResourceRegistry)> {
     let plan_context = config.next_plan_context();
     let qualified_plan = qualify_write_target_in_plan(context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
@@ -56,14 +57,26 @@ pub async fn analyze_spec(
         graph,
     )
     .await?;
-    // Release all provisional resources for portable analysis results.
-    drop(registry);
     match output {
-        PlanningOutput::Analyzed(analyzed) => Ok((analyzed, origins)),
+        PlanningOutput::Analyzed(analyzed) => Ok((analyzed, origins, registry)),
         PlanningOutput::Dispatch(_) => Err(PlanServiceError::InvalidInput(
             "expected analyzed output from Analyze schedule".to_string(),
         )),
     }
+}
+
+/// Runs the analysis-only schedule on `plan`, releasing all provisional resources on completion.
+pub async fn analyze_spec(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    plan: &spec::Plan,
+) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
+    let (analyzed, origins, registry) =
+        analyze_spec_with_registry(context, config, kernels, plan).await?;
+    // Release all provisional resources for portable analysis results.
+    drop(registry);
+    Ok((analyzed, origins))
 }
 
 /// Runs the full compilation schedule on `plan`, builds an `ExecutionLease` for reachable bindings,

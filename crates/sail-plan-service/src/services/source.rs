@@ -1071,8 +1071,44 @@ impl SourceResolutionContext<'_> {
         expr: &spec::Expr,
     ) -> PlanServiceResult<datafusion_common::ScalarValue> {
         use arrow::record_batch::RecordBatchOptions;
+        use datafusion::physical_plan::execute_stream;
+        use futures::TryStreamExt;
+        use sail_plan_backend::datafusion::build_execution_plan;
         use sail_plan_backend::kernel::build_physical_expression;
         use sail_plan_core::graph::{PlanRoot, RelationKind, SelectItem};
+
+        if crate::services::dml::spec_expr_has_subquery(expr) {
+            let query = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+                input: None,
+                expressions: vec![expr.clone()],
+            }));
+            let compiled = Box::pin(crate::compile::compile_spec(
+                self.context,
+                self.config,
+                Arc::clone(&self.kernels),
+                &query,
+            ))
+            .await?;
+            let state = self.context.state();
+            let physical = build_execution_plan(&compiled.admitted, &state).await?;
+            let physical = crate::execute::optimize_physical_plan(physical, &state)?;
+            let mut stream = execute_stream(physical, self.context.task_ctx())?;
+            let mut result = None;
+            while let Some(batch) = stream.try_next().await? {
+                if batch.num_rows() > 0 && batch.num_columns() > 0 {
+                    result = Some(
+                        datafusion_common::ScalarValue::try_from_array(batch.column(0), 0)
+                            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
+                    );
+                    break;
+                }
+            }
+            return result.ok_or_else(|| {
+                PlanServiceError::InvalidInput(
+                    "time travel expression produced no value".to_string(),
+                )
+            });
+        }
 
         let proj_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
             input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
@@ -1139,14 +1175,16 @@ impl SourceResolutionContext<'_> {
         mut options: Vec<(String, String)>,
         explicit_schema: Option<arrow_schema::Schema>,
     ) -> PlanServiceResult<ExternalSourceDescription> {
-        options.extend(self.selector_options(&format, None).await?);
+        let selector_opts = self.selector_options(&format, None).await?;
+        let temporal_tag = format_temporal_selector_tag(&selector_opts);
+        options.extend(selector_opts);
         let identifier = paths.join(",");
         let meta_tag = metadata_selector_tag(metadata_references);
         let has_explicit_schema = explicit_schema.is_some();
         let acquisition_key = SnapshotAcquisitionKey {
             format: format.clone(),
             identifier: identifier.clone(),
-            selector: format!("{}{meta_tag}", self.selector_key),
+            selector: format!("{}{temporal_tag}{meta_tag}", self.selector_key),
         };
 
         let mut hidden_columns = Vec::new();
@@ -1183,16 +1221,18 @@ impl SourceResolutionContext<'_> {
             let provider =
                 DataSourceScanAdapter::into_pinned_provider(Arc::clone(&data_source), table_source);
             let arrow_schema = provider.schema();
+            let snapshot_version = (!temporal_tag.is_empty() || self.selector_key != "latest")
+                .then(|| format!("{}{temporal_tag}", self.selector_key));
             let binding_key = ResourceBindingKey {
                 format,
                 identifier,
-                snapshot_version: None,
+                snapshot_version: snapshot_version.clone(),
             };
             let pinned = PinnedSource {
                 binding_key,
                 provider,
                 arrow_schema,
-                snapshot_version: None,
+                snapshot_version,
             };
             if hidden_columns.is_empty() && !has_explicit_schema {
                 registry.pins().get_or_insert(acquisition_key, pinned)
@@ -1436,10 +1476,11 @@ impl SourceResolutionContext<'_> {
                 }
                 let format = format.to_ascii_lowercase();
                 let temporal_options = self.selector_options(&format, Some(attachments)).await?;
+                let temporal_tag = format_temporal_selector_tag(&temporal_options);
                 let acquisition_key = SnapshotAcquisitionKey {
                     format: format.clone(),
                     identifier: identifier.clone(),
-                    selector: self.selector_key.clone(),
+                    selector: format!("{}{temporal_tag}", self.selector_key),
                 };
                 let pinned_pair = if attachments.metadata_references.is_empty()
                     && let Some(existing) = registry.pins().get(&acquisition_key)
@@ -1521,16 +1562,19 @@ impl SourceResolutionContext<'_> {
                         table_source,
                     );
                     let arrow_schema = provider.schema();
+                    let snapshot_version = (!temporal_tag.is_empty()
+                        || self.selector_key != "latest")
+                        .then(|| format!("{}{temporal_tag}", self.selector_key));
                     let binding_key = ResourceBindingKey {
                         format,
                         identifier,
-                        snapshot_version: None,
+                        snapshot_version: snapshot_version.clone(),
                     };
                     let pinned = PinnedSource {
                         binding_key,
                         provider,
                         arrow_schema,
-                        snapshot_version: None,
+                        snapshot_version,
                     };
                     if added_hidden.is_empty() {
                         (
@@ -2568,6 +2612,22 @@ fn option_pairs(options: &[DecodedSourceOption]) -> Vec<(String, String)> {
         .iter()
         .map(|option| (option.key.clone(), option.value.clone()))
         .collect()
+}
+
+fn format_temporal_selector_tag(options: &[(String, String)]) -> String {
+    if options.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("|temporal:");
+    for (i, (k, v)) in options.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
 }
 
 fn selector_tag(selector: &SnapshotLookupSelector) -> String {

@@ -145,6 +145,17 @@ fn build_physical_expression_inner(
                 "unbound column reference in physical expression".to_string(),
             )),
         },
+        ExpressionKind::OuterReference { attribute } => {
+            let sentinel = format!("__sail_outer_{}", attribute.0);
+            if let Ok(position) = input_schema.index_of(&sentinel) {
+                Ok(Arc::new(Column::new(&sentinel, position)))
+            } else {
+                Err(PlanBackendError::Admission(format!(
+                    "unresolved outer reference attribute {} in physical expression",
+                    attribute.0
+                )))
+            }
+        }
         ExpressionKind::Unary {
             operator,
             expression: child,
@@ -624,6 +635,7 @@ fn build_physical_expression_inner(
                 arrow_schema::DataType::Utf8,
                 false,
             ));
+            let is_nullable = child_field.is_nullable() || return_field.is_nullable();
             Ok(Arc::new(
                 datafusion_physical_expr::ScalarFunctionExpr::new(
                     "get_field",
@@ -632,7 +644,7 @@ fn build_physical_expression_inner(
                     return_field,
                     Arc::new(datafusion::config::ConfigOptions::default()),
                 )
-                .with_nullable(child_field.is_nullable()),
+                .with_nullable(is_nullable),
             ))
             .map(|e| {
                 let _ = name_field;

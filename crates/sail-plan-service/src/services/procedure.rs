@@ -7,11 +7,16 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::DataType;
 use async_trait::async_trait;
+use datafusion::catalog::Session;
+use datafusion::datasource::{TableProvider, TableType, provider_as_source};
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::expressions::Column as PhysicalColumn;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, execute_stream};
 use datafusion::prelude::SessionContext;
 use datafusion_common::ScalarValue;
+use datafusion_expr::{Expr, LogicalPlanBuilder};
 use futures::TryStreamExt;
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
@@ -491,7 +496,9 @@ async fn plan_lake_procedure(
     };
 
     if let LakeProcedurePlanningTarget::Table {
-        info, predicates, ..
+        info,
+        predicates,
+        input,
     } = &mut planning_target
     {
         if !config.lakehouse_options.is_empty() {
@@ -503,6 +510,47 @@ async fn plan_lake_procedure(
             info.options.push(OptionLayer::OptionList { items });
         }
         for parameter in &call.invocation.procedure.parameters {
+            if parameter.data_type == LakeProcedureDataType::RelationName {
+                if let Some(LakeProcedureValue::Utf8(name)) =
+                    call.invocation.argument(&parameter.name)
+                {
+                    if input.is_some() {
+                        return Err(PlanServiceError::InvalidInput(
+                            "A procedure can have only one relational input".to_string(),
+                        ));
+                    }
+                    let ast_name = sail_sql_analyzer::parser::parse_object_name(name)
+                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                    let spec_name = sail_sql_analyzer::expression::from_ast_object_name(ast_name)
+                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                    let table = spec::ReadNamedTable {
+                        name: spec_name,
+                        temporal: None,
+                        sample: None,
+                        options: vec![],
+                    };
+                    let relation = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Read {
+                        read_type: spec::ReadType::NamedTable(Box::new(table)),
+                        is_streaming: false,
+                    }));
+                    let compiled = Box::pin(compile_spec(
+                        context,
+                        config,
+                        Arc::clone(&kernels),
+                        &relation,
+                    ))
+                    .await?;
+                    let state = context.state();
+                    let physical = build_execution_plan(&compiled.admitted, &state).await?;
+                    let physical = crate::execute::optimize_physical_plan(physical, &state)?;
+                    let provider = Arc::new(ExecutionPlanTableProvider { plan: physical });
+                    let logical =
+                        LogicalPlanBuilder::scan(name.clone(), provider_as_source(provider), None)?
+                            .build()?;
+                    *input = Some(Box::new(logical));
+                }
+                continue;
+            }
             if parameter.data_type != LakeProcedureDataType::SqlPredicate {
                 continue;
             }
@@ -542,6 +590,58 @@ async fn plan_lake_procedure(
         reservation: location_reservation,
     });
     Ok((output_schema, effect, builder))
+}
+
+struct ExecutionPlanTableProvider {
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+impl std::fmt::Debug for ExecutionPlanTableProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionPlanTableProvider")
+            .field("schema", &self.plan.schema())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl TableProvider for ExecutionPlanTableProvider {
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        self.plan.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Temporary
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        if let Some(indices) = projection {
+            let schema = self.plan.schema();
+            let exprs = indices
+                .iter()
+                .map(|&idx| {
+                    let field = schema.field(idx);
+                    (
+                        Arc::new(PhysicalColumn::new(field.name(), idx))
+                            as Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+                        field.name().clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok(Arc::new(ProjectionExec::try_new(
+                exprs,
+                Arc::clone(&self.plan),
+            )?))
+        } else {
+            Ok(Arc::clone(&self.plan))
+        }
+    }
 }
 
 struct LakeProcedureBuilder {

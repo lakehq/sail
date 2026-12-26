@@ -22,7 +22,10 @@ use datafusion_common::{DataFusionError, ScalarValue};
 use futures::TryStreamExt;
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
-use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
+use sail_catalog::lakehouse::{
+    DeltaInPlaceReplaceRequest, ExistingDeltaReplaceTarget, ResolveLakehouseTableRequest,
+    TableAccessPurpose,
+};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableOptions,
@@ -41,13 +44,17 @@ use sail_common_datafusion::catalog::{
     UnifiedViewCapturedSource,
 };
 use sail_common_datafusion::column_features::ColumnFeatures;
+use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
-    DataSourceRegistry, OptionLayer, PhysicalSinkInfo, SinkMode, SourceInfo,
+    DataSourceRegistry, OptionLayer, PhysicalSinkInfo, SinkMode, SourceInfo, TableDefinitionReplace,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::LakeSourceCreateTableColumn;
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::session::job::JobService;
+use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::partition_write::format_partition_scalar_value;
+use sail_data_source::parse_absolute_directory_url;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::remote_checkpoint::{
     RemoteCheckpointCommitExec, RemoteCheckpointWriteExec, checkpoint_storage_schema,
@@ -817,7 +824,11 @@ pub async fn resolve_command_action(
                     "CLUSTER BY is only supported for Delta Lake tables".to_string(),
                 ));
             }
-            let schema = Arc::new(arrow_schema::Schema::empty());
+            let schema = if format.eq_ignore_ascii_case("delta") {
+                CommandOutput::Count.schema()
+            } else {
+                Arc::new(arrow_schema::Schema::empty())
+            };
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(DeferredWriteBuilder {
                 action: WriteAction::CreateTableAsSelect {
                     table: table.clone(),
@@ -1342,6 +1353,17 @@ async fn resolve_create_or_replace_location_with_reservation(
     Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
 )> {
     if let Some(loc) = explicit_location {
+        if is_replace
+            && let Ok(status) = manager.get_table(table.parts()).await
+            && let TableKind::Table {
+                format: existing_format,
+                location: Some(existing_loc),
+                ..
+            } = status.kind
+            && same_write_location(&existing_format, loc, &existing_loc).unwrap_or(false)
+        {
+            return Ok((existing_loc, None));
+        }
         return Ok((loc.to_string(), None));
     }
     if is_replace
@@ -1354,6 +1376,28 @@ async fn resolve_create_or_replace_location_with_reservation(
         return Ok((existing_loc, None));
     }
     resolve_default_table_location_with_reservation(manager, config, table).await
+}
+
+fn same_write_location(format: &str, left: &str, right: &str) -> PlanServiceResult<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    if format.eq_ignore_ascii_case("iceberg") {
+        let left_url = parse_absolute_directory_url(left).ok_or_else(|| {
+            PlanServiceError::InvalidInput(format!(
+                "Iceberg table location must be an absolute path or URL: {left}"
+            ))
+        })?;
+        let right_url = parse_absolute_directory_url(right).ok_or_else(|| {
+            PlanServiceError::InvalidInput(format!(
+                "Iceberg table location must be an absolute path or URL: {right}"
+            ))
+        })?;
+        Ok(left_url == right_url)
+    } else {
+        same_catalog_write_location(left, right)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))
+    }
 }
 
 pub(crate) async fn resolve_default_table_location(
@@ -4060,6 +4104,22 @@ impl std::fmt::Debug for DeferredWriteExec {
     }
 }
 
+fn deferred_write_output_schema(
+    action: &WriteAction,
+    config: &ServicePlanConfig,
+) -> Arc<arrow_schema::Schema> {
+    if let WriteAction::CreateTableAsSelect { definition, .. } = action {
+        let format = table_file_format_string(
+            definition.file_format.as_ref(),
+            &config.default_table_file_format,
+        );
+        if format.eq_ignore_ascii_case("delta") {
+            return CommandOutput::Count.schema();
+        }
+    }
+    Arc::new(arrow_schema::Schema::empty())
+}
+
 impl DeferredWriteExec {
     fn new(
         input: Arc<dyn ExecutionPlan>,
@@ -4068,7 +4128,7 @@ impl DeferredWriteExec {
         context: SessionContext,
         kernels: Arc<dyn FunctionKernels>,
     ) -> Self {
-        let schema = Arc::new(arrow_schema::Schema::empty());
+        let schema = deferred_write_output_schema(&action, &config);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(1),
@@ -4149,8 +4209,8 @@ impl ExecutionPlan for DeferredWriteExec {
         let config = self.config.clone();
         let session_ctx = self.context.clone();
         let kernels = Arc::clone(&self.kernels);
-        let empty_schema = Arc::new(arrow_schema::Schema::empty());
-        let stream_schema = Arc::clone(&empty_schema);
+        let output_schema = Arc::clone(self.properties.equivalence_properties().schema());
+        let stream_schema = Arc::clone(&output_schema);
         let stream = futures::stream::once(async move {
             let writer_plan =
                 prepare_physical_writer(&session_ctx, &task_ctx, &config, kernels, input, action)
@@ -4165,8 +4225,23 @@ impl ExecutionPlan for DeferredWriteExec {
             } else {
                 execute_stream(writer_plan, task_ctx)?
             };
-            while writer_stream.try_next().await?.is_some() {}
-            Ok(RecordBatch::new_empty(empty_schema))
+            if output_schema.fields().is_empty() {
+                while writer_stream.try_next().await?.is_some() {}
+                Ok(RecordBatch::new_empty(output_schema))
+            } else {
+                let mut batches = Vec::new();
+                while let Some(batch) = writer_stream.try_next().await? {
+                    if batch.num_rows() > 0 && batch.schema() == output_schema {
+                        batches.push(batch);
+                    }
+                }
+                if batches.is_empty() {
+                    Ok(RecordBatch::new_empty(output_schema))
+                } else {
+                    arrow::compute::concat_batches(&output_schema, &batches)
+                        .map_err(DataFusionError::from)
+                }
+            }
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             stream_schema,
@@ -5485,15 +5560,25 @@ async fn prepare_physical_writer(
                     .map(|name| name.clone().into())
                     .collect::<Vec<Vec<String>>>()
             });
-            let properties =
+            let mut properties =
                 filter_create_table_properties(&format, definition.properties, &definition.options);
+            if format.eq_ignore_ascii_case("iceberg")
+                && let Some(comment) = definition.comment.as_ref()
+            {
+                properties.retain(|(k, _)| k != "comment");
+                properties.push(("comment".to_string(), comment.clone()));
+            }
+            let mut ctas_options = definition.options;
+            if definition.location.is_some() {
+                ctas_options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+            }
             validate_write_options_before_create(
                 session_ctx,
                 &state,
                 config,
                 &format,
                 &properties,
-                &definition.options,
+                &ctas_options,
                 definition.mode.is_replace(),
             )?;
             let table_parts: Vec<String> = table.into();
@@ -5501,27 +5586,29 @@ async fn prepare_physical_writer(
             if definition.mode == spec::CreateTableMode::CreateIfNotExists
                 && manager.get_table(&table_parts).await.is_ok()
             {
+                let empty_schema = if format.eq_ignore_ascii_case("delta") {
+                    CommandOutput::Count.schema()
+                } else {
+                    Arc::new(arrow_schema::Schema::empty())
+                };
                 return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-                    Arc::new(arrow_schema::Schema::empty()),
+                    empty_schema,
                 )));
             }
             let create_options = CreateTableOptions {
-                columns,
-                comment: definition.comment,
+                columns: columns.clone(),
+                comment: definition.comment.clone(),
                 constraints: Vec::new(),
                 location: Some(location.clone()),
                 format: format.clone(),
                 partition_by: partition_by.clone(),
                 sort_by: Vec::new(),
                 bucket_by: None,
-                cluster_by,
+                cluster_by: cluster_by.clone(),
                 mode: definition.mode,
                 properties: properties.clone(),
                 is_external: definition.external
-                    || spec::has_path_or_location(
-                        definition.location.as_deref(),
-                        &definition.options,
-                    ),
+                    || spec::has_path_or_location(definition.location.as_deref(), &ctas_options),
                 is_write_precondition: true,
             };
             if format.eq_ignore_ascii_case("iceberg")
@@ -5535,7 +5622,7 @@ async fn prepare_physical_writer(
                     )
                     .await?
             {
-                return build_streaming_writer(
+                return build_streaming_writer_with_cluster(
                     session_ctx,
                     &state,
                     config,
@@ -5547,16 +5634,45 @@ async fn prepare_physical_writer(
                         mode: spec::SaveMode::Overwrite,
                     },
                     properties,
-                    definition.options,
+                    ctas_options,
                     partition_by,
                     lakehouse_table,
                     false,
+                    cluster_by,
+                )
+                .await;
+            }
+            if format.eq_ignore_ascii_case("delta")
+                && definition.mode.is_replace()
+                && let Some((out_path, lakehouse_table, replacement)) =
+                    try_prepare_delta_in_place_replace(
+                        manager.as_ref(),
+                        &table_parts,
+                        &create_options,
+                        &properties,
+                    )
+                    .await?
+            {
+                return build_streaming_writer_with_cluster(
+                    session_ctx,
+                    &state,
+                    config,
+                    input,
+                    format,
+                    out_path,
+                    SinkMode::ReplaceTableDefinition(Box::new(replacement)),
+                    properties,
+                    ctas_options,
+                    partition_by,
+                    Some(lakehouse_table),
+                    false,
+                    cluster_by,
                 )
                 .await;
             }
             let create_cmd = CatalogCommand::CreateTable {
                 table: table_parts.clone(),
-                options: create_options,
+                options: create_options.clone(),
             };
             create_cmd
                 .execute(task_ctx.as_ref(), manager.as_ref())
@@ -5574,16 +5690,31 @@ async fn prepare_physical_writer(
                     properties,
                     ..
                 } => (format.to_ascii_lowercase(), loc, partition_by, properties),
-                _ => (format, location, partition_by, properties),
+                _ => (format, location, partition_by, properties.clone()),
             };
             let lakehouse_table =
                 resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts).await;
-            let ctas_sink_mode = if definition.mode.is_replace() {
+            let ctas_sink_mode = if out_format.eq_ignore_ascii_case("delta")
+                && (definition.mode.is_replace() || definition.comment.is_some())
+            {
+                SinkMode::ReplaceTableDefinition(Box::new(TableDefinitionReplace {
+                    columns: create_options
+                        .columns
+                        .iter()
+                        .map(LakeSourceCreateTableColumn::from)
+                        .collect(),
+                    comment: definition.comment,
+                    properties: properties.clone(),
+                    partition_by: out_parts.clone(),
+                    replace_metadata: true,
+                    existing_catalog_schema: None,
+                }))
+            } else if definition.mode.is_replace() {
                 SinkMode::Overwrite
             } else {
                 SinkMode::Append
             };
-            build_streaming_writer(
+            build_streaming_writer_with_cluster(
                 session_ctx,
                 &state,
                 config,
@@ -5592,10 +5723,11 @@ async fn prepare_physical_writer(
                 out_path,
                 ctas_sink_mode,
                 out_props,
-                definition.options,
+                ctas_options,
                 out_parts,
                 lakehouse_table,
                 false,
+                cluster_by,
             )
             .await
         }
@@ -6136,6 +6268,7 @@ async fn prepare_physical_writer(
                 true,
                 identity_to_track,
                 overwrite_static_partition,
+                None,
             )
             .await
         }
@@ -6307,7 +6440,8 @@ async fn prepare_physical_writer(
                         None,
                     )
                     .await?;
-                    build_streaming_writer(
+                    let write_cluster_by = parse_cluster_by_identifiers(&write.clustering_columns)?;
+                    build_streaming_writer_with_cluster(
                         session_ctx,
                         &state,
                         config,
@@ -6320,6 +6454,7 @@ async fn prepare_physical_writer(
                         partition_by,
                         None,
                         false,
+                        write_cluster_by,
                     )
                     .await
                 }
@@ -6947,7 +7082,9 @@ async fn prepare_physical_writer(
                                     lakehouse_table.clone(),
                                 )
                                 .await?;
-                                return build_streaming_writer_with_identities(
+                                let write_cluster_by =
+                                    parse_cluster_by_identifiers(&write.clustering_columns)?;
+                                return build_streaming_writer_full(
                                     session_ctx,
                                     &state,
                                     config,
@@ -6961,6 +7098,8 @@ async fn prepare_physical_writer(
                                     lakehouse_table,
                                     false,
                                     identity_to_track,
+                                    Vec::new(),
+                                    write_cluster_by,
                                 )
                                 .await;
                             }
@@ -7030,6 +7169,8 @@ async fn prepare_physical_writer(
                                     identity: None,
                                 })
                                 .collect();
+                            let write_cluster_by =
+                                parse_cluster_by_identifiers(&write.clustering_columns)?;
                             let create_options = CreateTableOptions {
                                 columns,
                                 comment: None,
@@ -7039,7 +7180,7 @@ async fn prepare_physical_writer(
                                 partition_by: partition_by.clone(),
                                 sort_by: Vec::new(),
                                 bucket_by: None,
-                                cluster_by: None,
+                                cluster_by: write_cluster_by.clone(),
                                 mode: create_mode,
                                 properties: properties.clone(),
                                 is_external: write
@@ -7188,7 +7329,7 @@ async fn prepare_physical_writer(
                                 lakehouse_table.clone(),
                             )
                             .await?;
-                            build_streaming_writer(
+                            build_streaming_writer_with_cluster(
                                 session_ctx,
                                 &state,
                                 config,
@@ -7201,6 +7342,7 @@ async fn prepare_physical_writer(
                                 out_parts,
                                 lakehouse_table,
                                 false,
+                                write_cluster_by,
                             )
                             .await
                         }
@@ -7360,7 +7502,8 @@ async fn prepare_physical_writer(
                     } else {
                         input
                     };
-                    build_streaming_writer(
+                    let write_cluster_by = parse_cluster_by_identifiers(&write.clustering_columns)?;
+                    build_streaming_writer_with_cluster(
                         session_ctx,
                         &state,
                         config,
@@ -7373,6 +7516,7 @@ async fn prepare_physical_writer(
                         partition_by,
                         None,
                         false,
+                        write_cluster_by,
                     )
                     .await
                 }
@@ -7430,17 +7574,7 @@ async fn prepare_physical_writer(
                 }
             }
             let manager = task_ctx.extension::<CatalogManager>()?;
-            let cluster_by = if write_to.clustering_columns.is_empty() {
-                None
-            } else {
-                Some(
-                    write_to
-                        .clustering_columns
-                        .iter()
-                        .map(|c| vec![c.as_ref().to_string()])
-                        .collect(),
-                )
-            };
+            let cluster_by = parse_cluster_by_identifiers(&write_to.clustering_columns)?;
             match &write_to.mode {
                 spec::WriteToMode::Create
                 | spec::WriteToMode::CreateOrReplace
@@ -7466,9 +7600,26 @@ async fn prepare_physical_writer(
                                 .to_string(),
                         ));
                     }
+                    let mut raw_table_properties = write_to.table_properties.clone();
+                    let mut explicit_path = write_to
+                        .options
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                        .map(|(_, v)| v.clone());
+                    if let Some(index) = raw_table_properties
+                        .iter()
+                        .position(|(k, _)| k == "location")
+                    {
+                        let (_, loc) = raw_table_properties.remove(index);
+                        if fmt.eq_ignore_ascii_case("delta") || fmt.eq_ignore_ascii_case("iceberg")
+                        {
+                            explicit_path.get_or_insert(loc);
+                        }
+                    }
                     let properties = filter_create_table_properties(
                         &fmt,
-                        write_to.table_properties.clone(),
+                        raw_table_properties,
                         &write_to.options,
                     );
                     validate_write_options_before_create(
@@ -7480,12 +7631,6 @@ async fn prepare_physical_writer(
                         &write_to.options,
                         create_mode.is_replace(),
                     )?;
-                    let explicit_path = write_to
-                        .options
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("path"))
-                        .map(|(_, v)| v.clone());
                     let location = resolve_create_or_replace_location(
                         session_ctx,
                         manager.as_ref(),
@@ -7524,13 +7669,10 @@ async fn prepare_physical_writer(
                         partition_by: partition_by.clone(),
                         sort_by: Vec::new(),
                         bucket_by: None,
-                        cluster_by,
+                        cluster_by: cluster_by.clone(),
                         mode: create_mode,
                         properties: properties.clone(),
-                        is_external: write_to
-                            .options
-                            .iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("path")),
+                        is_external: explicit_path.is_some(),
                         is_write_precondition: true,
                     };
                     if fmt.eq_ignore_ascii_case("iceberg")
@@ -7544,7 +7686,7 @@ async fn prepare_physical_writer(
                             )
                             .await?
                     {
-                        return build_streaming_writer(
+                        return build_streaming_writer_with_cluster(
                             session_ctx,
                             &state,
                             config,
@@ -7560,12 +7702,41 @@ async fn prepare_physical_writer(
                             partition_by,
                             lakehouse_table,
                             false,
+                            cluster_by,
+                        )
+                        .await;
+                    }
+                    if fmt.eq_ignore_ascii_case("delta")
+                        && create_mode.is_replace()
+                        && let Some((out_path, lakehouse_table, replacement)) =
+                            try_prepare_delta_in_place_replace(
+                                manager.as_ref(),
+                                &table_parts,
+                                &create_options,
+                                &properties,
+                            )
+                            .await?
+                    {
+                        return build_streaming_writer_with_cluster(
+                            session_ctx,
+                            &state,
+                            config,
+                            input,
+                            fmt,
+                            out_path,
+                            SinkMode::ReplaceTableDefinition(Box::new(replacement)),
+                            properties,
+                            write_to.options,
+                            partition_by,
+                            Some(lakehouse_table),
+                            false,
+                            cluster_by,
                         )
                         .await;
                     }
                     let create_cmd = CatalogCommand::CreateTable {
                         table: table_parts.clone(),
-                        options: create_options,
+                        options: create_options.clone(),
                     };
                     create_cmd
                         .execute(task_ctx.as_ref(), manager.as_ref())
@@ -7583,16 +7754,32 @@ async fn prepare_physical_writer(
                             properties,
                             ..
                         } => (format.to_ascii_lowercase(), loc, partition_by, properties),
-                        _ => (fmt, location, partition_by, properties),
+                        _ => (fmt, location, partition_by, properties.clone()),
                     };
                     let lakehouse_table =
                         resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts)
                             .await;
-                    let write_to_sink_mode = match write_to.mode {
-                        spec::WriteToMode::Create => SinkMode::Append,
-                        _ => SinkMode::Overwrite,
-                    };
-                    build_streaming_writer(
+                    let write_to_sink_mode =
+                        if out_fmt.eq_ignore_ascii_case("delta") && create_mode.is_replace() {
+                            SinkMode::ReplaceTableDefinition(Box::new(TableDefinitionReplace {
+                                columns: create_options
+                                    .columns
+                                    .iter()
+                                    .map(LakeSourceCreateTableColumn::from)
+                                    .collect(),
+                                comment: None,
+                                properties: properties.clone(),
+                                partition_by: out_parts.clone(),
+                                replace_metadata: true,
+                                existing_catalog_schema: None,
+                            }))
+                        } else {
+                            match write_to.mode {
+                                spec::WriteToMode::Create => SinkMode::Append,
+                                _ => SinkMode::Overwrite,
+                            }
+                        };
+                    build_streaming_writer_with_cluster(
                         session_ctx,
                         &state,
                         config,
@@ -7605,6 +7792,7 @@ async fn prepare_physical_writer(
                         out_parts,
                         lakehouse_table,
                         false,
+                        cluster_by,
                     )
                     .await
                 }
@@ -7958,7 +8146,7 @@ async fn build_streaming_writer(
     lakehouse_table: Option<LakehouseExecutionContext>,
     sql_insert: bool,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-    build_streaming_writer_with_identities(
+    build_streaming_writer_full(
         context,
         state,
         config,
@@ -7972,6 +8160,44 @@ async fn build_streaming_writer(
         lakehouse_table,
         sql_insert,
         Vec::new(),
+        Vec::new(),
+        None,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn build_streaming_writer_with_cluster(
+    context: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    input: Arc<dyn ExecutionPlan>,
+    format: String,
+    path: String,
+    mode: SinkMode,
+    table_properties: Vec<(String, String)>,
+    options: Vec<(String, String)>,
+    partition_by: Vec<CatalogPartitionField>,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+    sql_insert: bool,
+    cluster_by: Option<Vec<Vec<String>>>,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    build_streaming_writer_full(
+        context,
+        state,
+        config,
+        input,
+        format,
+        path,
+        mode,
+        table_properties,
+        options,
+        partition_by,
+        lakehouse_table,
+        sql_insert,
+        Vec::new(),
+        Vec::new(),
+        cluster_by,
     )
     .await
 }
@@ -8007,6 +8233,7 @@ async fn build_streaming_writer_with_identities(
         sql_insert,
         identity_columns_to_track,
         Vec::new(),
+        None,
     )
     .await
 }
@@ -8027,6 +8254,7 @@ async fn build_streaming_writer_full(
     sql_insert: bool,
     identity_columns_to_track: Vec<String>,
     overwrite_static_partition: Vec<(String, String)>,
+    cluster_by: Option<Vec<Vec<String>>>,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let registry = context.extension::<DataSourceRegistry>()?;
     let data_source = registry.get_data_source(&format)?;
@@ -8055,7 +8283,7 @@ async fn build_streaming_writer_full(
         partition_by,
         bucket_by: None,
         sort_order: Vec::new(),
-        cluster_by: None,
+        cluster_by,
         options: option_layers,
         lakehouse_table,
         snapshot_pins: None,
@@ -8063,6 +8291,65 @@ async fn build_streaming_writer_full(
         catalog_commit: None,
     };
     data_source.create_physical_writer(state, sink_info).await
+}
+
+async fn try_prepare_delta_in_place_replace(
+    manager: &CatalogManager,
+    table_parts: &[String],
+    create_options: &CreateTableOptions,
+    replace_properties: &[(String, String)],
+) -> datafusion_common::Result<Option<(String, LakehouseExecutionContext, TableDefinitionReplace)>>
+{
+    let fqn = manager
+        .resolve_fully_qualified_object_name(table_parts)
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let Ok(status) = manager.get_table(&fqn).await else {
+        return Ok(None);
+    };
+    let Ok(resolved) = manager
+        .resolve_lakehouse_table(
+            &fqn,
+            ResolveLakehouseTableRequest {
+                catalog_table: fqn.clone(),
+                operation: LakehouseOperation::Write,
+                requested_format: Some(sail_common_datafusion::catalog::LakehouseFormat::Delta),
+                options: Vec::new(),
+            },
+        )
+        .await
+    else {
+        return Ok(None);
+    };
+    let Some(plan) = manager
+        .prepare_delta_in_place_replace(
+            &fqn,
+            DeltaInPlaceReplaceRequest {
+                catalog_table: fqn.clone(),
+                options: create_options.clone(),
+                existing: Some(ExistingDeltaReplaceTarget {
+                    status: Box::new(status),
+                    execution: Box::new(resolved.execution),
+                }),
+            },
+        )
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let replacement = TableDefinitionReplace {
+        columns: create_options
+            .columns
+            .iter()
+            .map(LakeSourceCreateTableColumn::from)
+            .collect(),
+        comment: create_options.comment.clone(),
+        properties: replace_properties.to_vec(),
+        partition_by: create_options.partition_by.clone(),
+        replace_metadata: true,
+        existing_catalog_schema: plan.existing_catalog_schema,
+    };
+    Ok(Some((plan.location, plan.execution, replacement)))
 }
 
 fn filter_create_table_properties(
@@ -10362,15 +10649,112 @@ impl ExecutionPlan for SetVariableExec {
     }
 }
 
+fn parse_cluster_by_identifiers(
+    columns: &[spec::Identifier],
+) -> datafusion_common::Result<Option<Vec<Vec<String>>>> {
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let parsed = columns
+        .iter()
+        .map(|ident| {
+            let ast = sail_sql_analyzer::parser::parse_object_name(ident.as_ref())
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            let obj = sail_sql_analyzer::expression::from_ast_object_name(ast)
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            Ok(obj.into())
+        })
+        .collect::<datafusion_common::Result<Vec<Vec<String>>>>()?;
+    Ok(Some(parsed))
+}
+
 fn extract_partition_fields(columns: &[spec::Expr]) -> Vec<CatalogPartitionField> {
+    fn extract_col_name(expr: &spec::Expr) -> Option<String> {
+        match expr {
+            spec::Expr::UnresolvedAttribute { name, .. } => {
+                let parts: Vec<String> = name.clone().into();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join("."))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_u32_lit(expr: &spec::Expr) -> Option<u32> {
+        match expr {
+            spec::Expr::Literal(spec::Literal::Int32 { value: Some(v) }) if *v > 0 => {
+                u32::try_from(*v).ok()
+            }
+            spec::Expr::Literal(spec::Literal::Int64 { value: Some(v) }) if *v > 0 => {
+                u32::try_from(*v).ok()
+            }
+            _ => None,
+        }
+    }
+
     columns
         .iter()
         .filter_map(|expr| match expr {
             spec::Expr::UnresolvedAttribute { name, .. } => {
-                name.parts().last().map(|p| CatalogPartitionField {
-                    column: p.as_ref().to_string(),
-                    transform: None,
-                })
+                let parts: Vec<String> = name.clone().into();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(CatalogPartitionField {
+                        column: parts.join("."),
+                        transform: None,
+                    })
+                }
+            }
+            spec::Expr::UnresolvedFunction(func) => {
+                let func_name = func.function_name.parts().last()?.as_ref().to_lowercase();
+                match func_name.as_str() {
+                    "years" => Some(CatalogPartitionField {
+                        column: extract_col_name(func.arguments.first()?)?,
+                        transform: Some(PartitionTransform::Year),
+                    }),
+                    "months" => Some(CatalogPartitionField {
+                        column: extract_col_name(func.arguments.first()?)?,
+                        transform: Some(PartitionTransform::Month),
+                    }),
+                    "days" => Some(CatalogPartitionField {
+                        column: extract_col_name(func.arguments.first()?)?,
+                        transform: Some(PartitionTransform::Day),
+                    }),
+                    "hours" => Some(CatalogPartitionField {
+                        column: extract_col_name(func.arguments.first()?)?,
+                        transform: Some(PartitionTransform::Hour),
+                    }),
+                    "bucket" => {
+                        let num_buckets = extract_u32_lit(func.arguments.first()?)?;
+                        let column = extract_col_name(func.arguments.get(1)?)?;
+                        Some(CatalogPartitionField {
+                            column,
+                            transform: Some(PartitionTransform::Bucket(num_buckets)),
+                        })
+                    }
+                    "truncate" => {
+                        let (column, width) = if let (Some(c), Some(w)) = (
+                            extract_col_name(func.arguments.first()?),
+                            extract_u32_lit(func.arguments.get(1)?),
+                        ) {
+                            (c, w)
+                        } else {
+                            (
+                                extract_col_name(func.arguments.get(1)?)?,
+                                extract_u32_lit(func.arguments.first()?)?,
+                            )
+                        };
+                        Some(CatalogPartitionField {
+                            column,
+                            transform: Some(PartitionTransform::Truncate(width)),
+                        })
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         })

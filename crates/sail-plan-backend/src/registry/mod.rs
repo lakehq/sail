@@ -241,6 +241,10 @@ impl ResourceRegistry {
         self.bindings.get(key)
     }
 
+    pub fn local_relation(&self, binding_id: &str) -> Option<&Arc<dyn ExecutionPlan>> {
+        self.local_relations.get(binding_id)
+    }
+
     /// Retires a speculative resource scope, releasing bindings no longer referenced by any active scope.
     pub fn retire_scope(&mut self, scope_id: u32) {
         let Some(removed) = self.scopes.remove(&scope_id) else {
