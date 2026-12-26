@@ -24,11 +24,11 @@ use crate::services::function::{
 
 /// Resolves a pending `PivotSyntax` node from its self-contained portable subgraph in a dedicated
 /// child operation scope:
-/// - validates pivot aggregate expressions using discovered capabilities (D06),
+/// - validates pivot aggregate expressions using discovered capabilities,
 /// - derives pivot column types and aggregate output fields via portable graph analysis,
-/// - evaluates explicit pivot values under D02 constant foldability checks, or
+/// - evaluates explicit pivot values under constant foldability checks, or
 /// - executes a scoped distinct-value read honoring `spark.sql.pivotMaxValues` when values are
-///   omitted (M4).
+///   omitted.
 pub async fn resolve_pivot_request(
     op: &PlanningOperation,
     request: &PivotLookupRequest,
@@ -94,7 +94,7 @@ pub async fn resolve_pivot_request(
         .map(|f| f.name().clone())
         .collect();
 
-    // 3. Resolve pivot values: either D02 constant evaluation (explicit) or scoped distinct read
+    // 3. Resolve pivot values: either constant evaluation (explicit) or scoped distinct read
     //    with `spark.sql.pivotMaxValues` enforcement (omitted).
     let column_arity = pivot.columns.len();
     let resolved_pairs: Vec<(Vec<ScalarValue>, String)> = if pivot.values.is_empty() {
@@ -363,7 +363,7 @@ async fn evaluate_explicit_pivot_values(
     }
 
     // Build a single-row portable Project over Empty(one_row=true) so all explicit values are
-    // analyzed once under the parent operation snapshot and verified foldable under D02.
+    // analyzed once under the parent operation snapshot and verified foldable.
     let mut eval_graph = fragment.clone();
     let empty_id = eval_graph
         .add_relation_detached(Relation::new(

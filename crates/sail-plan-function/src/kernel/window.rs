@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Explicit window kernel plan constructed directly by window factories without
-//! intermediate expression trees or recipe extraction (D11).
+//! intermediate expression trees or recipe extraction.
 
 use std::sync::Arc;
 

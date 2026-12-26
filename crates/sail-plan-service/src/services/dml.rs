@@ -1331,7 +1331,7 @@ async fn resolve_row_level_target(
 
 /// Adds a ready-schema relation directly to `graph` (with optional qualifier alias and Spark
 /// Connect `plan_id` scope) for native DML expression resolution without fabricating synthetic
-/// `spec::QueryNode::LocalRelation`, `Project`, or `Cross Join` plans (D17).
+/// `spec::QueryNode::LocalRelation`, `Project`, or `Cross Join` plans.
 fn add_dml_schema_relation(
     graph: &mut PlanGraph,
     schema: &arrow_schema::Schema,

@@ -125,7 +125,7 @@ pub struct FunctionBindArgumentDescriptor {
 }
 
 /// Request payload asking the service to discover invocation capabilities for one pending call
-/// before desugaring (D06, D07).
+/// before desugaring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDiscoverLookupRequest {
     pub site: SiteId,
@@ -140,7 +140,7 @@ pub struct FunctionDiscoverLookupRequest {
 
 /// Request payload carrying a closed portable subgraph rooted at a pending `PivotSyntax` node so
 /// the host can resolve input schema, pivot key types, aggregate fields, and explicit or
-/// distinct pivot values in a dedicated child scope (M4).
+/// distinct pivot values in a dedicated child scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PivotLookupRequest {
     pub site: SiteId,

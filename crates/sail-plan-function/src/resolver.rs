@@ -12,7 +12,7 @@ use crate::builtin::{
     list_built_in_aggregate_function_names, list_built_in_window_function_names,
 };
 
-/// Authoritative Rust registration record for one logical built-in function or alias (D09).
+/// Authoritative Rust registration record for one logical built-in function or alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltinFunctionEntry {
     pub name: String,
@@ -47,7 +47,7 @@ const INTERNAL_HELPER_NAMES: &[&str] = &[
 
 /// Authoritative Rust logical function resolver implementing the fixed Spark-compatible
 /// namespace policy, capability discovery, evaluation stability, and public catalog listing
-/// without relying on generated YAML registration (D02, D06, D07, D09).
+/// without relying on generated YAML registration.
 #[derive(Debug, Clone)]
 pub struct FunctionResolver {
     entries: HashMap<String, BuiltinFunctionEntry>,
@@ -163,7 +163,7 @@ impl FunctionResolver {
         Ok(())
     }
 
-    /// Resolves `name` under the fixed Spark-compatible namespace policy (D07):
+    /// Resolves `name` under the fixed Spark-compatible namespace policy:
     /// - `is_internal == Some(true)`, `builtin.<name>`, or `system.builtin.<name>` resolves in
     ///   `FunctionNamespace::SystemBuiltin` and bypasses user shadowing.
     /// - Bare `<name>` resolves in `FunctionNamespace::Default`.

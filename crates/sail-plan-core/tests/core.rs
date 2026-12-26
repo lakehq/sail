@@ -263,7 +263,7 @@ fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Resu
 }
 
 #[test]
-fn test_m2_expression_fragment_extract_validate_and_import_with_argument_substitution()
+fn test_expression_fragment_extract_validate_and_import_with_argument_substitution()
 -> Result<(), PlanError> {
     // Source graph: build `(arg0 + 42)` where `arg0` is an ArgumentSlot(0) and `42` is a constant.
     let mut src = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
@@ -400,7 +400,7 @@ fn test_m2_expression_fragment_extract_validate_and_import_with_argument_substit
 }
 
 #[test]
-fn test_m2_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanError> {
+fn test_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanError> {
     let mut graph = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
     let int64_ty = graph.add_data_type(DataType::Int64)?;
     let bool_ty = graph.add_data_type(DataType::Boolean)?;

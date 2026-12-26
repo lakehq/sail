@@ -24,7 +24,7 @@ use crate::execute::optimize_physical_plan;
 use crate::operation::PlanningOperation;
 
 /// Renders human-readable EXPLAIN output and returns external request metrics from a single
-/// `PlanningOperation` without duplicating analysis or executing the plan (D16).
+/// `PlanningOperation` without duplicating analysis or executing the plan.
 pub async fn explain_plan_with_operation_and_metrics(
     op: PlanningOperation,
     plan: &spec::Plan,

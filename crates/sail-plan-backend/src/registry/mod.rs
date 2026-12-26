@@ -615,7 +615,7 @@ impl FunctionPolicyOptions {
     }
 }
 
-/// Explicit evaluation stability classification (D02).
+/// Explicit evaluation stability classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionStability {
     Immutable,
@@ -623,7 +623,7 @@ pub enum FunctionStability {
     Volatile,
 }
 
-/// Namespace resolution policy for a function reference (D07).
+/// Namespace resolution policy for a function reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionNamespace {
     SystemBuiltin,
@@ -759,7 +759,7 @@ pub struct WindowFunctionKernel {
 /// Backend kernel lookup interface implemented by `FunctionPrimitiveRegistry` in `sail-plan-function`.
 pub trait FunctionKernels: Send + Sync {
     /// Discovers built-in function capabilities, evaluation stability, and namespace policy for
-    /// `name` without mutating session state (D02, D06, D07, D09).
+    /// `name` without mutating session state.
     fn discover_function(
         &self,
         _name: &[String],

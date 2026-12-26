@@ -56,14 +56,14 @@ pub enum PlanningOutput {
     Physical(PhysicalPlan),
 }
 
-/// Descriptor emitted for each completed transformation at an observable inspection boundary (D16).
+/// Descriptor emitted for each completed transformation at an observable inspection boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanningStep {
     pub rule: String,
     pub scope: ScopeId,
 }
 
-/// Outcome of starting, advancing, or resuming a planning computation (D16).
+/// Outcome of starting, advancing, or resuming a planning computation.
 pub enum PlanningProgress {
     Advanced {
         state: PlanningState,
@@ -79,7 +79,7 @@ pub enum PlanningProgress {
 }
 
 /// Running planning computation exposing read-only graph inspection at step and suspension
-/// boundaries (D16).
+/// boundaries.
 pub struct PlanningState {
     mode: ScheduleMode,
     observable: bool,

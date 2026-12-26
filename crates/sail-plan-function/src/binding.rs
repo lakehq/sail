@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Portable `ExpressionFragment` expansions for safe single-evaluation built-in compositions
-//! and logical type metadata preservation rules (D10, D11).
+//! and logical type metadata preservation rules.
 
 use std::collections::HashMap;
 
@@ -103,7 +103,7 @@ pub(crate) fn preserve_scalar_type_metadata(
 
 /// Attempts to build a safe, single-evaluation portable `ExpressionFragment` using
 /// `ArgumentSlot(i)` for built-in compositions that preserve source names, evaluation count,
-/// null semantics, ANSI errors, and conditional laziness (D11).
+/// null semantics, ANSI errors, and conditional laziness.
 /// Returns `None` when the call should remain an executable primitive kernel.
 pub(crate) fn try_build_safe_expansion(
     canonical: &str,

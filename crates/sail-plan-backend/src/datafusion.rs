@@ -105,7 +105,7 @@ pub fn compute_plan_output_schema(
 
 /// Assembles a DataFusion `ExecutionPlan` bottom-up from an opaque `PhysicalPlan`, its
 /// `ExecutionLease`, and `FunctionKernels`, checking exact resource and kernel availability during
-/// construction (D12).
+/// construction.
 pub async fn build_execution_plan(
     physical: &PhysicalPlan,
     lease: &ExecutionLease,

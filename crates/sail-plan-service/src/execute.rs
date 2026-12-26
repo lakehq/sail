@@ -30,7 +30,7 @@ use crate::explain::explain_plan_with_operation;
 use crate::operation::PlanningOperation;
 
 /// Executable DataFusion physical plan paired with its authoritative portable `TaskPlacement`
-/// selected during physical planning (D18).
+/// selected during physical planning.
 pub struct BuiltExecutionPlan {
     pub plan: Arc<dyn ExecutionPlan>,
     pub placement: TaskPlacement,
@@ -113,7 +113,7 @@ pub async fn analyze_schema(
 }
 
 /// Compiles `plan` inside `op` and builds a `BuiltExecutionPlan` carrying its authoritative
-/// `TaskPlacement` (D18).
+/// `TaskPlacement`.
 pub async fn build_physical_plan_with_placement_and_operation(
     op: PlanningOperation,
     plan: &spec::Plan,
@@ -170,7 +170,7 @@ pub async fn build_physical_plan_with_operation(
 }
 
 /// Compiles `plan` through the unified engine and builds a `BuiltExecutionPlan` carrying its
-/// authoritative `TaskPlacement` (D18).
+/// authoritative `TaskPlacement`.
 pub async fn build_physical_plan_with_placement(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -225,7 +225,7 @@ pub(crate) fn optimize_required_physical_plan(
 }
 
 /// Centralized execution router honoring the authoritative `TaskPlacement` selected during
-/// physical planning (D18). Driver-placed plans execute directly on the driver; worker-placed
+/// physical planning. Driver-placed plans execute directly on the driver. Worker-placed
 /// plans dispatch through `JobService` when installed on the session.
 pub async fn execute_built_plan(
     context: &SessionContext,

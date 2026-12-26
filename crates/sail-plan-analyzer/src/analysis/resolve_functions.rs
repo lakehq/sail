@@ -19,7 +19,7 @@ use crate::analysis::source::{
     require_mapped_data_type, require_mapped_symbol,
 };
 
-/// Pending function call awaiting invocation capability discovery before desugaring (D06).
+/// Pending function call awaiting invocation capability discovery before desugaring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingFunctionDiscoveryItem {
     pub expression: ExpressionId,

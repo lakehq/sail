@@ -277,7 +277,7 @@ fn test_rejects_stale_request_id_and_supports_cancellation() -> Result<(), PlanE
 }
 
 #[test]
-fn test_m2_response_validation_preserves_origin_and_rejects_wrong_scope_or_duplicate()
+fn test_response_validation_preserves_origin_and_rejects_wrong_scope_or_duplicate()
 -> Result<(), PlanError> {
     let build_graph_with_origin = || -> Result<PlanGraph, PlanError> {
         let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
@@ -394,7 +394,7 @@ fn test_m2_response_validation_preserves_origin_and_rejects_wrong_scope_or_dupli
 }
 
 #[test]
-fn test_m2_scan_pushdown_fragment_with_mixed_exact_inexact_unsupported_statuses()
+fn test_scan_pushdown_fragment_with_mixed_exact_inexact_unsupported_statuses()
 -> Result<(), PlanError> {
     let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
     let table = graph.intern_symbol("items")?;
@@ -570,8 +570,8 @@ fn build_scan_fragment(table_name: &str) -> Result<(PlanGraph, SymbolId), PlanEr
 }
 
 #[test]
-fn test_m4_view_cycle_detection_vs_independent_sibling_views_and_deep_nesting()
--> Result<(), PlanError> {
+fn test_view_cycle_detection_vs_independent_sibling_views_and_deep_nesting() -> Result<(), PlanError>
+{
     let invalid = || PlanError::InvalidResponse {
         origin: Origin::none(),
     };
@@ -819,7 +819,7 @@ fn test_m4_view_cycle_detection_vs_independent_sibling_views_and_deep_nesting()
 }
 
 #[test]
-fn test_m4_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(), PlanError> {
+fn test_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(), PlanError> {
     let invalid = || PlanError::InvalidResponse {
         origin: Origin::none(),
     };
@@ -953,8 +953,8 @@ fn test_m4_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<
 }
 
 #[test]
-fn test_m4_observable_steps_match_ordinary_compile_and_expose_readonly_graph()
--> Result<(), PlanError> {
+fn test_observable_steps_match_ordinary_compile_and_expose_readonly_graph() -> Result<(), PlanError>
+{
     let invalid = || PlanError::InvalidResponse {
         origin: Origin::none(),
     };

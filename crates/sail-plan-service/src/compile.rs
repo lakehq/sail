@@ -41,7 +41,7 @@ pub struct PlanningMetrics {
 }
 
 /// Observation options controlling which read-only graph snapshots are captured during
-/// single-operation compilation for EXPLAIN or tracing (D16).
+/// single-operation compilation for EXPLAIN or tracing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExplainObservationOptions {
     pub capture_input: bool,
@@ -59,7 +59,7 @@ pub struct ObservedCompiledPlan {
 }
 
 /// Result of compiling a query plan through the unified engine into an opaque `PhysicalPlan`
-/// paired with its `ExecutionLease` and `FunctionKernels` (D12).
+/// paired with its `ExecutionLease` and `FunctionKernels`.
 pub struct CompiledPlan {
     pub plan: PhysicalPlan,
     pub lease: ExecutionLease,
@@ -169,7 +169,7 @@ pub async fn compile_spec_with_operation(
 
 /// Runs the full compilation schedule inside one `PlanningOperation`, optionally capturing
 /// read-only intermediate views (`input`, `analyzed`, and per-rule `PlanningStep`s) without
-/// duplicating analysis or external host requests (D16).
+/// duplicating analysis or external host requests.
 pub async fn compile_spec_observed_with_operation<F>(
     mut op: PlanningOperation,
     plan: &spec::Plan,

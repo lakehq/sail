@@ -41,7 +41,7 @@ impl AnalyzedPlan {
 }
 
 /// Opaque physical plan erased only after the schedule discharges all twelve dispatch constraints
-/// or after validating an untrusted imported graph at the trust boundary (D12).
+/// or after validating an untrusted imported graph at the trust boundary.
 #[derive(Debug, Clone)]
 pub struct PhysicalPlan {
     graph: PlanGraph,
@@ -69,7 +69,7 @@ impl PhysicalPlan {
     }
 
     /// Validates an externally supplied `PlanGraph` at the untrusted import boundary before
-    /// constructing an opaque `PhysicalPlan` (D12).
+    /// constructing an opaque `PhysicalPlan`.
     pub fn try_from_imported_graph(graph: PlanGraph) -> PlanResult<Self> {
         if !graph.is_valid_storage() {
             return Err(sail_plan_core::error::PlanError::InvalidStorage {

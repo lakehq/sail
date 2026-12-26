@@ -13,7 +13,7 @@ pub enum AggregateMode {
 }
 
 /// Explicit grouping layout and aggregate slot mappings computed during portable column binding
-/// so the backend consumes slot indices directly without semantic expression matching (D13).
+/// so the backend consumes slot indices directly without semantic expression matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggregateSlotMapping {
     /// Flat ordered list of unique physical grouping expressions.

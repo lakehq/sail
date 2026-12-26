@@ -80,7 +80,7 @@ pub fn translate_plan(
 
 /// Translates a `sail_common::spec::Plan` into a raw `PlanGraph` and `OriginMap`, registering
 /// operation-wide opaque payloads (inline UDFs, local relations, commands, extensions, table
-/// functions) directly in `catalog_state` (D04).
+/// functions) directly in `catalog_state`.
 pub fn translate_plan_for_operation(
     plan: &spec::Plan,
     context: PlanContext,

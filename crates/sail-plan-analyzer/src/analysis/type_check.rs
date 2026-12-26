@@ -2735,7 +2735,7 @@ impl TypeCheckRelationRewriter {
         };
 
         // Every bound function call carries its ready `Field` and `ExpressionProperties` from the
-        // unified function binder (D05, D09).
+        // unified function binder.
         if let (Deferred::Ready(field), Deferred::Ready(props)) = (existing_field, existing_props) {
             if graph.resources().function(function_id).is_none() {
                 return Err(PlanError::UnresolvedFunction { origin });

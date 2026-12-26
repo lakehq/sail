@@ -155,7 +155,7 @@ def test_unified_planner_udf_isolation_and_snapshot_consistency(remote):
         session_b.stop()
 
 
-def test_unified_planner_m2_nested_views_inline_udfs_and_global_temp_view(remote):
+def test_unified_planner_nested_views_inline_udfs_and_global_temp_view(remote):
     from pyspark.sql import SparkSession
     from pyspark.sql.types import LongType, StringType, StructField, StructType
 
@@ -179,34 +179,34 @@ def test_unified_planner_m2_nested_views_inline_udfs_and_global_temp_view(remote
         session_a.createDataFrame([(1, "alpha"), (2, "beta")], schema=schema_a).select(
             F.col("id"),
             tag_left(F.col("val")).alias("tagged"),
-        ).createOrReplaceTempView("m2_view_left")
+        ).createOrReplaceTempView("nested_view_left")
         session_a.createDataFrame([(1, "one"), (2, "two")], schema=schema_b).select(
             F.col("id"),
             tag_right(F.col("val")).alias("tagged"),
-        ).createOrReplaceTempView("m2_view_right")
+        ).createOrReplaceTempView("nested_view_right")
         session_a.sql(
             """
-            CREATE OR REPLACE TEMP VIEW m2_nested_join AS
+            CREATE OR REPLACE TEMP VIEW nested_view_join AS
             SELECT l.id, l.tagged AS left_tag, r.tagged AS right_tag
-            FROM m2_view_left l
-            JOIN m2_view_right r ON l.id = r.id
+            FROM nested_view_left l
+            JOIN nested_view_right r ON l.id = r.id
             """
         )
 
         rows = sorted(
-            [(r.id, r.left_tag, r.right_tag) for r in session_a.sql("SELECT * FROM m2_nested_join").collect()],
+            [(r.id, r.left_tag, r.right_tag) for r in session_a.sql("SELECT * FROM nested_view_join").collect()],
             key=lambda item: item[0],
         )
         assert rows == [(1, "L:alpha", "R:one"), (2, "L:beta", "R:two")]
 
         # Global temporary view created in session A is readable from session B.
         session_a.createDataFrame([(10, "shared"), (20, "global")], schema=schema_a).createOrReplaceGlobalTempView(
-            "m2_global_items"
+            "shared_global_items"
         )
         global_rows = sorted(
             [
                 (r.id, r.val)
-                for r in session_b.sql("SELECT id, val FROM global_temp.m2_global_items WHERE id > 10").collect()
+                for r in session_b.sql("SELECT id, val FROM global_temp.shared_global_items WHERE id > 10").collect()
             ],
             key=lambda item: item[0],
         )
@@ -216,7 +216,7 @@ def test_unified_planner_m2_nested_views_inline_udfs_and_global_temp_view(remote
         session_b.stop()
 
 
-def test_unified_planner_m3_namespace_policy_and_public_discovery(remote):
+def test_unified_planner_namespace_policy_and_public_discovery(remote):
     from pyspark.sql import SparkSession
     from pyspark.sql.types import LongType
 
@@ -246,7 +246,7 @@ def test_unified_planner_m3_namespace_policy_and_public_discovery(remote):
         session.stop()
 
 
-def test_unified_planner_m4_pivot_max_values_and_shared_subquery(remote):
+def test_unified_planner_pivot_max_values_and_shared_subquery(remote):
     from pyspark.sql import SparkSession
 
     session = SparkSession.builder.remote(remote).create()

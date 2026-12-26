@@ -15,7 +15,7 @@ use crate::analysis::source::{
     require_mapped_data_type, require_mapped_symbol,
 };
 
-/// Pending `Pivot` relation awaiting schema, type, and value discovery before desugaring (M4).
+/// Pending `Pivot` relation awaiting schema, type, and value discovery before desugaring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPivotItem {
     pub relation: RelationId,

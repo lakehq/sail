@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Direct DataFusion `PhysicalExpr` + Arrow `FieldRef` constructors for built-in scalar and
-//! generator kernels (D11). No intermediate expression AST or secondary evaluation IR is built.
+//! generator kernels. No intermediate expression AST or secondary evaluation IR is built.
 
 use std::collections::HashMap;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Rem, Shl, Shr, Sub};

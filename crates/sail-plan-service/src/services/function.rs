@@ -55,7 +55,7 @@ fn is_explicit_system_builtin_ref(name: &[String], is_internal: Option<bool>) ->
 }
 
 /// Discovers invocation capabilities for one pending function call before analyzer desugaring
-/// without mutating session state (D06, D07, D09).
+/// without mutating session state.
 pub fn discover_function_request(
     context: &SessionContext,
     kernels: &dyn FunctionKernels,
@@ -80,7 +80,7 @@ pub fn discover_function_request(
         });
     }
 
-    // 2. Explicit system built-in references bypass user/catalog shadowing completely (D07).
+    // 2. Explicit system built-in references bypass user/catalog shadowing completely.
     let explicit_system =
         is_explicit_system_builtin_ref(request.name.as_slice(), request.is_internal);
     if explicit_system {
@@ -92,7 +92,7 @@ pub fn discover_function_request(
         return Ok(FunctionInvocationCapabilities::unknown());
     }
 
-    // 3. Bare user/catalog/session registrations take precedence over built-ins (D07).
+    // 3. Bare user/catalog/session registrations take precedence over built-ins.
     if request.name.len() == 1
         && let Some(raw_name) = request.name.first()
     {
@@ -328,7 +328,7 @@ pub fn bind_function_request(
 
     // 2. Resolve catalog-registered or session user-defined functions unless this call targets
     //    the explicit system built-in namespace (`system.builtin.*`, `builtin.*`, or `is_internal`)
-    //    which bypasses user shadowing (D07).
+    //    which bypasses user shadowing.
     let explicit_system =
         is_explicit_system_builtin_ref(request.name.as_slice(), request.is_internal)
             || kernels

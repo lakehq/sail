@@ -478,7 +478,7 @@ async fn test_invalid_plans_and_backend_admission_rejection()
         .ok_or("expected error for non-boolean filter")?;
     assert!(error.to_string().contains("BOOLEAN"));
 
-    // PhysicalPlan trust boundary rejects a raw unanalyzed graph (D12).
+    // PhysicalPlan trust boundary rejects a raw unanalyzed graph.
     let raw_graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
     assert!(PhysicalPlan::try_from_imported_graph(raw_graph).is_err());
 
@@ -587,7 +587,7 @@ impl datafusion_expr::ScalarUDFImpl for CountingScalarUdf {
 }
 
 #[tokio::test]
-async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
+async fn test_udf_isolation_reregistration_and_signature_specialization()
 -> Result<(), Box<dyn std::error::Error>> {
     use datafusion::physical_plan::execute_stream;
     use datafusion_expr::ScalarUDF;
@@ -675,7 +675,7 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
         .value(0);
     assert_eq!(val_a2, 1004);
 
-    // Verify missing leased function fails backend construction directly (D12).
+    // Verify missing leased function fails backend construction directly.
     assert!(
         build_execution_plan(
             &compiled_a.plan,
@@ -729,7 +729,7 @@ async fn test_m1_udf_isolation_reregistration_and_signature_specialization()
 }
 
 #[tokio::test]
-async fn test_m1_no_unsafe_udf_evaluation_during_schema_analysis_and_scope_retirement()
+async fn test_no_unsafe_udf_evaluation_during_schema_analysis_and_scope_retirement()
 -> Result<(), Box<dyn std::error::Error>> {
     use datafusion_expr::ScalarUDF;
     use sail_plan_backend::registry::{BoundFunctionImplementation, ResourceRegistry};
@@ -767,7 +767,7 @@ async fn test_m1_no_unsafe_udf_evaluation_during_schema_analysis_and_scope_retir
 }
 
 #[tokio::test]
-async fn test_m1_operation_timestamp_unix_epoch_and_database_snapshot()
+async fn test_operation_timestamp_unix_epoch_and_database_snapshot()
 -> Result<(), Box<dyn std::error::Error>> {
     use arrow::array::{Date32Array, TimestampMicrosecondArray};
     use sail_catalog::provider::CreateDatabaseOptions;
@@ -926,7 +926,7 @@ async fn test_m1_operation_timestamp_unix_epoch_and_database_snapshot()
 }
 
 #[tokio::test]
-async fn test_m3_rust_alias_discovery_public_listing_and_system_namespace_isolation()
+async fn test_rust_alias_discovery_public_listing_and_system_namespace_isolation()
 -> Result<(), Box<dyn std::error::Error>> {
     use datafusion::physical_plan::execute_stream;
     use datafusion_expr::ScalarUDF;
@@ -936,30 +936,31 @@ async fn test_m3_rust_alias_discovery_public_listing_and_system_namespace_isolat
     // 1. Register a brand-new public aggregate alias and a private scalar alias in Rust
     //    without touching any analyzer name lists or YAML files.
     let mut registry = FunctionPrimitiveRegistry::with_builtins();
-    registry.register_alias("sail_m3_total_alias", "sum", true)?;
-    registry.register_alias("sail_m3_private_abs", "abs", false)?;
+    registry.register_alias("sail_custom_total_alias", "sum", true)?;
+    registry.register_alias("sail_private_abs_alias", "abs", false)?;
     // Conflicting alias registration must be rejected.
     assert!(
         registry
-            .register_alias("sail_m3_total_alias", "avg", true)
+            .register_alias("sail_custom_total_alias", "avg", true)
             .is_err()
     );
 
     let kernels: Arc<dyn FunctionKernels> = Arc::new(registry);
     let statuses = kernels.list_built_in_function_statuses();
     let names: std::collections::HashSet<&str> = statuses.iter().map(|s| s.name.as_str()).collect();
-    assert!(names.contains("sail_m3_total_alias"));
+    assert!(names.contains("sail_custom_total_alias"));
     assert!(names.contains("+"));
     assert!(names.contains("range"));
-    assert!(!names.contains("sail_m3_private_abs"));
+    assert!(!names.contains("sail_private_abs_alias"));
     assert!(!names.contains("spark_cast_to_udt"));
 
     let session = create_test_context()?;
     let config = ServicePlanConfig::default();
 
     // Execute the newly registered aggregate alias through full discovery, desugaring, and binding.
-    let alias_plan =
-        parse_sql("SELECT sail_m3_total_alias(v) AS total FROM VALUES (10), (20), (30) AS t(v)")?;
+    let alias_plan = parse_sql(
+        "SELECT sail_custom_total_alias(v) AS total FROM VALUES (10), (20), (30) AS t(v)",
+    )?;
     let compiled = compile_spec(&session, &config, Arc::clone(&kernels), &alias_plan).await?;
     let exec = build_execution_plan(
         &compiled.plan,
@@ -1023,7 +1024,7 @@ async fn test_m3_rust_alias_discovery_public_listing_and_system_namespace_isolat
 }
 
 #[tokio::test]
-async fn test_m5_portable_expansion_metadata_and_safe_explain()
+async fn test_portable_expansion_metadata_and_safe_explain()
 -> Result<(), Box<dyn std::error::Error>> {
     use arrow::array::BooleanArray;
     use datafusion::physical_plan::execute_stream;
@@ -1155,13 +1156,13 @@ async fn test_m5_portable_expansion_metadata_and_safe_explain()
             .contains_key(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
     );
 
-    // 3. EXPLAIN must never invoke user-defined UDFs during planning (D02).
+    // 3. EXPLAIN must never invoke user-defined UDFs during planning.
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     session.register_udf(ScalarUDF::from(CountingScalarUdf::new(
-        "m5_explain_probe",
+        "explain_probe_udf",
         Arc::clone(&calls),
     )));
-    let probe_plan = parse_sql("SELECT m5_explain_probe(CAST(7 AS BIGINT)) AS v")?;
+    let probe_plan = parse_sql("SELECT explain_probe_udf(CAST(7 AS BIGINT)) AS v")?;
     let explained = explain_plan(
         &session,
         &config,
@@ -1177,7 +1178,7 @@ async fn test_m5_portable_expansion_metadata_and_safe_explain()
 }
 
 #[tokio::test]
-async fn test_m6_optimizer_system_binding_shadowing_and_trust_boundary()
+async fn test_optimizer_system_binding_shadowing_and_trust_boundary()
 -> Result<(), Box<dyn std::error::Error>> {
     use datafusion::physical_plan::execute_stream;
     use datafusion_expr::ScalarUDF;
@@ -1191,7 +1192,7 @@ async fn test_m6_optimizer_system_binding_shadowing_and_trust_boundary()
 
     // Register user-defined UDFs shadowing ALL THREE optimizer-generated names (`count`,
     // `grouping_id`, `row_number`). Optimizer rewrites MUST bind them through the system
-    // namespace so user shadowing cannot hijack subquery decorrelation (D08).
+    // namespace so user shadowing cannot hijack subquery decorrelation.
     session.register_udf(ScalarUDF::from(OffsetScalarUdf::new("count", 9001)));
     session.register_udf(ScalarUDF::from(OffsetScalarUdf::new("grouping_id", 9002)));
     session.register_udf(ScalarUDF::from(OffsetScalarUdf::new("row_number", 9003)));
@@ -1235,7 +1236,7 @@ async fn test_m6_optimizer_system_binding_shadowing_and_trust_boundary()
     assert_eq!(vals, vec![20, 30]);
 
     // 3. Grouping sets with `grouping()` and `grouping_id()` execute via explicit portable
-    //    `AggregateSlotMapping` without semantic matching in the backend (D13).
+    //    `AggregateSlotMapping` without semantic matching in the backend.
     let gsets_plan = parse_sql(
         "SELECT a, b, grouping(a) AS ga, grouping_id(a, b) AS gid, sum(v) AS s \
          FROM VALUES (1, 10, 5), (1, 20, 7) AS t(a, b, v) \
@@ -1262,7 +1263,7 @@ async fn test_m6_optimizer_system_binding_shadowing_and_trust_boundary()
     let gsets_rows: usize = gsets_batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(gsets_rows, 4);
 
-    // 4. Backend construction rejects tampered primitive versions on an imported `PhysicalPlan` (D12).
+    // 4. Backend construction rejects tampered primitive versions on an imported `PhysicalPlan`.
     let simple_plan = parse_sql("SELECT abs(a) AS v FROM VALUES (-5) AS t(a)")?;
     let compiled_simple =
         compile_spec(&session, &config, Arc::clone(&kernels), &simple_plan).await?;
@@ -1317,8 +1318,8 @@ async fn test_m6_optimizer_system_binding_shadowing_and_trust_boundary()
 }
 
 #[tokio::test]
-async fn test_m7_native_dml_placement_and_attachment_removal()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_native_dml_placement_and_attachment_removal() -> Result<(), Box<dyn std::error::Error>>
+{
     use sail_plan_core::graph::{
         BinaryOperator, ColumnReference, Command, CommandKind, DataType as CoreDataType, Deferred,
         DmlCommand, DmlExprScope, Expression, ExpressionKind, Field as CoreField, LocalRelation,
@@ -1335,7 +1336,7 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
     let config = ServicePlanConfig::default();
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
 
-    // 1. Authoritative TaskPlacement: ordinary query -> Worker, temp view -> Driver (D18).
+    // 1. Authoritative TaskPlacement: ordinary query -> Worker, temp view -> Driver.
     let select_plan = parse_sql("SELECT 1 AS a")?;
     let built_select =
         build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &select_plan)
@@ -1343,7 +1344,7 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
     assert_eq!(built_select.placement, TaskPlacement::Worker);
     assert!(!built_select.is_driver());
 
-    let create_view_plan = parse_sql("CREATE TEMPORARY VIEW m7_no_mutate AS SELECT 1 AS a")?;
+    let create_view_plan = parse_sql("CREATE TEMPORARY VIEW placement_no_mutate AS SELECT 1 AS a")?;
     // Schema analysis and EXPLAIN must not create the temporary view.
     let _ = analyze_schema(&session, &config, Arc::clone(&kernels), &create_view_plan).await?;
     let _ = explain_plan(
@@ -1357,7 +1358,7 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
     let catalog_manager = session.extension::<CatalogManager>()?;
     assert!(
         catalog_manager
-            .get_temporary_view("m7_no_mutate")
+            .get_temporary_view("placement_no_mutate")
             .await
             .is_err(),
         "analyze_schema and EXPLAIN must not mutate temporary views"
@@ -1374,13 +1375,13 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
     assert!(built_view.is_driver());
     assert!(
         catalog_manager
-            .get_temporary_view("m7_no_mutate")
+            .get_temporary_view("placement_no_mutate")
             .await
             .is_err(),
         "building physical plan must not execute side effects before ExecutionPlan::execute"
     );
 
-    // 2. Two independent LocalRelation temporary views in the same operation do not collide (D04).
+    // 2. Two independent LocalRelation temporary views in the same operation do not collide.
     let make_local_view = |view_name: &str, fields: Vec<(&str, spec::DataType)>| {
         let schema = spec::Schema {
             fields: fields
@@ -1414,7 +1415,7 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
         ))
     };
     let v1 = make_local_view(
-        "m7_outer",
+        "local_rel_outer",
         vec![
             ("id", spec::DataType::Int32),
             ("k", spec::DataType::Int32),
@@ -1422,7 +1423,7 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
         ],
     );
     let v2 = make_local_view(
-        "m7_inner",
+        "local_rel_inner",
         vec![("k", spec::DataType::Int32), ("v", spec::DataType::Int32)],
     );
     let _ = execute_plan(&session, &config, Arc::clone(&kernels), &v1)
@@ -1433,13 +1434,14 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let in_query =
-        parse_sql("SELECT id FROM m7_outer o WHERE o.k IN (SELECT r.k FROM m7_inner r)")?;
+    let in_query = parse_sql(
+        "SELECT id FROM local_rel_outer o WHERE o.k IN (SELECT r.k FROM local_rel_inner r)",
+    )?;
     let compiled_in = compile_spec(&session, &config, Arc::clone(&kernels), &in_query).await?;
     assert_eq!(compiled_in.output_schema().fields().len(), 1);
     assert_eq!(compiled_in.output_schema().field(0).name(), "id");
 
-    // 3. Native portable CommandKind::Dml(ScopedExpressions) enforces explicit visibility scopes (D17).
+    // 3. Native portable CommandKind::Dml(ScopedExpressions) enforces explicit visibility scopes.
     let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
     let i32_dt = graph
         .add_data_type(CoreDataType::Int32)
@@ -1621,7 +1623,7 @@ async fn test_m7_native_dml_placement_and_attachment_removal()
 }
 
 #[tokio::test]
-async fn test_m8_single_operation_explain_metrics_codegen_and_steps()
+async fn test_single_operation_explain_metrics_codegen_and_steps()
 -> Result<(), Box<dyn std::error::Error>> {
     use sail_common_datafusion::session::job::{JobRunner, JobService};
     use sail_plan_service::compile::compile_spec_with_metrics;
@@ -1659,14 +1661,14 @@ async fn test_m8_single_operation_explain_metrics_codegen_and_steps()
     // Create a view backed by VALUES so source lookup, view expansion, function binding,
     // and optimization all execute during planning.
     let create_view = parse_sql(
-        "CREATE TEMPORARY VIEW m8_items AS SELECT id, abs(val) AS v FROM VALUES (1, -10), (2, -20) AS t(id, val)",
+        "CREATE TEMPORARY VIEW explain_items AS SELECT id, abs(val) AS v FROM VALUES (1, -10), (2, -20) AS t(id, val)",
     )?;
     let _ = execute_plan(&session, &config, Arc::clone(&kernels), &create_view)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
 
-    let query = parse_sql("SELECT id, v + 1 AS v1 FROM m8_items WHERE id > 0")?;
+    let query = parse_sql("SELECT id, v + 1 AS v1 FROM explain_items WHERE id > 0")?;
 
     // 1. Compare external request counts with tracing OFF vs Simple, Extended, Verbose, Codegen.
     let (_compiled, base_metrics) =

@@ -42,7 +42,7 @@ const SPARK_WIN_PREFIX: &str = "spark.win.";
 const SPARK_GEN_PREFIX: &str = "spark.gen.";
 
 /// Process-wide immutable registry of versioned function primitives and authoritative Rust
-/// logical resolver backed by direct physical kernel factories (D05, D09, D11).
+/// logical resolver backed by direct physical kernel factories.
 pub struct FunctionPrimitiveRegistry {
     resolver: Arc<FunctionResolver>,
 }

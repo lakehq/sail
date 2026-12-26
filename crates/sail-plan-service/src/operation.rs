@@ -78,7 +78,7 @@ impl EvaluationContext {
 }
 
 /// Operation-scoped catalog lookup cache, scoped creating-session catalog providers, and
-/// operation-wide opaque payload registrations (D04).
+/// operation-wide opaque payload registrations.
 #[derive(Default, Clone)]
 pub struct CatalogLookupState {
     lookup_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,

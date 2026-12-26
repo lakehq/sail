@@ -20,7 +20,7 @@ pub enum MapKeyDedupPolicy {
     LastWin,
 }
 
-/// Narrow operation-scoped context passed to built-in function binders and kernel factories (D09).
+/// Narrow operation-scoped context passed to built-in function binders and kernel factories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionContext {
     pub session_timezone: Arc<str>,
