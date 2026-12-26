@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use apache_avro::Schema;
 use apache_avro::schema::Name;
-use arrow_avro::reader::{Decoder, DecoderMode, ReaderBuilder};
-use arrow_avro::schema::{AvroSchema, Fingerprint, FingerprintAlgorithm, SchemaStore};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow_avro::reader::{Decoder, DecoderMode, ReaderBuilder};
+use datafusion::arrow_avro::schema::{AvroSchema, Fingerprint, FingerprintAlgorithm, SchemaStore};
 use datafusion_common::{Result, exec_datafusion_err, plan_datafusion_err, plan_err};
 use serde_json::{Map as JsonMap, Value, json};
 

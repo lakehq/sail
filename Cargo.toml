@@ -213,7 +213,6 @@ datafusion-physical-expr-common = { version = "56.0.0" }
 pyo3 = { version = "0.29.0", features = ["serde"] }
 jiter = { version = "0.21.0", default-features = false }
 arrow = { version = "60.2.0", features = ["chrono-tz"] }
-arrow-avro = { version = "60.2.0", default-features = false }
 arrow-buffer = { version = "60.2.0" }
 arrow-schema = { version = "60.2.0", features = ["serde", "canonical_extension_types"] }
 arrow-flight = { version = "60.2.0", features = ["flight-sql"] }

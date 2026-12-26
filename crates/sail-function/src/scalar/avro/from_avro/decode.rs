@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use arrow_avro::reader::Decoder;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, ListArray, MapArray, StructArray, UInt32Array,
     new_null_array,
@@ -10,6 +9,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::{Buffer, OffsetBuffer};
 use datafusion::arrow::compute::{concat, take};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow_avro::reader::Decoder;
 use datafusion_common::{Result, internal_datafusion_err, internal_err};
 
 use super::FromAvro;

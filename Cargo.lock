@@ -7522,7 +7522,6 @@ dependencies = [
  "aes-gcm",
  "apache-avro",
  "arrow",
- "arrow-avro",
  "arrow-buffer",
  "arrow-schema",
  "async-trait",

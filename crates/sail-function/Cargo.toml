@@ -19,7 +19,6 @@ sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 
 arrow = { workspace = true }
-arrow-avro = { workspace = true }
 apache-avro = { workspace = true }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
