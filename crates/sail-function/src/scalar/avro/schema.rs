@@ -48,6 +48,10 @@ impl PreparedAvroSchema {
         // Arrow alone accepts invalid names, duplicate fields, and duplicate enum symbols.
         Schema::parse(schema.clone())
             .map_err(|error| plan_datafusion_err!("invalid Avro schema: {error}"))?;
+        // prepare_decoder_schema would redefine a writer type with this name.
+        if schema.to_string().contains(NULL_RECORD_NAME) {
+            return plan_err!("from_avro reserves the Avro name '{NULL_RECORD_NAME}'");
+        }
 
         let mut wrapped_schema_json = wrap_in_synthetic_root(&schema)?;
         let arrow_schema = build_avro_decoder(&wrapped_schema_json, 1)

@@ -26,10 +26,9 @@ fn from_avro(
             ));
         }
     };
-    let evaluator = LiteralEvaluator::new();
-    let writer_schema = evaluate_schema_argument(&evaluator, schema)?;
+    let writer_schema = evaluate_schema_argument(schema)?;
     let options = match options {
-        Some(expr) => evaluate_options_argument(&evaluator, expr)?,
+        Some(expr) => evaluate_options_argument(expr)?,
         None => FromAvroOptions::default(),
     };
 
@@ -38,12 +37,21 @@ fn from_avro(
     Ok(ScalarUDF::from(udf).call(vec![data.clone()]))
 }
 
-fn evaluate_schema_argument(evaluator: &LiteralEvaluator, expr: &Expr) -> PlanResult<String> {
-    let scalar = evaluator.evaluate(expr).map_err(|_| {
-        PlanError::invalid(
-            "the second argument of from_avro must be a constant string containing the Avro schema JSON",
-        )
-    })?;
+/// Rejects volatile expressions, since each planning request could see a different value.
+fn evaluate_constant_argument(expr: &Expr, message: &str) -> PlanResult<ScalarValue> {
+    if expr.is_volatile() {
+        return Err(PlanError::invalid(message));
+    }
+    LiteralEvaluator::new()
+        .evaluate(expr)
+        .map_err(|_| PlanError::invalid(message))
+}
+
+fn evaluate_schema_argument(expr: &Expr) -> PlanResult<String> {
+    let scalar = evaluate_constant_argument(
+        expr,
+        "the second argument of from_avro must be a constant string containing the Avro schema JSON",
+    )?;
     match scalar.try_as_str() {
         Some(Some(schema)) => Ok(schema.to_string()),
         _ if scalar.is_null() => Err(PlanError::invalid(
@@ -56,15 +64,11 @@ fn evaluate_schema_argument(evaluator: &LiteralEvaluator, expr: &Expr) -> PlanRe
     }
 }
 
-fn evaluate_options_argument(
-    evaluator: &LiteralEvaluator,
-    expr: &Expr,
-) -> PlanResult<FromAvroOptions> {
-    let scalar = evaluator.evaluate(expr).map_err(|_| {
-        PlanError::invalid(
-            "the third argument of from_avro must be a constant map of strings to strings",
-        )
-    })?;
+fn evaluate_options_argument(expr: &Expr) -> PlanResult<FromAvroOptions> {
+    let scalar = evaluate_constant_argument(
+        expr,
+        "the third argument of from_avro must be a constant map of strings to strings",
+    )?;
     match scalar {
         ScalarValue::Null => Ok(FromAvroOptions::default()),
         ScalarValue::Map(map_array) => extract_options_from_map(map_array.as_ref()),

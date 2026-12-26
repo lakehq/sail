@@ -93,16 +93,18 @@ fn flush_checkpoint(
     batch: &mut DecodedBatch,
 ) -> Result<()> {
     match decoder.flush() {
-        Ok(Some(decoded)) => {
+        Ok(Some(mut decoded)) => {
             if decoded.num_rows() != rows.len() {
                 return internal_err!("Avro checkpoint row count does not match decoded rows");
             }
-            let column = decoded.column(0);
-            batch.parts.push(if function.prepared.needs_restore {
-                restore_column(column, &function.prepared.output_type)?
-            } else {
-                Arc::clone(column)
-            });
+            let mut column = decoded.remove_column(0);
+            if function.prepared.needs_restore {
+                column = restore_column(&column, &function.prepared.output_type)?;
+            }
+            // arrow-avro reserves space for 1,024 values per field. Malformed rows can split
+            // a batch into thousands of small parts, which all stay in memory until the end.
+            column.shrink_to_fit();
+            batch.parts.push(column);
             Ok(())
         }
         Ok(None) if rows.is_empty() => Ok(()),
@@ -215,4 +217,37 @@ fn restore_field(column: &ArrayRef, field: &FieldRef) -> Result<(FieldRef, Array
         .clone()
         .with_data_type(values.data_type().clone());
     Ok((Arc::new(field), values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::avro::options::{AvroParseMode, FromAvroOptions};
+
+    #[test]
+    fn checkpoint_parts_release_unused_builder_capacity() -> Result<()> {
+        let plain = r#"{"type":"record","name":"R","fields":[
+            {"name":"id","type":"long"},{"name":"name","type":"string"}]}"#;
+        let nullable = r#"{"type":"record","name":"R","fields":[
+            {"name":"id","type":"long"},{"name":"name","type":["null","string"]}]}"#;
+        for (schema, datum) in [
+            (plain, &b"\x02\x02a"[..]),
+            (nullable, &b"\x02\x02\x02a"[..]),
+        ] {
+            let options = FromAvroOptions {
+                mode: AvroParseMode::Permissive,
+            };
+            let function = FromAvro::try_new("UTC".into(), schema.to_string(), options)?;
+            let input = BinaryArray::from(vec![datum]);
+            let mut batch = DecodedBatch::default();
+            let mut decoder = function.prepared.build_decoder(input.len())?;
+            replay_rows(&mut decoder, &input, &[0])?;
+            flush_checkpoint(&function, &mut decoder, &input, &[0], &mut batch)?;
+
+            assert_eq!(batch.parts.len(), 1);
+            let size = batch.parts[0].get_buffer_memory_size();
+            assert!(size < 1024, "one row keeps {size} bytes for {schema}");
+        }
+        Ok(())
+    }
 }

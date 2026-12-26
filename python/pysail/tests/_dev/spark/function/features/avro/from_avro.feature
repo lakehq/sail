@@ -350,6 +350,18 @@ Feature: from_avro decodes binary Avro datums into Spark SQL values
         | duplicate field  | {"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"a","type":"int"}]} | Duplicate field                                |
         | duplicate symbol | {"type":"enum","name":"Color","symbols":["RED","RED"]}                                       | Duplicate enum symbol                          |
 
+    Scenario Outline: from_avro rejects a volatile <argument>
+      When query
+        """
+        SELECT from_avro(X'02', <arguments>)
+        """
+      Then query error <error>
+
+      Examples:
+        | argument | arguments                              | error                                        |
+        | schema   | IF(uuid() < '8', '"int"', '"boolean"') | must be a constant string                    |
+        | option   | '"int"', map('mode', uuid())           | must be a constant map of strings to strings |
+
     @sail-only
     Scenario Outline: from_avro rejects invalid or unsupported input: <case>
       When query
@@ -376,5 +388,6 @@ Feature: from_avro decodes binary Avro datums into Spark SQL values
         | datetimeRebaseMode LEGACY         | SELECT from_avro(X'00', '"int"', map('datetimeRebaseMode', 'LEGACY'))                                                                                                   | datetimeRebaseMode     |
         | recursiveFieldMaxDepth over 15    | SELECT from_avro(X'00', '"int"', map('recursiveFieldMaxDepth', '16'))                                                                                                   | recursiveFieldMaxDepth |
         | recursive Avro schema             | SELECT from_avro(X'00', '{"type":"record","name":"Node","fields":[{"name":"id","type":"int"},{"name":"next","type":["null","Node"]}]}', map('recursiveFieldMaxDepth', '2')) | recursive              |
+        | reserved type name                | SELECT from_avro(X'00', '{"type":"fixed","name":"__sail_avro_null","size":1}')                                                                                              | __sail_avro_null       |
         | decimal precision over 38         | SELECT from_avro(X'00', '{"type":"bytes","logicalType":"decimal","precision":39,"scale":2}')                                                                            | precision              |
         | spark catalyst type prop          | SELECT from_avro(X'00', '{"type":"int","spark.sql.catalyst.type":"smallint"}')                                                                                          | spark.sql.catalyst.type |
