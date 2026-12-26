@@ -668,146 +668,38 @@ fn expressions_structurally_equal(
     left_root: ExpressionId,
     right_root: ExpressionId,
 ) -> bool {
-    if left_root == right_root {
+    if sail_plan_core::graph::exprs_equal_bound(graph, left_root, right_root) {
         return true;
     }
-    let mut stack = Vec::new();
-    stack.push((left_root, right_root));
-    let mut steps = 0usize;
-    let max_steps = 128usize;
-    while let Some((a_id, b_id)) = stack.pop() {
-        if a_id == b_id {
-            continue;
-        }
-        if steps >= max_steps {
-            return false;
-        }
-        steps += 1;
-        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
-            return false;
-        };
-        match (&a.kind, &b.kind) {
-            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
-                if ca != cb {
-                    return false;
-                }
-            }
-            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
-                if la.data_type != lb.data_type {
-                    return false;
-                }
-                match (la.value, lb.value) {
-                    (None, None) => {}
-                    (Some(va), Some(vb)) => {
-                        if graph.value(va) != graph.value(vb) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            (
-                ExpressionKind::Unary {
-                    operator: op_a,
-                    expression: child_a,
-                },
-                ExpressionKind::Unary {
-                    operator: op_b,
-                    expression: child_b,
-                },
-            ) => {
-                if op_a != op_b {
-                    return false;
-                }
-                stack.push((*child_a, *child_b));
-            }
-            (
-                ExpressionKind::Binary {
-                    operator: op_a,
-                    left: la,
-                    right: ra,
-                },
-                ExpressionKind::Binary {
-                    operator: op_b,
-                    left: lb,
-                    right: rb,
-                },
-            ) => {
-                if op_a != op_b {
-                    return false;
-                }
-                let is_commutative = matches!(
-                    op_a,
-                    BinaryOperator::Equal
-                        | BinaryOperator::NotEqual
-                        | BinaryOperator::IsDistinctFrom
-                        | BinaryOperator::IsNotDistinctFrom
-                );
-                if is_commutative
-                    && la != lb
-                    && ra != rb
-                    && simple_leaf_equal(graph, *la, *rb)
-                    && simple_leaf_equal(graph, *ra, *lb)
-                {
-                    continue;
-                }
-                stack.push((*ra, *rb));
-                stack.push((*la, *lb));
-            }
-            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
-                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
-                    return false;
-                }
-                stack.push((ca.expression, cb.expression));
-            }
-            (ExpressionKind::InList(ia), ExpressionKind::InList(ib)) => {
-                if ia.negated != ib.negated || ia.list.len() != ib.list.len() {
-                    return false;
-                }
-                stack.push((ia.expression, ib.expression));
-                push_expr_pairs(&mut stack, ia.list.as_slice(), ib.list.as_slice());
-            }
-            (ExpressionKind::GetStructField(ga), ExpressionKind::GetStructField(gb)) => {
-                if ga.field_name != gb.field_name {
-                    return false;
-                }
-                stack.push((ga.expression, gb.expression));
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn push_expr_pairs(
-    stack: &mut Vec<(ExpressionId, ExpressionId)>,
-    left: &[ExpressionId],
-    right: &[ExpressionId],
-) {
-    let mut i = 0usize;
-    while i < left.len() && i < right.len() {
-        stack.push((left[i], right[i]));
-        i += 1;
-    }
-}
-
-fn simple_leaf_equal(graph: &PlanGraph, a_id: ExpressionId, b_id: ExpressionId) -> bool {
-    if a_id == b_id {
-        return true;
-    }
-    let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
+    let Some((op_a, la, ra)) = extract_commutative_binary(graph, left_root) else {
         return false;
     };
-    match (&a.kind, &b.kind) {
-        (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => ca == cb,
-        (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
-            la.data_type == lb.data_type
-                && match (la.value, lb.value) {
-                    (None, None) => true,
-                    (Some(va), Some(vb)) => graph.value(va) == graph.value(vb),
-                    _ => false,
-                }
-        }
-        _ => false,
+    let Some((op_b, lb, rb)) = extract_commutative_binary(graph, right_root) else {
+        return false;
+    };
+    op_a == op_b
+        && sail_plan_core::graph::exprs_equal_bound(graph, la, rb)
+        && sail_plan_core::graph::exprs_equal_bound(graph, ra, lb)
+}
+
+fn extract_commutative_binary(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> Option<(BinaryOperator, ExpressionId, ExpressionId)> {
+    let expr = graph.expression(id)?;
+    let ExpressionKind::Binary {
+        operator,
+        left,
+        right,
+    } = expr.kind
+    else {
+        return None;
+    };
+    match operator {
+        BinaryOperator::Equal
+        | BinaryOperator::NotEqual
+        | BinaryOperator::IsDistinctFrom
+        | BinaryOperator::IsNotDistinctFrom => Some((operator, left, right)),
+        _ => None,
     }
 }

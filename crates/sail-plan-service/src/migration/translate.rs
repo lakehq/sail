@@ -5,24 +5,25 @@ use std::collections::HashMap;
 use sail_common::spec;
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, AliasSyntax, BetweenSyntax, BinaryOperator, CallArgument,
-    CaseExpression, CastExpression, CastNaming, ColumnReference, Command, CommandEffect,
-    CommandKind, DataType, DataTypeId, Deferred, Empty, Expression, ExpressionId, ExpressionKind,
-    Field, Filter, FunctionCall, FunctionSyntax, GroupingSetExpr, Hint, InListExpression,
-    IntervalUnit, Join, JoinCriteriaSyntax, JoinDataType, JoinKind, LambdaExpression, LambdaId,
-    LambdaParam, LateralJoin, LikeExpression, Limit, LocalRelation, Metadata, MetadataEntry,
-    MultiAliasSyntax, NamedWindows, Origin, PivotSyntax, PivotValueSyntax, PlanContext, PlanGraph,
-    PlanIdScope, PlanRoot, Project, Range, Relation, RelationExtension, RelationId, RelationKind,
-    Repartition, RepartitionKind, Sample, SampleFraction, Scan, Schema, SelectItem, SetOpKind,
-    SetOperation, SnapshotSelector, Sort, SortOrderExpr, SourceOption, SourceSyntax, SubqueryAlias,
-    SubqueryRefKind, SurfaceRelationOp, SymbolId, TableSampleMethod, Tail, TemporalLiteralKind,
-    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax, UnpivotValueSyntax,
-    UnresolvedColumn, UpdateFields, Value, ValueReplacement, Values, WildcardOptions,
-    WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary, WindowFrameKind,
-    WindowSpec, WithCtes, WithParameters, WithRelations,
+    CaseExpression, CastNaming, ColumnReference, Command, CommandEffect, CommandKind, DataType,
+    DataTypeId, Deferred, Empty, Expression, ExpressionId, ExpressionKind, Field, Filter,
+    GroupingSetExpr, Hint, InListExpression, IntervalUnit, Join, JoinCriteriaSyntax, JoinDataType,
+    JoinKind, LambdaExpression, LambdaId, LambdaParam, LateralJoin, LikeExpression, Limit,
+    LocalRelation, Metadata, MetadataEntry, MultiAliasSyntax, NamedWindows, Origin, PivotSyntax,
+    PivotValueSyntax, PlanContext, PlanGraph, PlanIdScope, PlanRoot, Project, Range, Relation,
+    RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, Sample,
+    SampleFraction, Scan, Schema, SelectItem, SetOpKind, SetOperation, SnapshotSelector, Sort,
+    SortOrderExpr, SourceOption, SourceSyntax, SubqueryAlias, SubqueryRefKind, SurfaceRelationOp,
+    SymbolId, TableSampleMethod, Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue,
+    UnaryOperator, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn, UpdateFields, Value,
+    ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn, WindowExpression,
+    WindowFrame, WindowFrameBoundary, WindowFrameKind, WindowSpec, WithCtes, WithParameters,
+    WithRelations,
 };
 
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
+use crate::operation::CatalogLookupState;
 
 /// Inline Arrow IPC payload or explicit schema carried by a `LocalRelation` node.
 #[derive(Debug, Clone)]
@@ -37,7 +38,6 @@ pub struct TranslationAttachments {
     pub local_relations: HashMap<String, LocalRelationPayload>,
     pub commands: HashMap<u32, spec::CommandNode>,
     pub extensions: HashMap<u32, spec::QueryNode>,
-    pub inline_udfs: HashMap<String, spec::CommonInlineUserDefinedFunction>,
     pub table_functions: HashMap<u32, spec::ReadUdtf>,
     pub data_source_schemas: HashMap<u32, spec::Schema>,
     pub temporals: HashMap<u32, spec::TableTemporal>,
@@ -50,7 +50,6 @@ impl std::fmt::Debug for TranslationAttachments {
             .field("local_relations", &self.local_relations.len())
             .field("commands", &self.commands.len())
             .field("extensions", &self.extensions.len())
-            .field("inline_udfs", &self.inline_udfs.len())
             .field("table_functions", &self.table_functions.len())
             .field("data_source_schemas", &self.data_source_schemas.len())
             .field("temporals", &self.temporals.len())
@@ -64,12 +63,13 @@ impl std::fmt::Debug for TranslationAttachments {
 pub(crate) fn spec_data_type_to_arrow(
     data_type: &spec::DataType,
 ) -> PlanServiceResult<arrow_schema::DataType> {
+    let mut catalog_state = CatalogLookupState::new();
     let mut translator = SpecTranslator {
         graph: PlanGraph::from_empty(PlanContext::default(), true, Origin::none()),
         origins: OriginMap::new(),
         attachments: TranslationAttachments::default(),
+        catalog_state: &mut catalog_state,
         next_local_id: 0,
-        next_udf_id: 0,
         next_lambda_id: 0,
     };
     let dt_id = translator.translate_data_type(data_type)?;
@@ -85,22 +85,24 @@ pub fn translate_plan(
     plan: &spec::Plan,
     context: PlanContext,
 ) -> PlanServiceResult<(PlanGraph, OriginMap)> {
-    let (graph, origins, _) = translate_plan_with_attachments(plan, context)?;
+    let mut catalog_state = CatalogLookupState::new();
+    let (graph, origins, _) = translate_plan_with_attachments(plan, context, &mut catalog_state)?;
     Ok((graph, origins))
 }
 
 /// Translates a `sail_common::spec::Plan` into a raw `PlanGraph`, `OriginMap`, and out-of-band
-/// host attachments (`LocalRelation` IPC bytes, `CommandNode` payloads, inline UDFs).
+/// host attachments while registering inline UDFs under operation-wide IDs in `catalog_state`.
 pub fn translate_plan_with_attachments(
     plan: &spec::Plan,
     context: PlanContext,
+    catalog_state: &mut CatalogLookupState,
 ) -> PlanServiceResult<(PlanGraph, OriginMap, TranslationAttachments)> {
     let mut translator = SpecTranslator {
         graph: PlanGraph::from_empty(context, false, Origin::none()),
         origins: OriginMap::new(),
         attachments: TranslationAttachments::default(),
+        catalog_state,
         next_local_id: 0,
-        next_udf_id: 0,
         next_lambda_id: 0,
     };
     match plan {
@@ -126,16 +128,16 @@ pub fn translate_query(
     translate_plan(&spec::Plan::Query(query.clone()), context)
 }
 
-struct SpecTranslator {
+struct SpecTranslator<'a> {
     graph: PlanGraph,
     origins: OriginMap,
     attachments: TranslationAttachments,
+    catalog_state: &'a mut CatalogLookupState,
     next_local_id: u64,
-    next_udf_id: u64,
     next_lambda_id: u32,
 }
 
-impl SpecTranslator {
+impl SpecTranslator<'_> {
     fn intern(&mut self, value: &str) -> PlanServiceResult<SymbolId> {
         self.graph
             .intern_symbol(value)
@@ -1970,20 +1972,11 @@ impl SpecTranslator {
                         plan_id,
                     )?;
                     let fn_name = self.intern("spark_cast_to_udt")?;
-                    let site = self.alloc_site()?;
-                    return self.add_expression(Expression::new(
-                        ExpressionKind::FunctionCall(FunctionCall {
-                            site,
-                            function: Deferred::Pending(FunctionSyntax {
-                                name: vec![fn_name],
-                                is_distinct: false,
-                                is_user_defined: false,
-                                is_internal: Some(true),
-                                ignore_nulls: None,
-                                filter: None,
-                                order_by: Vec::new(),
-                            }),
-                            arguments: vec![
+                    return self
+                        .graph
+                        .build_named_call(
+                            vec![fn_name],
+                            vec![
                                 CallArgument {
                                     name: None,
                                     expression: inner_id,
@@ -1993,42 +1986,37 @@ impl SpecTranslator {
                                     expression: meta_lit,
                                 },
                             ],
-                            is_distinct: false,
-                            ignore_nulls: None,
-                            filter: None,
-                            order_by: Vec::new(),
-                        }),
-                        origin,
-                    ));
+                            false,
+                            false,
+                            Some(true),
+                            None,
+                            None,
+                            Vec::new(),
+                            origin,
+                        )
+                        .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
                 }
                 if matches!(cast_to_type, spec::DataType::Variant) {
                     let origin = self.origins.record("CastToVariant", plan_id);
                     let inner_id = self.translate_expression(inner, plan_id)?;
                     let fn_name = self.intern("spark_cast_to_variant")?;
-                    let site = self.alloc_site()?;
-                    return self.add_expression(Expression::new(
-                        ExpressionKind::FunctionCall(FunctionCall {
-                            site,
-                            function: Deferred::Pending(FunctionSyntax {
-                                name: vec![fn_name],
-                                is_distinct: false,
-                                is_user_defined: false,
-                                is_internal: Some(true),
-                                ignore_nulls: None,
-                                filter: None,
-                                order_by: Vec::new(),
-                            }),
-                            arguments: vec![CallArgument {
+                    return self
+                        .graph
+                        .build_named_call(
+                            vec![fn_name],
+                            vec![CallArgument {
                                 name: None,
                                 expression: inner_id,
                             }],
-                            is_distinct: false,
-                            ignore_nulls: None,
-                            filter: None,
-                            order_by: Vec::new(),
-                        }),
-                        origin,
-                    ));
+                            false,
+                            false,
+                            Some(true),
+                            None,
+                            None,
+                            Vec::new(),
+                            origin,
+                        )
+                        .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
                 }
                 if let spec::DataType::Interval {
                     interval_unit,
@@ -2059,20 +2047,11 @@ impl SpecTranslator {
                         (_, true) => "spark_try_cast_to_year_month_interval",
                     };
                     let fn_name = self.intern(fn_name_str)?;
-                    let site = self.alloc_site()?;
-                    return self.add_expression(Expression::new(
-                        ExpressionKind::FunctionCall(FunctionCall {
-                            site,
-                            function: Deferred::Pending(FunctionSyntax {
-                                name: vec![fn_name],
-                                is_distinct: false,
-                                is_user_defined: false,
-                                is_internal: Some(true),
-                                ignore_nulls: None,
-                                filter: None,
-                                order_by: Vec::new(),
-                            }),
-                            arguments: vec![
+                    return self
+                        .graph
+                        .build_named_call(
+                            vec![fn_name],
+                            vec![
                                 CallArgument {
                                     name: None,
                                     expression: inner_id,
@@ -2082,13 +2061,15 @@ impl SpecTranslator {
                                     expression: meta_lit,
                                 },
                             ],
-                            is_distinct: false,
-                            ignore_nulls: None,
-                            filter: None,
-                            order_by: Vec::new(),
-                        }),
-                        origin,
-                    ));
+                            false,
+                            false,
+                            Some(true),
+                            None,
+                            None,
+                            Vec::new(),
+                            origin,
+                        )
+                        .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
                 }
                 if matches!(cast_to_type, spec::DataType::Uuid) {
                     let origin = self.origins.record("CastToUuid", plan_id);
@@ -2098,30 +2079,23 @@ impl SpecTranslator {
                     } else {
                         "spark_cast_to_uuid"
                     })?;
-                    let site = self.alloc_site()?;
-                    return self.add_expression(Expression::new(
-                        ExpressionKind::FunctionCall(FunctionCall {
-                            site,
-                            function: Deferred::Pending(FunctionSyntax {
-                                name: vec![fn_name],
-                                is_distinct: false,
-                                is_user_defined: false,
-                                is_internal: Some(true),
-                                ignore_nulls: None,
-                                filter: None,
-                                order_by: Vec::new(),
-                            }),
-                            arguments: vec![CallArgument {
+                    return self
+                        .graph
+                        .build_named_call(
+                            vec![fn_name],
+                            vec![CallArgument {
                                 name: None,
                                 expression: inner_id,
                             }],
-                            is_distinct: false,
-                            ignore_nulls: None,
-                            filter: None,
-                            order_by: Vec::new(),
-                        }),
-                        origin,
-                    ));
+                            false,
+                            false,
+                            Some(true),
+                            None,
+                            None,
+                            Vec::new(),
+                            origin,
+                        )
+                        .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
                 }
                 let origin = self.origins.record("Cast", plan_id);
                 let inner_id = self.translate_expression(inner, plan_id)?;
@@ -2133,15 +2107,9 @@ impl SpecTranslator {
                         CastNaming::DataFrameProjectionItem
                     }
                 };
-                self.add_expression(Expression::new(
-                    ExpressionKind::Cast(CastExpression {
-                        expression: inner_id,
-                        target_type,
-                        naming,
-                        is_try: *is_try,
-                    }),
-                    origin,
-                ))
+                self.graph
+                    .build_cast(inner_id, target_type, naming, *is_try, origin)
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))
             }
             spec::Expr::UnresolvedRegex {
                 col_name,
@@ -2250,8 +2218,6 @@ impl SpecTranslator {
                     format!("InlineUdf({})", udf.function_name.as_ref()),
                     plan_id,
                 );
-                let udf_id = self.next_udf_id;
-                self.next_udf_id += 1;
                 let is_udaf = matches!(
                     &udf.function,
                     spec::FunctionDefinition::PythonUdf {
@@ -2262,18 +2228,8 @@ impl SpecTranslator {
                         ..
                     }
                 );
-                let prefix = if is_udaf {
-                    "__sail_inline_udaf"
-                } else {
-                    "__sail_inline_udf"
-                };
-                let synthetic_name = format!("{prefix}_{}_{}", udf.function_name.as_ref(), udf_id);
-                self.attachments
-                    .inline_udfs
-                    .insert(synthetic_name.clone(), udf.clone());
+                let inline_id = self.catalog_state.register_inline_udf(udf.clone());
                 let display_sym = self.intern(udf.function_name.as_ref())?;
-                let name_sym = self.intern(&synthetic_name)?;
-                let name_parts = vec![display_sym, name_sym];
                 let arguments = udf
                     .arguments
                     .iter()
@@ -2288,27 +2244,16 @@ impl SpecTranslator {
                         }),
                     })
                     .collect::<PlanServiceResult<Vec<_>>>()?;
-                let site = self.alloc_site()?;
-                self.add_expression(Expression::new(
-                    ExpressionKind::FunctionCall(FunctionCall {
-                        site,
-                        function: Deferred::Pending(FunctionSyntax {
-                            name: name_parts,
-                            is_distinct: udf.is_distinct,
-                            is_user_defined: true,
-                            is_internal: None,
-                            ignore_nulls: None,
-                            filter: None,
-                            order_by: Vec::new(),
-                        }),
+                self.graph
+                    .build_inline_call(
+                        display_sym,
+                        inline_id,
+                        is_udaf,
                         arguments,
-                        is_distinct: udf.is_distinct,
-                        ignore_nulls: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    }),
-                    origin,
-                ))
+                        udf.is_distinct,
+                        origin,
+                    )
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))
             }
             spec::Expr::CallFunction {
                 function_name,
@@ -3062,27 +3007,19 @@ impl SpecTranslator {
                 .collect::<PlanServiceResult<Vec<_>>>()?,
             None => Vec::new(),
         };
-        let site = self.alloc_site()?;
-        self.add_expression(Expression::new(
-            ExpressionKind::FunctionCall(FunctionCall {
-                site,
-                function: Deferred::Pending(FunctionSyntax {
-                    name,
-                    is_distinct: function.is_distinct,
-                    is_user_defined: function.is_user_defined_function,
-                    is_internal: function.is_internal,
-                    ignore_nulls: function.ignore_nulls,
-                    filter,
-                    order_by: order_by.clone(),
-                }),
+        self.graph
+            .build_named_call(
+                name,
                 arguments,
-                is_distinct: function.is_distinct,
-                ignore_nulls: function.ignore_nulls,
+                function.is_distinct,
+                function.is_user_defined_function,
+                function.is_internal,
+                function.ignore_nulls,
                 filter,
                 order_by,
-            }),
-            origin,
-        ))
+                origin,
+            )
+            .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))
     }
 
     fn translate_literal(
@@ -3137,20 +3074,11 @@ impl SpecTranslator {
             } else {
                 "spark_cast_to_year_month_interval"
             })?;
-            let site = self.alloc_site()?;
-            return self.add_expression(Expression::new(
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site,
-                    function: Deferred::Pending(FunctionSyntax {
-                        name: vec![fn_name],
-                        is_distinct: false,
-                        is_user_defined: false,
-                        is_internal: Some(true),
-                        ignore_nulls: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    }),
-                    arguments: vec![
+            return self
+                .graph
+                .build_named_call(
+                    vec![fn_name],
+                    vec![
                         CallArgument {
                             name: None,
                             expression: lit_id,
@@ -3160,13 +3088,15 @@ impl SpecTranslator {
                             expression: meta_lit,
                         },
                     ],
-                    is_distinct: false,
-                    ignore_nulls: None,
-                    filter: None,
-                    order_by: Vec::new(),
-                }),
-                origin,
-            ));
+                    false,
+                    false,
+                    Some(true),
+                    None,
+                    None,
+                    Vec::new(),
+                    origin,
+                )
+                .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins));
         }
         Ok(lit_id)
     }

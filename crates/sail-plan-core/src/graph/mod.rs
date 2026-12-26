@@ -8,6 +8,7 @@ mod compare;
 mod context;
 mod data_type;
 mod deferred;
+mod expr_fragment;
 mod expression;
 mod fragment;
 mod id;
@@ -31,6 +32,7 @@ pub use crate::graph::data_type::{
     UnionField, UnionMode,
 };
 pub use crate::graph::deferred::Deferred;
+pub use crate::graph::expr_fragment::{CompactTableBuilder, ExpressionFragment};
 pub use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
     CastExpression, CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties,

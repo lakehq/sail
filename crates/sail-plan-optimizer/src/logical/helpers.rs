@@ -315,7 +315,8 @@ pub(crate) fn rebuild_analyzed_expression_kind(
             Ok(ExpressionKind::TableArgument { relation })
         }
         ExpressionKind::Wildcard { qualifier } => Ok(ExpressionKind::Wildcard { qualifier }),
-        ExpressionKind::Alias(_)
+        ExpressionKind::ArgumentSlot(_)
+        | ExpressionKind::Alias(_)
         | ExpressionKind::MultiAlias(_)
         | ExpressionKind::Between(_)
         | ExpressionKind::SubqueryRef { .. }

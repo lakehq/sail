@@ -46,7 +46,7 @@ pub async fn analyze_spec_with_operation(
     let resolved_pivots = resolve_dynamic_pivots_in_plan(op, effective_plan).await?;
     let effective_plan = resolved_pivots.as_ref().unwrap_or(effective_plan);
     let (graph, origins, mut attachments) =
-        translate_plan_with_attachments(effective_plan, op.plan_context())?;
+        translate_plan_with_attachments(effective_plan, op.plan_context(), &mut op.catalog_state)?;
     let output =
         drive_schedule(op, &mut attachments, &origins, ScheduleMode::Analyze, graph).await?;
     match output {
@@ -98,7 +98,7 @@ pub async fn compile_spec_with_operation(
     let resolved_pivots = resolve_dynamic_pivots_in_plan(&op, effective_plan).await?;
     let effective_plan = resolved_pivots.as_ref().unwrap_or(effective_plan);
     let (graph, origins, mut attachments) =
-        translate_plan_with_attachments(effective_plan, op.plan_context())?;
+        translate_plan_with_attachments(effective_plan, op.plan_context(), &mut op.catalog_state)?;
     let output = drive_schedule(
         &mut op,
         &mut attachments,
@@ -191,7 +191,7 @@ async fn fulfill_requests(
                     &op.config,
                     &op.eval_context,
                     op.kernels.as_ref(),
-                    attachments,
+                    &op.catalog_state,
                     &mut op.registry,
                     request.scope.0,
                     function_request,

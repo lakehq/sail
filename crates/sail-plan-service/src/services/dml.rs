@@ -2866,7 +2866,6 @@ pub(crate) async fn resolve_merge(
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     merge: &spec::MergeInto,
-    _graph_snapshot: &PlanGraph,
     _command_id: CommandId,
 ) -> PlanServiceResult<(
     Arc<arrow_schema::Schema>,

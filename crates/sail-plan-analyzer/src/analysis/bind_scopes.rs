@@ -1988,6 +1988,8 @@ pub(crate) fn rebuild_expression_with_mapped_children(
                 Deferred::Ready(id) => Deferred::Ready(id),
                 Deferred::Pending(syntax) => Deferred::Pending(FunctionSyntax {
                     name: syntax.name,
+                    inline_id: syntax.inline_id,
+                    inline_is_aggregate: syntax.inline_is_aggregate,
                     is_distinct: syntax.is_distinct,
                     is_user_defined: syntax.is_user_defined,
                     is_internal: syntax.is_internal,
@@ -2091,6 +2093,7 @@ pub(crate) fn rebuild_expression_with_mapped_children(
             ExpressionKind::UnresolvedRegex { pattern, plan_id }
         }
         ExpressionKind::Placeholder { name } => ExpressionKind::Placeholder { name },
+        ExpressionKind::ArgumentSlot(index) => ExpressionKind::ArgumentSlot(index),
         ExpressionKind::DefaultColumnValue => ExpressionKind::DefaultColumnValue,
         ExpressionKind::IdentifierClause { expression: child } => {
             ExpressionKind::IdentifierClause {

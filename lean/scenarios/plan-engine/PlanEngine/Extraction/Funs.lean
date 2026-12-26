@@ -1009,14 +1009,14 @@ def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestId}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 15:16-15:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 17:16-17:21
     Visibility: public -/
 def runtime.RequestId.Insts.CoreCloneClone.clone
   (self : runtime.RequestId) : RustM runtime.RequestId := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 15:16-15:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 17:16-17:21 -/
 @[reducible]
 impl_def runtime.RequestId.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestId := {
@@ -1026,14 +1026,14 @@ impl_def runtime.RequestId.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestId> for sail_plan_engine::runtime::RequestId}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 15:29-15:38
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 17:29-17:38
     Visibility: public -/
 def runtime.RequestId.Insts.CoreCmpPartialEqRequestId.eq
   (self : runtime.RequestId) (other : runtime.RequestId) : RustM Bool := do
   ok (self = other)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestId> for sail_plan_engine::runtime::RequestId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 15:29-15:38 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 17:29-17:38 -/
 @[reducible]
 impl_def runtime.RequestId.Insts.CoreCmpPartialEqRequestId : core.cmp.PartialEq
   runtime.RequestId runtime.RequestId := {
@@ -1043,14 +1043,14 @@ impl_def runtime.RequestId.Insts.CoreCmpPartialEqRequestId : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScopeId}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:16-19:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 21:16-21:21
     Visibility: public -/
 def runtime.ScopeId.Insts.CoreCloneClone.clone
   (self : runtime.ScopeId) : RustM runtime.ScopeId := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScopeId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:16-19:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 21:16-21:21 -/
 @[reducible]
 impl_def runtime.ScopeId.Insts.CoreCloneClone : core.clone.Clone
   runtime.ScopeId := {
@@ -1060,14 +1060,14 @@ impl_def runtime.ScopeId.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScopeId> for sail_plan_engine::runtime::ScopeId}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:29-19:38
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 21:29-21:38
     Visibility: public -/
 def runtime.ScopeId.Insts.CoreCmpPartialEqScopeId.eq
   (self : runtime.ScopeId) (other : runtime.ScopeId) : RustM Bool := do
   ok (self = other)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScopeId> for sail_plan_engine::runtime::ScopeId}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 19:29-19:38 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 21:29-21:38 -/
 @[reducible]
 impl_def runtime.ScopeId.Insts.CoreCmpPartialEqScopeId : core.cmp.PartialEq
   runtime.ScopeId runtime.ScopeId := {
@@ -1077,14 +1077,14 @@ impl_def runtime.ScopeId.Insts.CoreCmpPartialEqScopeId : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestKind}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 23:16-23:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:16-25:21
     Visibility: public -/
 def runtime.RequestKind.Insts.CoreCloneClone.clone
   (self : runtime.RequestKind) : RustM runtime.RequestKind := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestKind}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 23:16-23:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:16-25:21 -/
 @[reducible]
 impl_def runtime.RequestKind.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestKind := {
@@ -1094,7 +1094,7 @@ impl_def runtime.RequestKind.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestKind> for sail_plan_engine::runtime::RequestKind}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 23:29-23:38
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:29-25:38
     Visibility: public -/
 def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind.eq
   (self : runtime.RequestKind) (other : runtime.RequestKind) : RustM Bool := do
@@ -1103,7 +1103,7 @@ def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestKind> for sail_plan_engine::runtime::RequestKind}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 23:29-23:38 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 25:29-25:38 -/
 @[reducible]
 impl_def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind :
   core.cmp.PartialEq runtime.RequestKind runtime.RequestKind := {
@@ -1113,7 +1113,7 @@ impl_def runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::DecodedSourceOption}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 31:16-31:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:16-33:21
     Visibility: public -/
 def runtime.DecodedSourceOption.Insts.CoreCloneClone.clone
   (self : runtime.DecodedSourceOption) :
@@ -1124,7 +1124,7 @@ def runtime.DecodedSourceOption.Insts.CoreCloneClone.clone
   ok { key := s, value := s1 }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::DecodedSourceOption}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 31:16-31:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:16-33:21 -/
 @[reducible]
 impl_def runtime.DecodedSourceOption.Insts.CoreCloneClone : core.clone.Clone
   runtime.DecodedSourceOption := {
@@ -1134,7 +1134,7 @@ impl_def runtime.DecodedSourceOption.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::DecodedSourceOption> for sail_plan_engine::runtime::DecodedSourceOption}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 31:23-31:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:23-33:32
     Visibility: public -/
 def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption.eq
   (self : runtime.DecodedSourceOption) (other : runtime.DecodedSourceOption) :
@@ -1148,7 +1148,7 @@ def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::DecodedSourceOption> for sail_plan_engine::runtime::DecodedSourceOption}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 31:23-31:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 33:23-33:32 -/
 @[reducible]
 impl_def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption
   : core.cmp.PartialEq runtime.DecodedSourceOption runtime.DecodedSourceOption
@@ -1160,7 +1160,7 @@ impl_def runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupSyntax}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 38:16-38:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:16-40:21
     Visibility: public -/
 def runtime.SourceLookupSyntax.Insts.CoreCloneClone.clone
   (self : runtime.SourceLookupSyntax) : RustM runtime.SourceLookupSyntax := do
@@ -1186,8 +1186,7 @@ def runtime.SourceLookupSyntax.Insts.CoreCloneClone.clone
         runtime.DecodedSourceOption.Insts.CoreCloneClone __self_2
     let b ← core.Bool.Insts.CoreCloneClone.clone __self_3
     ok (runtime.SourceLookupSyntax.DataSource o v v1 b)
-  | runtime.SourceLookupSyntax.TableFunction __self_0 __self_1 __self_2
-    __self_3 =>
+  | runtime.SourceLookupSyntax.TableFunction __self_0 __self_1 __self_2 =>
     let v ←
       alloc.vec.Vec.Insts.CoreCloneClone.clone
         alloc.string.String.Insts.CoreCloneClone __self_0
@@ -1196,38 +1195,30 @@ def runtime.SourceLookupSyntax.Insts.CoreCloneClone.clone
         runtime.DecodedSourceOption.Insts.CoreCloneClone __self_1
     let ri ←
       sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone.clone __self_2
-    let pg ←
-      sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone __self_3
-    ok (runtime.SourceLookupSyntax.TableFunction v v1 ri pg)
-  | runtime.SourceLookupSyntax.DynamicTable __self_0 __self_1 __self_2 =>
+    ok (runtime.SourceLookupSyntax.TableFunction v v1 ri)
+  | runtime.SourceLookupSyntax.DynamicTable __self_0 __self_1 =>
     let v ←
       alloc.vec.Vec.Insts.CoreCloneClone.clone
         runtime.DecodedSourceOption.Insts.CoreCloneClone __self_0
     let ri ←
       sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone.clone __self_1
-    let pg ←
-      sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone __self_2
-    ok (runtime.SourceLookupSyntax.DynamicTable v ri pg)
+    ok (runtime.SourceLookupSyntax.DynamicTable v ri)
   | runtime.SourceLookupSyntax.LocalRelation __self_0 =>
     let s ← alloc.string.String.Insts.CoreCloneClone.clone __self_0
     ok (runtime.SourceLookupSyntax.LocalRelation s)
-  | runtime.SourceLookupSyntax.Extension __self_0 __self_1 __self_2 =>
+  | runtime.SourceLookupSyntax.Extension __self_0 __self_1 =>
     let s ← alloc.string.String.Insts.CoreCloneClone.clone __self_0
     let ri ←
       sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone.clone __self_1
-    let pg ←
-      sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone __self_2
-    ok (runtime.SourceLookupSyntax.Extension s ri pg)
-  | runtime.SourceLookupSyntax.CommandAction __self_0 __self_1 __self_2 =>
+    ok (runtime.SourceLookupSyntax.Extension s ri)
+  | runtime.SourceLookupSyntax.CommandAction __self_0 __self_1 =>
     let s ← alloc.string.String.Insts.CoreCloneClone.clone __self_0
     let ci ←
       sail_plan_core.graph.id.CommandId.Insts.CoreCloneClone.clone __self_1
-    let pg ←
-      sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone __self_2
-    ok (runtime.SourceLookupSyntax.CommandAction s ci pg)
+    ok (runtime.SourceLookupSyntax.CommandAction s ci)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupSyntax}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 38:16-38:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:16-40:21 -/
 @[reducible]
 impl_def runtime.SourceLookupSyntax.Insts.CoreCloneClone : core.clone.Clone
   runtime.SourceLookupSyntax := {
@@ -1237,7 +1228,7 @@ impl_def runtime.SourceLookupSyntax.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupSyntax> for sail_plan_engine::runtime::SourceLookupSyntax}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 38:23-38:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:23-40:32
     Visibility: public -/
 def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
   (self : runtime.SourceLookupSyntax) (other : runtime.SourceLookupSyntax) :
@@ -1261,11 +1252,11 @@ def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
             __self_1 __arg1_1
         else ok false
       | runtime.SourceLookupSyntax.DataSource _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.TableFunction _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.DynamicTable _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.TableFunction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.DynamicTable _ _ => fail panic
       | runtime.SourceLookupSyntax.LocalRelation _ => fail panic
-      | runtime.SourceLookupSyntax.Extension _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.CommandAction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.Extension _ _ => fail panic
+      | runtime.SourceLookupSyntax.CommandAction _ _ => fail panic
     | runtime.SourceLookupSyntax.DataSource __self_0 __self_1 __self_2 __self_3
       =>
       match other with
@@ -1293,18 +1284,16 @@ def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
             else ok false
           else ok false
         else ok false
-      | runtime.SourceLookupSyntax.TableFunction _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.DynamicTable _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.TableFunction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.DynamicTable _ _ => fail panic
       | runtime.SourceLookupSyntax.LocalRelation _ => fail panic
-      | runtime.SourceLookupSyntax.Extension _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.CommandAction _ _ _ => fail panic
-    | runtime.SourceLookupSyntax.TableFunction __self_0 __self_1 __self_2
-      __self_3 =>
+      | runtime.SourceLookupSyntax.Extension _ _ => fail panic
+      | runtime.SourceLookupSyntax.CommandAction _ _ => fail panic
+    | runtime.SourceLookupSyntax.TableFunction __self_0 __self_1 __self_2 =>
       match other with
       | runtime.SourceLookupSyntax.NamedTable _ _ => fail panic
       | runtime.SourceLookupSyntax.DataSource _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.TableFunction __arg1_0 __arg1_1 __arg1_2
-        __arg1_3 =>
+      | runtime.SourceLookupSyntax.TableFunction __arg1_0 __arg1_1 __arg1_2 =>
         let b ←
           alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
             alloc.string.String.Insts.CoreCmpPartialEqString __self_0 __arg1_0
@@ -1316,102 +1305,78 @@ def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
               __self_1 __arg1_1
           if b1
           then
-            let b2 ←
-              sail_plan_core.graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
-                __self_2 __arg1_2
-            if b2
-            then
-              sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
-                __self_3 __arg1_3
-            else ok false
+            sail_plan_core.graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
+              __self_2 __arg1_2
           else ok false
         else ok false
-      | runtime.SourceLookupSyntax.DynamicTable _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.DynamicTable _ _ => fail panic
       | runtime.SourceLookupSyntax.LocalRelation _ => fail panic
-      | runtime.SourceLookupSyntax.Extension _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.CommandAction _ _ _ => fail panic
-    | runtime.SourceLookupSyntax.DynamicTable __self_0 __self_1 __self_2 =>
+      | runtime.SourceLookupSyntax.Extension _ _ => fail panic
+      | runtime.SourceLookupSyntax.CommandAction _ _ => fail panic
+    | runtime.SourceLookupSyntax.DynamicTable __self_0 __self_1 =>
       match other with
       | runtime.SourceLookupSyntax.NamedTable _ _ => fail panic
       | runtime.SourceLookupSyntax.DataSource _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.TableFunction _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.DynamicTable __arg1_0 __arg1_1 __arg1_2 =>
+      | runtime.SourceLookupSyntax.TableFunction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.DynamicTable __arg1_0 __arg1_1 =>
         let b ←
           alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
             runtime.DecodedSourceOption.Insts.CoreCmpPartialEqDecodedSourceOption
             __self_0 __arg1_0
         if b
         then
-          let b1 ←
-            sail_plan_core.graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
-              __self_1 __arg1_1
-          if b1
-          then
-            sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
-              __self_2 __arg1_2
-          else ok false
+          sail_plan_core.graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
+            __self_1 __arg1_1
         else ok false
       | runtime.SourceLookupSyntax.LocalRelation _ => fail panic
-      | runtime.SourceLookupSyntax.Extension _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.CommandAction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.Extension _ _ => fail panic
+      | runtime.SourceLookupSyntax.CommandAction _ _ => fail panic
     | runtime.SourceLookupSyntax.LocalRelation __self_0 =>
       match other with
       | runtime.SourceLookupSyntax.NamedTable _ _ => fail panic
       | runtime.SourceLookupSyntax.DataSource _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.TableFunction _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.DynamicTable _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.TableFunction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.DynamicTable _ _ => fail panic
       | runtime.SourceLookupSyntax.LocalRelation __arg1_0 =>
         alloc.string.String.Insts.CoreCmpPartialEqString.eq __self_0 __arg1_0
-      | runtime.SourceLookupSyntax.Extension _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.CommandAction _ _ _ => fail panic
-    | runtime.SourceLookupSyntax.Extension __self_0 __self_1 __self_2 =>
+      | runtime.SourceLookupSyntax.Extension _ _ => fail panic
+      | runtime.SourceLookupSyntax.CommandAction _ _ => fail panic
+    | runtime.SourceLookupSyntax.Extension __self_0 __self_1 =>
       match other with
       | runtime.SourceLookupSyntax.NamedTable _ _ => fail panic
       | runtime.SourceLookupSyntax.DataSource _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.TableFunction _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.DynamicTable _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.TableFunction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.DynamicTable _ _ => fail panic
       | runtime.SourceLookupSyntax.LocalRelation _ => fail panic
-      | runtime.SourceLookupSyntax.Extension __arg1_0 __arg1_1 __arg1_2 =>
+      | runtime.SourceLookupSyntax.Extension __arg1_0 __arg1_1 =>
         let b ←
           alloc.string.String.Insts.CoreCmpPartialEqString.eq __self_0 __arg1_0
         if b
         then
-          let b1 ←
-            sail_plan_core.graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
-              __self_1 __arg1_1
-          if b1
-          then
-            sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
-              __self_2 __arg1_2
-          else ok false
+          sail_plan_core.graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq
+            __self_1 __arg1_1
         else ok false
-      | runtime.SourceLookupSyntax.CommandAction _ _ _ => fail panic
-    | runtime.SourceLookupSyntax.CommandAction __self_0 __self_1 __self_2 =>
+      | runtime.SourceLookupSyntax.CommandAction _ _ => fail panic
+    | runtime.SourceLookupSyntax.CommandAction __self_0 __self_1 =>
       match other with
       | runtime.SourceLookupSyntax.NamedTable _ _ => fail panic
       | runtime.SourceLookupSyntax.DataSource _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.TableFunction _ _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.DynamicTable _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.TableFunction _ _ _ => fail panic
+      | runtime.SourceLookupSyntax.DynamicTable _ _ => fail panic
       | runtime.SourceLookupSyntax.LocalRelation _ => fail panic
-      | runtime.SourceLookupSyntax.Extension _ _ _ => fail panic
-      | runtime.SourceLookupSyntax.CommandAction __arg1_0 __arg1_1 __arg1_2 =>
+      | runtime.SourceLookupSyntax.Extension _ _ => fail panic
+      | runtime.SourceLookupSyntax.CommandAction __arg1_0 __arg1_1 =>
         let b ←
           alloc.string.String.Insts.CoreCmpPartialEqString.eq __self_0 __arg1_0
         if b
         then
-          let b1 ←
-            sail_plan_core.graph.id.CommandId.Insts.CoreCmpPartialEqCommandId.eq
-              __self_1 __arg1_1
-          if b1
-          then
-            sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
-              __self_2 __arg1_2
-          else ok false
+          sail_plan_core.graph.id.CommandId.Insts.CoreCmpPartialEqCommandId.eq
+            __self_1 __arg1_1
         else ok false
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupSyntax> for sail_plan_engine::runtime::SourceLookupSyntax}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 38:23-38:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 40:23-40:32 -/
 @[reducible]
 impl_def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax :
   core.cmp.PartialEq runtime.SourceLookupSyntax runtime.SourceLookupSyntax := {
@@ -1421,7 +1386,7 @@ impl_def runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SnapshotLookupSelector}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 77:16-77:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:16-75:21
     Visibility: public -/
 def runtime.SnapshotLookupSelector.Insts.CoreCloneClone.clone
   (self : runtime.SnapshotLookupSelector) :
@@ -1442,18 +1407,20 @@ def runtime.SnapshotLookupSelector.Insts.CoreCloneClone.clone
   | runtime.SnapshotLookupSelector.VersionExpression __self_0 __self_1 =>
     let ei ←
       sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    let pg ←
-      sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone __self_1
-    ok (runtime.SnapshotLookupSelector.VersionExpression ei pg)
+    let ef ←
+      sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone.clone
+        __self_1
+    ok (runtime.SnapshotLookupSelector.VersionExpression ei ef)
   | runtime.SnapshotLookupSelector.TimestampExpression __self_0 __self_1 =>
     let ei ←
       sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    let pg ←
-      sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone __self_1
-    ok (runtime.SnapshotLookupSelector.TimestampExpression ei pg)
+    let ef ←
+      sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone.clone
+        __self_1
+    ok (runtime.SnapshotLookupSelector.TimestampExpression ei ef)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SnapshotLookupSelector}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 77:16-77:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:16-75:21 -/
 @[reducible]
 impl_def runtime.SnapshotLookupSelector.Insts.CoreCloneClone : core.clone.Clone
   runtime.SnapshotLookupSelector := {
@@ -1463,7 +1430,7 @@ impl_def runtime.SnapshotLookupSelector.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SnapshotLookupSelector> for sail_plan_engine::runtime::SnapshotLookupSelector}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 77:23-77:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:23-75:32
     Visibility: public -/
 def
   runtime.SnapshotLookupSelector.Insts.CoreCmpPartialEqSnapshotLookupSelector.eq
@@ -1516,7 +1483,7 @@ def
             __self_0 __arg1_0
         if b
         then
-          sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
+          sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment.eq
             __self_1 __arg1_1
         else ok false
       | runtime.SnapshotLookupSelector.TimestampExpression _ _ => ok true
@@ -1533,13 +1500,13 @@ def
             __self_0 __arg1_0
         if b
         then
-          sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
+          sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment.eq
             __self_1 __arg1_1
         else ok false
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SnapshotLookupSelector> for sail_plan_engine::runtime::SnapshotLookupSelector}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 77:23-77:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 75:23-75:32 -/
 @[reducible]
 impl_def
   runtime.SnapshotLookupSelector.Insts.CoreCmpPartialEqSnapshotLookupSelector :
@@ -1552,7 +1519,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupRequest}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 95:16-95:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:16-93:21
     Visibility: public -/
 def runtime.SourceLookupRequest.Insts.CoreCloneClone.clone
   (self : runtime.SourceLookupRequest) :
@@ -1560,13 +1527,15 @@ def runtime.SourceLookupRequest.Insts.CoreCloneClone.clone
   := do
   let si ←
     sail_plan_core.graph.id.SiteId.Insts.CoreCloneClone.clone self.site
+  let o ←
+    sail_plan_core.graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
   let sls ← runtime.SourceLookupSyntax.Insts.CoreCloneClone.clone self.syntax
   let sls1 ←
     runtime.SnapshotLookupSelector.Insts.CoreCloneClone.clone self.selector
-  ok { site := si, «syntax» := sls, selector := sls1 }
+  ok { site := si, origin := o, «syntax» := sls, selector := sls1 }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::SourceLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 95:16-95:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:16-93:21 -/
 @[reducible]
 impl_def runtime.SourceLookupRequest.Insts.CoreCloneClone : core.clone.Clone
   runtime.SourceLookupRequest := {
@@ -1576,7 +1545,7 @@ impl_def runtime.SourceLookupRequest.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupRequest> for sail_plan_engine::runtime::SourceLookupRequest}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 95:23-95:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:23-93:32
     Visibility: public -/
 def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest.eq
   (self : runtime.SourceLookupRequest) (other : runtime.SourceLookupRequest) :
@@ -1588,17 +1557,23 @@ def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest.eq
   if b
   then
     let b1 ←
-      runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
-        self.syntax other.syntax
+      sail_plan_core.graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq
+        self.origin other.origin
     if b1
     then
-      runtime.SnapshotLookupSelector.Insts.CoreCmpPartialEqSnapshotLookupSelector.eq
-        self.selector other.selector
+      let b2 ←
+        runtime.SourceLookupSyntax.Insts.CoreCmpPartialEqSourceLookupSyntax.eq
+          self.syntax other.syntax
+      if b2
+      then
+        runtime.SnapshotLookupSelector.Insts.CoreCmpPartialEqSnapshotLookupSelector.eq
+          self.selector other.selector
+      else ok false
     else ok false
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::SourceLookupRequest> for sail_plan_engine::runtime::SourceLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 95:23-95:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 93:23-93:32 -/
 @[reducible]
 impl_def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest
   : core.cmp.PartialEq runtime.SourceLookupRequest runtime.SourceLookupRequest
@@ -1609,8 +1584,104 @@ impl_def runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest
     runtime.SourceLookupRequest.Insts.CoreCmpPartialEqSourceLookupRequest
 }
 
+/-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}::clone]:
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:16-102:21
+    Visibility: public -/
+def runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone.clone
+  (self : runtime.FunctionBindArgumentDescriptor) :
+  RustM runtime.FunctionBindArgumentDescriptor
+  := do
+  let f ←
+    sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone.clone self.field
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      alloc.string.String.Insts.CoreCloneClone self.alias
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      alloc.string.String.Insts.CoreCloneClone) self.lambda_params
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.value.TypedValue.Insts.CoreCloneClone
+      self.literal_value
+  let o3 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone
+      self.constant_fragment
+  ok
+    {
+      field := f,
+      «alias» := o,
+      lambda_params := o1,
+      literal_value := o2,
+      constant_fragment := o3
+    }
+
+/-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}]
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:16-102:21 -/
+@[reducible]
+impl_def runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone :
+  core.clone.Clone runtime.FunctionBindArgumentDescriptor := {
+  clone := runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindArgumentDescriptor> for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}::eq]:
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:23-102:32
+    Visibility: public -/
+def
+  runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor.eq
+  (self : runtime.FunctionBindArgumentDescriptor)
+  (other : runtime.FunctionBindArgumentDescriptor) :
+  RustM Bool
+  := do
+  let b ←
+    sail_plan_core.graph.data_type.Field.Insts.CoreCmpPartialEqField.eq
+      self.field other.field
+  if b
+  then
+    let b1 ←
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        alloc.string.String.Insts.CoreCmpPartialEqString self.alias other.alias
+    if b1
+    then
+      let b2 ←
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
+          alloc.string.String.Insts.CoreCmpPartialEqString) self.lambda_params
+          other.lambda_params
+      if b2
+      then
+        let b3 ←
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            sail_plan_core.graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue
+            self.literal_value other.literal_value
+        if b3
+        then
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment
+            self.constant_fragment other.constant_fragment
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindArgumentDescriptor> for sail_plan_engine::runtime::FunctionBindArgumentDescriptor}]
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 102:23-102:32 -/
+@[reducible]
+impl_def
+  runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor
+  : core.cmp.PartialEq runtime.FunctionBindArgumentDescriptor
+  runtime.FunctionBindArgumentDescriptor := {
+  eq :=
+    runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor.eq
+  ne := core.cmp.PartialEq.ne.default
+    runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor
+}
+
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindLookupRequest}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:16-103:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:16-112:21
     Visibility: public -/
 def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone.clone
   (self : runtime.FunctionBindLookupRequest) :
@@ -1621,38 +1692,68 @@ def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone.clone
   let ei ←
     sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone.clone
       self.expression
+  let o ←
+    sail_plan_core.graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
   let v ←
     alloc.vec.Vec.Insts.CoreCloneClone.clone
       alloc.string.String.Insts.CoreCloneClone self.name
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
+      self.inline_id
   let b ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
   let b1 ← core.Bool.Insts.CoreCloneClone.clone self.is_user_defined
-  let o ←
+  let o2 ←
     core.option.Option.Insts.CoreCloneClone.clone
       core.Bool.Insts.CoreCloneClone self.is_internal
-  let o1 ←
+  let o3 ←
     core.option.Option.Insts.CoreCloneClone.clone
       core.Bool.Insts.CoreCloneClone self.ignore_nulls
   let b2 ← core.Bool.Insts.CoreCloneClone.clone self.has_filter
   let b3 ← core.Bool.Insts.CoreCloneClone.clone self.has_order_by
-  let pg ←
-    sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone
-      self.graph_snapshot
+  let b4 ← core.Bool.Insts.CoreCloneClone.clone self.is_window
+  let b5 ← core.Bool.Insts.CoreCloneClone.clone self.is_generator
+  let st ←
+    sail_plan_core.graph.symbol.SymbolTable.Insts.CoreCloneClone.clone
+      self.symbols
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone
+      self.data_types
+  let vs ←
+    sail_plan_core.graph.value.ValueStore.Insts.CoreCloneClone.clone
+      self.values
+  let v2 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      runtime.FunctionBindArgumentDescriptor.Insts.CoreCloneClone
+      self.arguments
+  let v3 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.data_type.Field.Insts.CoreCloneClone
+      self.order_by_fields
   ok
     {
       site := si,
       expression := ei,
+      origin := o,
       «name» := v,
+      inline_id := o1,
       is_distinct := b,
       is_user_defined := b1,
-      is_internal := o,
-      ignore_nulls := o1,
+      is_internal := o2,
+      ignore_nulls := o3,
       has_filter := b2,
       has_order_by := b3,
-      graph_snapshot := pg
+      is_window := b4,
+      is_generator := b5,
+      symbols := st,
+      data_types := v1,
+      values := vs,
+      arguments := v2,
+      order_by_fields := v3
     }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::FunctionBindLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:16-103:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:16-112:21 -/
 @[reducible]
 impl_def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone :
   core.clone.Clone runtime.FunctionBindLookupRequest := {
@@ -1662,7 +1763,7 @@ impl_def runtime.FunctionBindLookupRequest.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindLookupRequest> for sail_plan_engine::runtime::FunctionBindLookupRequest}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:23-103:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:23-112:32
     Visibility: public -/
 def
   runtime.FunctionBindLookupRequest.Insts.CoreCmpPartialEqFunctionBindLookupRequest.eq
@@ -1678,36 +1779,83 @@ def
       then
         if self.has_order_by = other.has_order_by
         then
-          let b ←
-            sail_plan_core.graph.id.SiteId.Insts.CoreCmpPartialEqSiteId.eq
-              self.site other.site
-          if b
+          if self.is_window = other.is_window
           then
-            let b1 ←
-              sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-                self.expression other.expression
-            if b1
+            if self.is_generator = other.is_generator
             then
-              let b2 ←
-                alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-                  alloc.string.String.Insts.CoreCmpPartialEqString self.name
-                  other.name
-              if b2
+              let b ←
+                sail_plan_core.graph.id.SiteId.Insts.CoreCmpPartialEqSiteId.eq
+                  self.site other.site
+              if b
               then
-                let b3 ←
-                  core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                    core.Bool.Insts.CoreCmpPartialEqBool self.is_internal
-                    other.is_internal
-                if b3
+                let b1 ←
+                  sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+                    self.expression other.expression
+                if b1
                 then
-                  let b4 ←
-                    core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                      core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
-                      other.ignore_nulls
-                  if b4
+                  let b2 ←
+                    sail_plan_core.graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq
+                      self.origin other.origin
+                  if b2
                   then
-                    sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
-                      self.graph_snapshot other.graph_snapshot
+                    let b3 ←
+                      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                        alloc.string.String.Insts.CoreCmpPartialEqString
+                        self.name other.name
+                    if b3
+                    then
+                      let b4 ←
+                        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                          core.U32.Insts.CoreCmpPartialEqU32 self.inline_id
+                          other.inline_id
+                      if b4
+                      then
+                        let b5 ←
+                          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                            core.Bool.Insts.CoreCmpPartialEqBool
+                            self.is_internal other.is_internal
+                        if b5
+                        then
+                          let b6 ←
+                            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                              core.Bool.Insts.CoreCmpPartialEqBool
+                              self.ignore_nulls other.ignore_nulls
+                          if b6
+                          then
+                            let b7 ←
+                              sail_plan_core.graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable.eq
+                                self.symbols other.symbols
+                            if b7
+                            then
+                              let b8 ←
+                                alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                                  sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+                                  self.data_types other.data_types
+                              if b8
+                              then
+                                let b9 ←
+                                  sail_plan_core.graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore.eq
+                                    self.values other.values
+                                if b9
+                                then
+                                  let b10 ←
+                                    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                                      runtime.FunctionBindArgumentDescriptor.Insts.CoreCmpPartialEqFunctionBindArgumentDescriptor
+                                      self.arguments other.arguments
+                                  if b10
+                                  then
+                                    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                                      sail_plan_core.graph.data_type.Field.Insts.CoreCmpPartialEqField
+                                      self.order_by_fields
+                                      other.order_by_fields
+                                  else ok false
+                                else ok false
+                              else ok false
+                            else ok false
+                          else ok false
+                        else ok false
+                      else ok false
+                    else ok false
                   else ok false
                 else ok false
               else ok false
@@ -1719,7 +1867,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::FunctionBindLookupRequest> for sail_plan_engine::runtime::FunctionBindLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 103:23-103:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:23-112:32 -/
 @[reducible]
 impl_def
   runtime.FunctionBindLookupRequest.Insts.CoreCmpPartialEqFunctionBindLookupRequest
@@ -1732,7 +1880,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupRequest}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 118:16-118:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:16-135:21
     Visibility: public -/
 def runtime.ScanReadLookupRequest.Insts.CoreCloneClone.clone
   (self : runtime.ScanReadLookupRequest) :
@@ -1743,32 +1891,35 @@ def runtime.ScanReadLookupRequest.Insts.CoreCloneClone.clone
   let ri ←
     sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone.clone
       self.scan_relation
+  let o ←
+    sail_plan_core.graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
   let s ← alloc.string.String.Insts.CoreCloneClone.clone self.source_format
   let s1 ←
     alloc.string.String.Insts.CoreCloneClone.clone self.source_identifier
-  let o ←
+  let o1 ←
     core.option.Option.Insts.CoreCloneClone.clone
       alloc.string.String.Insts.CoreCloneClone self.snapshot_version
   let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone
-      self.candidate_filters
-  let pg ←
-    sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone
-      self.graph_snapshot
+    alloc.vec.Vec.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
+      self.candidate_indices
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone
+      self.filter_fragment
   ok
     {
       site := si,
       scan_relation := ri,
+      origin := o,
       source_format := s,
       source_identifier := s1,
-      snapshot_version := o,
-      candidate_filters := v,
-      graph_snapshot := pg
+      snapshot_version := o1,
+      candidate_indices := v,
+      filter_fragment := o2
     }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 118:16-118:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:16-135:21 -/
 @[reducible]
 impl_def runtime.ScanReadLookupRequest.Insts.CoreCloneClone : core.clone.Clone
   runtime.ScanReadLookupRequest := {
@@ -1778,7 +1929,7 @@ impl_def runtime.ScanReadLookupRequest.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupRequest> for sail_plan_engine::runtime::ScanReadLookupRequest}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 118:23-118:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:23-135:32
     Visibility: public -/
 def
   runtime.ScanReadLookupRequest.Insts.CoreCmpPartialEqScanReadLookupRequest.eq
@@ -1797,29 +1948,36 @@ def
     if b1
     then
       let b2 ←
-        alloc.string.String.Insts.CoreCmpPartialEqString.eq self.source_format
-          other.source_format
+        sail_plan_core.graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq
+          self.origin other.origin
       if b2
       then
         let b3 ←
           alloc.string.String.Insts.CoreCmpPartialEqString.eq
-            self.source_identifier other.source_identifier
+            self.source_format other.source_format
         if b3
         then
           let b4 ←
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              alloc.string.String.Insts.CoreCmpPartialEqString
-              self.snapshot_version other.snapshot_version
+            alloc.string.String.Insts.CoreCmpPartialEqString.eq
+              self.source_identifier other.source_identifier
           if b4
           then
             let b5 ←
-              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-                sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-                self.candidate_filters other.candidate_filters
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                alloc.string.String.Insts.CoreCmpPartialEqString
+                self.snapshot_version other.snapshot_version
             if b5
             then
-              sail_plan_core.graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
-                self.graph_snapshot other.graph_snapshot
+              let b6 ←
+                alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                  core.U32.Insts.CoreCmpPartialEqU32 self.candidate_indices
+                  other.candidate_indices
+              if b6
+              then
+                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                  sail_plan_core.graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment
+                  self.filter_fragment other.filter_fragment
+              else ok false
             else ok false
           else ok false
         else ok false
@@ -1828,7 +1986,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupRequest> for sail_plan_engine::runtime::ScanReadLookupRequest}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 118:23-118:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 135:23-135:32 -/
 @[reducible]
 impl_def
   runtime.ScanReadLookupRequest.Insts.CoreCmpPartialEqScanReadLookupRequest :
@@ -1841,7 +1999,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestPayload}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 130:16-130:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:16-148:21
     Visibility: public -/
 def runtime.RequestPayload.Insts.CoreCloneClone.clone
   (self : runtime.RequestPayload) : RustM runtime.RequestPayload := do
@@ -1859,7 +2017,7 @@ def runtime.RequestPayload.Insts.CoreCloneClone.clone
     ok (runtime.RequestPayload.PlanScanRead srlr)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestPayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 130:16-130:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:16-148:21 -/
 @[reducible]
 impl_def runtime.RequestPayload.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestPayload := {
@@ -1869,7 +2027,7 @@ impl_def runtime.RequestPayload.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestPayload> for sail_plan_engine::runtime::RequestPayload}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 130:23-130:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:23-148:32
     Visibility: public -/
 def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload.eq
   (self : runtime.RequestPayload) (other : runtime.RequestPayload) :
@@ -1904,7 +2062,7 @@ def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestPayload> for sail_plan_engine::runtime::RequestPayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 130:23-130:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:23-148:32 -/
 @[reducible]
 impl_def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload :
   core.cmp.PartialEq runtime.RequestPayload runtime.RequestPayload := {
@@ -1914,7 +2072,7 @@ impl_def runtime.RequestPayload.Insts.CoreCmpPartialEqRequestPayload :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Request}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 138:16-138:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:16-156:21
     Visibility: public -/
 def runtime.Request.Insts.CoreCloneClone.clone
   (self : runtime.Request) : RustM runtime.Request := do
@@ -1926,7 +2084,7 @@ def runtime.Request.Insts.CoreCloneClone.clone
   ok { id := ri, operation_id := i, scope := si, kind := rk, payload := rp }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Request}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 138:16-138:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:16-156:21 -/
 @[reducible]
 impl_def runtime.Request.Insts.CoreCloneClone : core.clone.Clone
   runtime.Request := {
@@ -1936,7 +2094,7 @@ impl_def runtime.Request.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Request> for sail_plan_engine::runtime::Request}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 138:23-138:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:23-156:32
     Visibility: public -/
 def runtime.Request.Insts.CoreCmpPartialEqRequest.eq
   (self : runtime.Request) (other : runtime.Request) : RustM Bool := do
@@ -1963,7 +2121,7 @@ def runtime.Request.Insts.CoreCmpPartialEqRequest.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Request> for sail_plan_engine::runtime::Request}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 138:23-138:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:23-156:32 -/
 @[reducible]
 impl_def runtime.Request.Insts.CoreCmpPartialEqRequest : core.cmp.PartialEq
   runtime.Request runtime.Request := {
@@ -1973,7 +2131,7 @@ impl_def runtime.Request.Insts.CoreCmpPartialEqRequest : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupResponse}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:16-148:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:16-166:21
     Visibility: public -/
 def runtime.ScanReadLookupResponse.Insts.CoreCloneClone.clone
   (self : runtime.ScanReadLookupResponse) :
@@ -1987,7 +2145,7 @@ def runtime.ScanReadLookupResponse.Insts.CoreCloneClone.clone
   ok { filter_statuses := v, partition_count := i }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ScanReadLookupResponse}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:16-148:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:16-166:21 -/
 @[reducible]
 impl_def runtime.ScanReadLookupResponse.Insts.CoreCloneClone : core.clone.Clone
   runtime.ScanReadLookupResponse := {
@@ -1997,7 +2155,7 @@ impl_def runtime.ScanReadLookupResponse.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupResponse> for sail_plan_engine::runtime::ScanReadLookupResponse}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:23-148:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:23-166:32
     Visibility: public -/
 def
   runtime.ScanReadLookupResponse.Insts.CoreCmpPartialEqScanReadLookupResponse.eq
@@ -2013,7 +2171,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ScanReadLookupResponse> for sail_plan_engine::runtime::ScanReadLookupResponse}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 148:23-148:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 166:23-166:32 -/
 @[reducible]
 impl_def
   runtime.ScanReadLookupResponse.Insts.CoreCmpPartialEqScanReadLookupResponse :
@@ -2026,7 +2184,7 @@ impl_def
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ResponsePayload}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 155:16-155:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:16-173:21
     Visibility: public -/
 def runtime.ResponsePayload.Insts.CoreCloneClone.clone
   (self : runtime.ResponsePayload) : RustM runtime.ResponsePayload := do
@@ -2047,7 +2205,7 @@ def runtime.ResponsePayload.Insts.CoreCloneClone.clone
     ok (runtime.ResponsePayload.ScanReadPlanned srlr)
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::ResponsePayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 155:16-155:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:16-173:21 -/
 @[reducible]
 impl_def runtime.ResponsePayload.Insts.CoreCloneClone : core.clone.Clone
   runtime.ResponsePayload := {
@@ -2057,7 +2215,7 @@ impl_def runtime.ResponsePayload.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ResponsePayload> for sail_plan_engine::runtime::ResponsePayload}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 155:23-155:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:23-173:32
     Visibility: public -/
 def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload.eq
   (self : runtime.ResponsePayload) (other : runtime.ResponsePayload) :
@@ -2092,7 +2250,7 @@ def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::ResponsePayload> for sail_plan_engine::runtime::ResponsePayload}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 155:23-155:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 173:23-173:32 -/
 @[reducible]
 impl_def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload :
   core.cmp.PartialEq runtime.ResponsePayload runtime.ResponsePayload := {
@@ -2102,7 +2260,7 @@ impl_def runtime.ResponsePayload.Insts.CoreCmpPartialEqResponsePayload :
 }
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Response}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:16-163:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:16-181:21
     Visibility: public -/
 def runtime.Response.Insts.CoreCloneClone.clone
   (self : runtime.Response) : RustM runtime.Response := do
@@ -2114,7 +2272,7 @@ def runtime.Response.Insts.CoreCloneClone.clone
   ok { id := ri, operation_id := i, scope := si, kind := rk, payload := rp }
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::Response}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:16-163:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:16-181:21 -/
 @[reducible]
 impl_def runtime.Response.Insts.CoreCloneClone : core.clone.Clone
   runtime.Response := {
@@ -2124,7 +2282,7 @@ impl_def runtime.Response.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Response> for sail_plan_engine::runtime::Response}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:23-163:32
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:23-181:32
     Visibility: public -/
 def runtime.Response.Insts.CoreCmpPartialEqResponse.eq
   (self : runtime.Response) (other : runtime.Response) : RustM Bool := do
@@ -2151,7 +2309,7 @@ def runtime.Response.Insts.CoreCmpPartialEqResponse.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::Response> for sail_plan_engine::runtime::Response}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 163:23-163:32 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 181:23-181:32 -/
 @[reducible]
 impl_def runtime.Response.Insts.CoreCmpPartialEqResponse : core.cmp.PartialEq
   runtime.Response runtime.Response := {
@@ -2161,7 +2319,7 @@ impl_def runtime.Response.Insts.CoreCmpPartialEqResponse : core.cmp.PartialEq
 }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::ResponseBatch}::get]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 183:4-196:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 202:4-215:5 -/
 def runtime.ResponseBatch.get
   (self : runtime.ResponseBatch) (slot : runtime.RequestSlot) :
   RustM (core.result.Result runtime.Response sail_plan_core.error.PlanError)
@@ -2172,28 +2330,26 @@ def runtime.ResponseBatch.get
       runtime.Response) s slot.index
   match o with
   | core.option.Option.None =>
-    let o1 ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
-      o1))
+      slot.origin))
   | core.option.Option.Some response =>
     let b ←
       runtime.RequestId.Insts.CoreCmpPartialEqRequestId.eq response.id slot.id
     if b
     then ok (core.result.Result.Ok response)
     else
-      let o1 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.InvalidResponse o1))
+        (sail_plan_core.error.PlanError.InvalidResponse slot.origin))
 
 /-- [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestExpectation}::clone]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 200:16-200:21
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:16-219:21
     Visibility: public -/
 def runtime.RequestExpectation.Insts.CoreCloneClone.clone
   (self : runtime.RequestExpectation) : RustM runtime.RequestExpectation := do
   ok self
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::clone::Clone for sail_plan_engine::runtime::RequestExpectation}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 200:16-200:21 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:16-219:21 -/
 @[reducible]
 impl_def runtime.RequestExpectation.Insts.CoreCloneClone : core.clone.Clone
   runtime.RequestExpectation := {
@@ -2203,7 +2359,7 @@ impl_def runtime.RequestExpectation.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestExpectation> for sail_plan_engine::runtime::RequestExpectation}::eq]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 200:29-200:38
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:29-219:38
     Visibility: public -/
 def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation.eq
   (self : runtime.RequestExpectation) (other : runtime.RequestExpectation) :
@@ -2217,13 +2373,19 @@ def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation.eq
       runtime.ScopeId.Insts.CoreCmpPartialEqScopeId.eq self.scope other.scope
     if b1
     then
-      runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind.eq self.kind
-        other.kind
+      let b2 ←
+        runtime.RequestKind.Insts.CoreCmpPartialEqRequestKind.eq self.kind
+          other.kind
+      if b2
+      then
+        sail_plan_core.graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq
+          self.origin other.origin
+      else ok false
     else ok false
   else ok false
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl core::cmp::PartialEq<sail_plan_engine::runtime::RequestExpectation> for sail_plan_engine::runtime::RequestExpectation}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 200:29-200:38 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 219:29-219:38 -/
 @[reducible]
 impl_def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation :
   core.cmp.PartialEq runtime.RequestExpectation runtime.RequestExpectation := {
@@ -2233,7 +2395,7 @@ impl_def runtime.RequestExpectation.Insts.CoreCmpPartialEqRequestExpectation :
 }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::new]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 220:4-231:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 240:4-251:5 -/
 def runtime.PlanningRuntime.new
   (operation_id : Std.U64) (max_rewrite_steps : Std.U32)
   (max_requests : Std.U32) :
@@ -2255,7 +2417,7 @@ def runtime.PlanningRuntime.new
     }
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::charge_rewrite]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 233:4-243:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 253:4-263:5 -/
 def runtime.PlanningRuntime.charge_rewrite
   (self : runtime.PlanningRuntime) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
@@ -2272,9 +2434,10 @@ def runtime.PlanningRuntime.charge_rewrite
       { self with remaining_rewrite_steps := next })
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::request]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 245:4-277:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 265:4-295:5 -/
 def runtime.PlanningRuntime.request
   (self : runtime.PlanningRuntime) (kind : runtime.RequestKind)
+  (origin : sail_plan_core.graph.origin.Origin)
   (payload : runtime.RequestPayload) :
   RustM ((core.result.Result runtime.RequestSlot
     sail_plan_core.error.PlanError) × runtime.PlanningRuntime)
@@ -2282,16 +2445,14 @@ def runtime.PlanningRuntime.request
   let o ← core.num.U32.checked_sub self.remaining_requests 1#u32
   match o with
   | core.option.Option.None =>
-    let o1 ← sail_plan_core.graph.origin.Origin.none
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.ResourceLimit
-      o1), self)
+      origin), self)
   | core.option.Option.Some next_budget =>
     let o1 ← core.num.U64.checked_add self.next_request_id 1#u64
     match o1 with
     | core.option.Option.None =>
-      let o2 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.ResourceLimit
-        o2), self)
+        origin), self)
     | core.option.Option.Some next_id =>
       let index ← alloc.vec.Vec.len self.pending_requests
       let v ←
@@ -2305,9 +2466,13 @@ def runtime.PlanningRuntime.request
            } : runtime.Request)
       let v1 ←
         alloc.vec.Vec.push self.expectations
-          ({ id := self.next_request_id, scope := self.current_scope, kind } :
-          runtime.RequestExpectation)
-      ok (core.result.Result.Ok { index, id := self.next_request_id },
+          ({
+             id := self.next_request_id,
+             scope := self.current_scope,
+             kind,
+             origin
+           } : runtime.RequestExpectation)
+      ok (core.result.Result.Ok { index, id := self.next_request_id, origin },
         {
           self
             with
@@ -2318,14 +2483,14 @@ def runtime.PlanningRuntime.request
         })
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::has_pending_requests]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 279:4-281:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 297:4-299:5 -/
 def runtime.PlanningRuntime.has_pending_requests
   (self : runtime.PlanningRuntime) : RustM Bool := do
   let b ← alloc.vec.Vec.is_empty self.pending_requests
   ok (¬ b)
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::take_pending_batch]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 283:4-289:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 301:4-307:5 -/
 def runtime.PlanningRuntime.take_pending_batch
   (self : runtime.PlanningRuntime) :
   RustM (((alloc.vec.Vec runtime.Request) × (alloc.vec.Vec runtime.ScopeId))
@@ -2339,7 +2504,7 @@ def runtime.PlanningRuntime.take_pending_batch
     { self with pending_requests := v1, retired_scopes := v3 })
 
 /-- [sail_plan_engine::runtime::is_matching_response]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 326:0-349:1 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 348:0-371:1 -/
 def runtime.is_matching_response
   (expectation : runtime.RequestExpectation) (response : runtime.Response)
   (operation_id : Std.U64) :
@@ -2386,65 +2551,72 @@ def runtime.is_matching_response
             | runtime.ResponsePayload.FunctionBound _ => ok false
             | runtime.ResponsePayload.ScanReadPlanned _ => ok true
 
-/-- [sail_plan_engine::runtime::are_responses_matching]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 318:4-324:1 -/
+/-- [sail_plan_engine::runtime::find_response_mismatch_origin]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 340:4-346:1 -/
 @[rust_loop_body]
-def runtime.are_responses_matching_loop.body
+def runtime.find_response_mismatch_origin_loop.body
   (responses : Slice runtime.Response) (operation_id : Std.U64)
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   runtime.RequestExpectation)) :
   RustM (ControlFlow (core.iter.adapters.enumerate.Enumerate
-    (core.slice.iter.Iter runtime.RequestExpectation)) Bool)
+    (core.slice.iter.Iter runtime.RequestExpectation)) (core.option.Option
+    sail_plan_core.graph.origin.Origin))
   := do
   let (o, iter1) ←
     core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.next
       (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
       runtime.RequestExpectation) iter
   match o with
-  | core.option.Option.None => ok (done true)
+  | core.option.Option.None => ok (done core.option.Option.None)
   | core.option.Option.Some p =>
     let (i, expectation) := p
     let r ← Slice.index_usize responses i
     let b ← runtime.is_matching_response expectation r operation_id
     if b
     then ok (cont iter1)
-    else ok (done false)
+    else ok (done (core.option.Option.Some expectation.origin))
 
-/-- [sail_plan_engine::runtime::are_responses_matching]: loop 0:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 318:4-324:1 -/
+/-- [sail_plan_engine::runtime::find_response_mismatch_origin]: loop 0:
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 340:4-346:1 -/
 @[rust_loop]
-def runtime.are_responses_matching_loop
+def runtime.find_response_mismatch_origin_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   runtime.RequestExpectation)) (responses : Slice runtime.Response)
   (operation_id : Std.U64) :
-  RustM Bool
+  RustM (core.option.Option sail_plan_core.graph.origin.Origin)
   := do
   loop
-    (fun iter1 => runtime.are_responses_matching_loop.body responses
+    (fun iter1 => runtime.find_response_mismatch_origin_loop.body responses
       operation_id iter1)
     iter
 
-/-- [sail_plan_engine::runtime::are_responses_matching]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 310:0-324:1 -/
-def runtime.are_responses_matching
+/-- [sail_plan_engine::runtime::find_response_mismatch_origin]:
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 328:0-346:1 -/
+def runtime.find_response_mismatch_origin
   (expectations : Slice runtime.RequestExpectation)
   (responses : Slice runtime.Response) (operation_id : Std.U64) :
-  RustM Bool
+  RustM (core.option.Option sail_plan_core.graph.origin.Origin)
   := do
   let i ← core.slice.Slice.len responses
   let i1 ← core.slice.Slice.len expectations
   if i != i1
-  then ok false
+  then
+    let o ← core.slice.Slice.first expectations
+    match o with
+    | core.option.Option.None =>
+      let origin ← sail_plan_core.graph.origin.Origin.none
+      ok (core.option.Option.Some origin)
+    | core.option.Option.Some e => ok (core.option.Option.Some e.origin)
   else
     let i2 ← core.slice.Slice.iter expectations
     let iter ←
       core.iter.traits.iterator.Iterator.enumerate.default
         (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
         runtime.RequestExpectation) i2
-    runtime.are_responses_matching_loop iter responses operation_id
+    runtime.find_response_mismatch_origin_loop iter responses operation_id
 
 /-- [sail_plan_engine::runtime::{sail_plan_engine::runtime::PlanningRuntime}::validate_responses]:
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 291:4-307:5 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 309:4-325:5 -/
 def runtime.PlanningRuntime.validate_responses
   (self : runtime.PlanningRuntime) (responses : alloc.vec.Vec runtime.Response)
   :
@@ -2455,16 +2627,16 @@ def runtime.PlanningRuntime.validate_responses
   let (expectations, v1) ← core.mem.replace self.expectations v
   let s ← alloc.vec.Vec.as_slice expectations
   let s1 ← alloc.vec.Vec.as_slice responses
-  let b ← runtime.are_responses_matching s s1 self.operation_id
-  if b
-  then ok (core.result.Result.Ok responses, { self with expectations := v1 })
-  else
-    let o ← sail_plan_core.graph.origin.Origin.none
+  let o ← runtime.find_response_mismatch_origin s s1 self.operation_id
+  match o with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok responses, { self with expectations := v1 })
+  | core.option.Option.Some mismatch_origin =>
     ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidResponse
-      o), { self with expectations := v1 })
+      mismatch_origin), { self with expectations := v1 })
 
 /-- Trait implementation: [sail_plan_engine::runtime::{impl sail_plan_engine::computation::Runtime<sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError> for sail_plan_engine::runtime::PlanningRuntime}]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 351:0-351:61 -/
+    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 373:0-373:61 -/
 @[reducible]
 def
   runtime.PlanningRuntime.Insts.Sail_plan_engineComputationRuntimeResponseBatchPlanError
@@ -3140,7 +3312,7 @@ impl_def schedule.pipeline.PlanningOutput.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<sail_plan_optimizer::physical::reads::ScanReadDecision>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinalizePhysicalAndDispatchStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 554:4-575:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 572:4-593:5
     Visibility: public -/
 def
   schedule.steps.FinalizePhysicalAndDispatchStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanLogicalInvariantVecScanReadDecisionPlanningRuntimePlanErrorPlanningOutput.run
@@ -4032,7 +4204,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<sail_plan_optimizer::physical::reads::ScanReadDecision>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinalizePhysicalAndDispatchStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 549:0-576:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 567:0-594:1 -/
 @[reducible]
 def
   schedule.steps.FinalizePhysicalAndDispatchStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanLogicalInvariantVecScanReadDecisionPlanningRuntimePlanErrorPlanningOutput
@@ -4045,7 +4217,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_optimizer::physical::reads::ScanReadDecision, sail_plan_engine::schedule::steps::LookupScanReadSuspension> for sail_plan_engine::schedule::steps::LookupScanRead}::resume]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 513:4-544:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 531:4-562:5
     Visibility: public -/
 def
   schedule.steps.LookupScanRead.Insts.Sail_plan_engineComputationComputationPairScanReadCandidateScanReadLookupRequestPlanningRuntimeResponseBatchPlanErrorScanReadDecisionLookupScanReadSuspension.resume
@@ -4063,27 +4235,27 @@ def
   | core.ops.control_flow.ControlFlow.Continue val =>
     match val.payload with
     | runtime.ResponsePayload.SourceResolved _ =>
-      let o ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
     | runtime.ResponsePayload.FunctionBound _ =>
-      let o ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
     | runtime.ResponsePayload.ScanReadPlanned planned =>
       let i ← alloc.vec.Vec.len planned.filter_statuses
       let i1 ← alloc.vec.Vec.len suspension.candidate.candidate_filters
       if i != i1
       then
-        let o ← sail_plan_core.graph.origin.Origin.none
         ok (core.result.Result.Err
-          (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+          (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+          _runtime)
       else
         if planned.partition_count = 0#u32
         then
-          let o ← sail_plan_core.graph.origin.Origin.none
           ok (core.result.Result.Err
-            (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+            (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+            _runtime)
         else
           let v ←
             alloc.vec.Vec.Insts.CoreCloneClone.clone
@@ -4110,7 +4282,7 @@ def
     ok (r1, _runtime)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_optimizer::physical::reads::ScanReadDecision, sail_plan_engine::schedule::steps::LookupScanReadSuspension> for sail_plan_engine::schedule::steps::LookupScanRead}::start]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 497:4-511:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 512:4-529:5
     Visibility: public -/
 def
   schedule.steps.LookupScanRead.Insts.Sail_plan_engineComputationComputationPairScanReadCandidateScanReadLookupRequestPlanningRuntimeResponseBatchPlanErrorScanReadDecisionLookupScanReadSuspension.start
@@ -4125,12 +4297,12 @@ def
   let (candidate, request) := input
   let (r, runtime2) ←
     runtime.PlanningRuntime.request runtime1 runtime.RequestKind.PlanScanRead
-      (runtime.RequestPayload.PlanScanRead request)
+      request.origin (runtime.RequestPayload.PlanScanRead request)
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     ok (core.result.Result.Ok (computation.Progress.Suspended
-      { candidate, slot := val }), runtime2)
+      { candidate, origin := request.origin, slot := val }), runtime2)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -4141,7 +4313,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_optimizer::physical::reads::ScanReadDecision, sail_plan_engine::schedule::steps::LookupScanReadSuspension> for sail_plan_engine::schedule::steps::LookupScanRead}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 486:0-545:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 501:0-563:1 -/
 @[reducible]
 def
   schedule.steps.LookupScanRead.Insts.Sail_plan_engineComputationComputationPairScanReadCandidateScanReadLookupRequestPlanningRuntimeResponseBatchPlanErrorScanReadDecisionLookupScanReadSuspension
@@ -4160,7 +4332,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::verify_scan_site]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 821:0-838:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1123:0-1140:1 -/
 def schedule.steps.verify_scan_site
   (graph : sail_plan_core.graph.PlanGraph)
   (candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate) :
@@ -4302,7 +4474,7 @@ def schedule.steps.verify_scan_site
         relation.origin))
 
 /-- [sail_plan_engine::schedule::steps::snapshot_version]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 805:0-819:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1107:0-1121:1 -/
 def schedule.steps.snapshot_version
   (graph : sail_plan_core.graph.PlanGraph)
   (candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate) :
@@ -4336,57 +4508,142 @@ def schedule.steps.snapshot_version
           (core.option.Option alloc.string.String) (core.convert.From.Blanket
           sail_plan_core.error.PlanError) residual
 
+/-- [sail_plan_engine::schedule::steps::build_scan_read_request]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1085:8-1087:9 -/
+@[rust_loop_body]
+def schedule.steps.build_scan_read_request_loop.body
+  (iter : core.ops.range.Range Std.Usize) (indices : alloc.vec.Vec Std.U32) :
+  RustM (ControlFlow ((core.ops.range.Range Std.Usize) × (alloc.vec.Vec
+    Std.U32)) (alloc.vec.Vec Std.U32))
+  := do
+  let (o, iter1) ←
+    core.ops.range.Range.Insts.CoreIterTraitsIteratorIterator.next
+      core.Usize.Insts.CoreIterRangeStep iter
+  match o with
+  | core.option.Option.None => ok (done indices)
+  | core.option.Option.Some i =>
+    let i1 ← lift (UScalar.cast .U32 i)
+    let indices1 ← alloc.vec.Vec.push indices i1
+    ok (cont (iter1, indices1))
+
+/-- [sail_plan_engine::schedule::steps::build_scan_read_request]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1085:8-1087:9 -/
+@[rust_loop]
+def schedule.steps.build_scan_read_request_loop
+  (iter : core.ops.range.Range Std.Usize) (indices : alloc.vec.Vec Std.U32) :
+  RustM (alloc.vec.Vec Std.U32)
+  := do
+  loop
+    (fun (iter1, indices1) => schedule.steps.build_scan_read_request_loop.body
+      iter1 indices1)
+    (iter, indices)
+
 /-- [sail_plan_engine::schedule::steps::build_scan_read_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 785:0-803:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1063:0-1105:1 -/
 def schedule.steps.build_scan_read_request
   (graph : sail_plan_core.graph.PlanGraph)
   (candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate) :
   RustM (core.result.Result runtime.ScanReadLookupRequest
     sail_plan_core.error.PlanError)
   := do
-  let o ← sail_plan_core.graph.origin.Origin.none
-  let r ←
-    sail_plan_core.graph.access.PlanGraph.require_source graph
-      candidate.source_id o
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let r1 ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-        val.key.format o
-    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-    match cf1 with
-    | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let r2 ←
-        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-          val.key.identifier o
-      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-      match cf2 with
-      | core.ops.control_flow.ControlFlow.Continue val2 =>
-        let r3 ← schedule.steps.snapshot_version graph candidate
-        let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-        match cf3 with
-        | core.ops.control_flow.ControlFlow.Continue val3 =>
-          let r4 ← schedule.steps.verify_scan_site graph candidate
-          let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-          match cf4 with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            let v ←
-              alloc.vec.Vec.Insts.CoreCloneClone.clone
-                sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone
-                candidate.candidate_filters
-            let pg ←
-              sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
-            ok (core.result.Result.Ok
-              {
-                site := candidate.site,
-                scan_relation := candidate.scan_relation,
-                source_format := val1,
-                source_identifier := val2,
-                snapshot_version := val3,
-                candidate_filters := v,
-                graph_snapshot := pg
-              })
+  let o ←
+    sail_plan_core.graph.access.PlanGraph.relation graph
+      candidate.scan_relation
+  match o with
+  | core.option.Option.None =>
+    let o1 ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
+      o1))
+  | core.option.Option.Some scan_relation =>
+    match scan_relation.schema with
+    | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        scan_relation.origin))
+    | sail_plan_core.graph.deferred.Deferred.Ready scan_schema =>
+      let r ←
+        sail_plan_core.graph.access.PlanGraph.require_source graph
+          candidate.source_id scan_relation.origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ←
+          sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+            val.key.format scan_relation.origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r2 ←
+            sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+              val.key.identifier scan_relation.origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r3 ← schedule.steps.snapshot_version graph candidate
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let r4 ← schedule.steps.verify_scan_site graph candidate
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue _ =>
+                let b ← alloc.vec.Vec.is_empty candidate.candidate_filters
+                if b
+                then
+                  let candidate_indices ← alloc.vec.Vec.new Std.U32
+                  ok (core.result.Result.Ok
+                    {
+                      site := candidate.site,
+                      scan_relation := candidate.scan_relation,
+                      origin := scan_relation.origin,
+                      source_format := val1,
+                      source_identifier := val2,
+                      snapshot_version := val3,
+                      candidate_indices,
+                      filter_fragment := core.option.Option.None
+                    })
+                else
+                  let i ← alloc.vec.Vec.len candidate.candidate_filters
+                  let indices ← alloc.vec.Vec.with_capacity Std.U32 i
+                  let indices1 ←
+                    schedule.steps.build_scan_read_request_loop
+                      { start := 0#usize, «end» := i } indices
+                  let s ← alloc.vec.Vec.as_slice candidate.candidate_filters
+                  let rs ←
+                    sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
+                      scan_schema
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r5 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s (core.option.Option.Some rs) v
+                  let cf5 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                  match cf5 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    ok (core.result.Result.Ok
+                      {
+                        site := candidate.site,
+                        scan_relation := candidate.scan_relation,
+                        origin := scan_relation.origin,
+                        source_format := val1,
+                        source_identifier := val2,
+                        snapshot_version := val3,
+                        candidate_indices := indices1,
+                        filter_fragment := (core.option.Option.Some val4)
+                      })
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      runtime.ScanReadLookupRequest (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  runtime.ScanReadLookupRequest (core.convert.From.Blanket
+                  sail_plan_core.error.PlanError) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.ScanReadLookupRequest (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
               runtime.ScanReadLookupRequest (core.convert.From.Blanket
@@ -4399,17 +4656,9 @@ def schedule.steps.build_scan_read_request
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           runtime.ScanReadLookupRequest (core.convert.From.Blanket
           sail_plan_core.error.PlanError) residual
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        runtime.ScanReadLookupRequest (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-      runtime.ScanReadLookupRequest (core.convert.From.Blanket
-      sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 778:4-783:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1056:4-1061:1 -/
 @[rust_loop_body]
 def schedule.steps.build_scan_read_requests_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4444,7 +4693,7 @@ def schedule.steps.build_scan_read_requests_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 778:4-783:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1056:4-1061:1 -/
 @[rust_loop]
 def schedule.steps.build_scan_read_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -4462,7 +4711,7 @@ def schedule.steps.build_scan_read_requests_loop
     (iter, pairs)
 
 /-- [sail_plan_engine::schedule::steps::build_scan_read_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 773:0-783:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1051:0-1061:1 -/
 def schedule.steps.build_scan_read_requests
   (graph : sail_plan_core.graph.PlanGraph)
   (candidates : alloc.vec.Vec
@@ -4482,7 +4731,7 @@ def schedule.steps.build_scan_read_requests
   schedule.steps.build_scan_read_requests_loop iter graph pairs
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest)>)> for sail_plan_engine::schedule::steps::CollectScanReadRequestsStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 468:4-476:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 482:4-490:5
     Visibility: public -/
 def
   schedule.steps.CollectScanReadRequestsStep.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorPairPlanLogicalInvariantVecPairScanReadCandidateScanReadLookupRequest.run
@@ -4523,7 +4772,7 @@ def
     ok (r1, _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, alloc::vec::Vec<(sail_plan_optimizer::physical::reads::ScanReadCandidate, sail_plan_engine::runtime::ScanReadLookupRequest)>)> for sail_plan_engine::schedule::steps::CollectScanReadRequestsStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 462:0-477:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 476:0-491:1 -/
 @[reducible]
 def
   schedule.steps.CollectScanReadRequestsStep.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorPairPlanLogicalInvariantVecPairScanReadCandidateScanReadLookupRequest
@@ -4538,7 +4787,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::AcceptBestEffortLogicalStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 447:4-455:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 461:4-469:5
     Visibility: public -/
 def
   schedule.steps.AcceptBestEffortLogicalStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanLogicalInvariantPlanLogicalInvariantPlanningRuntimePlanErrorPlanLogicalInvariant.run
@@ -4557,7 +4806,7 @@ def
     ok (core.result.Result.Ok plan, _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::AcceptBestEffortLogicalStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 438:0-456:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 452:0-470:1 -/
 @[reducible]
 def
   schedule.steps.AcceptBestEffortLogicalStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanLogicalInvariantPlanLogicalInvariantPlanningRuntimePlanErrorPlanLogicalInvariant
@@ -4572,7 +4821,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>> for sail_plan_engine::schedule::steps::LogicalOptimizationRound}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 387:4-433:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 401:4-447:5
     Visibility: public -/
 def
   schedule.steps.LogicalOptimizationRound.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorLoopControlPlanLogicalInvariantPlanLogicalInvariant.run
@@ -4785,7 +5034,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>>> for sail_plan_engine::schedule::steps::LogicalOptimizationRound}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 384:0-434:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 398:0-448:1 -/
 @[reducible]
 def
   schedule.steps.LogicalOptimizationRound.Insts.Sail_plan_engineComputationPurePureStepPlanLogicalInvariantPlanningRuntimePlanErrorLoopControlPlanLogicalInvariantPlanLogicalInvariant
@@ -4800,7 +5049,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::PrepareLogicalStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 371:4-379:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 385:4-393:5
     Visibility: public -/
 def
   schedule.steps.PrepareLogicalStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanLogicalInvariant.run
@@ -4863,7 +5112,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::LogicalInvariant>> for sail_plan_engine::schedule::steps::PrepareLogicalStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 368:0-380:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 382:0-394:1 -/
 @[reducible]
 def
   schedule.steps.PrepareLogicalStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanLogicalInvariant
@@ -4876,7 +5125,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinishAnalyzeStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 355:4-361:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 369:4-375:5
     Visibility: public -/
 def
   schedule.steps.FinishAnalyzeStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanningOutput.run
@@ -4897,7 +5146,7 @@ def
     _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::pipeline::PlanningOutput> for sail_plan_engine::schedule::steps::FinishAnalyzeStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 352:0-362:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 366:0-376:1 -/
 @[reducible]
 def
   schedule.steps.FinishAnalyzeStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorPlanningOutput
@@ -4910,7 +5159,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>>> for sail_plan_engine::schedule::steps::SelectOperationArmStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 338:4-347:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 352:4-361:5
     Visibility: public -/
 def
   schedule.steps.SelectOperationArmStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorEitherPlanAnalyzedMarkerPlanAnalyzedMarker.run
@@ -4929,7 +5178,7 @@ def
     ok (core.result.Result.Ok (computation.Either.Right plan), _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>>> for sail_plan_engine::schedule::steps::SelectOperationArmStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 335:0-348:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 349:0-362:1 -/
 @[reducible]
 def
   schedule.steps.SelectOperationArmStep.Insts.Sail_plan_engineComputationPurePureStepPlanAnalyzedMarkerPlanningRuntimePlanErrorEitherPlanAnalyzedMarkerPlanAnalyzedMarker
@@ -4943,7 +5192,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>> for sail_plan_engine::schedule::steps::FinalizeAnalysisStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 315:4-328:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 329:4-342:5
     Visibility: public -/
 def
   schedule.steps.FinalizeAnalysisStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanColumnsResolvedMarkerPlanColumnsResolvedMarkerPlanningRuntimePlanErrorPlanAnalyzedMarker.run
@@ -5049,7 +5298,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::AnalyzedMarker>> for sail_plan_engine::schedule::steps::FinalizeAnalysisStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 306:0-329:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 320:0-343:1 -/
 @[reducible]
 def
   schedule.steps.FinalizeAnalysisStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanColumnsResolvedMarkerPlanColumnsResolvedMarkerPlanningRuntimePlanErrorPlanAnalyzedMarker
@@ -5064,7 +5313,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::ImportFunctionsContinueStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 291:4-301:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 305:4-315:5
     Visibility: public -/
 def
   schedule.steps.ImportFunctionsContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanColumnsResolvedMarkerVecBoundFunctionEntryPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker.run
@@ -5122,7 +5371,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::ImportFunctionsContinueStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 286:0-302:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 300:0-316:1 -/
 @[reducible]
 def
   schedule.steps.ImportFunctionsContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanColumnsResolvedMarkerVecBoundFunctionEntryPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker
@@ -5139,7 +5388,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionSuspension> for sail_plan_engine::schedule::steps::LookupFunction}::resume]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 264:4-281:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 278:4-295:5
     Visibility: public -/
 def
   schedule.steps.LookupFunction.Insts.Sail_plan_engineComputationComputationPairPendingFunctionItemFunctionBindLookupRequestPlanningRuntimeResponseBatchPlanErrorBoundFunctionEntryLookupFunctionSuspension.resume
@@ -5157,9 +5406,9 @@ def
   | core.ops.control_flow.ControlFlow.Continue val =>
     match val.payload with
     | runtime.ResponsePayload.SourceResolved _ =>
-      let o ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
     | runtime.ResponsePayload.FunctionBound binding =>
       let efb ←
         sail_plan_analyzer.analysis.resolve_functions.ExternalFunctionBinding.Insts.CoreCloneClone.clone
@@ -5171,9 +5420,9 @@ def
           binding := efb
         }), _runtime)
     | runtime.ResponsePayload.ScanReadPlanned _ =>
-      let o ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -5184,7 +5433,7 @@ def
     ok (r1, _runtime)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionSuspension> for sail_plan_engine::schedule::steps::LookupFunction}::start]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 251:4-262:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 259:4-276:5
     Visibility: public -/
 def
   schedule.steps.LookupFunction.Insts.Sail_plan_engineComputationComputationPairPendingFunctionItemFunctionBindLookupRequestPlanningRuntimeResponseBatchPlanErrorBoundFunctionEntryLookupFunctionSuspension.start
@@ -5199,12 +5448,12 @@ def
   let (item, request) := input
   let (r, runtime2) ←
     runtime.PlanningRuntime.request runtime1 runtime.RequestKind.BindFunction
-      (runtime.RequestPayload.BindFunction request)
+      request.origin (runtime.RequestPayload.BindFunction request)
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     ok (core.result.Result.Ok (computation.Progress.Suspended
-      { item, slot := val }), runtime2)
+      { item, origin := request.origin, slot := val }), runtime2)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -5215,7 +5464,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry, sail_plan_engine::schedule::steps::LookupFunctionSuspension> for sail_plan_engine::schedule::steps::LookupFunction}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 240:0-282:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 248:0-296:1 -/
 @[reducible]
 def
   schedule.steps.LookupFunction.Insts.Sail_plan_engineComputationComputationPairPendingFunctionItemFunctionBindLookupRequestPlanningRuntimeResponseBatchPlanErrorBoundFunctionEntryLookupFunctionSuspension
@@ -5234,7 +5483,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::BreakFunctionsLoopStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 224:4-230:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 231:4-237:5
     Visibility: public -/
 def
   schedule.steps.BreakFunctionsLoopStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker.run
@@ -5250,7 +5499,7 @@ def
     _runtime)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>>> for sail_plan_engine::schedule::steps::BreakFunctionsLoopStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 221:0-231:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 228:0-238:1 -/
 @[reducible]
 def
   schedule.steps.BreakFunctionsLoopStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorLoopControlPlanColumnsResolvedMarkerPlanColumnsResolvedMarker
@@ -5265,7 +5514,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::build_symbol_list]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 754:4-758:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1032:4-1036:1 -/
 @[rust_loop_body]
 def schedule.steps.build_symbol_list_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5297,7 +5546,7 @@ def schedule.steps.build_symbol_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_symbol_list]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 754:4-758:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1032:4-1036:1 -/
 @[rust_loop]
 def schedule.steps.build_symbol_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -5312,7 +5561,7 @@ def schedule.steps.build_symbol_list_loop
     (iter, list)
 
 /-- [sail_plan_engine::schedule::steps::build_symbol_list]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 752:0-758:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1030:0-1036:1 -/
 def schedule.steps.build_symbol_list
   (graph : sail_plan_core.graph.PlanGraph)
   (symbols : Slice sail_plan_core.graph.id.SymbolId) :
@@ -5326,57 +5575,3104 @@ def schedule.steps.build_symbol_list
       symbols
   schedule.steps.build_symbol_list_loop iter graph list
 
+/-- [sail_plan_engine::schedule::steps::is_expression_used_as_generator]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1020:4-1028:1 -/
+@[rust_loop_body]
+def schedule.steps.is_expression_used_as_generator_loop.body
+  (target : sail_plan_core.graph.id.ExpressionId)
+  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.Relation) :
+  RustM (ControlFlow (core.slice.iter.Iter
+    sail_plan_core.graph.relation.Relation) Bool)
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done false)
+  | core.option.Option.Some rel =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Project _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Join _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Window _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Values _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Range _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Generate gen_node =>
+      let b ←
+        sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+          gen_node.generator target
+      if b
+      then ok (done true)
+      else ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ => ok (cont iter1)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok (cont iter1)
+
+/-- [sail_plan_engine::schedule::steps::is_expression_used_as_generator]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1020:4-1028:1 -/
+@[rust_loop]
+def schedule.steps.is_expression_used_as_generator_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.relation.Relation)
+  (target : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  loop
+    (fun iter1 => schedule.steps.is_expression_used_as_generator_loop.body
+      target iter1)
+    iter
+
+/-- [sail_plan_engine::schedule::steps::is_expression_used_as_generator]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1019:0-1028:1 -/
+def schedule.steps.is_expression_used_as_generator
+  (graph : sail_plan_core.graph.PlanGraph)
+  (target : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      s
+  schedule.steps.is_expression_used_as_generator_loop iter target
+
+/-- [sail_plan_engine::schedule::steps::is_expression_used_as_window]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1009:4-1017:1 -/
+@[rust_loop_body]
+def schedule.steps.is_expression_used_as_window_loop.body
+  (target : sail_plan_core.graph.id.ExpressionId)
+  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.Expression) :
+  RustM (ControlFlow (core.slice.iter.Iter
+    sail_plan_core.graph.expression.Expression) Bool)
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done false)
+  | core.option.Option.Some expr =>
+    match expr.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Window win =>
+      let b ←
+        sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+          win.function target
+      if b
+      then ok (done true)
+      else ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok (cont iter1)
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      ok (cont iter1)
+
+/-- [sail_plan_engine::schedule::steps::is_expression_used_as_window]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1009:4-1017:1 -/
+@[rust_loop]
+def schedule.steps.is_expression_used_as_window_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.expression.Expression)
+  (target : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  loop
+    (fun iter1 => schedule.steps.is_expression_used_as_window_loop.body target
+      iter1)
+    iter
+
+/-- [sail_plan_engine::schedule::steps::is_expression_used_as_window]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1008:0-1017:1 -/
+def schedule.steps.is_expression_used_as_window
+  (graph : sail_plan_core.graph.PlanGraph)
+  (target : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      s
+  schedule.steps.is_expression_used_as_window_loop iter target
+
+/-- [sail_plan_engine::schedule::steps::collect_order_by_fields]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 867:4-876:1 -/
+@[rust_loop_body]
+def schedule.steps.collect_order_by_fields_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
+  (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow (sail_plan_core.graph.expr_fragment.CompactTableBuilder ×
+    (alloc.vec.Vec sail_plan_core.graph.data_type.Field) × Std.Usize)
+    ((core.result.Result (alloc.vec.Vec sail_plan_core.graph.data_type.Field)
+    sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder))
+  := do
+  let i1 ← core.slice.Slice.len orders
+  if i < i1
+  then
+    let soe ← Slice.index_usize orders i
+    let o ←
+      sail_plan_core.graph.access.PlanGraph.expression graph soe.expression
+    match o with
+    | core.option.Option.None =>
+      let i2 ← i + 1#usize
+      ok (cont (tables, out, i2))
+    | core.option.Option.Some sort_node =>
+      match sort_node.field with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        let i2 ← i + 1#usize
+        ok (cont (tables, out, i2))
+      | sail_plan_core.graph.deferred.Deferred.Ready f =>
+        let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+        let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+        let (r, tables1) ←
+          sail_plan_core.graph.expr_fragment.CompactTableBuilder.copy_field
+            tables st s f
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let out1 ← alloc.vec.Vec.push out val
+          let i2 ← i + 1#usize
+          ok (cont (tables1, out1, i2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec sail_plan_core.graph.data_type.Field)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (done (r1, tables1))
+  else ok (done (core.result.Result.Ok out, tables))
+
+/-- [sail_plan_engine::schedule::steps::collect_order_by_fields]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 867:4-876:1 -/
+@[rust_loop]
+def schedule.steps.collect_order_by_fields_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
+  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Field) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, out1, i1) =>
+      schedule.steps.collect_order_by_fields_loop.body graph orders tables1
+      out1 i1)
+    (tables, out, i)
+
+/-- [sail_plan_engine::schedule::steps::collect_order_by_fields]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 860:0-876:1 -/
+def schedule.steps.collect_order_by_fields
+  (graph : sail_plan_core.graph.PlanGraph)
+  (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  (orders : Slice sail_plan_core.graph.expression.SortOrderExpr) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  := do
+  let out ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+  schedule.steps.collect_order_by_fields_loop graph tables orders out 0#usize
+
+/-- [sail_plan_engine::schedule::steps::is_node_foldable_constant]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 983:0-1006:1 -/
+def schedule.steps.is_node_foldable_constant
+  (expr : sail_plan_core.graph.expression.Expression) : RustM Bool := do
+  match expr.kind with
+  | sail_plan_core.graph.expression.ExpressionKind.Literal _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+    let b ←
+      match call.function with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ => ok false
+      | sail_plan_core.graph.deferred.Deferred.Ready _ => ok true
+    if b
+    then
+      match expr.properties with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ => ok false
+      | sail_plan_core.graph.deferred.Deferred.Ready props =>
+        if props.constant
+        then if props.volatile
+             then ok false
+             else ok true
+        else ok false
+    else ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+    ok false
+  | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+    ok true
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+    ok false
+  | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ => ok true
+  | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+    ok true
+  | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+    ok true
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+    ok true
+  | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok true
+
+/-- [sail_plan_engine::schedule::steps::is_foldable_constant_candidate]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 963:4-981:1 -/
+@[rust_loop_body]
+def schedule.steps.is_foldable_constant_candidate_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (visited : alloc.vec.Vec Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    (alloc.vec.Vec Bool)) Bool)
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done true)
+  | core.option.Option.Some id =>
+    let idx ← lift (UScalar.cast .Usize id)
+    let i ← alloc.vec.Vec.len visited
+    if idx >= i
+    then ok (done false)
+    else
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+      if b
+      then ok (cont (stack1, visited))
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+        let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph id
+        match o1 with
+        | core.option.Option.None => ok (done false)
+        | core.option.Option.Some expr =>
+          let b1 ← schedule.steps.is_node_foldable_constant expr
+          if b1
+          then
+            let stack2 ←
+              sail_plan_core.graph.expression.Expression.push_children expr
+                stack1
+            let visited1 := index_mut_back true
+            ok (cont (stack2, visited1))
+          else ok (done false)
+
+/-- [sail_plan_engine::schedule::steps::is_foldable_constant_candidate]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 963:4-981:1 -/
+@[rust_loop]
+def schedule.steps.is_foldable_constant_candidate_loop
+  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (graph : sail_plan_core.graph.PlanGraph) (visited : alloc.vec.Vec Bool) :
+  RustM Bool
+  := do
+  loop
+    (fun (stack1, visited1) =>
+      schedule.steps.is_foldable_constant_candidate_loop.body graph stack1
+      visited1)
+    (stack, visited)
+
+/-- [sail_plan_engine::schedule::steps::is_foldable_constant_candidate]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 960:0-981:1 -/
+def schedule.steps.is_foldable_constant_candidate
+  (graph : sail_plan_core.graph.PlanGraph)
+  (root : sail_plan_core.graph.id.ExpressionId) :
+  RustM Bool
+  := do
+  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
+  let i ← core.slice.Slice.len s
+  let visited ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
+      sail_plan_core.graph.id.ExpressionId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  schedule.steps.is_foldable_constant_candidate_loop ret graph visited
+
+/-- [sail_plan_engine::schedule::steps::collect_lambda_param_names]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 949:4-958:1 -/
+@[rust_loop_body]
+def schedule.steps.collect_lambda_param_names_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (params : Slice sail_plan_core.graph.expression.LambdaParam)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (names : alloc.vec.Vec alloc.string.String) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec alloc.string.String) × Std.Usize)
+    (core.result.Result (alloc.vec.Vec alloc.string.String)
+    sail_plan_core.error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len params
+  if i < i1
+  then
+    let lp ← Slice.index_usize params i
+    let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref lp.name
+    let o ← core.slice.Slice.last s
+    match o with
+    | core.option.Option.None =>
+      let text ←
+        alloc.string.String.Insts.CoreConvertFromShared0Str.from (toStr "_")
+      let names1 ← alloc.vec.Vec.push names text
+      let i2 ← i + 1#usize
+      ok (cont (names1, i2))
+    | core.option.Option.Some sym =>
+      let r ←
+        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph sym
+          origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let names1 ← alloc.vec.Vec.push names val
+        let i2 ← i + 1#usize
+        ok (cont (names1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec alloc.string.String) (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done r1)
+  else ok (done (core.result.Result.Ok names))
+
+/-- [sail_plan_engine::schedule::steps::collect_lambda_param_names]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 949:4-958:1 -/
+@[rust_loop]
+def schedule.steps.collect_lambda_param_names_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (params : Slice sail_plan_core.graph.expression.LambdaParam)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (names : alloc.vec.Vec alloc.string.String) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec alloc.string.String)
+    sail_plan_core.error.PlanError)
+  := do
+  loop
+    (fun (names1, i1) => schedule.steps.collect_lambda_param_names_loop.body
+      graph params origin names1 i1)
+    (names, i)
+
+/-- [sail_plan_engine::schedule::steps::collect_lambda_param_names]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 942:0-958:1 -/
+def schedule.steps.collect_lambda_param_names
+  (graph : sail_plan_core.graph.PlanGraph)
+  (params : Slice sail_plan_core.graph.expression.LambdaParam)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM (core.result.Result (alloc.vec.Vec alloc.string.String)
+    sail_plan_core.error.PlanError)
+  := do
+  let i ← core.slice.Slice.len params
+  let names ← alloc.vec.Vec.with_capacity alloc.string.String i
+  schedule.steps.collect_lambda_param_names_loop graph params origin names
+    0#usize
+
+/-- [sail_plan_engine::schedule::steps::extract_lambda_param_names]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 928:0-940:1 -/
+def schedule.steps.extract_lambda_param_names
+  (graph : sail_plan_core.graph.PlanGraph)
+  (arg_node : sail_plan_core.graph.expression.Expression) :
+  RustM (core.result.Result (core.option.Option (alloc.vec.Vec
+    alloc.string.String)) sail_plan_core.error.PlanError)
+  := do
+  match arg_node.kind with
+  | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Lambda lambda =>
+    let s ← alloc.vec.Vec.as_slice lambda.parameters
+    let r ← schedule.steps.collect_lambda_param_names graph s arg_node.origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (core.option.Option.Some val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option (alloc.vec.Vec alloc.string.String))
+        (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+  | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+    ok (core.result.Result.Ok core.option.Option.None)
+
+/-- [sail_plan_engine::schedule::steps::build_function_arg_descriptor]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 878:0-926:1 -/
+def schedule.steps.build_function_arg_descriptor
+  (graph : sail_plan_core.graph.PlanGraph)
+  (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  (arg : sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result runtime.FunctionBindArgumentDescriptor
+    sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  := do
+  let o ←
+    sail_plan_core.graph.access.PlanGraph.expression graph arg.expression
+  match o with
+  | core.option.Option.None =>
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
+      origin), tables)
+  | core.option.Option.Some arg_node =>
+    match arg_node.field with
+    | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        arg_node.origin), tables)
+    | sail_plan_core.graph.deferred.Deferred.Ready field =>
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+      let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+      let (r, tables1) ←
+        sail_plan_core.graph.expr_fragment.CompactTableBuilder.copy_field
+          tables st s field
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        match arg.name with
+        | core.option.Option.None =>
+          let r1 ← schedule.steps.extract_lambda_param_names graph arg_node
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            match arg_node.kind with
+            | sail_plan_core.graph.expression.ExpressionKind.Literal tv =>
+              let vs ← sail_plan_core.graph.access.PlanGraph.values graph
+              let (r2, tables2) ←
+                sail_plan_core.graph.expr_fragment.CompactTableBuilder.copy_typed_value
+                  tables1 st s vs tv
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := (core.option.Option.Some val2),
+                    constant_fragment := core.option.Option.None
+                  }, tables2)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    runtime.FunctionBindArgumentDescriptor
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, tables2)
+            | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _
+              _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _
+              _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
+              =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
+              _ _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+            | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+              let b ←
+                schedule.steps.is_foldable_constant_candidate graph
+                  arg.expression
+              if b
+              then
+                let s1 ←
+                  core.array.Array.as_slice
+                    (Array.make 1#usize [ arg.expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r2 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s1 core.option.Option.None v
+                let frag ← core.result.Result.ok r2
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := frag
+                  }, tables1)
+              else
+                ok (core.result.Result.Ok
+                  {
+                    field := val,
+                    «alias» := core.option.Option.None,
+                    lambda_params := val1,
+                    literal_value := core.option.Option.None,
+                    constant_fragment := core.option.Option.None
+                  }, tables1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.FunctionBindArgumentDescriptor
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, tables1)
+        | core.option.Option.Some sym =>
+          let r1 ←
+            sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+              sym origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let r2 ← schedule.steps.extract_lambda_param_names graph arg_node
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match arg_node.kind with
+              | sail_plan_core.graph.expression.ExpressionKind.Literal tv =>
+                let vs ← sail_plan_core.graph.access.PlanGraph.values graph
+                let (r3, tables2) ←
+                  sail_plan_core.graph.expr_fragment.CompactTableBuilder.copy_typed_value
+                    tables1 st s vs tv
+                let cf3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := (core.option.Option.Some val3),
+                      constant_fragment := core.option.Option.None
+                    }, tables2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r4 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      runtime.FunctionBindArgumentDescriptor
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r4, tables2)
+              | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
+                _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
+                _ _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
+                _ _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              |
+                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+                =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
+                _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              |
+                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
+                _ _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+                let b ←
+                  schedule.steps.is_foldable_constant_candidate graph
+                    arg.expression
+                if b
+                then
+                  let s1 ←
+                    core.array.Array.as_slice
+                      (Array.make 1#usize [ arg.expression ])
+                  let v ←
+                    alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                  let r3 ←
+                    sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                      graph s1 core.option.Option.None v
+                  let frag ← core.result.Result.ok r3
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := frag
+                    }, tables1)
+                else
+                  ok (core.result.Result.Ok
+                    {
+                      field := val,
+                      «alias» := (core.option.Option.Some val1),
+                      lambda_params := val2,
+                      literal_value := core.option.Option.None,
+                      constant_fragment := core.option.Option.None
+                    }, tables1)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  runtime.FunctionBindArgumentDescriptor
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r3, tables1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.FunctionBindArgumentDescriptor
+                (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                residual
+            ok (r2, tables1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            runtime.FunctionBindArgumentDescriptor (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r1, tables1)
+
+/-- [sail_plan_engine::schedule::steps::build_function_arg_descriptors]: loop body 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 851:4-858:1 -/
+@[rust_loop_body]
+def schedule.steps.build_function_arg_descriptors_loop.body
+  (graph : sail_plan_core.graph.PlanGraph)
+  (args : Slice sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  (out : alloc.vec.Vec runtime.FunctionBindArgumentDescriptor) (i : Std.Usize)
+  :
+  RustM (ControlFlow (sail_plan_core.graph.expr_fragment.CompactTableBuilder ×
+    (alloc.vec.Vec runtime.FunctionBindArgumentDescriptor) × Std.Usize)
+    ((core.result.Result (alloc.vec.Vec runtime.FunctionBindArgumentDescriptor)
+    sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder))
+  := do
+  let i1 ← core.slice.Slice.len args
+  if i < i1
+  then
+    let ca ← Slice.index_usize args i
+    let (r, tables1) ←
+      schedule.steps.build_function_arg_descriptor graph tables ca origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (tables1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec runtime.FunctionBindArgumentDescriptor)
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      ok (done (r1, tables1))
+  else ok (done (core.result.Result.Ok out, tables))
+
+/-- [sail_plan_engine::schedule::steps::build_function_arg_descriptors]: loop 0:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 851:4-858:1 -/
+@[rust_loop]
+def schedule.steps.build_function_arg_descriptors_loop
+  (graph : sail_plan_core.graph.PlanGraph)
+  (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  (args : Slice sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin)
+  (out : alloc.vec.Vec runtime.FunctionBindArgumentDescriptor) (i : Std.Usize)
+  :
+  RustM ((core.result.Result (alloc.vec.Vec
+    runtime.FunctionBindArgumentDescriptor) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, out1, i1) =>
+      schedule.steps.build_function_arg_descriptors_loop.body graph args origin
+      tables1 out1 i1)
+    (tables, out, i)
+
+/-- [sail_plan_engine::schedule::steps::build_function_arg_descriptors]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 843:0-858:1 -/
+def schedule.steps.build_function_arg_descriptors
+  (graph : sail_plan_core.graph.PlanGraph)
+  (tables : sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  (args : Slice sail_plan_core.graph.expression.CallArgument)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result (alloc.vec.Vec
+    runtime.FunctionBindArgumentDescriptor) sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder)
+  := do
+  let i ← core.slice.Slice.len args
+  let out ←
+    alloc.vec.Vec.with_capacity runtime.FunctionBindArgumentDescriptor i
+  schedule.steps.build_function_arg_descriptors_loop graph tables args origin
+    out 0#usize
+
+/-- [sail_plan_engine::schedule::steps::extract_call_bind_tables]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 781:0-804:1 -/
+def schedule.steps.extract_call_bind_tables
+  (graph : sail_plan_core.graph.PlanGraph)
+  (expression : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.result.Result (sail_plan_core.graph.origin.Origin ×
+    sail_plan_core.graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    runtime.FunctionBindArgumentDescriptor) × (alloc.vec.Vec
+    sail_plan_core.graph.data_type.Field)) sail_plan_core.error.PlanError)
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph expression
+  match o with
+  | core.option.Option.None =>
+    let o1 ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
+      o1))
+  | core.option.Option.Some expr =>
+    match expr.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
+      let s ← sail_plan_core.graph.access.PlanGraph.data_types graph
+      let i ← core.slice.Slice.len s
+      let vs ← sail_plan_core.graph.access.PlanGraph.values graph
+      let i1 ← sail_plan_core.graph.value.ValueStore.len vs
+      let tables ←
+        sail_plan_core.graph.expr_fragment.CompactTableBuilder.new i i1
+      let s1 ← alloc.vec.Vec.as_slice call.arguments
+      let (r, tables1) ←
+        schedule.steps.build_function_arg_descriptors graph tables s1
+          expr.origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let s2 ← alloc.vec.Vec.as_slice call.order_by
+        let (r1, tables2) ←
+          schedule.steps.collect_order_by_fields graph tables1 s2
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok (expr.origin, tables2, val, val1))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (sail_plan_core.graph.origin.Origin ×
+            sail_plan_core.graph.expr_fragment.CompactTableBuilder ×
+            (alloc.vec.Vec runtime.FunctionBindArgumentDescriptor) ×
+            (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
+            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (sail_plan_core.graph.origin.Origin ×
+          sail_plan_core.graph.expr_fragment.CompactTableBuilder ×
+          (alloc.vec.Vec runtime.FunctionBindArgumentDescriptor) ×
+          (alloc.vec.Vec sail_plan_core.graph.data_type.Field))
+          (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
+        expr.origin))
+
 /-- [sail_plan_engine::schedule::steps::build_function_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 733:0-750:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 806:0-841:1 -/
 def schedule.steps.build_function_request
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_analyzer.analysis.resolve_functions.PendingFunctionItem) :
   RustM (core.result.Result runtime.FunctionBindLookupRequest
     sail_plan_core.error.PlanError)
   := do
-  let s ← alloc.vec.Vec.as_slice item.syntax.name
-  let r ← schedule.steps.build_symbol_list graph s
+  let r ← schedule.steps.extract_call_bind_tables graph item.expression
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let b ← if item.is_distinct
-              then ok true
-              else ok item.syntax.is_distinct
-    let o ← core.option.Option.or item.ignore_nulls item.syntax.ignore_nulls
-    let b1 ←
-      if item.has_filter
-      then ok true
-      else core.option.Option.is_some item.syntax.filter
-    let b2 ←
+    let (origin, tables, arguments, order_by_fields) := val
+    let (symbols, data_types, values) ←
+      sail_plan_core.graph.expr_fragment.CompactTableBuilder.into_parts tables
+    let s ← alloc.vec.Vec.as_slice item.syntax.name
+    let r1 ← schedule.steps.build_symbol_list graph s
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let is_window ←
+        schedule.steps.is_expression_used_as_window graph item.expression
+      let is_generator ←
+        schedule.steps.is_expression_used_as_generator graph item.expression
+      let is_distinct ←
+        if item.is_distinct
+        then ok true
+        else ok item.syntax.is_distinct
+      let ignore_nulls ←
+        core.option.Option.or item.ignore_nulls item.syntax.ignore_nulls
+      let has_filter ←
+        if item.has_filter
+        then ok true
+        else core.option.Option.is_some item.syntax.filter
       if item.has_order_by
-      then ok true
+      then
+        ok (core.result.Result.Ok
+          {
+            site := item.site,
+            expression := item.expression,
+            origin,
+            «name» := val1,
+            inline_id := item.syntax.inline_id,
+            is_distinct,
+            is_user_defined := item.syntax.is_user_defined,
+            is_internal := item.syntax.is_internal,
+            ignore_nulls,
+            has_filter,
+            has_order_by := true,
+            is_window,
+            is_generator,
+            symbols,
+            data_types,
+            values,
+            arguments,
+            order_by_fields
+          })
       else
-        do
         let s1 ←
           alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref item.syntax.order_by
-        let o1 ← core.slice.Slice.first s1
-        core.option.Option.is_some o1
-    let pg ← sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
-    ok (core.result.Result.Ok
-      {
-        site := item.site,
-        expression := item.expression,
-        «name» := val,
-        is_distinct := b,
-        is_user_defined := item.syntax.is_user_defined,
-        is_internal := item.syntax.is_internal,
-        ignore_nulls := o,
-        has_filter := b1,
-        has_order_by := b2,
-        graph_snapshot := pg
-      })
+        let o ← core.slice.Slice.first s1
+        let has_order_by ← core.option.Option.is_some o
+        ok (core.result.Result.Ok
+          {
+            site := item.site,
+            expression := item.expression,
+            origin,
+            «name» := val1,
+            inline_id := item.syntax.inline_id,
+            is_distinct,
+            is_user_defined := item.syntax.is_user_defined,
+            is_internal := item.syntax.is_internal,
+            ignore_nulls,
+            has_filter,
+            has_order_by,
+            is_window,
+            is_generator,
+            symbols,
+            data_types,
+            values,
+            arguments,
+            order_by_fields
+          })
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        runtime.FunctionBindLookupRequest (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
       runtime.FunctionBindLookupRequest (core.convert.From.Blanket
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::build_function_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 726:4-731:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 774:4-779:1 -/
 @[rust_loop_body]
 def schedule.steps.build_function_requests_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5414,7 +8710,7 @@ def schedule.steps.build_function_requests_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_function_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 726:4-731:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 774:4-779:1 -/
 @[rust_loop]
 def schedule.steps.build_function_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -5433,7 +8729,7 @@ def schedule.steps.build_function_requests_loop
     (iter, requests)
 
 /-- [sail_plan_engine::schedule::steps::build_function_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 721:0-731:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 769:0-779:1 -/
 def schedule.steps.build_function_requests
   (graph : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec
@@ -5453,7 +8749,7 @@ def schedule.steps.build_function_requests
   schedule.steps.build_function_requests_loop iter graph requests
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest)>)>> for sail_plan_engine::schedule::steps::PropagateAndCollectFunctionsStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 202:4-216:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 209:4-223:5
     Visibility: public -/
 def
   schedule.steps.PropagateAndCollectFunctionsStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorEitherPlanColumnsResolvedMarkerPairPlanColumnsResolvedMarkerVecPairPendingFunctionItemFunctionBindLookupRequest.run
@@ -5551,7 +8847,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::Either<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, (sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>, alloc::vec::Vec<(sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem, sail_plan_engine::runtime::FunctionBindLookupRequest)>)>> for sail_plan_engine::schedule::steps::PropagateAndCollectFunctionsStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 191:0-217:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 198:0-224:1 -/
 @[reducible]
 def
   schedule.steps.PropagateAndCollectFunctionsStep.Insts.Sail_plan_engineComputationPurePureStepPlanColumnsResolvedMarkerPlanningRuntimePlanErrorEitherPlanColumnsResolvedMarkerPairPlanColumnsResolvedMarkerVecPairPendingFunctionItemFunctionBindLookupRequest
@@ -5568,7 +8864,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>> for sail_plan_engine::schedule::steps::AcceptSourcesAndResolveColumnsStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 166:4-184:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 173:4-191:5
     Visibility: public -/
 def
   schedule.steps.AcceptSourcesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPlanColumnsResolvedMarker.run
@@ -5656,7 +8952,7 @@ def
       o), runtime1)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<sail_plan_engine::computation::loop::LoopOutcome<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>, sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::ColumnsResolvedMarker>> for sail_plan_engine::schedule::steps::AcceptSourcesAndResolveColumnsStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 157:0-185:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 164:0-192:1 -/
 @[reducible]
 def
   schedule.steps.AcceptSourcesAndResolveColumnsStep.Insts.Sail_plan_engineComputationPurePureStepLoopOutcomePlanInputValidatedMarkerPlanInputValidatedMarkerPlanningRuntimePlanErrorPlanColumnsResolvedMarker
@@ -5671,7 +8967,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::source::ResolvedSourceEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>> for sail_plan_engine::schedule::steps::ImportSourcesContinueStep}::run]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 143:4-152:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 150:4-159:5
     Visibility: public -/
 def
   schedule.steps.ImportSourcesContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecResolvedSourceEntryPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker.run
@@ -5723,7 +9019,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::pure::PureStep<(sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, alloc::vec::Vec<sail_plan_analyzer::analysis::source::ResolvedSourceEntry>), sail_plan_engine::runtime::PlanningRuntime, sail_plan_core::error::PlanError, sail_plan_engine::computation::loop::LoopControl<sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>, sail_plan_engine::schedule::markers::Plan<sail_plan_engine::schedule::markers::InputValidatedMarker>>> for sail_plan_engine::schedule::steps::ImportSourcesContinueStep}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 138:0-153:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 145:0-160:1 -/
 @[reducible]
 def
   schedule.steps.ImportSourcesContinueStep.Insts.Sail_plan_engineComputationPurePureStepPairPlanInputValidatedMarkerVecResolvedSourceEntryPlanningRuntimePlanErrorLoopControlPlanInputValidatedMarkerPlanInputValidatedMarker
@@ -5739,7 +9035,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::pending_source_target]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 580:0-593:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 598:0-611:1 -/
 def schedule.steps.pending_source_target
   (item : sail_plan_analyzer.analysis.source.PendingSourceItem) :
   RustM ((core.option.Option sail_plan_core.graph.id.RelationId) ×
@@ -5761,7 +9057,7 @@ def schedule.steps.pending_source_target
     ok (core.option.Option.None, core.option.Option.Some command, site)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::source::ResolvedSourceEntry, sail_plan_engine::schedule::steps::LookupSourceSuspension> for sail_plan_engine::schedule::steps::LookupSource}::resume]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 112:4-133:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 119:4-140:5
     Visibility: public -/
 def
   schedule.steps.LookupSource.Insts.Sail_plan_engineComputationComputationPairPendingSourceItemSourceLookupRequestPlanningRuntimeResponseBatchPlanErrorResolvedSourceEntryLookupSourceSuspension.resume
@@ -5787,13 +9083,13 @@ def
       ok (core.result.Result.Ok (computation.Progress.Complete
         { relation, command, site, payload := rsp }), _runtime)
     | runtime.ResponsePayload.FunctionBound _ =>
-      let o ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
     | runtime.ResponsePayload.ScanReadPlanned _ =>
-      let o ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err
-        (sail_plan_core.error.PlanError.InvalidResponse o), _runtime)
+        (sail_plan_core.error.PlanError.InvalidResponse suspension.origin),
+        _runtime)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -5804,7 +9100,7 @@ def
     ok (r1, _runtime)
 
 /-- [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::source::ResolvedSourceEntry, sail_plan_engine::schedule::steps::LookupSourceSuspension> for sail_plan_engine::schedule::steps::LookupSource}::start]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 99:4-110:5
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 100:4-117:5
     Visibility: public -/
 def
   schedule.steps.LookupSource.Insts.Sail_plan_engineComputationComputationPairPendingSourceItemSourceLookupRequestPlanningRuntimeResponseBatchPlanErrorResolvedSourceEntryLookupSourceSuspension.start
@@ -5819,12 +9115,12 @@ def
   let (item, request) := input
   let (r, runtime2) ←
     runtime.PlanningRuntime.request runtime1 runtime.RequestKind.ResolveSource
-      (runtime.RequestPayload.ResolveSource request)
+      request.origin (runtime.RequestPayload.ResolveSource request)
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     ok (core.result.Result.Ok (computation.Progress.Suspended
-      { item, slot := val }), runtime2)
+      { item, origin := request.origin, slot := val }), runtime2)
   | core.ops.control_flow.ControlFlow.Break residual =>
     let r1 ←
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -5835,7 +9131,7 @@ def
     ok (r1, runtime2)
 
 /-- Trait implementation: [sail_plan_engine::schedule::steps::{impl sail_plan_engine::computation::Computation<(sail_plan_analyzer::analysis::source::PendingSourceItem, sail_plan_engine::runtime::SourceLookupRequest), sail_plan_engine::runtime::PlanningRuntime, sail_plan_engine::runtime::ResponseBatch, sail_plan_core::error::PlanError, sail_plan_analyzer::analysis::source::ResolvedSourceEntry, sail_plan_engine::schedule::steps::LookupSourceSuspension> for sail_plan_engine::schedule::steps::LookupSource}]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 92:0-134:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 93:0-141:1 -/
 @[reducible]
 def
   schedule.steps.LookupSource.Insts.Sail_plan_engineComputationComputationPairPendingSourceItemSourceLookupRequestPlanningRuntimeResponseBatchPlanErrorResolvedSourceEntryLookupSourceSuspension
@@ -5885,7 +9181,7 @@ def
 }
 
 /-- [sail_plan_engine::schedule::steps::build_options]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 765:4-771:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1043:4-1049:1 -/
 @[rust_loop_body]
 def schedule.steps.build_options_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5932,7 +9228,7 @@ def schedule.steps.build_options_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_options]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 765:4-771:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1043:4-1049:1 -/
 @[rust_loop]
 def schedule.steps.build_options_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.SourceOption)
@@ -5947,7 +9243,7 @@ def schedule.steps.build_options_loop
     (iter, built)
 
 /-- [sail_plan_engine::schedule::steps::build_options]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 760:0-771:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 1038:0-1049:1 -/
 def schedule.steps.build_options
   (graph : sail_plan_core.graph.PlanGraph)
   (options : Slice sail_plan_core.graph.relation.scan.SourceOption) :
@@ -5961,8 +9257,32 @@ def schedule.steps.build_options
       options
   schedule.steps.build_options_loop iter graph built
 
+/-- [sail_plan_engine::schedule::steps::command_origin]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 632:0-637:1 -/
+def schedule.steps.command_origin
+  (graph : sail_plan_core.graph.PlanGraph)
+  (id : sail_plan_core.graph.id.CommandId) :
+  RustM sail_plan_core.graph.origin.Origin
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.command graph id
+  match o with
+  | core.option.Option.None => sail_plan_core.graph.origin.Origin.none
+  | core.option.Option.Some c => ok c.origin
+
+/-- [sail_plan_engine::schedule::steps::relation_origin]:
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 625:0-630:1 -/
+def schedule.steps.relation_origin
+  (graph : sail_plan_core.graph.PlanGraph)
+  (id : sail_plan_core.graph.id.RelationId) :
+  RustM sail_plan_core.graph.origin.Origin
+  := do
+  let o ← sail_plan_core.graph.access.PlanGraph.relation graph id
+  match o with
+  | core.option.Option.None => sail_plan_core.graph.origin.Origin.none
+  | core.option.Option.Some r => ok r.origin
+
 /-- [sail_plan_engine::schedule::steps::build_source_request]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 607:0-719:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 639:0-767:1 -/
 def schedule.steps.build_source_request
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_analyzer.analysis.source.PendingSourceItem) :
@@ -5972,6 +9292,7 @@ def schedule.steps.build_source_request
   match item with
   | sail_plan_analyzer.analysis.source.PendingSourceItem.Scan relation site
     «syntax» selector =>
+    let origin ← schedule.steps.relation_origin graph relation
     match «syntax» with
     | sail_plan_core.graph.relation.scan.SourceSyntax.NamedTable «name»
       options =>
@@ -5990,6 +9311,7 @@ def schedule.steps.build_source_request
             ok (core.result.Result.Ok
               {
                 site,
+                origin,
                 «syntax» := (runtime.SourceLookupSyntax.NamedTable val val1),
                 selector := runtime.SnapshotLookupSelector.Latest
               })
@@ -5998,29 +9320,44 @@ def schedule.steps.build_source_request
             ok (core.result.Result.Ok
               {
                 site,
+                origin,
                 «syntax» := (runtime.SourceLookupSyntax.NamedTable val val1),
                 selector := (runtime.SnapshotLookupSelector.Version version)
               })
           |
             sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression
             expression =>
-            let pg ←
-              sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
-            ok (core.result.Result.Ok
-              {
-                site,
-                «syntax» := (runtime.SourceLookupSyntax.NamedTable val val1),
-                selector :=
-                  (runtime.SnapshotLookupSelector.VersionExpression
-                    expression
-                    pg)
-              })
+            let s2 ←
+              core.array.Array.as_slice (Array.make 1#usize [ expression ])
+            let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+            let r2 ←
+              sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                graph s2 core.option.Option.None v
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              ok (core.result.Result.Ok
+                {
+                  site,
+                  origin,
+                  «syntax» :=
+                    (runtime.SourceLookupSyntax.NamedTable val val1),
+                  selector :=
+                    (runtime.SnapshotLookupSelector.VersionExpression
+                      expression
+                      val2)
+                })
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.SourceLookupRequest (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
           |
             sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds
             timestamp =>
             ok (core.result.Result.Ok
               {
                 site,
+                origin,
                 «syntax» := (runtime.SourceLookupSyntax.NamedTable val val1),
                 selector :=
                   (runtime.SnapshotLookupSelector.TimestampMicroseconds
@@ -6029,29 +9366,42 @@ def schedule.steps.build_source_request
           |
             sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
             expression =>
-            let pg ←
-              sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
-            ok (core.result.Result.Ok
-              {
-                site,
-                «syntax» := (runtime.SourceLookupSyntax.NamedTable val val1),
-                selector :=
-                  (runtime.SnapshotLookupSelector.TimestampExpression
-                    expression
-                    pg)
-              })
-          | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
-            symbol =>
-            let o ← sail_plan_core.graph.origin.Origin.none
+            let s2 ←
+              core.array.Array.as_slice (Array.make 1#usize [ expression ])
+            let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
             let r2 ←
-              sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-                symbol o
+              sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                graph s2 core.option.Option.None v
             let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val2 =>
               ok (core.result.Result.Ok
                 {
                   site,
+                  origin,
+                  «syntax» :=
+                    (runtime.SourceLookupSyntax.NamedTable val val1),
+                  selector :=
+                    (runtime.SnapshotLookupSelector.TimestampExpression
+                      expression
+                      val2)
+                })
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.SourceLookupRequest (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+          | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
+            symbol =>
+            let r2 ←
+              sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+                symbol origin
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              ok (core.result.Result.Ok
+                {
+                  site,
+                  origin,
                   «syntax» :=
                     (runtime.SourceLookupSyntax.NamedTable val val1),
                   selector := (runtime.SnapshotLookupSelector.BranchOrTag val2)
@@ -6087,6 +9437,7 @@ def schedule.steps.build_source_request
               ok (core.result.Result.Ok
                 {
                   site,
+                  origin,
                   «syntax» :=
                     (runtime.SourceLookupSyntax.DataSource
                       core.option.Option.None
@@ -6100,6 +9451,7 @@ def schedule.steps.build_source_request
               ok (core.result.Result.Ok
                 {
                   site,
+                  origin,
                   «syntax» :=
                     (runtime.SourceLookupSyntax.DataSource
                       core.option.Option.None
@@ -6111,28 +9463,42 @@ def schedule.steps.build_source_request
             |
               sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression
               expression =>
-              let pg ←
-                sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
-              ok (core.result.Result.Ok
-                {
-                  site,
-                  «syntax» :=
-                    (runtime.SourceLookupSyntax.DataSource
-                      core.option.Option.None
-                      val
-                      val1
-                      is_streaming),
-                  selector :=
-                    (runtime.SnapshotLookupSelector.VersionExpression
-                      expression
-                      pg)
-                })
+              let s2 ←
+                core.array.Array.as_slice (Array.make 1#usize [ expression ])
+              let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+              let r2 ←
+                sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                  graph s2 core.option.Option.None v
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                ok (core.result.Result.Ok
+                  {
+                    site,
+                    origin,
+                    «syntax» :=
+                      (runtime.SourceLookupSyntax.DataSource
+                        core.option.Option.None
+                        val
+                        val1
+                        is_streaming),
+                    selector :=
+                      (runtime.SnapshotLookupSelector.VersionExpression
+                        expression
+                        val2)
+                  })
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  runtime.SourceLookupRequest (core.convert.From.Blanket
+                  sail_plan_core.error.PlanError) residual
             |
               sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds
               timestamp =>
               ok (core.result.Result.Ok
                 {
                   site,
+                  origin,
                   «syntax» :=
                     (runtime.SourceLookupSyntax.DataSource
                       core.option.Option.None
@@ -6146,28 +9512,12 @@ def schedule.steps.build_source_request
             |
               sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
               expression =>
-              let pg ←
-                sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
-              ok (core.result.Result.Ok
-                {
-                  site,
-                  «syntax» :=
-                    (runtime.SourceLookupSyntax.DataSource
-                      core.option.Option.None
-                      val
-                      val1
-                      is_streaming),
-                  selector :=
-                    (runtime.SnapshotLookupSelector.TimestampExpression
-                      expression
-                      pg)
-                })
-            | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
-              symbol =>
-              let o ← sail_plan_core.graph.origin.Origin.none
+              let s2 ←
+                core.array.Array.as_slice (Array.make 1#usize [ expression ])
+              let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
               let r2 ←
-                sail_plan_core.graph.access.PlanGraph.require_symbol_owned
-                  graph symbol o
+                sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                  graph s2 core.option.Option.None v
               let cf2 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
               match cf2 with
@@ -6175,6 +9525,35 @@ def schedule.steps.build_source_request
                 ok (core.result.Result.Ok
                   {
                     site,
+                    origin,
+                    «syntax» :=
+                      (runtime.SourceLookupSyntax.DataSource
+                        core.option.Option.None
+                        val
+                        val1
+                        is_streaming),
+                    selector :=
+                      (runtime.SnapshotLookupSelector.TimestampExpression
+                        expression
+                        val2)
+                  })
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  runtime.SourceLookupRequest (core.convert.From.Blanket
+                  sail_plan_core.error.PlanError) residual
+            | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
+              symbol =>
+              let r2 ←
+                sail_plan_core.graph.access.PlanGraph.require_symbol_owned
+                  graph symbol origin
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                ok (core.result.Result.Ok
+                  {
+                    site,
+                    origin,
                     «syntax» :=
                       (runtime.SourceLookupSyntax.DataSource
                         core.option.Option.None
@@ -6197,10 +9576,9 @@ def schedule.steps.build_source_request
             runtime.SourceLookupRequest (core.convert.From.Blanket
             sail_plan_core.error.PlanError) residual
       | core.option.Option.Some symbol =>
-        let o ← sail_plan_core.graph.origin.Origin.none
         let r ←
           sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-            symbol o
+            symbol origin
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
@@ -6219,6 +9597,7 @@ def schedule.steps.build_source_request
                 ok (core.result.Result.Ok
                   {
                     site,
+                    origin,
                     «syntax» :=
                       (runtime.SourceLookupSyntax.DataSource
                         (core.option.Option.Some
@@ -6233,6 +9612,7 @@ def schedule.steps.build_source_request
                 ok (core.result.Result.Ok
                   {
                     site,
+                    origin,
                     «syntax» :=
                       (runtime.SourceLookupSyntax.DataSource
                         (core.option.Option.Some
@@ -6246,30 +9626,44 @@ def schedule.steps.build_source_request
               |
                 sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression
                 expression =>
-                let pg ←
-                  sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone
-                    graph
-                ok (core.result.Result.Ok
-                  {
-                    site,
-                    «syntax» :=
-                      (runtime.SourceLookupSyntax.DataSource
-                        (core.option.Option.Some
-                        val)
-                        val1
-                        val2
-                        is_streaming),
-                    selector :=
-                      (runtime.SnapshotLookupSelector.VersionExpression
-                        expression
-                        pg)
-                  })
+                let s2 ←
+                  core.array.Array.as_slice (Array.make 1#usize [ expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+                let r3 ←
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s2 core.option.Option.None v
+                let cf3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  ok (core.result.Result.Ok
+                    {
+                      site,
+                      origin,
+                      «syntax» :=
+                        (runtime.SourceLookupSyntax.DataSource
+                          (core.option.Option.Some
+                          val)
+                          val1
+                          val2
+                          is_streaming),
+                      selector :=
+                        (runtime.SnapshotLookupSelector.VersionExpression
+                          expression
+                          val3)
+                    })
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    runtime.SourceLookupRequest (core.convert.From.Blanket
+                    sail_plan_core.error.PlanError) residual
               |
                 sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds
                 timestamp =>
                 ok (core.result.Result.Ok
                   {
                     site,
+                    origin,
                     «syntax» :=
                       (runtime.SourceLookupSyntax.DataSource
                         (core.option.Option.Some
@@ -6284,29 +9678,13 @@ def schedule.steps.build_source_request
               |
                 sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
                 expression =>
-                let pg ←
-                  sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone
-                    graph
-                ok (core.result.Result.Ok
-                  {
-                    site,
-                    «syntax» :=
-                      (runtime.SourceLookupSyntax.DataSource
-                        (core.option.Option.Some
-                        val)
-                        val1
-                        val2
-                        is_streaming),
-                    selector :=
-                      (runtime.SnapshotLookupSelector.TimestampExpression
-                        expression
-                        pg)
-                  })
-              | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
-                symbol1 =>
+                let s2 ←
+                  core.array.Array.as_slice (Array.make 1#usize [ expression ])
+                let v ←
+                  alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
                 let r3 ←
-                  sail_plan_core.graph.access.PlanGraph.require_symbol_owned
-                    graph symbol1 o
+                  sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                    graph s2 core.option.Option.None v
                 let cf3 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
                 match cf3 with
@@ -6314,6 +9692,36 @@ def schedule.steps.build_source_request
                   ok (core.result.Result.Ok
                     {
                       site,
+                      origin,
+                      «syntax» :=
+                        (runtime.SourceLookupSyntax.DataSource
+                          (core.option.Option.Some
+                          val)
+                          val1
+                          val2
+                          is_streaming),
+                      selector :=
+                        (runtime.SnapshotLookupSelector.TimestampExpression
+                          expression
+                          val3)
+                    })
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    runtime.SourceLookupRequest (core.convert.From.Blanket
+                    sail_plan_core.error.PlanError) residual
+              | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
+                symbol1 =>
+                let r3 ←
+                  sail_plan_core.graph.access.PlanGraph.require_symbol_owned
+                    graph symbol1 origin
+                let cf3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  ok (core.result.Result.Ok
+                    {
+                      site,
+                      origin,
                       «syntax» :=
                         (runtime.SourceLookupSyntax.DataSource
                           (core.option.Option.Some
@@ -6352,19 +9760,14 @@ def schedule.steps.build_source_request
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let pg ←
-            sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
           match selector with
           | sail_plan_core.graph.relation.scan.SnapshotSelector.Latest =>
             ok (core.result.Result.Ok
               {
                 site,
+                origin,
                 «syntax» :=
-                  (runtime.SourceLookupSyntax.TableFunction
-                    val
-                    val1
-                    relation
-                    pg),
+                  (runtime.SourceLookupSyntax.TableFunction val val1 relation),
                 selector := runtime.SnapshotLookupSelector.Latest
               })
           | sail_plan_core.graph.relation.scan.SnapshotSelector.Version version
@@ -6372,43 +9775,50 @@ def schedule.steps.build_source_request
             ok (core.result.Result.Ok
               {
                 site,
+                origin,
                 «syntax» :=
-                  (runtime.SourceLookupSyntax.TableFunction
-                    val
-                    val1
-                    relation
-                    pg),
+                  (runtime.SourceLookupSyntax.TableFunction val val1 relation),
                 selector := (runtime.SnapshotLookupSelector.Version version)
               })
           |
             sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression
             expression =>
-            ok (core.result.Result.Ok
-              {
-                site,
-                «syntax» :=
-                  (runtime.SourceLookupSyntax.TableFunction
-                    val
-                    val1
-                    relation
-                    pg),
-                selector :=
-                  (runtime.SnapshotLookupSelector.VersionExpression
-                    expression
-                    pg)
-              })
+            let s2 ←
+              core.array.Array.as_slice (Array.make 1#usize [ expression ])
+            let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+            let r2 ←
+              sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                graph s2 core.option.Option.None v
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              ok (core.result.Result.Ok
+                {
+                  site,
+                  origin,
+                  «syntax» :=
+                    (runtime.SourceLookupSyntax.TableFunction
+                      val
+                      val1
+                      relation),
+                  selector :=
+                    (runtime.SnapshotLookupSelector.VersionExpression
+                      expression
+                      val2)
+                })
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.SourceLookupRequest (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
           |
             sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds
             timestamp =>
             ok (core.result.Result.Ok
               {
                 site,
+                origin,
                 «syntax» :=
-                  (runtime.SourceLookupSyntax.TableFunction
-                    val
-                    val1
-                    relation
-                    pg),
+                  (runtime.SourceLookupSyntax.TableFunction val val1 relation),
                 selector :=
                   (runtime.SnapshotLookupSelector.TimestampMicroseconds
                     timestamp)
@@ -6416,38 +9826,50 @@ def schedule.steps.build_source_request
           |
             sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
             expression =>
-            ok (core.result.Result.Ok
-              {
-                site,
-                «syntax» :=
-                  (runtime.SourceLookupSyntax.TableFunction
-                    val
-                    val1
-                    relation
-                    pg),
-                selector :=
-                  (runtime.SnapshotLookupSelector.TimestampExpression
-                    expression
-                    pg)
-              })
-          | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
-            symbol =>
-            let o ← sail_plan_core.graph.origin.Origin.none
+            let s2 ←
+              core.array.Array.as_slice (Array.make 1#usize [ expression ])
+            let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
             let r2 ←
-              sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-                symbol o
+              sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+                graph s2 core.option.Option.None v
             let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val2 =>
               ok (core.result.Result.Ok
                 {
                   site,
+                  origin,
                   «syntax» :=
                     (runtime.SourceLookupSyntax.TableFunction
                       val
                       val1
-                      relation
-                      pg),
+                      relation),
+                  selector :=
+                    (runtime.SnapshotLookupSelector.TimestampExpression
+                      expression
+                      val2)
+                })
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                runtime.SourceLookupRequest (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+          | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
+            symbol =>
+            let r2 ←
+              sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+                symbol origin
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              ok (core.result.Result.Ok
+                {
+                  site,
+                  origin,
+                  «syntax» :=
+                    (runtime.SourceLookupSyntax.TableFunction
+                      val
+                      val1
+                      relation),
                   selector := (runtime.SnapshotLookupSelector.BranchOrTag val2)
                 })
             | core.ops.control_flow.ControlFlow.Break residual =>
@@ -6468,15 +9890,14 @@ def schedule.steps.build_source_request
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
-        let pg ←
-          sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
         match selector with
         | sail_plan_core.graph.relation.scan.SnapshotSelector.Latest =>
           ok (core.result.Result.Ok
             {
               site,
+              origin,
               «syntax» :=
-                (runtime.SourceLookupSyntax.DynamicTable val relation pg),
+                (runtime.SourceLookupSyntax.DynamicTable val relation),
               selector := runtime.SnapshotLookupSelector.Latest
             })
         | sail_plan_core.graph.relation.scan.SnapshotSelector.Version version
@@ -6484,30 +9905,46 @@ def schedule.steps.build_source_request
           ok (core.result.Result.Ok
             {
               site,
+              origin,
               «syntax» :=
-                (runtime.SourceLookupSyntax.DynamicTable val relation pg),
+                (runtime.SourceLookupSyntax.DynamicTable val relation),
               selector := (runtime.SnapshotLookupSelector.Version version)
             })
         | sail_plan_core.graph.relation.scan.SnapshotSelector.VersionExpression
           expression =>
-          ok (core.result.Result.Ok
-            {
-              site,
-              «syntax» :=
-                (runtime.SourceLookupSyntax.DynamicTable val relation pg),
-              selector :=
-                (runtime.SnapshotLookupSelector.VersionExpression
-                  expression
-                  pg)
-            })
+          let s1 ←
+            core.array.Array.as_slice (Array.make 1#usize [ expression ])
+          let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
+          let r1 ←
+            sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+              graph s1 core.option.Option.None v
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok
+              {
+                site,
+                origin,
+                «syntax» :=
+                  (runtime.SourceLookupSyntax.DynamicTable val relation),
+                selector :=
+                  (runtime.SnapshotLookupSelector.VersionExpression
+                    expression
+                    val1)
+              })
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              runtime.SourceLookupRequest (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
         |
           sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampMicroseconds
           timestamp =>
           ok (core.result.Result.Ok
             {
               site,
+              origin,
               «syntax» :=
-                (runtime.SourceLookupSyntax.DynamicTable val relation pg),
+                (runtime.SourceLookupSyntax.DynamicTable val relation),
               selector :=
                 (runtime.SnapshotLookupSelector.TimestampMicroseconds
                   timestamp)
@@ -6515,30 +9952,44 @@ def schedule.steps.build_source_request
         |
           sail_plan_core.graph.relation.scan.SnapshotSelector.TimestampExpression
           expression =>
-          ok (core.result.Result.Ok
-            {
-              site,
-              «syntax» :=
-                (runtime.SourceLookupSyntax.DynamicTable val relation pg),
-              selector :=
-                (runtime.SnapshotLookupSelector.TimestampExpression
-                  expression
-                  pg)
-            })
-        | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
-          symbol =>
-          let o ← sail_plan_core.graph.origin.Origin.none
+          let s1 ←
+            core.array.Array.as_slice (Array.make 1#usize [ expression ])
+          let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Field
           let r1 ←
-            sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-              symbol o
+            sail_plan_core.graph.expr_fragment.PlanGraph.extract_expression_fragment
+              graph s1 core.option.Option.None v
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
             ok (core.result.Result.Ok
               {
                 site,
+                origin,
                 «syntax» :=
-                  (runtime.SourceLookupSyntax.DynamicTable val relation pg),
+                  (runtime.SourceLookupSyntax.DynamicTable val relation),
+                selector :=
+                  (runtime.SnapshotLookupSelector.TimestampExpression
+                    expression
+                    val1)
+              })
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              runtime.SourceLookupRequest (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+        | sail_plan_core.graph.relation.scan.SnapshotSelector.BranchOrTag
+          symbol =>
+          let r1 ←
+            sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
+              symbol origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok
+              {
+                site,
+                origin,
+                «syntax» :=
+                  (runtime.SourceLookupSyntax.DynamicTable val relation),
                 selector := (runtime.SnapshotLookupSelector.BranchOrTag val1)
               })
           | core.ops.control_flow.ControlFlow.Break residual =>
@@ -6549,18 +10000,19 @@ def schedule.steps.build_source_request
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
           runtime.SourceLookupRequest (core.convert.From.Blanket
           sail_plan_core.error.PlanError) residual
-  | sail_plan_analyzer.analysis.source.PendingSourceItem.LocalRelation _ site
-    binding_id =>
-    let o ← sail_plan_core.graph.origin.Origin.none
+  | sail_plan_analyzer.analysis.source.PendingSourceItem.LocalRelation relation
+    site binding_id =>
+    let origin ← schedule.steps.relation_origin graph relation
     let r ←
       sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
-        binding_id o
+        binding_id origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       ok (core.result.Result.Ok
         {
           site,
+          origin,
           «syntax» := (runtime.SourceLookupSyntax.LocalRelation val),
           selector := runtime.SnapshotLookupSelector.Latest
         })
@@ -6570,18 +10022,18 @@ def schedule.steps.build_source_request
         sail_plan_core.error.PlanError) residual
   | sail_plan_analyzer.analysis.source.PendingSourceItem.Extension relation
     site kind =>
-    let o ← sail_plan_core.graph.origin.Origin.none
+    let origin ← schedule.steps.relation_origin graph relation
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph kind o
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph kind
+        origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let pg ←
-        sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
       ok (core.result.Result.Ok
         {
           site,
-          «syntax» := (runtime.SourceLookupSyntax.Extension val relation pg),
+          origin,
+          «syntax» := (runtime.SourceLookupSyntax.Extension val relation),
           selector := runtime.SnapshotLookupSelector.Latest
         })
     | core.ops.control_flow.ControlFlow.Break residual =>
@@ -6590,19 +10042,18 @@ def schedule.steps.build_source_request
         sail_plan_core.error.PlanError) residual
   | sail_plan_analyzer.analysis.source.PendingSourceItem.CommandAction command
     site kind =>
-    let o ← sail_plan_core.graph.origin.Origin.none
+    let origin ← schedule.steps.command_origin graph command
     let r ←
-      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph kind o
+      sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph kind
+        origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let pg ←
-        sail_plan_core.graph.PlanGraph.Insts.CoreCloneClone.clone graph
       ok (core.result.Result.Ok
         {
           site,
-          «syntax» :=
-            (runtime.SourceLookupSyntax.CommandAction val command pg),
+          origin,
+          «syntax» := (runtime.SourceLookupSyntax.CommandAction val command),
           selector := runtime.SnapshotLookupSelector.Latest
         })
     | core.ops.control_flow.ControlFlow.Break residual =>
@@ -6611,7 +10062,7 @@ def schedule.steps.build_source_request
         sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_engine::schedule::steps::build_source_requests]: loop body 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 600:4-605:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 618:4-623:1 -/
 @[rust_loop_body]
 def schedule.steps.build_source_requests_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -6647,7 +10098,7 @@ def schedule.steps.build_source_requests_loop.body
       ok (done r1)
 
 /-- [sail_plan_engine::schedule::steps::build_source_requests]: loop 0:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 600:4-605:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 618:4-623:1 -/
 @[rust_loop]
 def schedule.steps.build_source_requests_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -6666,7 +10117,7 @@ def schedule.steps.build_source_requests_loop
     (iter, requests)
 
 /-- [sail_plan_engine::schedule::steps::build_source_requests]:
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 595:0-605:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 613:0-623:1 -/
 def schedule.steps.build_source_requests
   (graph : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_analyzer.analysis.source.PendingSourceItem)

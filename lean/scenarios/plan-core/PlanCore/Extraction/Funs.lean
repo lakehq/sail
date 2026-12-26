@@ -37,7 +37,7 @@ def graph.value.ValueStore.len
   alloc.vec.Vec.len self.values
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_root]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1124:4-1129:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1126:4-1131:5 -/
 def graph.validate.PlanGraph.is_valid_root
   (self : graph.PlanGraph) : RustM Bool := do
   match self.root with
@@ -51,7 +51,7 @@ def graph.validate.PlanGraph.is_valid_root
     ok (i < i1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_relations_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 571:8-577:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 573:8-579:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_relations_below_loop.body
   (max_relation_rank : Std.Usize)
@@ -69,7 +69,7 @@ def graph.validate.PlanGraph.are_relations_below_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_relations_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 571:8-577:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 573:8-579:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_relations_below_loop
   (iter : core.slice.iter.Iter graph.id.RelationId)
@@ -82,7 +82,7 @@ def graph.validate.PlanGraph.are_relations_below_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_relations_below]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 570:4-577:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 572:4-579:5 -/
 def graph.validate.PlanGraph.are_relations_below
   (relations : Slice graph.id.RelationId) (max_relation_rank : Std.Usize) :
   RustM Bool
@@ -169,7 +169,7 @@ def graph.validate.PlanGraph.is_valid_field
   else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_fields_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 819:8-825:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 821:8-827:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_fields_valid_loop.body
   (self : graph.PlanGraph) (max_type_rank : Std.Usize)
@@ -187,7 +187,7 @@ def graph.validate.PlanGraph.are_fields_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_fields_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 819:8-825:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 821:8-827:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_fields_valid_loop
   (iter : core.slice.iter.Iter graph.data_type.Field) (self : graph.PlanGraph)
@@ -200,7 +200,7 @@ def graph.validate.PlanGraph.are_fields_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_fields_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 818:4-825:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 820:4-827:5 -/
 def graph.validate.PlanGraph.are_fields_valid
   (self : graph.PlanGraph) (fields : Slice graph.data_type.Field)
   (max_type_rank : Std.Usize) :
@@ -225,7 +225,7 @@ def graph.validate.PlanGraph.is_valid_schema
   else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_command_edges_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 467:4-491:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 469:4-493:5 -/
 def graph.validate.PlanGraph.are_command_edges_valid
   (self : graph.PlanGraph) (command : graph.command.Command)
   (max_command_rank : Std.Usize) :
@@ -294,7 +294,7 @@ def graph.validate.PlanGraph.are_command_edges_valid
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_commands_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1116:8-1122:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1118:8-1124:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_commands_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -337,7 +337,7 @@ def graph.validate.PlanGraph.are_all_commands_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_commands_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1116:8-1122:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1118:8-1124:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_commands_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -356,7 +356,7 @@ def graph.validate.PlanGraph.are_all_commands_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_commands_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1115:4-1122:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1117:4-1124:5 -/
 def graph.validate.PlanGraph.are_all_commands_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.commands
@@ -371,7 +371,7 @@ def graph.validate.PlanGraph.are_all_commands_valid
     self.next_site_id
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_source_options_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1026:8-1032:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1028:8-1034:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_source_options_valid_loop.body
   (self : graph.PlanGraph)
@@ -394,7 +394,7 @@ def graph.validate.PlanGraph.are_source_options_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_source_options_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1026:8-1032:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1028:8-1034:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_source_options_valid_loop
   (iter : core.slice.iter.Iter graph.relation.scan.SourceOption)
@@ -407,7 +407,7 @@ def graph.validate.PlanGraph.are_source_options_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_source_options_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1025:4-1032:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1027:4-1034:5 -/
 def graph.validate.PlanGraph.are_source_options_valid
   (self : graph.PlanGraph) (options : Slice graph.relation.scan.SourceOption) :
   RustM Bool
@@ -418,7 +418,7 @@ def graph.validate.PlanGraph.are_source_options_valid
   graph.validate.PlanGraph.are_source_options_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_expression_ids_in_bounds]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 968:8-974:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 970:8-976:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_expression_ids_in_bounds_loop.body
   (self : graph.PlanGraph) (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -437,7 +437,7 @@ def graph.validate.PlanGraph.are_expression_ids_in_bounds_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_expression_ids_in_bounds]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 968:8-974:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 970:8-976:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_expression_ids_in_bounds_loop
   (iter : core.slice.iter.Iter graph.id.ExpressionId) (self : graph.PlanGraph)
@@ -451,7 +451,7 @@ def graph.validate.PlanGraph.are_expression_ids_in_bounds_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_expression_ids_in_bounds]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 967:4-974:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 969:4-976:5 -/
 def graph.validate.PlanGraph.are_expression_ids_in_bounds
   (self : graph.PlanGraph) (expressions : Slice graph.id.ExpressionId) :
   RustM Bool
@@ -462,7 +462,7 @@ def graph.validate.PlanGraph.are_expression_ids_in_bounds
   graph.validate.PlanGraph.are_expression_ids_in_bounds_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_call_arguments_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 885:8-895:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 887:8-897:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_call_arguments_valid_loop.body
   (max_expression_rank : Std.Usize)
@@ -494,7 +494,7 @@ def graph.validate.PlanGraph.are_call_arguments_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_call_arguments_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 885:8-895:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 887:8-897:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_call_arguments_valid_loop
   (iter : core.slice.iter.Iter graph.expression.CallArgument)
@@ -508,7 +508,7 @@ def graph.validate.PlanGraph.are_call_arguments_valid_loop
     (iter, self)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_call_arguments_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 880:4-895:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 882:4-897:5 -/
 def graph.validate.PlanGraph.are_call_arguments_valid
   (self : graph.PlanGraph) (arguments : Slice graph.expression.CallArgument)
   (max_expression_rank : Std.Usize) :
@@ -521,7 +521,7 @@ def graph.validate.PlanGraph.are_call_arguments_valid
     max_expression_rank
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_symbols_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 850:8-856:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 852:8-858:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_symbols_valid_loop.body
   (self : graph.PlanGraph) (iter : core.slice.iter.Iter graph.id.SymbolId) :
@@ -538,7 +538,7 @@ def graph.validate.PlanGraph.are_symbols_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_symbols_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 850:8-856:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 852:8-858:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_symbols_valid_loop
   (iter : core.slice.iter.Iter graph.id.SymbolId) (self : graph.PlanGraph) :
@@ -550,7 +550,7 @@ def graph.validate.PlanGraph.are_symbols_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_symbols_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 849:4-856:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 851:4-858:5 -/
 def graph.validate.PlanGraph.are_symbols_valid
   (self : graph.PlanGraph) (symbols : Slice graph.id.SymbolId) :
   RustM Bool
@@ -561,7 +561,7 @@ def graph.validate.PlanGraph.are_symbols_valid
   graph.validate.PlanGraph.are_symbols_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_source_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 976:4-1023:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 978:4-1025:5 -/
 def graph.validate.PlanGraph.is_valid_source_syntax
   (self : graph.PlanGraph) («syntax» : graph.relation.scan.SourceSyntax) :
   RustM Bool
@@ -641,7 +641,7 @@ def graph.validate.PlanGraph.is_valid_source_syntax
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_wildcard_replaces_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 696:8-704:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 698:8-706:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_wildcard_replaces_valid_loop.body
   (self : graph.PlanGraph)
@@ -667,7 +667,7 @@ def graph.validate.PlanGraph.are_wildcard_replaces_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_wildcard_replaces_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 696:8-704:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 698:8-706:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_wildcard_replaces_valid_loop
   (iter : core.slice.iter.Iter graph.expression.WildcardReplaceColumn)
@@ -681,7 +681,7 @@ def graph.validate.PlanGraph.are_wildcard_replaces_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_wildcard_replaces_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 695:4-704:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 697:4-706:5 -/
 def graph.validate.PlanGraph.are_wildcard_replaces_valid
   (self : graph.PlanGraph)
   (replaces : Slice graph.expression.WildcardReplaceColumn) :
@@ -693,7 +693,7 @@ def graph.validate.PlanGraph.are_wildcard_replaces_valid
   graph.validate.PlanGraph.are_wildcard_replaces_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_symbol_pairs_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 645:8-651:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 647:8-653:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_symbol_pairs_valid_loop.body
   (self : graph.PlanGraph)
@@ -717,7 +717,7 @@ def graph.validate.PlanGraph.are_symbol_pairs_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_symbol_pairs_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 645:8-651:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 647:8-653:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_symbol_pairs_valid_loop
   (iter : core.slice.iter.Iter (graph.id.SymbolId × graph.id.SymbolId))
@@ -730,7 +730,7 @@ def graph.validate.PlanGraph.are_symbol_pairs_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_symbol_pairs_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 644:4-651:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 646:4-653:5 -/
 def graph.validate.PlanGraph.are_symbol_pairs_valid
   (self : graph.PlanGraph)
   (pairs : Slice (graph.id.SymbolId × graph.id.SymbolId)) :
@@ -742,7 +742,7 @@ def graph.validate.PlanGraph.are_symbol_pairs_valid
   graph.validate.PlanGraph.are_symbol_pairs_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_wildcard_options]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 906:4-928:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 908:4-930:5 -/
 def graph.validate.PlanGraph.is_valid_wildcard_options
   (self : graph.PlanGraph) (options : graph.expression.WildcardOptions) :
   RustM Bool
@@ -796,7 +796,7 @@ def graph.validate.PlanGraph.is_valid_wildcard_options
   else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_select_item]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 930:4-956:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 932:4-958:5 -/
 def graph.validate.PlanGraph.is_valid_select_item
   (self : graph.PlanGraph) (item : graph.expression.SelectItem) :
   RustM Bool
@@ -830,7 +830,7 @@ def graph.validate.PlanGraph.is_valid_select_item
     graph.symbol.SymbolTable.contains self.symbols pattern
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_select_items_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 959:8-965:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 961:8-967:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_select_items_valid_loop.body
   (self : graph.PlanGraph)
@@ -848,7 +848,7 @@ def graph.validate.PlanGraph.are_select_items_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_select_items_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 959:8-965:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 961:8-967:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_select_items_valid_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem)
@@ -861,7 +861,7 @@ def graph.validate.PlanGraph.are_select_items_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_select_items_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 958:4-965:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 960:4-967:5 -/
 def graph.validate.PlanGraph.are_select_items_valid
   (self : graph.PlanGraph) (items : Slice graph.expression.SelectItem) :
   RustM Bool
@@ -872,7 +872,7 @@ def graph.validate.PlanGraph.are_select_items_valid
   graph.validate.PlanGraph.are_select_items_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_pushed_filters_in_bounds]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 898:8-904:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 900:8-906:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_pushed_filters_in_bounds_loop.body
   (self : graph.PlanGraph)
@@ -893,7 +893,7 @@ def graph.validate.PlanGraph.are_pushed_filters_in_bounds_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_pushed_filters_in_bounds]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 898:8-904:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 900:8-906:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_pushed_filters_in_bounds_loop
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -907,7 +907,7 @@ def graph.validate.PlanGraph.are_pushed_filters_in_bounds_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_pushed_filters_in_bounds]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 897:4-904:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 899:4-906:5 -/
 def graph.validate.PlanGraph.are_pushed_filters_in_bounds
   (self : graph.PlanGraph) (filters : Slice graph.relation.scan.PushedFilter) :
   RustM Bool
@@ -918,7 +918,7 @@ def graph.validate.PlanGraph.are_pushed_filters_in_bounds
   graph.validate.PlanGraph.are_pushed_filters_in_bounds_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_optional_symbols_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 859:8-867:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 861:8-869:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_optional_symbols_valid_loop.body
   (self : graph.PlanGraph)
@@ -940,7 +940,7 @@ def graph.validate.PlanGraph.are_optional_symbols_valid_loop.body
       else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_optional_symbols_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 859:8-867:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 861:8-869:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_optional_symbols_valid_loop
   (iter : core.slice.iter.Iter (core.option.Option graph.id.SymbolId))
@@ -953,7 +953,7 @@ def graph.validate.PlanGraph.are_optional_symbols_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_optional_symbols_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 858:4-867:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 860:4-869:5 -/
 def graph.validate.PlanGraph.are_optional_symbols_valid
   (self : graph.PlanGraph)
   (symbols : Slice (core.option.Option graph.id.SymbolId)) :
@@ -974,7 +974,7 @@ def graph.value.ValueStore.contains
   ok (i < i1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_typed_value]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 493:4-500:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 495:4-502:5 -/
 def graph.validate.PlanGraph.is_valid_typed_value
   (self : graph.PlanGraph) (typed_value : graph.value.TypedValue) :
   RustM Bool
@@ -992,7 +992,7 @@ def graph.validate.PlanGraph.is_valid_typed_value
   else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_sample_fractions_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 687:8-693:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 689:8-695:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_sample_fractions_valid_loop.body
   (self : graph.PlanGraph)
@@ -1012,7 +1012,7 @@ def graph.validate.PlanGraph.are_sample_fractions_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_sample_fractions_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 687:8-693:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 689:8-695:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_sample_fractions_valid_loop
   (iter : core.slice.iter.Iter graph.relation.surface.SampleFraction)
@@ -1025,7 +1025,7 @@ def graph.validate.PlanGraph.are_sample_fractions_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_sample_fractions_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 686:4-693:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 688:4-695:5 -/
 def graph.validate.PlanGraph.are_sample_fractions_valid
   (self : graph.PlanGraph)
   (fractions : Slice graph.relation.surface.SampleFraction) :
@@ -1037,7 +1037,7 @@ def graph.validate.PlanGraph.are_sample_fractions_valid
   graph.validate.PlanGraph.are_sample_fractions_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_unpivot_values_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 676:8-684:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 678:8-686:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_unpivot_values_valid_loop.body
   (self : graph.PlanGraph)
@@ -1059,7 +1059,7 @@ def graph.validate.PlanGraph.are_unpivot_values_valid_loop.body
       else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_unpivot_values_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 676:8-684:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 678:8-686:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_unpivot_values_valid_loop
   (iter : core.slice.iter.Iter graph.relation.surface.UnpivotValueSyntax)
@@ -1072,7 +1072,7 @@ def graph.validate.PlanGraph.are_unpivot_values_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_unpivot_values_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 675:4-684:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 677:4-686:5 -/
 def graph.validate.PlanGraph.are_unpivot_values_valid
   (self : graph.PlanGraph)
   (values : Slice graph.relation.surface.UnpivotValueSyntax) :
@@ -1084,7 +1084,7 @@ def graph.validate.PlanGraph.are_unpivot_values_valid
   graph.validate.PlanGraph.are_unpivot_values_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_pivot_values_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 665:8-673:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 667:8-675:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_pivot_values_valid_loop.body
   (self : graph.PlanGraph)
@@ -1106,7 +1106,7 @@ def graph.validate.PlanGraph.are_pivot_values_valid_loop.body
       else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_pivot_values_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 665:8-673:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 667:8-675:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_pivot_values_valid_loop
   (iter : core.slice.iter.Iter graph.relation.surface.PivotValueSyntax)
@@ -1119,7 +1119,7 @@ def graph.validate.PlanGraph.are_pivot_values_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_pivot_values_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 664:4-673:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 666:4-675:5 -/
 def graph.validate.PlanGraph.are_pivot_values_valid
   (self : graph.PlanGraph)
   (values : Slice graph.relation.surface.PivotValueSyntax) :
@@ -1131,7 +1131,7 @@ def graph.validate.PlanGraph.are_pivot_values_valid
   graph.validate.PlanGraph.are_pivot_values_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_replacements_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 654:8-662:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 656:8-664:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_replacements_valid_loop.body
   (self : graph.PlanGraph)
@@ -1157,7 +1157,7 @@ def graph.validate.PlanGraph.are_replacements_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_replacements_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 654:8-662:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 656:8-664:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_replacements_valid_loop
   (iter : core.slice.iter.Iter graph.relation.surface.ValueReplacement)
@@ -1170,7 +1170,7 @@ def graph.validate.PlanGraph.are_replacements_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_replacements_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 653:4-662:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 655:4-664:5 -/
 def graph.validate.PlanGraph.are_replacements_valid
   (self : graph.PlanGraph)
   (replacements : Slice graph.relation.surface.ValueReplacement) :
@@ -1182,7 +1182,7 @@ def graph.validate.PlanGraph.are_replacements_valid
   graph.validate.PlanGraph.are_replacements_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_surface_op]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 721:4-816:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 723:4-818:5 -/
 def graph.validate.PlanGraph.is_valid_surface_op
   (self : graph.PlanGraph) (op : graph.relation.surface.SurfaceRelationOp) :
   RustM Bool
@@ -1302,7 +1302,7 @@ def graph.validate.PlanGraph.is_valid_surface_op
     graph.validate.PlanGraph.are_symbols_valid self s
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_window_boundary]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 706:4-719:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 708:4-721:5 -/
 def graph.validate.PlanGraph.is_valid_window_boundary
   (self : graph.PlanGraph) (boundary1 : graph.expression.WindowFrameBoundary)
   (max_expression_rank : Std.Usize) :
@@ -1323,7 +1323,7 @@ def graph.validate.PlanGraph.is_valid_window_boundary
     ok (i < max_expression_rank)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_optional_window_frame]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 556:4-568:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 558:4-570:5 -/
 def graph.validate.PlanGraph.is_valid_optional_window_frame
   (self : graph.PlanGraph)
   (frame : core.option.Option graph.expression.WindowFrame)
@@ -1343,7 +1343,7 @@ def graph.validate.PlanGraph.is_valid_optional_window_frame
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_sort_orders_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 531:8-537:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 533:8-539:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_sort_orders_below_loop.body
   (max_expression_rank : Std.Usize)
@@ -1363,7 +1363,7 @@ def graph.validate.PlanGraph.are_sort_orders_below_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_sort_orders_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 531:8-537:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 533:8-539:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_sort_orders_below_loop
   (iter : core.slice.iter.Iter graph.expression.SortOrderExpr)
@@ -1376,7 +1376,7 @@ def graph.validate.PlanGraph.are_sort_orders_below_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_sort_orders_below]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 530:4-537:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 532:4-539:5 -/
 def graph.validate.PlanGraph.are_sort_orders_below
   (self : graph.PlanGraph) (orders : Slice graph.expression.SortOrderExpr)
   (max_expression_rank : Std.Usize) :
@@ -1388,7 +1388,7 @@ def graph.validate.PlanGraph.are_sort_orders_below
   graph.validate.PlanGraph.are_sort_orders_below_loop iter max_expression_rank
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_expressions_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 522:8-528:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 524:8-530:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_expressions_below_loop.body
   (max_expression_rank : Std.Usize)
@@ -1406,7 +1406,7 @@ def graph.validate.PlanGraph.are_expressions_below_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_expressions_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 522:8-528:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 524:8-530:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_expressions_below_loop
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -1419,7 +1419,7 @@ def graph.validate.PlanGraph.are_expressions_below_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_expressions_below]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 517:4-528:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 519:4-530:5 -/
 def graph.validate.PlanGraph.are_expressions_below
   (self : graph.PlanGraph) (expressions : Slice graph.id.ExpressionId)
   (max_expression_rank : Std.Usize) :
@@ -1431,7 +1431,7 @@ def graph.validate.PlanGraph.are_expressions_below
   graph.validate.PlanGraph.are_expressions_below_loop iter max_expression_rank
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_window_spec]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 539:4-554:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 541:4-556:5 -/
 def graph.validate.PlanGraph.is_valid_window_spec
   (self : graph.PlanGraph) (spec : graph.expression.WindowSpec)
   (max_expression_rank : Std.Usize) :
@@ -1467,7 +1467,7 @@ def graph.validate.PlanGraph.is_valid_window_spec
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_named_windows_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 634:8-642:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 636:8-644:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_named_windows_valid_loop.body
   (self : graph.PlanGraph)
@@ -1493,7 +1493,7 @@ def graph.validate.PlanGraph.are_named_windows_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_named_windows_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 634:8-642:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 636:8-644:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_named_windows_valid_loop
   (iter : core.slice.iter.Iter (graph.id.SymbolId ×
@@ -1506,7 +1506,7 @@ def graph.validate.PlanGraph.are_named_windows_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_named_windows_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 633:4-642:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 635:4-644:5 -/
 def graph.validate.PlanGraph.are_named_windows_valid
   (self : graph.PlanGraph)
   (windows : Slice (graph.id.SymbolId × graph.expression.WindowSpec)) :
@@ -1518,7 +1518,7 @@ def graph.validate.PlanGraph.are_named_windows_valid
   graph.validate.PlanGraph.are_named_windows_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_named_param_names_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 625:8-631:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 627:8-633:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_named_param_names_valid_loop.body
   (self : graph.PlanGraph)
@@ -1538,7 +1538,7 @@ def graph.validate.PlanGraph.are_named_param_names_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_named_param_names_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 625:8-631:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 627:8-633:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_named_param_names_valid_loop
   (iter : core.slice.iter.Iter (graph.id.SymbolId × graph.id.ExpressionId))
@@ -1552,7 +1552,7 @@ def graph.validate.PlanGraph.are_named_param_names_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_named_param_names_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 624:4-631:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 626:4-633:5 -/
 def graph.validate.PlanGraph.are_named_param_names_valid
   (self : graph.PlanGraph)
   (named : Slice (graph.id.SymbolId × graph.id.ExpressionId)) :
@@ -1564,7 +1564,7 @@ def graph.validate.PlanGraph.are_named_param_names_valid
   graph.validate.PlanGraph.are_named_param_names_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_cte_names_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 616:8-622:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 618:8-624:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_cte_names_valid_loop.body
   (self : graph.PlanGraph)
@@ -1584,7 +1584,7 @@ def graph.validate.PlanGraph.are_cte_names_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_cte_names_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 616:8-622:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 618:8-624:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_cte_names_valid_loop
   (iter : core.slice.iter.Iter (graph.id.SymbolId × graph.id.RelationId))
@@ -1597,7 +1597,7 @@ def graph.validate.PlanGraph.are_cte_names_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_cte_names_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 615:4-622:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 617:4-624:5 -/
 def graph.validate.PlanGraph.are_cte_names_valid
   (self : graph.PlanGraph)
   (ctes : Slice (graph.id.SymbolId × graph.id.RelationId)) :
@@ -1609,7 +1609,7 @@ def graph.validate.PlanGraph.are_cte_names_valid
   graph.validate.PlanGraph.are_cte_names_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_window_items_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 607:8-613:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 609:8-615:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_window_items_valid_loop.body
   (self : graph.PlanGraph)
@@ -1628,7 +1628,7 @@ def graph.validate.PlanGraph.are_window_items_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_window_items_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 607:8-613:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 609:8-615:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_window_items_valid_loop
   (iter : core.slice.iter.Iter graph.relation.window.WindowItem)
@@ -1641,7 +1641,7 @@ def graph.validate.PlanGraph.are_window_items_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_window_items_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 606:4-613:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 608:4-615:5 -/
 def graph.validate.PlanGraph.are_window_items_valid
   (self : graph.PlanGraph) (items : Slice graph.relation.window.WindowItem) :
   RustM Bool
@@ -1661,7 +1661,7 @@ def graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq
   ok (self = other)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_attribute_id_unique_after]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 841:8-847:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 843:8-849:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.is_attribute_id_unique_after_loop.body
   (target : graph.id.AttributeId)
@@ -1681,7 +1681,7 @@ def graph.validate.PlanGraph.is_attribute_id_unique_after_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_attribute_id_unique_after]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 841:8-847:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 843:8-849:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.is_attribute_id_unique_after_loop
   (iter : core.slice.iter.Iter graph.data_type.Attribute)
@@ -1695,7 +1695,7 @@ def graph.validate.PlanGraph.is_attribute_id_unique_after_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_attribute_id_unique_after]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 836:4-847:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 838:4-849:5 -/
 def graph.validate.PlanGraph.is_attribute_id_unique_after
   (attributes : Slice graph.data_type.Attribute) (start : Std.Usize)
   (target : graph.id.AttributeId) :
@@ -2570,7 +2570,7 @@ def graph.relation.SurfaceRelationOp.push_root_expressions
   | graph.relation.surface.SurfaceRelationOp.Deduplicate _ _ _ _ => ok stack
 
 /-- [sail_plan_core::graph::expression::push_window_boundary_children]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 710:0-719:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 716:0-725:1 -/
 def graph.expression.push_window_boundary_children
   (boundary1 : graph.expression.WindowFrameBoundary)
   (stack : alloc.vec.Vec graph.id.ExpressionId) :
@@ -2588,7 +2588,7 @@ def graph.expression.push_window_boundary_children
     alloc.vec.Vec.push stack id
 
 /-- [sail_plan_core::graph::expression::push_window_spec_children]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 694:8-696:9 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 700:8-702:9 -/
 @[rust_loop_body]
 def graph.expression.push_window_spec_children_loop0.body
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -2606,7 +2606,7 @@ def graph.expression.push_window_spec_children_loop0.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::push_window_spec_children]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 694:8-696:9 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 700:8-702:9 -/
 @[rust_loop]
 def graph.expression.push_window_spec_children_loop0
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -2619,7 +2619,7 @@ def graph.expression.push_window_spec_children_loop0
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::push_window_spec_children]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 697:8-699:9 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 703:8-705:9 -/
 @[rust_loop_body]
 def graph.expression.push_window_spec_children_loop1.body
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -2637,7 +2637,7 @@ def graph.expression.push_window_spec_children_loop1.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::push_window_spec_children]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 697:8-699:9 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 703:8-705:9 -/
 @[rust_loop]
 def graph.expression.push_window_spec_children_loop1
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -2650,7 +2650,7 @@ def graph.expression.push_window_spec_children_loop1
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::push_window_spec_children]: loop body 2:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 700:8-702:9 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 706:8-708:9 -/
 @[rust_loop_body]
 def graph.expression.push_window_spec_children_loop2.body
   (iter : core.slice.iter.Iter graph.expression.SortOrderExpr)
@@ -2668,7 +2668,7 @@ def graph.expression.push_window_spec_children_loop2.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::push_window_spec_children]: loop 2:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 700:8-702:9 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 706:8-708:9 -/
 @[rust_loop]
 def graph.expression.push_window_spec_children_loop2
   (iter : core.slice.iter.Iter graph.expression.SortOrderExpr)
@@ -2681,7 +2681,7 @@ def graph.expression.push_window_spec_children_loop2
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::push_window_spec_children]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 686:0-708:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 692:0-714:1 -/
 def graph.expression.push_window_spec_children
   (spec : graph.expression.WindowSpec)
   (stack : alloc.vec.Vec graph.id.ExpressionId) :
@@ -4172,7 +4172,7 @@ def graph.relation.RelationKind.push_inputs
     | core.option.Option.Some input => alloc.vec.Vec.push stack input
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_relation_edges_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 343:4-465:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 345:4-467:5 -/
 def graph.validate.PlanGraph.are_relation_edges_valid
   (self : graph.PlanGraph) (relation : graph.relation.Relation)
   (max_relation_rank : Std.Usize) :
@@ -4651,7 +4651,7 @@ def graph.validate.PlanGraph.are_relation_edges_valid
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_relations_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1107:8-1113:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1109:8-1115:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_relations_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -4694,7 +4694,7 @@ def graph.validate.PlanGraph.are_all_relations_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_relations_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1107:8-1113:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1109:8-1115:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_relations_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -4713,7 +4713,7 @@ def graph.validate.PlanGraph.are_all_relations_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_relations_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1106:4-1113:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1108:4-1115:5 -/
 def graph.validate.PlanGraph.are_all_relations_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.relations
@@ -4728,7 +4728,7 @@ def graph.validate.PlanGraph.are_all_relations_valid
     self.next_site_id
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_grouping_sets_below]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 598:8-604:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 600:8-606:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_grouping_sets_below_loop.body
   (self : graph.PlanGraph) (max_expression_rank : Std.Usize)
@@ -4749,7 +4749,7 @@ def graph.validate.PlanGraph.are_grouping_sets_below_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_grouping_sets_below]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 598:8-604:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 600:8-606:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_grouping_sets_below_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec graph.id.ExpressionId))
@@ -4762,7 +4762,7 @@ def graph.validate.PlanGraph.are_grouping_sets_below_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_grouping_sets_below]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 593:4-604:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 595:4-606:5 -/
 def graph.validate.PlanGraph.are_grouping_sets_below
   (self : graph.PlanGraph) (sets : Slice (alloc.vec.Vec graph.id.ExpressionId))
   (max_expression_rank : Std.Usize) :
@@ -4775,7 +4775,7 @@ def graph.validate.PlanGraph.are_grouping_sets_below
     max_expression_rank
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_lambda_params_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 580:8-591:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 582:8-593:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_lambda_params_valid_loop.body
   (self : graph.PlanGraph)
@@ -4802,7 +4802,7 @@ def graph.validate.PlanGraph.are_lambda_params_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_lambda_params_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 580:8-591:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 582:8-593:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_lambda_params_valid_loop
   (iter : core.slice.iter.Iter graph.expression.LambdaParam)
@@ -4815,7 +4815,7 @@ def graph.validate.PlanGraph.are_lambda_params_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_lambda_params_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 579:4-591:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 581:4-593:5 -/
 def graph.validate.PlanGraph.are_lambda_params_valid
   (self : graph.PlanGraph) (params : Slice graph.expression.LambdaParam) :
   RustM Bool
@@ -4826,7 +4826,7 @@ def graph.validate.PlanGraph.are_lambda_params_valid
   graph.validate.PlanGraph.are_lambda_params_valid_loop iter self
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_case_branches_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 507:8-515:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 509:8-517:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_case_branches_valid_loop.body
   (max_expression_rank : Std.Usize)
@@ -4851,7 +4851,7 @@ def graph.validate.PlanGraph.are_case_branches_valid_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_case_branches_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 507:8-515:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 509:8-517:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_case_branches_valid_loop
   (iter : core.slice.iter.Iter (graph.id.ExpressionId ×
@@ -4864,7 +4864,7 @@ def graph.validate.PlanGraph.are_case_branches_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_case_branches_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 502:4-515:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 504:4-517:5 -/
 def graph.validate.PlanGraph.are_case_branches_valid
   (self : graph.PlanGraph)
   (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -4890,7 +4890,7 @@ def graph.resources.PlanResources.function
     graph.resources.FunctionDefinition) s i
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_expression_edges_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 181:4-341:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 181:4-343:5 -/
 def graph.validate.PlanGraph.are_expression_edges_valid
   (self : graph.PlanGraph) (expression : graph.expression.Expression)
   (max_expression_rank : Std.Usize) :
@@ -5119,6 +5119,7 @@ def graph.validate.PlanGraph.are_expression_edges_valid
       let i ← lift (UScalar.cast .Usize relation)
       let i1 ← alloc.vec.Vec.len self.relations
       ok (i < i1)
+    | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
     | graph.expression.ExpressionKind.Alias «alias» =>
       let metadata_valid ←
         match «alias».metadata with
@@ -5403,6 +5404,7 @@ def graph.validate.PlanGraph.are_expression_edges_valid
         let i1 ← lift (UScalar.cast .Usize relation)
         let i2 ← alloc.vec.Vec.len self.relations
         ok (i1 < i2)
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias «alias» =>
         let metadata_valid ←
           match «alias».metadata with
@@ -5468,7 +5470,7 @@ def graph.validate.PlanGraph.are_expression_edges_valid
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_expressions_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1098:8-1104:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1100:8-1106:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_expressions_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -5511,7 +5513,7 @@ def graph.validate.PlanGraph.are_all_expressions_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_expressions_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1098:8-1104:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1100:8-1106:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_expressions_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -5530,7 +5532,7 @@ def graph.validate.PlanGraph.are_all_expressions_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_expressions_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1097:4-1104:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1099:4-1106:5 -/
 def graph.validate.PlanGraph.are_all_expressions_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.expressions
@@ -5545,7 +5547,7 @@ def graph.validate.PlanGraph.are_all_expressions_valid
     self.next_site_id
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_function_definition]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1084:4-1086:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1086:4-1088:5 -/
 def graph.validate.PlanGraph.is_valid_function_definition
   (self : graph.PlanGraph) (function : graph.resources.FunctionDefinition) :
   RustM Bool
@@ -5556,7 +5558,7 @@ def graph.validate.PlanGraph.is_valid_function_definition
   else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_functions_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1089:8-1095:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1091:8-1097:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_functions_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -5598,7 +5600,7 @@ def graph.validate.PlanGraph.are_all_functions_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_functions_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1089:8-1095:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1091:8-1097:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_functions_valid_loop
   (iter : core.slice.iter.Iter graph.resources.FunctionDefinition)
@@ -5620,7 +5622,7 @@ def graph.validate.PlanGraph.are_all_functions_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_functions_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1088:4-1095:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1090:4-1097:5 -/
 def graph.validate.PlanGraph.are_all_functions_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let iter ←
@@ -5633,7 +5635,7 @@ def graph.validate.PlanGraph.are_all_functions_valid
     self.next_site_id
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_snapshot_definition]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1070:4-1073:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1072:4-1075:5 -/
 def graph.validate.PlanGraph.is_valid_snapshot_definition
   (self : graph.PlanGraph) (snapshot : graph.resources.SnapshotDefinition) :
   RustM Bool
@@ -5645,7 +5647,7 @@ def graph.validate.PlanGraph.is_valid_snapshot_definition
   else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_snapshots_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1076:8-1082:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1078:8-1084:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_snapshots_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -5687,7 +5689,7 @@ def graph.validate.PlanGraph.are_all_snapshots_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_snapshots_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1076:8-1082:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1078:8-1084:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_snapshots_valid_loop
   (iter : core.slice.iter.Iter graph.resources.SnapshotDefinition)
@@ -5709,7 +5711,7 @@ def graph.validate.PlanGraph.are_all_snapshots_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_snapshots_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1075:4-1082:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1077:4-1084:5 -/
 def graph.validate.PlanGraph.are_all_snapshots_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let iter ←
@@ -5722,7 +5724,7 @@ def graph.validate.PlanGraph.are_all_snapshots_valid
     self.next_site_id
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::is_valid_source_definition]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1055:4-1059:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1057:4-1061:5 -/
 def graph.validate.PlanGraph.is_valid_source_definition
   (self : graph.PlanGraph) (source : graph.resources.SourceDefinition) :
   RustM Bool
@@ -5738,7 +5740,7 @@ def graph.validate.PlanGraph.is_valid_source_definition
   else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_sources_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1062:8-1068:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1064:8-1070:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_sources_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -5780,7 +5782,7 @@ def graph.validate.PlanGraph.are_all_sources_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_sources_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1062:8-1068:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1064:8-1070:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_sources_valid_loop
   (iter : core.slice.iter.Iter graph.resources.SourceDefinition)
@@ -5802,7 +5804,7 @@ def graph.validate.PlanGraph.are_all_sources_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_sources_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1061:4-1068:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1063:4-1070:5 -/
 def graph.validate.PlanGraph.are_all_sources_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let iter ←
@@ -5827,7 +5829,7 @@ def graph.value.ValueStore.get
     graph.value.Value) s i
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_value_children_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 870:8-878:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 872:8-880:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_value_children_valid_loop.body
   (max_rank : Std.Usize)
@@ -5849,7 +5851,7 @@ def graph.validate.PlanGraph.are_value_children_valid_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_value_children_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 870:8-878:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 872:8-880:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_value_children_valid_loop
   (iter : core.slice.iter.Iter (core.option.Option graph.id.ValueId))
@@ -5862,7 +5864,7 @@ def graph.validate.PlanGraph.are_value_children_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_value_children_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 869:4-878:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 871:4-880:5 -/
 def graph.validate.PlanGraph.are_value_children_valid
   (self : graph.PlanGraph)
   (items : Slice (core.option.Option graph.id.ValueId)) (max_rank : Std.Usize)
@@ -5929,7 +5931,7 @@ def graph.validate.PlanGraph.are_value_edges_valid
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_values_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1044:8-1053:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1046:8-1055:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_values_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -5973,7 +5975,7 @@ def graph.validate.PlanGraph.are_all_values_valid_loop.body
       else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_values_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1044:8-1053:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1046:8-1055:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_values_valid_loop
   (iter : core.ops.range.Range Std.Usize) (pr : graph.PlanRoot)
@@ -5991,7 +5993,7 @@ def graph.validate.PlanGraph.are_all_values_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_values_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1043:4-1053:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1045:4-1055:5 -/
 def graph.validate.PlanGraph.are_all_values_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let i ← graph.value.ValueStore.len self.values
@@ -6001,7 +6003,7 @@ def graph.validate.PlanGraph.are_all_values_valid
     self.resources self.next_attribute_id self.next_site_id
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_union_fields_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 828:8-834:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 830:8-836:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_union_fields_valid_loop.body
   (self : graph.PlanGraph) (max_type_rank : Std.Usize)
@@ -6021,7 +6023,7 @@ def graph.validate.PlanGraph.are_union_fields_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_union_fields_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 828:8-834:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 830:8-836:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_union_fields_valid_loop
   (iter : core.slice.iter.Iter graph.data_type.UnionField)
@@ -6034,7 +6036,7 @@ def graph.validate.PlanGraph.are_union_fields_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_union_fields_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 827:4-834:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 829:4-836:5 -/
 def graph.validate.PlanGraph.are_union_fields_valid
   (self : graph.PlanGraph) (fields : Slice graph.data_type.UnionField)
   (max_type_rank : Std.Usize) :
@@ -6116,7 +6118,7 @@ def graph.validate.PlanGraph.are_data_type_edges_valid
     else ok false
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_data_types_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1035:8-1041:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1037:8-1043:5 -/
 @[rust_loop_body]
 def graph.validate.PlanGraph.are_all_data_types_valid_loop.body
   (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
@@ -6159,7 +6161,7 @@ def graph.validate.PlanGraph.are_all_data_types_valid_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_data_types_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1035:8-1041:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1037:8-1043:5 -/
 @[rust_loop]
 def graph.validate.PlanGraph.are_all_data_types_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -6178,7 +6180,7 @@ def graph.validate.PlanGraph.are_all_data_types_valid_loop
     iter
 
 /-- [sail_plan_core::graph::validate::{sail_plan_core::graph::PlanGraph}::are_all_data_types_valid]:
-    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1034:4-1041:5 -/
+    Source: 'crates/sail-plan-core/src/graph/validate.rs', lines 1036:4-1043:5 -/
 def graph.validate.PlanGraph.are_all_data_types_valid
   (self : graph.PlanGraph) : RustM Bool := do
   let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.data_types
@@ -6268,7 +6270,7 @@ def graph.origin.Origin.none : RustM graph.origin.Origin := do
   ok { id := core.option.Option.None }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 579:16-582:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 585:16-588:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop0.body
@@ -6289,7 +6291,7 @@ def graph.expression.Expression.push_children_loop0.body
     ok (cont (iter1, stack2))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 579:16-582:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 585:16-588:17
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop0
@@ -6303,7 +6305,7 @@ def graph.expression.Expression.push_children_loop0
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 589:16-591:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 595:16-597:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop1.body
@@ -6322,7 +6324,7 @@ def graph.expression.Expression.push_children_loop1.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 589:16-591:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 595:16-597:17
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop1
@@ -6336,7 +6338,7 @@ def graph.expression.Expression.push_children_loop1
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 2:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 609:16-611:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 615:16-617:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop2.body
@@ -6355,7 +6357,7 @@ def graph.expression.Expression.push_children_loop2.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 2:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 609:16-611:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 615:16-617:17
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop2
@@ -6369,7 +6371,7 @@ def graph.expression.Expression.push_children_loop2
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 3:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 615:16-617:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 621:16-623:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop3.body
@@ -6388,7 +6390,7 @@ def graph.expression.Expression.push_children_loop3.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 3:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 615:16-617:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 621:16-623:17
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop3
@@ -6402,7 +6404,7 @@ def graph.expression.Expression.push_children_loop3
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 4:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 622:20-624:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 628:20-630:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop4.body
@@ -6421,7 +6423,7 @@ def graph.expression.Expression.push_children_loop4.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 4:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 622:20-624:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 628:20-630:21
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop4
@@ -6435,7 +6437,7 @@ def graph.expression.Expression.push_children_loop4
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 5:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 634:20-636:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 640:20-642:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop5.body
@@ -6454,7 +6456,7 @@ def graph.expression.Expression.push_children_loop5.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 5:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 634:20-636:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 640:20-642:21
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop5
@@ -6468,7 +6470,7 @@ def graph.expression.Expression.push_children_loop5
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 6:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 634:20-636:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 640:20-642:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop6.body
@@ -6487,7 +6489,7 @@ def graph.expression.Expression.push_children_loop6.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 6:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 634:20-636:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 640:20-642:21
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop6
@@ -6501,7 +6503,7 @@ def graph.expression.Expression.push_children_loop6
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 8:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 640:24-642:25
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 646:24-648:25
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop7_loop0.body
@@ -6520,7 +6522,7 @@ def graph.expression.Expression.push_children_loop7_loop0.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 8:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 640:24-642:25
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 646:24-648:25
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop7_loop0
@@ -6534,7 +6536,7 @@ def graph.expression.Expression.push_children_loop7_loop0
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 7:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 639:20-643:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 645:20-649:21
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop7.body
@@ -6557,7 +6559,7 @@ def graph.expression.Expression.push_children_loop7.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 7:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 639:20-643:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 645:20-649:21
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop7
@@ -6571,7 +6573,7 @@ def graph.expression.Expression.push_children_loop7
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 9:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 655:16-657:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 661:16-663:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop8.body
@@ -6590,7 +6592,7 @@ def graph.expression.Expression.push_children_loop8.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 9:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 655:16-657:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 661:16-663:17
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop8
@@ -6604,7 +6606,7 @@ def graph.expression.Expression.push_children_loop8
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 555:4-662:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 560:4-668:5
     Visibility: public -/
 def graph.expression.Expression.push_children
   (self : graph.expression.Expression)
@@ -6706,6 +6708,7 @@ def graph.expression.Expression.push_children
     alloc.vec.Vec.push stack expression
   | graph.expression.ExpressionKind.Wildcard _ => ok stack
   | graph.expression.ExpressionKind.TableArgument _ => ok stack
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok stack
   | graph.expression.ExpressionKind.Alias «alias» =>
     alloc.vec.Vec.push stack «alias».expression
   | graph.expression.ExpressionKind.MultiAlias «alias» =>
@@ -6729,7 +6732,7 @@ def graph.expression.Expression.push_children
     alloc.vec.Vec.push stack order.expression
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_subquery_relations]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 544:4-552:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 549:4-557:5
     Visibility: public -/
 def graph.expression.Expression.push_subquery_relations
   (self : graph.expression.Expression)
@@ -6763,6 +6766,7 @@ def graph.expression.Expression.push_subquery_relations
   | graph.expression.ExpressionKind.Wildcard _ => ok stack
   | graph.expression.ExpressionKind.TableArgument relation =>
     alloc.vec.Vec.push stack relation
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok stack
   | graph.expression.ExpressionKind.Alias _ => ok stack
   | graph.expression.ExpressionKind.MultiAlias _ => ok stack
   | graph.expression.ExpressionKind.Between _ => ok stack
@@ -7528,6 +7532,7 @@ def constraint.syntax.is_bound_column_expression
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
   | graph.expression.ExpressionKind.Wildcard _ => ok false
   | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
   | graph.expression.ExpressionKind.Alias _ => ok false
   | graph.expression.ExpressionKind.MultiAlias _ => ok false
   | graph.expression.ExpressionKind.Between _ => ok false
@@ -8648,7 +8653,7 @@ def constraint.typing.are_relations_well_typed
   constraint.typing.are_relations_well_typed_loop iter graph1 reachable
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::is_surface_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 527:4-541:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 532:4-546:5
     Visibility: public -/
 def graph.expression.Expression.is_surface_syntax
   (self : graph.expression.Expression) : RustM Bool := do
@@ -8675,6 +8680,7 @@ def graph.expression.Expression.is_surface_syntax
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
   | graph.expression.ExpressionKind.Wildcard _ => ok false
   | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
   | graph.expression.ExpressionKind.Alias _ => ok true
   | graph.expression.ExpressionKind.MultiAlias _ => ok true
   | graph.expression.ExpressionKind.Between _ => ok true
@@ -9820,6 +9826,7 @@ def constraint.typing.is_expression_well_typed
           | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
           | graph.expression.ExpressionKind.Wildcard _ => ok true
           | graph.expression.ExpressionKind.TableArgument _ => ok true
+          | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
           | graph.expression.ExpressionKind.Alias _ => ok false
           | graph.expression.ExpressionKind.MultiAlias _ => ok false
           | graph.expression.ExpressionKind.Between _ => ok false
@@ -10138,6 +10145,10 @@ def constraint.typing.are_expression_columns_visible_in_two_loop.body
         let stack2 ←
           graph.expression.Expression.push_children expression stack1
         ok (cont stack2)
+      | graph.expression.ExpressionKind.ArgumentSlot _ =>
+        let stack2 ←
+          graph.expression.Expression.push_children expression stack1
+        ok (cont stack2)
       | graph.expression.ExpressionKind.Alias _ =>
         let stack2 ←
           graph.expression.Expression.push_children expression stack1
@@ -10322,6 +10333,10 @@ def constraint.typing.are_expression_columns_visible_loop.body
           graph.expression.Expression.push_children expression stack1
         ok (cont stack2)
       | graph.expression.ExpressionKind.TableArgument _ =>
+        let stack2 ←
+          graph.expression.Expression.push_children expression stack1
+        ok (cont stack2)
+      | graph.expression.ExpressionKind.ArgumentSlot _ =>
         let stack2 ←
           graph.expression.Expression.push_children expression stack1
         ok (cont stack2)
@@ -10547,6 +10562,10 @@ def constraint.typing.are_expression_columns_resolved_for_source_loop.body
           graph.expression.Expression.push_children expression stack1
         ok (cont stack2)
       | graph.expression.ExpressionKind.TableArgument _ =>
+        let stack2 ←
+          graph.expression.Expression.push_children expression stack1
+        ok (cont stack2)
+      | graph.expression.ExpressionKind.ArgumentSlot _ =>
         let stack2 ←
           graph.expression.Expression.push_children expression stack1
         ok (cont stack2)
@@ -11298,6 +11317,7 @@ def constraint.syntax.are_expressions_decorrelated_loop.body
           | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
           | graph.expression.ExpressionKind.Wildcard _ => ok false
           | graph.expression.ExpressionKind.TableArgument _ => ok false
+          | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
           | graph.expression.ExpressionKind.Alias _ => ok false
           | graph.expression.ExpressionKind.MultiAlias _ => ok false
           | graph.expression.ExpressionKind.Between _ => ok false
@@ -11495,6 +11515,7 @@ def constraint.syntax.is_expression_function_resolved
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
   | graph.expression.ExpressionKind.Wildcard _ => ok true
   | graph.expression.ExpressionKind.TableArgument _ => ok true
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
   | graph.expression.ExpressionKind.Alias _ => ok true
   | graph.expression.ExpressionKind.MultiAlias _ => ok true
   | graph.expression.ExpressionKind.Between _ => ok true
@@ -11620,6 +11641,7 @@ def constraint.syntax.is_expression_desugared
     | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
     | graph.expression.ExpressionKind.Wildcard _ => ok true
     | graph.expression.ExpressionKind.TableArgument _ => ok true
+    | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
     | graph.expression.ExpressionKind.Alias _ => ok true
     | graph.expression.ExpressionKind.MultiAlias _ => ok true
     | graph.expression.ExpressionKind.Between _ => ok true
@@ -13893,6 +13915,10 @@ def constraint.binding.is_expression_bound_to_two_relations_loop.body
           let stack2 ←
             graph.expression.Expression.push_children expression stack1
           ok (cont stack2)
+        | graph.expression.ExpressionKind.ArgumentSlot _ =>
+          let stack2 ←
+            graph.expression.Expression.push_children expression stack1
+          ok (cont stack2)
         | graph.expression.ExpressionKind.Alias _ =>
           let stack2 ←
             graph.expression.Expression.push_children expression stack1
@@ -14105,6 +14131,10 @@ def constraint.binding.is_expression_bound_to_relation_loop.body
             graph.expression.Expression.push_children expression stack1
           ok (cont stack2)
         | graph.expression.ExpressionKind.TableArgument _ =>
+          let stack2 ←
+            graph.expression.Expression.push_children expression stack1
+          ok (cont stack2)
+        | graph.expression.ExpressionKind.ArgumentSlot _ =>
           let stack2 ←
             graph.expression.Expression.push_children expression stack1
           ok (cont stack2)
@@ -14355,6 +14385,10 @@ def constraint.binding.is_expression_bound_to_source_loop.body
             graph.expression.Expression.push_children expression stack1
           ok (cont stack2)
         | graph.expression.ExpressionKind.TableArgument _ =>
+          let stack2 ←
+            graph.expression.Expression.push_children expression stack1
+          ok (cont stack2)
+        | graph.expression.ExpressionKind.ArgumentSlot _ =>
           let stack2 ←
             graph.expression.Expression.push_children expression stack1
           ok (cont stack2)
@@ -16354,7 +16388,7 @@ def graph.access.PlanGraph.function
   graph.resources.PlanResources.function self.resources id
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attribute_id]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 22:4-31:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 27:4-36:5
     Visibility: public -/
 def graph.builder.PlanGraph.allocate_attribute_id
   (self : graph.PlanGraph) :
@@ -16371,7 +16405,7 @@ def graph.builder.PlanGraph.allocate_attribute_id
       { self with next_attribute_id := next })
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attributes]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 35:8-43:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 40:8-48:5
     Visibility: public -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.allocate_attributes_loop.body
@@ -16405,7 +16439,7 @@ def graph.builder.PlanGraph.allocate_attributes_loop.body
       ok (done (r1, self1))
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attributes]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 35:8-43:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 40:8-48:5
     Visibility: public -/
 @[rust_loop]
 def graph.builder.PlanGraph.allocate_attributes_loop
@@ -16421,7 +16455,7 @@ def graph.builder.PlanGraph.allocate_attributes_loop
     (iter, self, attributes)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_attributes]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 33:4-43:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 38:4-48:5
     Visibility: public -/
 def graph.builder.PlanGraph.allocate_attributes
   (self : graph.PlanGraph) (fields : Slice graph.data_type.Field) :
@@ -16436,7 +16470,7 @@ def graph.builder.PlanGraph.allocate_attributes
   graph.builder.PlanGraph.allocate_attributes_loop iter self attributes
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::allocate_site_id]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 45:4-54:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 50:4-59:5
     Visibility: public -/
 def graph.builder.PlanGraph.allocate_site_id
   (self : graph.PlanGraph) :
@@ -16531,7 +16565,7 @@ def graph.symbol.SymbolTable.intern
     ok (core.result.Result.Ok existing, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::intern_symbol]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 56:4-58:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 61:4-63:5
     Visibility: public -/
 def graph.builder.PlanGraph.intern_symbol
   (self : graph.PlanGraph) (value : Str) :
@@ -16567,7 +16601,7 @@ def graph.symbol.SymbolTable.intern_owned
     ok (core.result.Result.Ok existing, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::intern_symbol_owned]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 60:4-62:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 65:4-67:5
     Visibility: public -/
 def graph.builder.PlanGraph.intern_symbol_owned
   (self : graph.PlanGraph) (value : alloc.string.String) :
@@ -16658,7 +16692,7 @@ def graph.symbol.format_generated_column_name
     graph.symbol.format_generated_column_name_loop1 digits1 «name»
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::intern_generated_column_name]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 64:4-67:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 69:4-72:5
     Visibility: public -/
 def graph.builder.PlanGraph.intern_generated_column_name
   (self : graph.PlanGraph) (position : Std.Usize) :
@@ -16669,7 +16703,7 @@ def graph.builder.PlanGraph.intern_generated_column_name
   graph.builder.PlanGraph.intern_symbol_owned self «name»
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::find_data_type]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 199:8-205:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 204:8-210:5 -/
 @[rust_loop_body]
 def graph.builder.PlanGraph.find_data_type_loop.body
   (data_type : graph.data_type.DataType)
@@ -16697,7 +16731,7 @@ def graph.builder.PlanGraph.find_data_type_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::find_data_type]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 199:8-205:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 204:8-210:5 -/
 @[rust_loop]
 def graph.builder.PlanGraph.find_data_type_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -16710,7 +16744,7 @@ def graph.builder.PlanGraph.find_data_type_loop
     iter
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::find_data_type]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 198:4-205:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 203:4-210:5 -/
 def graph.builder.PlanGraph.find_data_type
   (self : graph.PlanGraph) (data_type : graph.data_type.DataType) :
   RustM (core.option.Option graph.id.DataTypeId)
@@ -16724,7 +16758,7 @@ def graph.builder.PlanGraph.find_data_type
   graph.builder.PlanGraph.find_data_type_loop iter data_type
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_data_type]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 69:4-86:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 74:4-91:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_data_type
   (self : graph.PlanGraph) (data_type : graph.data_type.DataType) :
@@ -16776,7 +16810,7 @@ def graph.value.ValueStore.add
     ok (core.result.Result.Ok i1, { values := v })
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_value]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 88:4-101:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 93:4-106:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_value
   (self : graph.PlanGraph) (value : graph.value.Value) :
@@ -16801,7 +16835,7 @@ def graph.builder.PlanGraph.add_value
     ok (core.result.Result.Err (error.PlanError.InvalidIndex o), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_expression]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 104:4-118:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 109:4-123:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_expression
   (self : graph.PlanGraph) (expression : graph.expression.Expression) :
@@ -16827,7 +16861,7 @@ def graph.builder.PlanGraph.add_expression
         expression.origin), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::prepare_relation]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 207:4-220:5 -/
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 212:4-225:5 -/
 def graph.builder.PlanGraph.prepare_relation
   (self : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM (core.result.Result Std.Usize error.PlanError)
@@ -16847,7 +16881,7 @@ def graph.builder.PlanGraph.prepare_relation
         relation.origin))
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_relation]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 121:4-127:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 126:4-132:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_relation
   (self : graph.PlanGraph) (relation : graph.relation.Relation) :
@@ -16870,7 +16904,7 @@ def graph.builder.PlanGraph.add_relation
     ok (r1, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_relation_detached]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 130:4-134:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 135:4-139:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_relation_detached
   (self : graph.PlanGraph) (relation : graph.relation.Relation) :
@@ -16892,7 +16926,7 @@ def graph.builder.PlanGraph.add_relation_detached
     ok (r1, self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_command]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 137:4-153:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 142:4-158:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_command
   (self : graph.PlanGraph) (command : graph.command.Command) :
@@ -16919,7 +16953,7 @@ def graph.builder.PlanGraph.add_command
         self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::set_relation_root]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 156:4-164:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 161:4-169:5
     Visibility: public -/
 def graph.builder.PlanGraph.set_relation_root
   (self : graph.PlanGraph) (id : graph.id.RelationId) :
@@ -16936,7 +16970,7 @@ def graph.builder.PlanGraph.set_relation_root
       { self with root := (graph.PlanRoot.Relation id) })
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::set_command_root]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 167:4-175:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 172:4-180:5
     Visibility: public -/
 def graph.builder.PlanGraph.set_command_root
   (self : graph.PlanGraph) (id : graph.id.CommandId) :
@@ -17103,7 +17137,7 @@ def graph.resources.PlanResources.add_source
     ok (core.result.Result.Err (error.PlanError.InvalidGraph o), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_source]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 177:4-187:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 182:4-192:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_source
   (self : graph.PlanGraph) (definition : graph.resources.SourceDefinition) :
@@ -17281,7 +17315,7 @@ def graph.resources.PlanResources.add_snapshot
       ok (core.result.Result.Err (error.PlanError.InvalidGraph o), self)
 
 /-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::add_snapshot]:
-    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 189:4-196:5
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 194:4-201:5
     Visibility: public -/
 def graph.builder.PlanGraph.add_snapshot
   (self : graph.PlanGraph) (definition : graph.resources.SnapshotDefinition) :
@@ -17298,6 +17332,410 @@ def graph.builder.PlanGraph.add_snapshot
   else
     let o ← graph.origin.Origin.none
     ok (core.result.Result.Err (error.PlanError.InvalidIndex o), self)
+
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::constant_total]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 420:4-426:5
+    Visibility: public -/
+def graph.expression.ExpressionProperties.constant_total
+  : RustM graph.expression.ExpressionProperties := do
+  ok { volatile := false, fallible := false, constant := true }
+
+/-- [sail_plan_core::graph::data_type::{sail_plan_core::graph::data_type::Field}::new]:
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 137:4-144:5
+    Visibility: public -/
+def graph.data_type.Field.new
+  («name» : graph.id.SymbolId) (data_type : graph.id.DataTypeId)
+  (nullable : Bool) :
+  RustM graph.data_type.Field
+  := do
+  let m ← graph.metadata.Metadata.empty
+  ok { «name», data_type, nullable, metadata := m }
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_literal]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 230:4-243:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_literal
+  (self : graph.PlanGraph) (typed_value : graph.value.TypedValue)
+  («name» : graph.id.SymbolId) (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let nullable ← core.option.Option.is_none typed_value.value
+  let f ← graph.data_type.Field.new «name» typed_value.data_type nullable
+  let ep ← graph.expression.ExpressionProperties.constant_total
+  graph.builder.PlanGraph.add_expression self
+    {
+      kind := (graph.expression.ExpressionKind.Literal typed_value),
+      field := (graph.deferred.Deferred.Ready f),
+      properties := (graph.deferred.Deferred.Ready ep),
+      origin
+    }
+
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::new]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 521:4-528:5
+    Visibility: public -/
+def graph.expression.Expression.new
+  (kind : graph.expression.ExpressionKind) (origin : graph.origin.Origin) :
+  RustM graph.expression.Expression
+  := do
+  let d ← graph.deferred.DeferredTTuple.pending graph.data_type.Field
+  let d1 ←
+    graph.deferred.DeferredTTuple.pending graph.expression.ExpressionProperties
+  ok { kind, field := d, properties := d1, origin }
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_unresolved_column]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 246:4-264:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_unresolved_column
+  (self : graph.PlanGraph) (qualifier : alloc.vec.Vec graph.id.SymbolId)
+  («name» : graph.id.SymbolId) (plan_id : core.option.Option Std.I64)
+  (is_metadata_column : Bool) (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let e ←
+    graph.expression.Expression.new (graph.expression.ExpressionKind.Column
+      (graph.expression.ColumnReference.Unresolved
+      {
+        qualifier,
+        «name»,
+        plan_id,
+        is_metadata_column,
+        resolved_index := core.option.Option.None
+      })) origin
+  graph.builder.PlanGraph.add_expression self e
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_column]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 267:4-280:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_column
+  (self : graph.PlanGraph) (reference : graph.expression.ColumnReference)
+  (field : graph.deferred.Deferred graph.data_type.Field Unit)
+  (properties1 : graph.deferred.Deferred graph.expression.ExpressionProperties
+  Unit) (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  graph.builder.PlanGraph.add_expression self
+    {
+      kind := (graph.expression.ExpressionKind.Column reference),
+      field,
+      properties := properties1,
+      origin
+    }
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_unary]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 283:4-296:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_unary
+  (self : graph.PlanGraph) (operator : graph.expression.UnaryOperator)
+  (expression : graph.id.ExpressionId) (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let e ←
+    graph.expression.Expression.new (graph.expression.ExpressionKind.Unary
+      operator expression) origin
+  graph.builder.PlanGraph.add_expression self e
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_binary]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 299:4-314:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_binary
+  (self : graph.PlanGraph) (operator : graph.expression.BinaryOperator)
+  (left : graph.id.ExpressionId) (right : graph.id.ExpressionId)
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let e ←
+    graph.expression.Expression.new (graph.expression.ExpressionKind.Binary
+      operator left right) origin
+  graph.builder.PlanGraph.add_expression self e
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_cast]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 317:4-334:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_cast
+  (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
+  (target_type : graph.id.DataTypeId) (naming : graph.expression.CastNaming)
+  (is_try : Bool) (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let e ←
+    graph.expression.Expression.new (graph.expression.ExpressionKind.Cast
+      { expression, target_type, naming, is_try }) origin
+  graph.builder.PlanGraph.add_expression self e
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_typed_cast]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 337:4-358:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_typed_cast
+  (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
+  (target_type : graph.id.DataTypeId) (naming : graph.expression.CastNaming)
+  (is_try : Bool) (field : graph.data_type.Field)
+  (properties1 : graph.expression.ExpressionProperties)
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  graph.builder.PlanGraph.add_expression self
+    {
+      kind :=
+        (graph.expression.ExpressionKind.Cast
+          { expression, target_type, naming, is_try }),
+      field := (graph.deferred.Deferred.Ready field),
+      properties := (graph.deferred.Deferred.Ready properties1),
+      origin
+    }
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_case]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 361:4-376:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_case
+  (self : graph.PlanGraph) (operand : core.option.Option graph.id.ExpressionId)
+  (when_then : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (else_expr : core.option.Option graph.id.ExpressionId)
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let e ←
+    graph.expression.Expression.new (graph.expression.ExpressionKind.Case
+      { operand, when_then, else_expr }) origin
+  graph.builder.PlanGraph.add_expression self e
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_in_list]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 379:4-394:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_in_list
+  (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
+  (list : alloc.vec.Vec graph.id.ExpressionId) (negated : Bool)
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let e ←
+    graph.expression.Expression.new (graph.expression.ExpressionKind.InList
+      { expression, list, negated }) origin
+  graph.builder.PlanGraph.add_expression self e
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_like]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 397:4-418:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_like
+  (self : graph.PlanGraph) (expression : graph.id.ExpressionId)
+  (pattern : graph.id.ExpressionId) (negated : Bool)
+  (escape_char : core.option.Option Std.U32) (case_insensitive : Bool)
+  (is_similar_to : Bool) (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let e ←
+    graph.expression.Expression.new (graph.expression.ExpressionKind.Like
+      {
+        expression,
+        pattern,
+        negated,
+        escape_char,
+        case_insensitive,
+        is_similar_to
+      }) origin
+  graph.builder.PlanGraph.add_expression self e
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SortOrderExpr}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:16-145:21
+    Visibility: public -/
+def graph.expression.SortOrderExpr.Insts.CoreCloneClone.clone
+  (self : graph.expression.SortOrderExpr) :
+  RustM graph.expression.SortOrderExpr
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SortOrderExpr}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:16-145:21 -/
+@[reducible]
+impl_def graph.expression.SortOrderExpr.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.SortOrderExpr := {
+  clone := graph.expression.SortOrderExpr.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.SortOrderExpr.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_named_call]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 422:4-457:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_named_call
+  (self : graph.PlanGraph) («name» : alloc.vec.Vec graph.id.SymbolId)
+  (arguments : alloc.vec.Vec graph.expression.CallArgument)
+  (is_distinct : Bool) (is_user_defined : Bool)
+  (is_internal : core.option.Option Bool)
+  (ignore_nulls : core.option.Option Bool)
+  (filter : core.option.Option graph.id.ExpressionId)
+  (order_by : alloc.vec.Vec graph.expression.SortOrderExpr)
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let (r, self1) ← graph.builder.PlanGraph.allocate_site_id self
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.expression.SortOrderExpr.Insts.CoreCloneClone order_by
+    let e ←
+      graph.expression.Expression.new
+        (graph.expression.ExpressionKind.FunctionCall
+        {
+          site := val,
+          function :=
+            (graph.deferred.Deferred.Pending
+              {
+                «name»,
+                inline_id := core.option.Option.None,
+                inline_is_aggregate := false,
+                is_distinct,
+                is_user_defined,
+                is_internal,
+                ignore_nulls,
+                filter,
+                order_by := v
+              }),
+          arguments,
+          is_distinct,
+          ignore_nulls,
+          filter,
+          order_by
+        }) origin
+    graph.builder.PlanGraph.add_expression self1 e
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+        residual
+    ok (r1, self1)
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_inline_call]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 461:4-493:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_inline_call
+  (self : graph.PlanGraph) (display_name : graph.id.SymbolId)
+  (inline_id : Std.U32) (inline_is_aggregate : Bool)
+  (arguments : alloc.vec.Vec graph.expression.CallArgument)
+  (is_distinct : Bool) (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let (r, self1) ← graph.builder.PlanGraph.allocate_site_id self
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let y ←
+      lift (Std.Array.to_slice (Array.make 1#usize [ display_name ] : Array
+        graph.id.SymbolId 1#usize))
+    let ret ← alloc.slice.Slice.into_vec y
+    let v ← alloc.vec.Vec.new graph.expression.SortOrderExpr
+    let e ←
+      graph.expression.Expression.new
+        (graph.expression.ExpressionKind.FunctionCall
+        {
+          site := val,
+          function :=
+            (graph.deferred.Deferred.Pending
+              {
+                «name» := ret,
+                inline_id := (core.option.Option.Some inline_id),
+                inline_is_aggregate,
+                is_distinct,
+                is_user_defined := true,
+                is_internal := core.option.Option.None,
+                ignore_nulls := core.option.Option.None,
+                filter := core.option.Option.None,
+                order_by := v
+              }),
+          arguments,
+          is_distinct,
+          ignore_nulls := core.option.Option.None,
+          filter := core.option.Option.None,
+          order_by := v
+        }) origin
+    graph.builder.PlanGraph.add_expression self1 e
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+        residual
+    ok (r1, self1)
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_bound_call]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 497:4-524:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_bound_call
+  (self : graph.PlanGraph) (function_id : graph.id.FunctionId)
+  (arguments : alloc.vec.Vec graph.expression.CallArgument)
+  (is_distinct : Bool) (ignore_nulls : core.option.Option Bool)
+  (filter : core.option.Option graph.id.ExpressionId)
+  (order_by : alloc.vec.Vec graph.expression.SortOrderExpr)
+  (field : graph.data_type.Field)
+  (properties1 : graph.expression.ExpressionProperties)
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let (r, self1) ← graph.builder.PlanGraph.allocate_site_id self
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    graph.builder.PlanGraph.add_expression self1
+      {
+        kind :=
+          (graph.expression.ExpressionKind.FunctionCall
+            {
+              site := val,
+              function := (graph.deferred.Deferred.Ready function_id),
+              arguments,
+              is_distinct,
+              ignore_nulls,
+              filter,
+              order_by
+            }),
+        field := (graph.deferred.Deferred.Ready field),
+        properties := (graph.deferred.Deferred.Ready properties1),
+        origin
+      }
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+        residual
+    ok (r1, self1)
+
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::pure_total]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 412:4-418:5
+    Visibility: public -/
+def graph.expression.ExpressionProperties.pure_total
+  : RustM graph.expression.ExpressionProperties := do
+  ok { volatile := false, fallible := false, constant := false }
+
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::build_argument_slot]:
+    Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 527:4-539:5
+    Visibility: public -/
+def graph.builder.PlanGraph.build_argument_slot
+  (self : graph.PlanGraph) (index : Std.U32) (field : graph.data_type.Field)
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let ep ← graph.expression.ExpressionProperties.pure_total
+  graph.builder.PlanGraph.add_expression self
+    {
+      kind := (graph.expression.ExpressionKind.ArgumentSlot index),
+      field := (graph.deferred.Deferred.Ready field),
+      properties := (graph.deferred.Deferred.Ready ep),
+      origin
+    }
 
 /-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandEffect}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command.rs', lines 12:16-12:21
@@ -17341,7 +17779,7 @@ impl_def graph.command.CommandEffect.Insts.CoreCmpPartialEqCommandEffect :
 }
 
 /-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:16-74:21
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 76:16-76:21
     Visibility: public -/
 def graph.PlanRoot.Insts.CoreCloneClone.clone
   (self : graph.PlanRoot) : RustM graph.PlanRoot := do
@@ -17446,7 +17884,7 @@ impl_def graph.id.RelationId.Insts.CoreCmpPartialEqRelationId :
 }
 
 /-- [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanRoot> for sail_plan_core::graph::PlanRoot}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:29-74:38
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 76:29-76:38
     Visibility: public -/
 def graph.PlanRoot.Insts.CoreCmpPartialEqPlanRoot.eq
   (self : graph.PlanRoot) (other : graph.PlanRoot) : RustM Bool := do
@@ -17469,7 +17907,7 @@ def graph.PlanRoot.Insts.CoreCmpPartialEqPlanRoot.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanRoot> for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:29-74:38 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 76:29-76:38 -/
 @[reducible]
 impl_def graph.PlanRoot.Insts.CoreCmpPartialEqPlanRoot : core.cmp.PartialEq
   graph.PlanRoot graph.PlanRoot := {
@@ -18733,7 +19171,7 @@ def graph.compact.remap_pivot_values
   graph.compact.remap_pivot_values_loop iter expression_map remapped
 
 /-- [sail_plan_core::graph::compact::remap_surface_op]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 900:0-1107:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 903:0-1110:1 -/
 def graph.compact.remap_surface_op
   (op : graph.relation.surface.SurfaceRelationOp)
   (relation_map : Slice (core.option.Option graph.id.RelationId))
@@ -19357,7 +19795,7 @@ def graph.compact.remap_surface_op
         error.PlanError) residual
 
 /-- [sail_plan_core::graph::compact::remap_snapshot_selector]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 880:0-898:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 883:0-901:1 -/
 def graph.compact.remap_snapshot_selector
   (selector : graph.relation.scan.SnapshotSelector)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -19418,7 +19856,7 @@ impl_def graph.relation.scan.SourceOption.Insts.CoreCloneClone :
 }
 
 /-- [sail_plan_core::graph::compact::remap_source_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 833:0-878:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 836:0-881:1 -/
 def graph.compact.remap_source_syntax
   («syntax» : graph.relation.scan.SourceSyntax)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -19570,7 +20008,7 @@ def graph.compact.remap_wildcard_replaces
   graph.compact.remap_wildcard_replaces_loop iter expression_map remapped
 
 /-- [sail_plan_core::graph::compact::remap_wildcard_options]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 769:0-787:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 772:0-790:1 -/
 def graph.compact.remap_wildcard_options
   (options : graph.expression.WildcardOptions)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -19629,7 +20067,7 @@ def graph.compact.remap_wildcard_options
         error.PlanError) residual
 
 /-- [sail_plan_core::graph::compact::remap_select_item]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 789:0-820:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 792:0-823:1 -/
 def graph.compact.remap_select_item
   (item : graph.expression.SelectItem)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -19669,7 +20107,7 @@ def graph.compact.remap_select_item
   | graph.expression.SelectItem.Regex _ _ => ok (core.result.Result.Ok item)
 
 /-- [sail_plan_core::graph::compact::remap_select_items]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 827:4-831:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 830:4-834:1 -/
 @[rust_loop_body]
 def graph.compact.remap_select_items_loop.body
   (expression_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -19698,7 +20136,7 @@ def graph.compact.remap_select_items_loop.body
       ok (done r1)
 
 /-- [sail_plan_core::graph::compact::remap_select_items]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 827:4-831:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 830:4-834:1 -/
 @[rust_loop]
 def graph.compact.remap_select_items_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem)
@@ -19713,7 +20151,7 @@ def graph.compact.remap_select_items_loop
     (iter, remapped)
 
 /-- [sail_plan_core::graph::compact::remap_select_items]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 822:0-831:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 825:0-834:1 -/
 def graph.compact.remap_select_items
   (items : Slice graph.expression.SelectItem)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -19728,7 +20166,7 @@ def graph.compact.remap_select_items
   graph.compact.remap_select_items_loop iter expression_map remapped
 
 /-- [sail_plan_core::graph::compact::remap_pushed_filters]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 759:4-767:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 762:4-770:1 -/
 @[rust_loop_body]
 def graph.compact.remap_pushed_filters_loop.body
   (expression_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -19761,7 +20199,7 @@ def graph.compact.remap_pushed_filters_loop.body
       ok (done r1)
 
 /-- [sail_plan_core::graph::compact::remap_pushed_filters]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 759:4-767:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 762:4-770:1 -/
 @[rust_loop]
 def graph.compact.remap_pushed_filters_loop
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -19776,7 +20214,7 @@ def graph.compact.remap_pushed_filters_loop
     (iter, pushed)
 
 /-- [sail_plan_core::graph::compact::remap_pushed_filters]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 754:0-767:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 757:0-770:1 -/
 def graph.compact.remap_pushed_filters
   (filters : Slice graph.relation.scan.PushedFilter)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -20489,7 +20927,7 @@ def graph.compact.remap_join_keys
   graph.compact.remap_join_keys_loop iter expression_map remapped
 
 /-- [sail_plan_core::graph::compact::remap_relation]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 1109:0-1376:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 1112:0-1379:1 -/
 def graph.compact.remap_relation
   (relation : graph.relation.Relation)
   (relation_map : Slice (core.option.Option graph.id.RelationId))
@@ -22168,7 +22606,7 @@ def graph.id.LambdaId.Insts.CoreCloneClone.clone
   ok self
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaParam}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 321:16-321:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 325:16-325:21
     Visibility: public -/
 def graph.expression.LambdaParam.Insts.CoreCloneClone.clone
   (self : graph.expression.LambdaParam) :
@@ -22185,7 +22623,7 @@ def graph.expression.LambdaParam.Insts.CoreCloneClone.clone
   ok { «name» := v, id := li, field := d }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaParam}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 321:16-321:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 325:16-325:21 -/
 @[reducible]
 impl_def graph.expression.LambdaParam.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.LambdaParam := {
@@ -22390,7 +22828,7 @@ def graph.compact.remap_case_branches
   graph.compact.remap_case_branches_loop iter expression_map remapped
 
 /-- [sail_plan_core::graph::compact::remap_expression]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 556:0-752:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 556:0-755:1 -/
 def graph.compact.remap_expression
   (expression : graph.expression.Expression)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -23085,6 +23523,12 @@ def graph.compact.remap_expression
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
         graph.expression.Expression (core.convert.From.Blanket error.PlanError)
         residual
+  | graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let d ←
+      graph.deferred.Deferred.Insts.CoreCloneClone.clone
+        graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+        expression.field
+    ok (core.result.Result.Ok { expression with field := d })
   | graph.expression.ExpressionKind.Alias «alias» =>
     let r ←
       rewrite.expression.require_mapped_expression expression_map
@@ -23966,7 +24410,7 @@ def graph.symbol.SymbolTable.matches
       else core.str.Str.eq_ignore_ascii_case left_text right_text
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 644:4-651:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 649:4-656:1 -/
 @[rust_loop_body]
 def graph.compare.symbol_slices_match_loop.body
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
@@ -23987,7 +24431,7 @@ def graph.compare.symbol_slices_match_loop.body
   else ok (done true)
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 644:4-651:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 649:4-656:1 -/
 @[rust_loop]
 def graph.compare.symbol_slices_match_loop
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
@@ -24000,7 +24444,7 @@ def graph.compare.symbol_slices_match_loop
     i
 
 /-- [sail_plan_core::graph::compare::symbol_slices_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 634:0-651:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 639:0-656:1 -/
 def graph.compare.symbol_slices_match
   (graph1 : graph.PlanGraph) (qa : Slice graph.id.SymbolId)
   (qb : Slice graph.id.SymbolId) (case_sensitive : Bool) :
@@ -24014,7 +24458,7 @@ def graph.compare.symbol_slices_match
     graph.compare.symbol_slices_match_loop graph1 qa qb case_sensitive 0#usize
 
 /-- [sail_plan_core::graph::compare::compare_lambda_var_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 612:0-632:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 617:0-637:1 -/
 def graph.compare.compare_lambda_var_rhs
   (graph1 : graph.PlanGraph) (name_a : Slice graph.id.SymbolId)
   (id_a : core.option.Option graph.id.LambdaId)
@@ -24065,6 +24509,7 @@ def graph.compare.compare_lambda_var_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
   | graph.expression.ExpressionKind.Wildcard _ => ok false
   | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
   | graph.expression.ExpressionKind.Alias _ => ok false
   | graph.expression.ExpressionKind.MultiAlias _ => ok false
   | graph.expression.ExpressionKind.Between _ => ok false
@@ -24077,7 +24522,7 @@ def graph.compare.compare_lambda_var_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 602:4-610:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 607:4-615:1 -/
 @[rust_loop_body]
 def graph.compare.push_sort_order_pairs_loop.body
   (a : Slice graph.expression.SortOrderExpr)
@@ -24106,7 +24551,7 @@ def graph.compare.push_sort_order_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 602:4-610:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 607:4-615:1 -/
 @[rust_loop]
 def graph.compare.push_sort_order_pairs_loop
   (a : Slice graph.expression.SortOrderExpr)
@@ -24122,7 +24567,7 @@ def graph.compare.push_sort_order_pairs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::push_sort_order_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 593:0-610:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 598:0-615:1 -/
 def graph.compare.push_sort_order_pairs
   (a : Slice graph.expression.SortOrderExpr)
   (b : Slice graph.expression.SortOrderExpr)
@@ -24242,7 +24687,7 @@ impl_def graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame :
 }
 
 /-- [sail_plan_core::graph::compare::compare_optional_window_frame]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 574:0-576:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 579:0-581:1 -/
 def graph.compare.compare_optional_window_frame
   (a : core.option.Option graph.expression.WindowFrame)
   (b : core.option.Option graph.expression.WindowFrame) :
@@ -24252,7 +24697,7 @@ def graph.compare.compare_optional_window_frame
     graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame a b
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 560:12-563:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 565:12-568:13 -/
 @[rust_loop_body]
 def graph.compare.compare_window_spec_loop0.body
   (ca : alloc.vec.Vec graph.id.ExpressionId)
@@ -24280,7 +24725,7 @@ def graph.compare.compare_window_spec_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 560:12-563:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 565:12-568:13 -/
 @[rust_loop]
 def graph.compare.compare_window_spec_loop0
   (ca : alloc.vec.Vec graph.id.ExpressionId)
@@ -24295,7 +24740,7 @@ def graph.compare.compare_window_spec_loop0
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 565:12-568:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 570:12-573:13 -/
 @[rust_loop_body]
 def graph.compare.compare_window_spec_loop1.body
   (pa : alloc.vec.Vec graph.id.ExpressionId)
@@ -24323,7 +24768,7 @@ def graph.compare.compare_window_spec_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 565:12-568:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 570:12-573:13 -/
 @[rust_loop]
 def graph.compare.compare_window_spec_loop1
   (pa : alloc.vec.Vec graph.id.ExpressionId)
@@ -24338,7 +24783,7 @@ def graph.compare.compare_window_spec_loop1
     (stack, j)
 
 /-- [sail_plan_core::graph::compare::compare_window_spec]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 530:0-572:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 535:0-577:1 -/
 def graph.compare.compare_window_spec
   (sa : graph.expression.WindowSpec) (sb : graph.expression.WindowSpec)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -24386,7 +24831,7 @@ def graph.compare.compare_window_spec
             else ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_window_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 515:0-528:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 520:0-533:1 -/
 def graph.compare.compare_window_rhs
   (wa : graph.expression.WindowExpression)
   (b : graph.expression.ExpressionKind)
@@ -24424,6 +24869,7 @@ def graph.compare.compare_window_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -24436,7 +24882,7 @@ def graph.compare.compare_window_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::push_optional_expr_pair]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 578:0-591:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 583:0-596:1 -/
 def graph.compare.push_optional_expr_pair
   (a : core.option.Option graph.id.ExpressionId)
   (b : core.option.Option graph.id.ExpressionId)
@@ -24457,7 +24903,7 @@ def graph.compare.push_optional_expr_pair
       ok (true, stack1)
 
 /-- [sail_plan_core::graph::compare::optional_symbol_matches]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 497:0-513:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 502:0-518:1 -/
 def graph.compare.optional_symbol_matches
   (graph1 : graph.PlanGraph) (a : core.option.Option graph.id.SymbolId)
   (b : core.option.Option graph.id.SymbolId)
@@ -24481,7 +24927,7 @@ def graph.compare.optional_symbol_matches
         graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq sa sb
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 487:4-495:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 492:4-500:1 -/
 @[rust_loop_body]
 def graph.compare.push_call_argument_pairs_loop.body
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
@@ -24509,7 +24955,7 @@ def graph.compare.push_call_argument_pairs_loop.body
   else ok (done (true, stack))
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 487:4-495:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 492:4-500:1 -/
 @[rust_loop]
 def graph.compare.push_call_argument_pairs_loop
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
@@ -24526,7 +24972,7 @@ def graph.compare.push_call_argument_pairs_loop
     (stack, k)
 
 /-- [sail_plan_core::graph::compare::push_call_argument_pairs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 476:0-495:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 481:0-500:1 -/
 def graph.compare.push_call_argument_pairs
   (graph1 : graph.PlanGraph) (args_a : Slice graph.expression.CallArgument)
   (args_b : Slice graph.expression.CallArgument)
@@ -24585,37 +25031,46 @@ def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
   (other : graph.expression.FunctionSyntax) :
   RustM Bool
   := do
-  if self.is_distinct = other.is_distinct
+  if self.inline_is_aggregate = other.inline_is_aggregate
   then
-    if self.is_user_defined = other.is_user_defined
+    if self.is_distinct = other.is_distinct
     then
-      let b ←
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name 
-          other.name
-      if b
+      if self.is_user_defined = other.is_user_defined
       then
-        let b1 ←
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.Bool.Insts.CoreCmpPartialEqBool self.is_internal
-            other.is_internal
-        if b1
+        let b ←
+          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name
+            other.name
+        if b
         then
-          let b2 ←
+          let b1 ←
             core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
-              other.ignore_nulls
-          if b2
+              core.U32.Insts.CoreCmpPartialEqU32 self.inline_id other.inline_id
+          if b1
           then
-            let b3 ←
+            let b2 ←
               core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-                self.filter other.filter
-            if b3
+                core.Bool.Insts.CoreCmpPartialEqBool self.is_internal
+                other.is_internal
+            if b2
             then
-              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-                graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
-                self.order_by other.order_by
+              let b3 ←
+                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                  core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
+                  other.ignore_nulls
+              if b3
+              then
+                let b4 ←
+                  core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+                    self.filter other.filter
+                if b4
+                then
+                  alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                    graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
+                    self.order_by other.order_by
+                else ok false
+              else ok false
             else ok false
           else ok false
         else ok false
@@ -24693,7 +25148,7 @@ def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
   ok (self = other)
 
 /-- [sail_plan_core::graph::compare::function_definitions_match]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 460:0-474:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 465:0-479:1 -/
 def graph.compare.function_definitions_match
   (graph1 : graph.PlanGraph) (ida : graph.id.FunctionId)
   (idb : graph.id.FunctionId) :
@@ -24734,7 +25189,7 @@ def graph.compare.function_definitions_match
         else ok false
 
 /-- [sail_plan_core::graph::compare::compare_function_targets]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 436:0-458:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 439:0-463:1 -/
 def graph.compare.compare_function_targets
   (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
   (fb : graph.expression.FunctionCall)
@@ -24755,17 +25210,26 @@ def graph.compare.compare_function_targets
               sb.ignore_nulls
           if b
           then
-            if sa.is_user_defined = sb.is_user_defined
+            let b1 ←
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                core.U32.Insts.CoreCmpPartialEqU32 sa.inline_id sb.inline_id
+            if b1
             then
-              let b1 ←
-                core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                  core.Bool.Insts.CoreCmpPartialEqBool sa.is_internal
-                  sb.is_internal
-              if b1
+              if sa.inline_is_aggregate = sb.inline_is_aggregate
               then
-                let s ← alloc.vec.Vec.as_slice sa.name
-                let s1 ← alloc.vec.Vec.as_slice sb.name
-                graph.compare.symbol_slices_match graph1 s s1 false
+                if sa.is_user_defined = sb.is_user_defined
+                then
+                  let b2 ←
+                    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                      core.Bool.Insts.CoreCmpPartialEqBool sa.is_internal
+                      sb.is_internal
+                  if b2
+                  then
+                    let s ← alloc.vec.Vec.as_slice sa.name
+                    let s1 ← alloc.vec.Vec.as_slice sb.name
+                    graph.compare.symbol_slices_match graph1 s s1 false
+                  else ok false
+                else ok false
               else ok false
             else ok false
           else ok false
@@ -24781,7 +25245,7 @@ def graph.compare.compare_function_targets
       graph.compare.function_definitions_match graph1 ida idb
 
 /-- [sail_plan_core::graph::compare::compare_function_call_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 401:0-434:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 404:0-437:1 -/
 def graph.compare.compare_function_call_rhs
   (graph1 : graph.PlanGraph) (fa : graph.expression.FunctionCall)
   (b : graph.expression.ExpressionKind)
@@ -24854,6 +25318,7 @@ def graph.compare.compare_function_call_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -24866,7 +25331,7 @@ def graph.compare.compare_function_call_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_extract_value_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 383:0-399:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 386:0-402:1 -/
 def graph.compare.compare_extract_value_rhs
   (child_a : graph.id.ExpressionId) (ext_a : graph.id.ExpressionId)
   (b : graph.expression.ExpressionKind)
@@ -24900,6 +25365,7 @@ def graph.compare.compare_extract_value_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -24912,7 +25378,7 @@ def graph.compare.compare_extract_value_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_get_struct_field_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 358:0-381:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 361:0-384:1 -/
 def graph.compare.compare_get_struct_field_rhs
   (graph1 : graph.PlanGraph) (ga : graph.expression.GetStructField)
   (b : graph.expression.ExpressionKind)
@@ -24959,6 +25425,7 @@ def graph.compare.compare_get_struct_field_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -24971,7 +25438,7 @@ def graph.compare.compare_get_struct_field_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_like_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 338:0-356:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 341:0-359:1 -/
 def graph.compare.compare_like_rhs
   (la : graph.expression.LikeExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -25021,6 +25488,7 @@ def graph.compare.compare_like_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -25033,7 +25501,7 @@ def graph.compare.compare_like_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 331:4-334:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 334:4-337:5 -/
 @[rust_loop_body]
 def graph.compare.compare_in_list_rhs_loop.body
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -25061,7 +25529,7 @@ def graph.compare.compare_in_list_rhs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 331:4-334:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 334:4-337:5 -/
 @[rust_loop]
 def graph.compare.compare_in_list_rhs_loop
   (v : alloc.vec.Vec graph.id.ExpressionId)
@@ -25075,7 +25543,7 @@ def graph.compare.compare_in_list_rhs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_in_list_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 318:0-336:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 321:0-339:1 -/
 def graph.compare.compare_in_list_rhs
   (ia : graph.expression.InListExpression)
   (b : graph.expression.ExpressionKind)
@@ -25118,6 +25586,7 @@ def graph.compare.compare_in_list_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -25130,7 +25599,7 @@ def graph.compare.compare_in_list_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 310:4-314:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 313:4-317:5 -/
 @[rust_loop_body]
 def graph.compare.compare_case_rhs_loop.body
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -25159,7 +25628,7 @@ def graph.compare.compare_case_rhs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 310:4-314:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 313:4-317:5 -/
 @[rust_loop]
 def graph.compare.compare_case_rhs_loop
   (v : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
@@ -25174,7 +25643,7 @@ def graph.compare.compare_case_rhs_loop
     (stack, i)
 
 /-- [sail_plan_core::graph::compare::compare_case_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 292:0-316:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 295:0-319:1 -/
 def graph.compare.compare_case_rhs
   (ca : graph.expression.CaseExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -25224,6 +25693,7 @@ def graph.compare.compare_case_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -25236,7 +25706,7 @@ def graph.compare.compare_case_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
 
 /-- [sail_plan_core::graph::compare::compare_cast_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 277:0-290:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 280:0-293:1 -/
 def graph.compare.compare_cast_rhs
   (ca : graph.expression.CastExpression) (b : graph.expression.ExpressionKind)
   (stack : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId)) :
@@ -25278,6 +25748,7 @@ def graph.compare.compare_cast_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -25313,7 +25784,7 @@ impl_def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::compare_binary_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 254:0-275:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 257:0-278:1 -/
 def graph.compare.compare_binary_rhs
   (oa : graph.expression.BinaryOperator) (la : graph.id.ExpressionId)
   (ra : graph.id.ExpressionId) (b : graph.expression.ExpressionKind)
@@ -25354,6 +25825,7 @@ def graph.compare.compare_binary_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -25389,7 +25861,7 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator :
 }
 
 /-- [sail_plan_core::graph::compare::compare_unary_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 234:0-252:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 237:0-255:1 -/
 def graph.compare.compare_unary_rhs
   (oa : graph.expression.UnaryOperator) (ea : graph.id.ExpressionId)
   (b : graph.expression.ExpressionKind)
@@ -25428,6 +25900,7 @@ def graph.compare.compare_unary_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -25571,7 +26044,7 @@ impl_def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
 }
 
 /-- [sail_plan_core::graph::compare::compare_unresolved_columns]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 205:0-232:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 208:0-235:1 -/
 def graph.compare.compare_unresolved_columns
   (graph1 : graph.PlanGraph) (ua : graph.expression.UnresolvedColumn)
   (ub : graph.expression.UnresolvedColumn) (case_sensitive : Bool) :
@@ -25646,7 +26119,7 @@ def graph.compare.compare_unresolved_columns
   else ok false
 
 /-- [sail_plan_core::graph::compare::compare_column_syntax]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 188:0-203:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 191:0-206:1 -/
 def graph.compare.compare_column_syntax
   (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
   (cb : graph.expression.ColumnReference) (case_sensitive : Bool) :
@@ -25667,7 +26140,7 @@ def graph.compare.compare_column_syntax
       ca cb
 
 /-- [sail_plan_core::graph::compare::compare_column_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 171:0-186:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 174:0-189:1 -/
 def graph.compare.compare_column_rhs
   (graph1 : graph.PlanGraph) (ca : graph.expression.ColumnReference)
   (b : graph.expression.ExpressionKind)
@@ -25703,6 +26176,7 @@ def graph.compare.compare_column_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
   | graph.expression.ExpressionKind.Wildcard _ => ok false
   | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
   | graph.expression.ExpressionKind.Alias _ => ok false
   | graph.expression.ExpressionKind.MultiAlias _ => ok false
   | graph.expression.ExpressionKind.Between _ => ok false
@@ -26647,7 +27121,7 @@ impl_def graph.value.Value.Insts.CoreCmpPartialEqValue : core.cmp.PartialEq
 }
 
 /-- [sail_plan_core::graph::compare::compare_literal_rhs]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 157:0-169:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 160:0-172:1 -/
 def graph.compare.compare_literal_rhs
   (graph1 : graph.PlanGraph) (la : graph.value.TypedValue)
   (b : graph.expression.ExpressionKind) :
@@ -26697,6 +27171,7 @@ def graph.compare.compare_literal_rhs
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
   | graph.expression.ExpressionKind.Wildcard _ => ok false
   | graph.expression.ExpressionKind.TableArgument _ => ok false
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
   | graph.expression.ExpressionKind.Alias _ => ok false
   | graph.expression.ExpressionKind.MultiAlias _ => ok false
   | graph.expression.ExpressionKind.Between _ => ok false
@@ -26709,7 +27184,7 @@ def graph.compare.compare_literal_rhs
   | graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_core::graph::compare::compare_expression_kinds]:
-    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 116:0-155:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compare.rs', lines 116:0-158:1 -/
 def graph.compare.compare_expression_kinds
   (graph1 : graph.PlanGraph) (a : graph.expression.ExpressionKind)
   (b : graph.expression.ExpressionKind)
@@ -26755,6 +27230,7 @@ def graph.compare.compare_expression_kinds
     | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
     | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
     | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+    | graph.expression.ExpressionKind.ArgumentSlot _ => ok (false, stack)
     | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
     | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
     | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -26798,6 +27274,45 @@ def graph.compare.compare_expression_kinds
   | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
   | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
   | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+  | graph.expression.ExpressionKind.ArgumentSlot index =>
+    match b with
+    | graph.expression.ExpressionKind.Literal _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Column _ => ok (false, stack)
+    | graph.expression.ExpressionKind.OuterReference _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Unary _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Binary _ _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Cast _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Case _ => ok (false, stack)
+    | graph.expression.ExpressionKind.InList _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Like _ => ok (false, stack)
+    | graph.expression.ExpressionKind.GetStructField _ => ok (false, stack)
+    | graph.expression.ExpressionKind.ExtractValue _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.UpdateFields _ => ok (false, stack)
+    | graph.expression.ExpressionKind.FunctionCall _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Window _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Lambda _ => ok (false, stack)
+    | graph.expression.ExpressionKind.LambdaVariable _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.GroupingSet _ => ok (false, stack)
+    | graph.expression.ExpressionKind.ScalarSubquery _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Exists _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.InSubquery _ _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Wildcard _ => ok (false, stack)
+    | graph.expression.ExpressionKind.TableArgument _ => ok (false, stack)
+    | graph.expression.ExpressionKind.ArgumentSlot other =>
+      if index = other
+      then ok (true, stack)
+      else ok (false, stack)
+    | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
+    | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Between _ => ok (false, stack)
+    | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok (false, stack)
+    | graph.expression.ExpressionKind.Placeholder _ => ok (false, stack)
+    | graph.expression.ExpressionKind.DefaultColumnValue => ok (false, stack)
+    | graph.expression.ExpressionKind.IdentifierClause _ => ok (false, stack)
+    | graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok (false, stack)
+    | graph.expression.ExpressionKind.SortOrder _ => ok (false, stack)
   | graph.expression.ExpressionKind.Alias _ => ok (false, stack)
   | graph.expression.ExpressionKind.MultiAlias _ => ok (false, stack)
   | graph.expression.ExpressionKind.Between _ => ok (false, stack)
@@ -27019,6 +27534,9 @@ def graph.compare.expr_is_safe_to_share_loop.body
                     let visited2 := index_mut_back true
                     ok (visited2, expr.kind, false)
                   | graph.expression.ExpressionKind.TableArgument _ =>
+                    let visited2 := index_mut_back true
+                    ok (visited2, expr.kind, false)
+                  | graph.expression.ExpressionKind.ArgumentSlot _ =>
                     let visited2 := index_mut_back true
                     ok (visited2, expr.kind, false)
                   | graph.expression.ExpressionKind.Alias _ =>
@@ -27363,17 +27881,6 @@ impl_def graph.data_type.DataType.Insts.CoreCmpPartialEqDataType :
     graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
 }
 
-/-- [sail_plan_core::graph::data_type::{sail_plan_core::graph::data_type::Field}::new]:
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 137:4-144:5
-    Visibility: public -/
-def graph.data_type.Field.new
-  («name» : graph.id.SymbolId) (data_type : graph.id.DataTypeId)
-  (nullable : Bool) :
-  RustM graph.data_type.Field
-  := do
-  let m ← graph.metadata.Metadata.empty
-  ok { «name», data_type, nullable, metadata := m }
-
 /-- [sail_plan_core::graph::data_type::{sail_plan_core::graph::data_type::Field}::with_metadata]:
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 146:4-149:5
     Visibility: public -/
@@ -27461,297 +27968,310 @@ def graph.deferred.Deferred.as_pending
   | graph.deferred.Deferred.Pending value => ok (core.option.Option.Some value)
   | graph.deferred.Deferred.Ready _ => ok core.option.Option.None
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InputSlot}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 17:16-17:21 -/
-@[reducible]
-impl_def graph.expression.InputSlot.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.InputSlot := {
-  clone := graph.expression.InputSlot.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.InputSlot.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnresolvedColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 24:16-24:21 -/
-@[reducible]
-impl_def graph.expression.UnresolvedColumn.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.UnresolvedColumn := {
-  clone := graph.expression.UnresolvedColumn.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.UnresolvedColumn.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ColumnReference}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 34:16-34:21 -/
-@[reducible]
-impl_def graph.expression.ColumnReference.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.ColumnReference := {
-  clone := graph.expression.ColumnReference.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.ColumnReference.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:16-45:21
+/-- [sail_plan_core::graph::value::{impl core::clone::Clone for sail_plan_core::graph::value::TypedValue}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 53:16-53:21
     Visibility: public -/
-def graph.expression.UnaryOperator.Insts.CoreCloneClone.clone
-  (self : graph.expression.UnaryOperator) :
-  RustM graph.expression.UnaryOperator
+def graph.value.TypedValue.Insts.CoreCloneClone.clone
+  (self : graph.value.TypedValue) : RustM graph.value.TypedValue := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::LambdaId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1 -/
+@[reducible]
+impl_def graph.id.LambdaId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.LambdaId := {
+  clone := graph.id.LambdaId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.LambdaId.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::TemporalLiteralKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 348:16-348:21
+    Visibility: public -/
+def graph.expression.TemporalLiteralKind.Insts.CoreCloneClone.clone
+  (self : graph.expression.TemporalLiteralKind) :
+  RustM graph.expression.TemporalLiteralKind
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:16-45:21 -/
-@[reducible]
-impl_def graph.expression.UnaryOperator.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.UnaryOperator := {
-  clone := graph.expression.UnaryOperator.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.UnaryOperator.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:16-61:21
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SubqueryRefKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 340:16-340:21
     Visibility: public -/
-def graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
-  (self : graph.expression.BinaryOperator) :
-  RustM graph.expression.BinaryOperator
+def graph.expression.SubqueryRefKind.Insts.CoreCloneClone.clone
+  (self : graph.expression.SubqueryRefKind) :
+  RustM graph.expression.SubqueryRefKind
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:16-61:21 -/
-@[reducible]
-impl_def graph.expression.BinaryOperator.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.BinaryOperator := {
-  clone := graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.BinaryOperator.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperatorKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:16-89:21
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 333:16-333:21
     Visibility: public -/
-def graph.expression.BinaryOperatorKind.Insts.CoreCloneClone.clone
-  (self : graph.expression.BinaryOperatorKind) :
-  RustM graph.expression.BinaryOperatorKind
+def graph.expression.LambdaExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.LambdaExpression) :
+  RustM graph.expression.LambdaExpression
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.LambdaParam.Insts.CoreCloneClone self.parameters
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.body
+  ok { parameters := v, body := ei }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GroupingSetExpr}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 317:16-317:21
+    Visibility: public -/
+def graph.expression.GroupingSetExpr.Insts.CoreCloneClone.clone
+  (self : graph.expression.GroupingSetExpr) :
+  RustM graph.expression.GroupingSetExpr
+  := do
+  match self with
+  | graph.expression.GroupingSetExpr.Rollup __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
+    ok (graph.expression.GroupingSetExpr.Rollup v)
+  | graph.expression.GroupingSetExpr.Cube __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
+    ok (graph.expression.GroupingSetExpr.Cube v)
+  | graph.expression.GroupingSetExpr.GroupingSets __self_0 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        (alloc.vec.Vec.Insts.CoreCloneClone
+        graph.id.ExpressionId.Insts.CoreCloneClone) __self_0
+    ok (graph.expression.GroupingSetExpr.GroupingSets v)
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UpdateFields}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 309:16-309:21
+    Visibility: public -/
+def graph.expression.UpdateFields.Insts.CoreCloneClone.clone
+  (self : graph.expression.UpdateFields) :
+  RustM graph.expression.UpdateFields
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.struct_expr
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.field_path
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.value_expr
+  ok { struct_expr := ei, field_path := v, value_expr := o }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GetStructField}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 301:16-301:21
+    Visibility: public -/
+def graph.expression.GetStructField.Insts.CoreCloneClone.clone
+  (self : graph.expression.GetStructField) :
+  RustM graph.expression.GetStructField
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperatorKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:16-89:21 -/
-@[reducible]
-impl_def graph.expression.BinaryOperatorKind.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.BinaryOperatorKind := {
-  clone := graph.expression.BinaryOperatorKind.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.BinaryOperatorKind.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperatorKind> for sail_plan_core::graph::expression::BinaryOperatorKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:29-89:38
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LikeExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 290:16-290:21
     Visibility: public -/
-def
-  graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind.eq
-  (self : graph.expression.BinaryOperatorKind)
-  (other : graph.expression.BinaryOperatorKind) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperatorKind> for sail_plan_core::graph::expression::BinaryOperatorKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:29-89:38 -/
-@[reducible]
-impl_def
-  graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind
-  : core.cmp.PartialEq graph.expression.BinaryOperatorKind
-  graph.expression.BinaryOperatorKind := {
-  eq :=
-    graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastNaming}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:16-128:21
-    Visibility: public -/
-def graph.expression.CastNaming.Insts.CoreCloneClone.clone
-  (self : graph.expression.CastNaming) :
-  RustM graph.expression.CastNaming
+def graph.expression.LikeExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.LikeExpression) :
+  RustM graph.expression.LikeExpression
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastNaming}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:16-128:21 -/
-@[reducible]
-impl_def graph.expression.CastNaming.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.CastNaming := {
-  clone := graph.expression.CastNaming.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.CastNaming.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastNaming> for sail_plan_core::graph::expression::CastNaming}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:29-128:38
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InListExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 282:16-282:21
     Visibility: public -/
-def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
-  (self : graph.expression.CastNaming) (other : graph.expression.CastNaming) :
-  RustM Bool
+def graph.expression.InListExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.InListExpression) :
+  RustM graph.expression.InListExpression
   := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.list
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.negated
+  ok { expression := ei, list := v, negated := b }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastNaming> for sail_plan_core::graph::expression::CastNaming}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:29-128:38 -/
-@[reducible]
-impl_def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming :
-  core.cmp.PartialEq graph.expression.CastNaming graph.expression.CastNaming
-  := {
-  eq := graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:16-136:21
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CaseExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 274:16-274:21
     Visibility: public -/
-def graph.expression.CastExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.CastExpression) :
-  RustM graph.expression.CastExpression
+def graph.expression.CaseExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.CaseExpression) :
+  RustM graph.expression.CaseExpression
   := do
-  ok self
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.operand
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone
+      (graph.id.ExpressionId × graph.id.ExpressionId)) self.when_then
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.else_expr
+  ok { operand := o, when_then := v, else_expr := o1 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:16-136:21 -/
-@[reducible]
-impl_def graph.expression.CastExpression.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.CastExpression := {
-  clone := graph.expression.CastExpression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.CastExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastExpression> for sail_plan_core::graph::expression::CastExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:29-136:38
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 265:16-265:21
     Visibility: public -/
-def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression.eq
-  (self : graph.expression.CastExpression)
-  (other : graph.expression.CastExpression) :
-  RustM Bool
-  := do
-  if self.is_try = other.is_try
-  then
-    let b ←
-      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-        self.expression other.expression
-    if b
-    then
-      let b1 ←
-        graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-          self.target_type other.target_type
-      if b1
-      then
-        graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
-          self.naming other.naming
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastExpression> for sail_plan_core::graph::expression::CastExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:29-136:38 -/
-@[reducible]
-impl_def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression :
-  core.cmp.PartialEq graph.expression.CastExpression
-  graph.expression.CastExpression := {
-  eq := graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SortOrderExpr}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:16-145:21
-    Visibility: public -/
-def graph.expression.SortOrderExpr.Insts.CoreCloneClone.clone
-  (self : graph.expression.SortOrderExpr) :
-  RustM graph.expression.SortOrderExpr
+def graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
+  (self : graph.expression.BetweenSyntax) :
+  RustM graph.expression.BetweenSyntax
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SortOrderExpr}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:16-145:21 -/
-@[reducible]
-impl_def graph.expression.SortOrderExpr.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.SortOrderExpr := {
-  clone := graph.expression.SortOrderExpr.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.SortOrderExpr.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:16-155:21
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::MultiAliasSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 257:16-257:21
     Visibility: public -/
-def graph.expression.WindowFrameKind.Insts.CoreCloneClone.clone
-  (self : graph.expression.WindowFrameKind) :
-  RustM graph.expression.WindowFrameKind
+def graph.expression.MultiAliasSyntax.Insts.CoreCloneClone.clone
+  (self : graph.expression.MultiAliasSyntax) :
+  RustM graph.expression.MultiAliasSyntax
   := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.names
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
+  ok { expression := ei, names := v, metadata := o }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 249:16-249:21
+    Visibility: public -/
+def graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
+  (self : graph.expression.AliasSyntax) :
+  RustM graph.expression.AliasSyntax
+  := do
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.name
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
+  ok { expression := ei, «name» := si, metadata := o }
+
+/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1
+    Visibility: public -/
+def graph.id.FunctionId.Insts.CoreCloneClone.clone
+  (self : graph.id.FunctionId) : RustM graph.id.FunctionId := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:16-155:21 -/
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
 @[reducible]
-impl_def graph.expression.WindowFrameKind.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.WindowFrameKind := {
-  clone := graph.expression.WindowFrameKind.Insts.CoreCloneClone.clone
+impl_def graph.id.FunctionId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.FunctionId := {
+  clone := graph.id.FunctionId.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WindowFrameKind.Insts.CoreCloneClone
+    graph.id.FunctionId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:29-155:38 -/
-@[reducible]
-impl_def graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind
-  : core.cmp.PartialEq graph.expression.WindowFrameKind
-  graph.expression.WindowFrameKind := {
-  eq :=
-    graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameBoundary}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:16-162:21
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 230:16-230:21
     Visibility: public -/
-def graph.expression.WindowFrameBoundary.Insts.CoreCloneClone.clone
-  (self : graph.expression.WindowFrameBoundary) :
-  RustM graph.expression.WindowFrameBoundary
+def graph.expression.CallArgument.Insts.CoreCloneClone.clone
+  (self : graph.expression.CallArgument) :
+  RustM graph.expression.CallArgument
   := do
-  ok self
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.name
+  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
+  ok { «name» := o, expression := ei }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameBoundary}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:16-162:21 -/
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 230:16-230:21 -/
 @[reducible]
-impl_def graph.expression.WindowFrameBoundary.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.WindowFrameBoundary := {
-  clone := graph.expression.WindowFrameBoundary.Insts.CoreCloneClone.clone
+impl_def graph.expression.CallArgument.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.CallArgument := {
+  clone := graph.expression.CallArgument.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WindowFrameBoundary.Insts.CoreCloneClone
+    graph.expression.CallArgument.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameBoundary> for sail_plan_core::graph::expression::WindowFrameBoundary}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:29-162:38 -/
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:16-200:21
+    Visibility: public -/
+def graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
+  (self : graph.expression.FunctionSyntax) :
+  RustM graph.expression.FunctionSyntax
+  := do
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.name
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone core.U32.Insts.CoreCloneClone
+      self.inline_id
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.inline_is_aggregate
+  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
+  let b2 ← core.Bool.Insts.CoreCloneClone.clone self.is_user_defined
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      core.Bool.Insts.CoreCloneClone self.is_internal
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      core.Bool.Insts.CoreCloneClone self.ignore_nulls
+  let o3 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.SortOrderExpr.Insts.CoreCloneClone self.order_by
+  ok
+    {
+      «name» := v,
+      inline_id := o,
+      inline_is_aggregate := b,
+      is_distinct := b1,
+      is_user_defined := b2,
+      is_internal := o1,
+      ignore_nulls := o2,
+      filter := o3,
+      order_by := v1
+    }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:16-200:21 -/
 @[reducible]
-impl_def
-  graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary
-  : core.cmp.PartialEq graph.expression.WindowFrameBoundary
-  graph.expression.WindowFrameBoundary := {
-  eq :=
-    graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary
+impl_def graph.expression.FunctionSyntax.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.FunctionSyntax := {
+  clone := graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.FunctionSyntax.Insts.CoreCloneClone
 }
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 237:16-237:21
+    Visibility: public -/
+def graph.expression.FunctionCall.Insts.CoreCloneClone.clone
+  (self : graph.expression.FunctionCall) :
+  RustM graph.expression.FunctionCall
+  := do
+  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
+  let d ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.id.FunctionId.Insts.CoreCloneClone
+      graph.expression.FunctionSyntax.Insts.CoreCloneClone self.function
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.CallArgument.Insts.CoreCloneClone self.arguments
+  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      core.Bool.Insts.CoreCloneClone self.ignore_nulls
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.SortOrderExpr.Insts.CoreCloneClone self.order_by
+  ok
+    {
+      site := si,
+      function := d,
+      arguments := v,
+      is_distinct := b,
+      ignore_nulls := o,
+      filter := o1,
+      order_by := v1
+    }
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrame}::clone]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 173:16-173:21
@@ -27798,75 +28318,6 @@ def graph.expression.WindowSpec.Insts.CoreCloneClone.clone
         graph.expression.WindowFrame.Insts.CoreCloneClone __self_3
     ok (graph.expression.WindowSpec.Inline v v1 v2 o)
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowSpec}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 181:16-181:21 -/
-@[reducible]
-impl_def graph.expression.WindowSpec.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.WindowSpec := {
-  clone := graph.expression.WindowSpec.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WindowSpec.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowSpec> for sail_plan_core::graph::expression::WindowSpec}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 181:23-181:32
-    Visibility: public -/
-def graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec.eq
-  (self : graph.expression.WindowSpec) (other : graph.expression.WindowSpec) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.expression.WindowSpec.Named __self_0 =>
-      match other with
-      | graph.expression.WindowSpec.Named __arg1_0 =>
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq __self_0 __arg1_0
-      | graph.expression.WindowSpec.Inline _ _ _ _ => fail panic
-    | graph.expression.WindowSpec.Inline __self_0 __self_1 __self_2 __self_3 =>
-      match other with
-      | graph.expression.WindowSpec.Named _ => fail panic
-      | graph.expression.WindowSpec.Inline __arg1_0 __arg1_1 __arg1_2 __arg1_3
-        =>
-        let b ←
-          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-            graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_0
-            __arg1_0
-        if b
-        then
-          let b1 ←
-            alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-              graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_1
-              __arg1_1
-          if b1
-          then
-            let b2 ←
-              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-                graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
-                __self_2 __arg1_2
-            if b2
-            then
-              core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame
-                __self_3 __arg1_3
-            else ok false
-          else ok false
-        else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowSpec> for sail_plan_core::graph::expression::WindowSpec}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 181:23-181:32 -/
-@[reducible]
-impl_def graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec :
-  core.cmp.PartialEq graph.expression.WindowSpec graph.expression.WindowSpec
-  := {
-  eq := graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowExpression}::clone]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 193:16-193:21
     Visibility: public -/
@@ -27878,1446 +28329,35 @@ def graph.expression.WindowExpression.Insts.CoreCloneClone.clone
   let ws ← graph.expression.WindowSpec.Insts.CoreCloneClone.clone self.spec
   ok { function := ei, spec := ws }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 193:16-193:21 -/
-@[reducible]
-impl_def graph.expression.WindowExpression.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.WindowExpression := {
-  clone := graph.expression.WindowExpression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WindowExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowExpression> for sail_plan_core::graph::expression::WindowExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 193:23-193:32
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:16-136:21
     Visibility: public -/
-def graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression.eq
-  (self : graph.expression.WindowExpression)
-  (other : graph.expression.WindowExpression) :
-  RustM Bool
-  := do
-  let b ←
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.function
-      other.function
-  if b
-  then
-    graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec.eq self.spec
-      other.spec
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowExpression> for sail_plan_core::graph::expression::WindowExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 193:23-193:32 -/
-@[reducible]
-impl_def
-  graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression :
-  core.cmp.PartialEq graph.expression.WindowExpression
-  graph.expression.WindowExpression := {
-  eq :=
-    graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:16-200:21
-    Visibility: public -/
-def graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.FunctionSyntax) :
-  RustM graph.expression.FunctionSyntax
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.name
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
-  let b1 ← core.Bool.Insts.CoreCloneClone.clone self.is_user_defined
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      core.Bool.Insts.CoreCloneClone self.is_internal
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      core.Bool.Insts.CoreCloneClone self.ignore_nulls
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.SortOrderExpr.Insts.CoreCloneClone self.order_by
-  ok
-    {
-      «name» := v,
-      is_distinct := b,
-      is_user_defined := b1,
-      is_internal := o,
-      ignore_nulls := o1,
-      filter := o2,
-      order_by := v1
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:16-200:21 -/
-@[reducible]
-impl_def graph.expression.FunctionSyntax.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.FunctionSyntax := {
-  clone := graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.FunctionSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::FunctionSyntax}::simple]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 212:4-222:5
-    Visibility: public -/
-def graph.expression.FunctionSyntax.simple
-  («name» : alloc.vec.Vec graph.id.SymbolId) (is_distinct : Bool) :
-  RustM graph.expression.FunctionSyntax
-  := do
-  let v ← alloc.vec.Vec.new graph.expression.SortOrderExpr
-  ok
-    {
-      «name»,
-      is_distinct,
-      is_user_defined := false,
-      is_internal := core.option.Option.None,
-      ignore_nulls := core.option.Option.None,
-      filter := core.option.Option.None,
-      order_by := v
-    }
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 226:16-226:21
-    Visibility: public -/
-def graph.expression.CallArgument.Insts.CoreCloneClone.clone
-  (self : graph.expression.CallArgument) :
-  RustM graph.expression.CallArgument
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.name
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  ok { «name» := o, expression := ei }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 226:16-226:21 -/
-@[reducible]
-impl_def graph.expression.CallArgument.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.CallArgument := {
-  clone := graph.expression.CallArgument.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.CallArgument.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 226:23-226:32
-    Visibility: public -/
-def graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument.eq
-  (self : graph.expression.CallArgument)
-  (other : graph.expression.CallArgument) :
-  RustM Bool
-  := do
-  let b ←
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq
-      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name other.name
-  if b
-  then
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.expression
-      other.expression
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 226:23-226:32 -/
-@[reducible]
-impl_def graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument :
-  core.cmp.PartialEq graph.expression.CallArgument
-  graph.expression.CallArgument := {
-  eq := graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument
-}
-
-/-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1
-    Visibility: public -/
-def graph.id.FunctionId.Insts.CoreCloneClone.clone
-  (self : graph.id.FunctionId) : RustM graph.id.FunctionId := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
-@[reducible]
-impl_def graph.id.FunctionId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.FunctionId := {
-  clone := graph.id.FunctionId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.FunctionId.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 233:16-233:21
-    Visibility: public -/
-def graph.expression.FunctionCall.Insts.CoreCloneClone.clone
-  (self : graph.expression.FunctionCall) :
-  RustM graph.expression.FunctionCall
-  := do
-  let si ← graph.id.SiteId.Insts.CoreCloneClone.clone self.site
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.id.FunctionId.Insts.CoreCloneClone
-      graph.expression.FunctionSyntax.Insts.CoreCloneClone self.function
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.CallArgument.Insts.CoreCloneClone self.arguments
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.is_distinct
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      core.Bool.Insts.CoreCloneClone self.ignore_nulls
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.filter
-  let v1 ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.SortOrderExpr.Insts.CoreCloneClone self.order_by
-  ok
-    {
-      site := si,
-      function := d,
-      arguments := v,
-      is_distinct := b,
-      ignore_nulls := o,
-      filter := o1,
-      order_by := v1
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 233:16-233:21 -/
-@[reducible]
-impl_def graph.expression.FunctionCall.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.FunctionCall := {
-  clone := graph.expression.FunctionCall.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.FunctionCall.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::FunctionId> for sail_plan_core::graph::id::FunctionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
-@[reducible]
-impl_def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId :
-  core.cmp.PartialEq graph.id.FunctionId graph.id.FunctionId := {
-  eq := graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionCall> for sail_plan_core::graph::expression::FunctionCall}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 233:23-233:32
-    Visibility: public -/
-def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall.eq
-  (self : graph.expression.FunctionCall)
-  (other : graph.expression.FunctionCall) :
-  RustM Bool
-  := do
-  if self.is_distinct = other.is_distinct
-  then
-    let b ←
-      graph.id.SiteId.Insts.CoreCmpPartialEqSiteId.eq self.site other.site
-    if b
-    then
-      let b1 ←
-        graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
-          graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId
-          graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax
-          self.function other.function
-      if b1
-      then
-        let b2 ←
-          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-            graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument
-            self.arguments other.arguments
-        if b2
-        then
-          let b3 ←
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
-              other.ignore_nulls
-          if b3
-          then
-            let b4 ←
-              core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-                self.filter other.filter
-            if b4
-            then
-              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-                graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
-                self.order_by other.order_by
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionCall> for sail_plan_core::graph::expression::FunctionCall}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 233:23-233:32 -/
-@[reducible]
-impl_def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall :
-  core.cmp.PartialEq graph.expression.FunctionCall
-  graph.expression.FunctionCall := {
-  eq := graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 245:16-245:21
-    Visibility: public -/
-def graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.AliasSyntax) :
-  RustM graph.expression.AliasSyntax
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone self.name
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
-  ok { expression := ei, «name» := si, metadata := o }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 245:16-245:21 -/
-@[reducible]
-impl_def graph.expression.AliasSyntax.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.AliasSyntax := {
-  clone := graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.AliasSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::AliasSyntax> for sail_plan_core::graph::expression::AliasSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 245:23-245:32
-    Visibility: public -/
-def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax.eq
-  (self : graph.expression.AliasSyntax) (other : graph.expression.AliasSyntax)
-  :
-  RustM Bool
-  := do
-  let b ←
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.expression
-      other.expression
-  if b
-  then
-    let b1 ←
-      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name other.name
-    if b1
-    then
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq
-        graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata self.metadata
-        other.metadata
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::AliasSyntax> for sail_plan_core::graph::expression::AliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 245:23-245:32 -/
-@[reducible]
-impl_def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax :
-  core.cmp.PartialEq graph.expression.AliasSyntax graph.expression.AliasSyntax
-  := {
-  eq := graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::MultiAliasSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 253:16-253:21
-    Visibility: public -/
-def graph.expression.MultiAliasSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.MultiAliasSyntax) :
-  RustM graph.expression.MultiAliasSyntax
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.names
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.metadata.Metadata.Insts.CoreCloneClone self.metadata
-  ok { expression := ei, names := v, metadata := o }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::MultiAliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 253:16-253:21 -/
-@[reducible]
-impl_def graph.expression.MultiAliasSyntax.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.MultiAliasSyntax := {
-  clone := graph.expression.MultiAliasSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.MultiAliasSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::MultiAliasSyntax> for sail_plan_core::graph::expression::MultiAliasSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 253:23-253:32
-    Visibility: public -/
-def graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax.eq
-  (self : graph.expression.MultiAliasSyntax)
-  (other : graph.expression.MultiAliasSyntax) :
-  RustM Bool
-  := do
-  let b ←
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.expression
-      other.expression
-  if b
-  then
-    let b1 ←
-      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.names other.names
-    if b1
-    then
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq
-        graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata self.metadata
-        other.metadata
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::MultiAliasSyntax> for sail_plan_core::graph::expression::MultiAliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 253:23-253:32 -/
-@[reducible]
-impl_def
-  graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax :
-  core.cmp.PartialEq graph.expression.MultiAliasSyntax
-  graph.expression.MultiAliasSyntax := {
-  eq :=
-    graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 261:16-261:21
-    Visibility: public -/
-def graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
-  (self : graph.expression.BetweenSyntax) :
-  RustM graph.expression.BetweenSyntax
+def graph.expression.CastExpression.Insts.CoreCloneClone.clone
+  (self : graph.expression.CastExpression) :
+  RustM graph.expression.CastExpression
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 261:16-261:21 -/
-@[reducible]
-impl_def graph.expression.BetweenSyntax.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.BetweenSyntax := {
-  clone := graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.BetweenSyntax.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BetweenSyntax> for sail_plan_core::graph::expression::BetweenSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 261:29-261:38
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:16-61:21
     Visibility: public -/
-def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax.eq
-  (self : graph.expression.BetweenSyntax)
-  (other : graph.expression.BetweenSyntax) :
-  RustM Bool
-  := do
-  if self.negated = other.negated
-  then
-    let b ←
-      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-        self.expression other.expression
-    if b
-    then
-      let b1 ←
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.low
-          other.low
-      if b1
-      then
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.high
-          other.high
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BetweenSyntax> for sail_plan_core::graph::expression::BetweenSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 261:29-261:38 -/
-@[reducible]
-impl_def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax :
-  core.cmp.PartialEq graph.expression.BetweenSyntax
-  graph.expression.BetweenSyntax := {
-  eq := graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CaseExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 270:16-270:21
-    Visibility: public -/
-def graph.expression.CaseExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.CaseExpression) :
-  RustM graph.expression.CaseExpression
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.operand
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone (BuiltinClone
-      (graph.id.ExpressionId × graph.id.ExpressionId)) self.when_then
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.else_expr
-  ok { operand := o, when_then := v, else_expr := o1 }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CaseExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 270:16-270:21 -/
-@[reducible]
-impl_def graph.expression.CaseExpression.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.CaseExpression := {
-  clone := graph.expression.CaseExpression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.CaseExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CaseExpression> for sail_plan_core::graph::expression::CaseExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 270:23-270:32
-    Visibility: public -/
-def graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression.eq
-  (self : graph.expression.CaseExpression)
-  (other : graph.expression.CaseExpression) :
-  RustM Bool
-  := do
-  let b ←
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq
-      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId self.operand
-      other.operand
-  if b
-  then
-    let b1 ←
-      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-        (core.Pair.Insts.CoreCmpPartialEqPair
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId)
-        self.when_then other.when_then
-    if b1
-    then
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId self.else_expr
-        other.else_expr
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CaseExpression> for sail_plan_core::graph::expression::CaseExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 270:23-270:32 -/
-@[reducible]
-impl_def graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression :
-  core.cmp.PartialEq graph.expression.CaseExpression
-  graph.expression.CaseExpression := {
-  eq := graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InListExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 278:16-278:21
-    Visibility: public -/
-def graph.expression.InListExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.InListExpression) :
-  RustM graph.expression.InListExpression
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.expression
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.list
-  let b ← core.Bool.Insts.CoreCloneClone.clone self.negated
-  ok { expression := ei, list := v, negated := b }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InListExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 278:16-278:21 -/
-@[reducible]
-impl_def graph.expression.InListExpression.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.InListExpression := {
-  clone := graph.expression.InListExpression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.InListExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InListExpression> for sail_plan_core::graph::expression::InListExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 278:23-278:32
-    Visibility: public -/
-def graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression.eq
-  (self : graph.expression.InListExpression)
-  (other : graph.expression.InListExpression) :
-  RustM Bool
-  := do
-  if self.negated = other.negated
-  then
-    let b ←
-      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-        self.expression other.expression
-    if b
-    then
-      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId self.list
-        other.list
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InListExpression> for sail_plan_core::graph::expression::InListExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 278:23-278:32 -/
-@[reducible]
-impl_def
-  graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression :
-  core.cmp.PartialEq graph.expression.InListExpression
-  graph.expression.InListExpression := {
-  eq :=
-    graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LikeExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:16-286:21
-    Visibility: public -/
-def graph.expression.LikeExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.LikeExpression) :
-  RustM graph.expression.LikeExpression
+def graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
+  (self : graph.expression.BinaryOperator) :
+  RustM graph.expression.BinaryOperator
   := do
   ok self
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LikeExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:16-286:21 -/
-@[reducible]
-impl_def graph.expression.LikeExpression.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.LikeExpression := {
-  clone := graph.expression.LikeExpression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.LikeExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LikeExpression> for sail_plan_core::graph::expression::LikeExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:29-286:38
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:16-45:21
     Visibility: public -/
-def graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression.eq
-  (self : graph.expression.LikeExpression)
-  (other : graph.expression.LikeExpression) :
-  RustM Bool
-  := do
-  if self.negated = other.negated
-  then
-    if self.case_insensitive = other.case_insensitive
-    then
-      if self.is_similar_to = other.is_similar_to
-      then
-        let b ←
-          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-            self.expression other.expression
-        if b
-        then
-          let b1 ←
-            graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-              self.pattern other.pattern
-          if b1
-          then
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              core.U32.Insts.CoreCmpPartialEqU32 self.escape_char
-              other.escape_char
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LikeExpression> for sail_plan_core::graph::expression::LikeExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 286:29-286:38 -/
-@[reducible]
-impl_def graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression :
-  core.cmp.PartialEq graph.expression.LikeExpression
-  graph.expression.LikeExpression := {
-  eq := graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GetStructField}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 297:16-297:21
-    Visibility: public -/
-def graph.expression.GetStructField.Insts.CoreCloneClone.clone
-  (self : graph.expression.GetStructField) :
-  RustM graph.expression.GetStructField
+def graph.expression.UnaryOperator.Insts.CoreCloneClone.clone
+  (self : graph.expression.UnaryOperator) :
+  RustM graph.expression.UnaryOperator
   := do
   ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GetStructField}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 297:16-297:21 -/
-@[reducible]
-impl_def graph.expression.GetStructField.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.GetStructField := {
-  clone := graph.expression.GetStructField.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.GetStructField.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GetStructField> for sail_plan_core::graph::expression::GetStructField}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 297:29-297:38
-    Visibility: public -/
-def graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField.eq
-  (self : graph.expression.GetStructField)
-  (other : graph.expression.GetStructField) :
-  RustM Bool
-  := do
-  if self.field_index = other.field_index
-  then
-    let b ←
-      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-        self.expression other.expression
-    if b
-    then
-      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.field_name
-        other.field_name
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GetStructField> for sail_plan_core::graph::expression::GetStructField}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 297:29-297:38 -/
-@[reducible]
-impl_def graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField :
-  core.cmp.PartialEq graph.expression.GetStructField
-  graph.expression.GetStructField := {
-  eq := graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UpdateFields}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 305:16-305:21
-    Visibility: public -/
-def graph.expression.UpdateFields.Insts.CoreCloneClone.clone
-  (self : graph.expression.UpdateFields) :
-  RustM graph.expression.UpdateFields
-  := do
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.struct_expr
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.field_path
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.ExpressionId.Insts.CoreCloneClone self.value_expr
-  ok { struct_expr := ei, field_path := v, value_expr := o }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UpdateFields}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 305:16-305:21 -/
-@[reducible]
-impl_def graph.expression.UpdateFields.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.UpdateFields := {
-  clone := graph.expression.UpdateFields.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.UpdateFields.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UpdateFields> for sail_plan_core::graph::expression::UpdateFields}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 305:23-305:32
-    Visibility: public -/
-def graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields.eq
-  (self : graph.expression.UpdateFields)
-  (other : graph.expression.UpdateFields) :
-  RustM Bool
-  := do
-  let b ←
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-      self.struct_expr other.struct_expr
-  if b
-  then
-    let b1 ←
-      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.field_path
-        other.field_path
-    if b1
-    then
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq
-        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-        self.value_expr other.value_expr
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UpdateFields> for sail_plan_core::graph::expression::UpdateFields}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 305:23-305:32 -/
-@[reducible]
-impl_def graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields :
-  core.cmp.PartialEq graph.expression.UpdateFields
-  graph.expression.UpdateFields := {
-  eq := graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GroupingSetExpr}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 313:16-313:21
-    Visibility: public -/
-def graph.expression.GroupingSetExpr.Insts.CoreCloneClone.clone
-  (self : graph.expression.GroupingSetExpr) :
-  RustM graph.expression.GroupingSetExpr
-  := do
-  match self with
-  | graph.expression.GroupingSetExpr.Rollup __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
-    ok (graph.expression.GroupingSetExpr.Rollup v)
-  | graph.expression.GroupingSetExpr.Cube __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.ExpressionId.Insts.CoreCloneClone __self_0
-    ok (graph.expression.GroupingSetExpr.Cube v)
-  | graph.expression.GroupingSetExpr.GroupingSets __self_0 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        (alloc.vec.Vec.Insts.CoreCloneClone
-        graph.id.ExpressionId.Insts.CoreCloneClone) __self_0
-    ok (graph.expression.GroupingSetExpr.GroupingSets v)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GroupingSetExpr}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 313:16-313:21 -/
-@[reducible]
-impl_def graph.expression.GroupingSetExpr.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.GroupingSetExpr := {
-  clone := graph.expression.GroupingSetExpr.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.GroupingSetExpr.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GroupingSetExpr> for sail_plan_core::graph::expression::GroupingSetExpr}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 313:23-313:32
-    Visibility: public -/
-def graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr.eq
-  (self : graph.expression.GroupingSetExpr)
-  (other : graph.expression.GroupingSetExpr) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.expression.GroupingSetExpr.Rollup __self_0 =>
-      match other with
-      | graph.expression.GroupingSetExpr.Rollup __arg1_0 =>
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_0
-          __arg1_0
-      | graph.expression.GroupingSetExpr.Cube _ => fail panic
-      | graph.expression.GroupingSetExpr.GroupingSets _ => fail panic
-    | graph.expression.GroupingSetExpr.Cube __self_0 =>
-      match other with
-      | graph.expression.GroupingSetExpr.Rollup _ => fail panic
-      | graph.expression.GroupingSetExpr.Cube __arg1_0 =>
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_0
-          __arg1_0
-      | graph.expression.GroupingSetExpr.GroupingSets _ => fail panic
-    | graph.expression.GroupingSetExpr.GroupingSets __self_0 =>
-      match other with
-      | graph.expression.GroupingSetExpr.Rollup _ => fail panic
-      | graph.expression.GroupingSetExpr.Cube _ => fail panic
-      | graph.expression.GroupingSetExpr.GroupingSets __arg1_0 =>
-        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-          (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
-          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId) __self_0
-          __arg1_0
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GroupingSetExpr> for sail_plan_core::graph::expression::GroupingSetExpr}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 313:23-313:32 -/
-@[reducible]
-impl_def graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr
-  : core.cmp.PartialEq graph.expression.GroupingSetExpr
-  graph.expression.GroupingSetExpr := {
-  eq :=
-    graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaParam> for sail_plan_core::graph::expression::LambdaParam}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 321:23-321:32
-    Visibility: public -/
-def graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam.eq
-  (self : graph.expression.LambdaParam) (other : graph.expression.LambdaParam)
-  :
-  RustM Bool
-  := do
-  let b ←
-    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name other.name
-  if b
-  then
-    let b1 ←
-      graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId.eq self.id other.id
-    if b1
-    then
-      graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
-        graph.data_type.Field.Insts.CoreCmpPartialEqField
-        core.Tuple.Insts.CoreCmpPartialEqTuple self.field other.field
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaParam> for sail_plan_core::graph::expression::LambdaParam}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 321:23-321:32 -/
-@[reducible]
-impl_def graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam :
-  core.cmp.PartialEq graph.expression.LambdaParam graph.expression.LambdaParam
-  := {
-  eq := graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 329:16-329:21
-    Visibility: public -/
-def graph.expression.LambdaExpression.Insts.CoreCloneClone.clone
-  (self : graph.expression.LambdaExpression) :
-  RustM graph.expression.LambdaExpression
-  := do
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      graph.expression.LambdaParam.Insts.CoreCloneClone self.parameters
-  let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone self.body
-  ok { parameters := v, body := ei }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 329:16-329:21 -/
-@[reducible]
-impl_def graph.expression.LambdaExpression.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.LambdaExpression := {
-  clone := graph.expression.LambdaExpression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.LambdaExpression.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaExpression> for sail_plan_core::graph::expression::LambdaExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 329:23-329:32
-    Visibility: public -/
-def graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression.eq
-  (self : graph.expression.LambdaExpression)
-  (other : graph.expression.LambdaExpression) :
-  RustM Bool
-  := do
-  let b ←
-    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-      graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam
-      self.parameters other.parameters
-  if b
-  then
-    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.body
-      other.body
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaExpression> for sail_plan_core::graph::expression::LambdaExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 329:23-329:32 -/
-@[reducible]
-impl_def
-  graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression :
-  core.cmp.PartialEq graph.expression.LambdaExpression
-  graph.expression.LambdaExpression := {
-  eq :=
-    graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SubqueryRefKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:16-336:21
-    Visibility: public -/
-def graph.expression.SubqueryRefKind.Insts.CoreCloneClone.clone
-  (self : graph.expression.SubqueryRefKind) :
-  RustM graph.expression.SubqueryRefKind
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SubqueryRefKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:16-336:21 -/
-@[reducible]
-impl_def graph.expression.SubqueryRefKind.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.SubqueryRefKind := {
-  clone := graph.expression.SubqueryRefKind.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.SubqueryRefKind.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SubqueryRefKind> for sail_plan_core::graph::expression::SubqueryRefKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:29-336:38
-    Visibility: public -/
-def graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind.eq
-  (self : graph.expression.SubqueryRefKind)
-  (other : graph.expression.SubqueryRefKind) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SubqueryRefKind> for sail_plan_core::graph::expression::SubqueryRefKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 336:29-336:38 -/
-@[reducible]
-impl_def graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind
-  : core.cmp.PartialEq graph.expression.SubqueryRefKind
-  graph.expression.SubqueryRefKind := {
-  eq :=
-    graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::TemporalLiteralKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 344:16-344:21
-    Visibility: public -/
-def graph.expression.TemporalLiteralKind.Insts.CoreCloneClone.clone
-  (self : graph.expression.TemporalLiteralKind) :
-  RustM graph.expression.TemporalLiteralKind
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::TemporalLiteralKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 344:16-344:21 -/
-@[reducible]
-impl_def graph.expression.TemporalLiteralKind.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.TemporalLiteralKind := {
-  clone := graph.expression.TemporalLiteralKind.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.TemporalLiteralKind.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::TemporalLiteralKind> for sail_plan_core::graph::expression::TemporalLiteralKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 344:29-344:38
-    Visibility: public -/
-def
-  graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind.eq
-  (self : graph.expression.TemporalLiteralKind)
-  (other : graph.expression.TemporalLiteralKind) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::TemporalLiteralKind> for sail_plan_core::graph::expression::TemporalLiteralKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 344:29-344:38 -/
-@[reducible]
-impl_def
-  graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind
-  : core.cmp.PartialEq graph.expression.TemporalLiteralKind
-  graph.expression.TemporalLiteralKind := {
-  eq :=
-    graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 354:16-354:21
-    Visibility: public -/
-def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
-  (self : graph.expression.WildcardReplaceColumn) :
-  RustM graph.expression.WildcardReplaceColumn
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 354:16-354:21 -/
-@[reducible]
-impl_def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.WildcardReplaceColumn := {
-  clone := graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardReplaceColumn> for sail_plan_core::graph::expression::WildcardReplaceColumn}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 354:29-354:38
-    Visibility: public -/
-def
-  graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn.eq
-  (self : graph.expression.WildcardReplaceColumn)
-  (other : graph.expression.WildcardReplaceColumn) :
-  RustM Bool
-  := do
-  if self.as_keyword = other.as_keyword
-  then
-    let b ←
-      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-        self.expression other.expression
-    if b
-    then
-      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.column_name
-        other.column_name
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardReplaceColumn> for sail_plan_core::graph::expression::WildcardReplaceColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 354:29-354:38 -/
-@[reducible]
-impl_def
-  graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn
-  : core.cmp.PartialEq graph.expression.WildcardReplaceColumn
-  graph.expression.WildcardReplaceColumn := {
-  eq :=
-    graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardOptions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 362:16-362:21
-    Visibility: public -/
-def graph.expression.WildcardOptions.Insts.CoreCloneClone.clone
-  (self : graph.expression.WildcardOptions) :
-  RustM graph.expression.WildcardOptions
-  := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      graph.id.SymbolId.Insts.CoreCloneClone self.ilike_pattern
-  let o1 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.SymbolId.Insts.CoreCloneClone) self.exclude_columns
-  let o2 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.id.SymbolId.Insts.CoreCloneClone) self.except_columns
-  let o3 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone
-      graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone)
-      self.replace_columns
-  let o4 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      (alloc.vec.Vec.Insts.CoreCloneClone (BuiltinClone (graph.id.SymbolId ×
-      graph.id.SymbolId))) self.rename_columns
-  ok
-    {
-      ilike_pattern := o,
-      exclude_columns := o1,
-      except_columns := o2,
-      replace_columns := o3,
-      rename_columns := o4
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardOptions}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 362:16-362:21 -/
-@[reducible]
-impl_def graph.expression.WildcardOptions.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.WildcardOptions := {
-  clone := graph.expression.WildcardOptions.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.WildcardOptions.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::default::Default for sail_plan_core::graph::expression::WildcardOptions}::default]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 362:23-362:30
-    Visibility: public -/
-def graph.expression.WildcardOptions.Insts.CoreDefaultDefault.default
-  : RustM graph.expression.WildcardOptions := do
-  let o ←
-    core.option.Option.Insts.CoreDefaultDefault.default graph.id.SymbolId
-  let o1 ←
-    core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec
-      graph.id.SymbolId)
-  let o2 ←
-    core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec
-      graph.expression.WildcardReplaceColumn)
-  let o3 ←
-    core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec
-      (graph.id.SymbolId × graph.id.SymbolId))
-  ok
-    {
-      ilike_pattern := o,
-      exclude_columns := o1,
-      except_columns := o1,
-      replace_columns := o2,
-      rename_columns := o3
-    }
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::default::Default for sail_plan_core::graph::expression::WildcardOptions}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 362:23-362:30 -/
-@[reducible]
-def graph.expression.WildcardOptions.Insts.CoreDefaultDefault :
-  core.default.Default graph.expression.WildcardOptions := {
-  default := graph.expression.WildcardOptions.Insts.CoreDefaultDefault.default
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardOptions> for sail_plan_core::graph::expression::WildcardOptions}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 362:32-362:41
-    Visibility: public -/
-def graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions.eq
-  (self : graph.expression.WildcardOptions)
-  (other : graph.expression.WildcardOptions) :
-  RustM Bool
-  := do
-  let b ←
-    core.option.Option.Insts.CoreCmpPartialEqOption.eq
-      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.ilike_pattern
-      other.ilike_pattern
-  if b
-  then
-    let b1 ←
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq
-        (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
-        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId) self.exclude_columns
-        other.exclude_columns
-    if b1
-    then
-      let b2 ←
-        core.option.Option.Insts.CoreCmpPartialEqOption.eq
-          (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
-          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId) self.except_columns
-          other.except_columns
-      if b2
-      then
-        let b3 ←
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
-            graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn)
-            self.replace_columns other.replace_columns
-        if b3
-        then
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
-            (core.Pair.Insts.CoreCmpPartialEqPair
-            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId
-            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId))
-            self.rename_columns other.rename_columns
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardOptions> for sail_plan_core::graph::expression::WildcardOptions}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 362:32-362:41 -/
-@[reducible]
-impl_def graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions
-  : core.cmp.PartialEq graph.expression.WildcardOptions
-  graph.expression.WildcardOptions := {
-  eq :=
-    graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 372:16-372:21
-    Visibility: public -/
-def graph.expression.SelectItem.Insts.CoreCloneClone.clone
-  (self : graph.expression.SelectItem) :
-  RustM graph.expression.SelectItem
-  := do
-  match self with
-  | graph.expression.SelectItem.Expression __self_0 __self_1 __self_2 =>
-    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_1
-    let o1 ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        graph.metadata.Metadata.Insts.CoreCloneClone __self_2
-    ok (graph.expression.SelectItem.Expression ei o o1)
-  | graph.expression.SelectItem.Wildcard __self_0 __self_1 __self_2 =>
-    let v ←
-      alloc.vec.Vec.Insts.CoreCloneClone.clone
-        graph.id.SymbolId.Insts.CoreCloneClone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.I64.Insts.CoreCloneClone __self_1
-    let wo ←
-      graph.expression.WildcardOptions.Insts.CoreCloneClone.clone __self_2
-    ok (graph.expression.SelectItem.Wildcard v o wo)
-  | graph.expression.SelectItem.Regex __self_0 __self_1 =>
-    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
-    let o ←
-      core.option.Option.Insts.CoreCloneClone.clone
-        core.I64.Insts.CoreCloneClone __self_1
-    ok (graph.expression.SelectItem.Regex si o)
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 372:16-372:21 -/
-@[reducible]
-impl_def graph.expression.SelectItem.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.SelectItem := {
-  clone := graph.expression.SelectItem.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.SelectItem.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SelectItem> for sail_plan_core::graph::expression::SelectItem}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 372:23-372:32
-    Visibility: public -/
-def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem.eq
-  (self : graph.expression.SelectItem) (other : graph.expression.SelectItem) :
-  RustM Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | graph.expression.SelectItem.Expression __self_0 __self_1 __self_2 =>
-      match other with
-      | graph.expression.SelectItem.Expression __arg1_0 __arg1_1 __arg1_2 =>
-        let b ←
-          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
-            __arg1_0
-        if b
-        then
-          let b1 ←
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId __self_1
-              __arg1_1
-          if b1
-          then
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata __self_2
-              __arg1_2
-          else ok false
-        else ok false
-      | graph.expression.SelectItem.Wildcard _ _ _ => fail panic
-      | graph.expression.SelectItem.Regex _ _ => fail panic
-    | graph.expression.SelectItem.Wildcard __self_0 __self_1 __self_2 =>
-      match other with
-      | graph.expression.SelectItem.Expression _ _ _ => fail panic
-      | graph.expression.SelectItem.Wildcard __arg1_0 __arg1_1 __arg1_2 =>
-        let b ←
-          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId __self_0 __arg1_0
-        if b
-        then
-          let b1 ←
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              core.I64.Insts.CoreCmpPartialEqI64 __self_1 __arg1_1
-          if b1
-          then
-            graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions.eq
-              __self_2 __arg1_2
-          else ok false
-        else ok false
-      | graph.expression.SelectItem.Regex _ _ => fail panic
-    | graph.expression.SelectItem.Regex __self_0 __self_1 =>
-      match other with
-      | graph.expression.SelectItem.Expression _ _ _ => fail panic
-      | graph.expression.SelectItem.Wildcard _ _ _ => fail panic
-      | graph.expression.SelectItem.Regex __arg1_0 __arg1_1 =>
-        let b ←
-          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq __self_0 __arg1_0
-        if b
-        then
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.I64.Insts.CoreCmpPartialEqI64 __self_1 __arg1_1
-        else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SelectItem> for sail_plan_core::graph::expression::SelectItem}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 372:23-372:32 -/
-@[reducible]
-impl_def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem :
-  core.cmp.PartialEq graph.expression.SelectItem graph.expression.SelectItem
-  := {
-  eq := graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 391:16-391:21
-    Visibility: public -/
-def graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
-  (self : graph.expression.ExpressionProperties) :
-  RustM graph.expression.ExpressionProperties
-  := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 391:16-391:21 -/
-@[reducible]
-impl_def graph.expression.ExpressionProperties.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.ExpressionProperties := {
-  clone := graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.ExpressionProperties.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionProperties> for sail_plan_core::graph::expression::ExpressionProperties}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 391:29-391:38
-    Visibility: public -/
-def
-  graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties.eq
-  (self : graph.expression.ExpressionProperties)
-  (other : graph.expression.ExpressionProperties) :
-  RustM Bool
-  := do
-  if self.volatile = other.volatile
-  then
-    if self.fallible = other.fallible
-    then ok (self.constant = other.constant)
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionProperties> for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 391:29-391:38 -/
-@[reducible]
-impl_def
-  graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
-  : core.cmp.PartialEq graph.expression.ExpressionProperties
-  graph.expression.ExpressionProperties := {
-  eq :=
-    graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
-}
-
-/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::combine]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 400:4-406:5
-    Visibility: public -/
-def graph.expression.ExpressionProperties.combine
-  (self : graph.expression.ExpressionProperties)
-  (other : graph.expression.ExpressionProperties) :
-  RustM graph.expression.ExpressionProperties
-  := do
-  let (other1, b) ←
-    if self.volatile
-    then ok (other, true)
-    else ok (other, other.volatile)
-  let (other2, b1) ←
-    if self.fallible
-    then ok (other1, true)
-    else ok (other1, other1.fallible)
-  if self.constant
-  then ok { other2 with volatile := b, fallible := b1 }
-  else ok { volatile := b, fallible := b1, constant := false }
-
-/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::pure_total]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 408:4-414:5
-    Visibility: public -/
-def graph.expression.ExpressionProperties.pure_total
-  : RustM graph.expression.ExpressionProperties := do
-  ok { volatile := false, fallible := false, constant := false }
-
-/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::constant_total]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 416:4-422:5
-    Visibility: public -/
-def graph.expression.ExpressionProperties.constant_total
-  : RustM graph.expression.ExpressionProperties := do
-  ok { volatile := false, fallible := false, constant := true }
-
-/-- [sail_plan_core::graph::value::{impl core::clone::Clone for sail_plan_core::graph::value::TypedValue}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 53:16-53:21
-    Visibility: public -/
-def graph.value.TypedValue.Insts.CoreCloneClone.clone
-  (self : graph.value.TypedValue) : RustM graph.value.TypedValue := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::LambdaId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1 -/
-@[reducible]
-impl_def graph.id.LambdaId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.LambdaId := {
-  clone := graph.id.LambdaId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.LambdaId.Insts.CoreCloneClone
-}
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 426:16-426:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 430:16-430:21
     Visibility: public -/
 def graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
   (self : graph.expression.ExpressionKind) :
@@ -29417,6 +28457,9 @@ def graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
   | graph.expression.ExpressionKind.TableArgument __self_0 =>
     let ri ← graph.id.RelationId.Insts.CoreCloneClone.clone __self_0
     ok (graph.expression.ExpressionKind.TableArgument ri)
+  | graph.expression.ExpressionKind.ArgumentSlot __self_0 =>
+    let i ← core.U32.Insts.CoreCloneClone.clone __self_0
+    ok (graph.expression.ExpressionKind.ArgumentSlot i)
   | graph.expression.ExpressionKind.Alias __self_0 =>
     let «as» ←
       graph.expression.AliasSyntax.Insts.CoreCloneClone.clone __self_0
@@ -29463,14 +28506,173 @@ def graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
       graph.expression.SortOrderExpr.Insts.CoreCloneClone.clone __self_0
     ok (graph.expression.ExpressionKind.SortOrder soe)
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 426:16-426:21 -/
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 395:16-395:21
+    Visibility: public -/
+def graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
+  (self : graph.expression.ExpressionProperties) :
+  RustM graph.expression.ExpressionProperties
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 395:16-395:21 -/
 @[reducible]
-impl_def graph.expression.ExpressionKind.Insts.CoreCloneClone :
-  core.clone.Clone graph.expression.ExpressionKind := {
-  clone := graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
+impl_def graph.expression.ExpressionProperties.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.ExpressionProperties := {
+  clone := graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    graph.expression.ExpressionKind.Insts.CoreCloneClone
+    graph.expression.ExpressionProperties.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 512:16-512:21
+    Visibility: public -/
+def graph.expression.Expression.Insts.CoreCloneClone.clone
+  (self : graph.expression.Expression) :
+  RustM graph.expression.Expression
+  := do
+  let ek ←
+    graph.expression.ExpressionKind.Insts.CoreCloneClone.clone self.kind
+  let d ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit) 
+      self.field
+  let d1 ←
+    graph.deferred.Deferred.Insts.CoreCloneClone.clone
+      graph.expression.ExpressionProperties.Insts.CoreCloneClone (BuiltinClone
+      Unit) self.properties
+  let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
+  ok { kind := ek, field := d, properties := d1, origin := o }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 512:16-512:21 -/
+@[reducible]
+impl_def graph.expression.Expression.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.Expression := {
+  clone := graph.expression.Expression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.Expression.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expr_fragment::{impl core::clone::Clone for sail_plan_core::graph::expr_fragment::ExpressionFragment}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 34:16-34:21
+    Visibility: public -/
+def graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone.clone
+  (self : graph.expr_fragment.ExpressionFragment) :
+  RustM graph.expr_fragment.ExpressionFragment
+  := do
+  let pc ← graph.context.PlanContext.Insts.CoreCloneClone.clone self.context
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.data_type.RelationSchema.Insts.CoreCloneClone self.input_schema
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.data_type.Field.Insts.CoreCloneClone self.parameters
+  let st ← graph.symbol.SymbolTable.Insts.CoreCloneClone.clone self.symbols
+  let v1 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.data_type.DataType.Insts.CoreCloneClone self.data_types
+  let vs ← graph.value.ValueStore.Insts.CoreCloneClone.clone self.values
+  let v2 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.expression.Expression.Insts.CoreCloneClone self.expressions
+  let v3 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.resources.FunctionDefinition.Insts.CoreCloneClone self.functions
+  let v4 ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      graph.id.ExpressionId.Insts.CoreCloneClone self.roots
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.data_type.Field.Insts.CoreCloneClone self.output_field
+  let o2 ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
+  ok
+    {
+      context := pc,
+      input_schema := o,
+      parameters := v,
+      symbols := st,
+      data_types := v1,
+      values := vs,
+      expressions := v2,
+      functions := v3,
+      roots := v4,
+      output_field := o1,
+      origin := o2
+    }
+
+/-- Trait implementation: [sail_plan_core::graph::expr_fragment::{impl core::clone::Clone for sail_plan_core::graph::expr_fragment::ExpressionFragment}]
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 34:16-34:21 -/
+@[reducible]
+impl_def graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone :
+  core.clone.Clone graph.expr_fragment.ExpressionFragment := {
+  clone := graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expr_fragment.ExpressionFragment.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::ValueStore> for sail_plan_core::graph::value::ValueStore}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 60:23-60:32
+    Visibility: public -/
+def graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore.eq
+  (self : graph.value.ValueStore) (other : graph.value.ValueStore) :
+  RustM Bool
+  := do
+  alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+    graph.value.Value.Insts.CoreCmpPartialEqValue self.values other.values
+
+/-- [sail_plan_core::graph::symbol::{impl core::cmp::PartialEq<sail_plan_core::graph::symbol::SymbolTable> for sail_plan_core::graph::symbol::SymbolTable}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 12:23-12:32
+    Visibility: public -/
+def graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable.eq
+  (self : graph.symbol.SymbolTable) (other : graph.symbol.SymbolTable) :
+  RustM Bool
+  := do
+  alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+    alloc.string.String.Insts.CoreCmpPartialEqString self.entries other.entries
+
+/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionDefinition> for sail_plan_core::graph::resources::FunctionDefinition}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 109:29-109:38
+    Visibility: public -/
+def
+  graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition.eq
+  (self : graph.resources.FunctionDefinition)
+  (other : graph.resources.FunctionDefinition) :
+  RustM Bool
+  := do
+  let b ←
+    graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq 
+      self.key other.key
+  if b
+  then
+    let b1 ←
+      graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
+        self.primitive other.primitive
+    if b1
+    then
+      let b2 ←
+        graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
+          self.kind other.kind
+      if b2
+      then
+        graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
+          self.options other.options
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionDefinition> for sail_plan_core::graph::resources::FunctionDefinition}]
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 109:29-109:38 -/
+@[reducible]
+impl_def
+  graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition :
+  core.cmp.PartialEq graph.resources.FunctionDefinition
+  graph.resources.FunctionDefinition := {
+  eq :=
+    graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition
 }
 
 /-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::TypedValue> for sail_plan_core::graph::value::TypedValue}::eq]:
@@ -29499,8 +28701,691 @@ impl_def graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue :
     graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue
 }
 
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::TemporalLiteralKind> for sail_plan_core::graph::expression::TemporalLiteralKind}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 348:29-348:38
+    Visibility: public -/
+def
+  graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind.eq
+  (self : graph.expression.TemporalLiteralKind)
+  (other : graph.expression.TemporalLiteralKind) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::TemporalLiteralKind> for sail_plan_core::graph::expression::TemporalLiteralKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 348:29-348:38 -/
+@[reducible]
+impl_def
+  graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind
+  : core.cmp.PartialEq graph.expression.TemporalLiteralKind
+  graph.expression.TemporalLiteralKind := {
+  eq :=
+    graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.TemporalLiteralKind.Insts.CoreCmpPartialEqTemporalLiteralKind
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SubqueryRefKind> for sail_plan_core::graph::expression::SubqueryRefKind}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 340:29-340:38
+    Visibility: public -/
+def graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind.eq
+  (self : graph.expression.SubqueryRefKind)
+  (other : graph.expression.SubqueryRefKind) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SubqueryRefKind> for sail_plan_core::graph::expression::SubqueryRefKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 340:29-340:38 -/
+@[reducible]
+impl_def graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind
+  : core.cmp.PartialEq graph.expression.SubqueryRefKind
+  graph.expression.SubqueryRefKind := {
+  eq :=
+    graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.SubqueryRefKind.Insts.CoreCmpPartialEqSubqueryRefKind
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaParam> for sail_plan_core::graph::expression::LambdaParam}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 325:23-325:32
+    Visibility: public -/
+def graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam.eq
+  (self : graph.expression.LambdaParam) (other : graph.expression.LambdaParam)
+  :
+  RustM Bool
+  := do
+  let b ←
+    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name other.name
+  if b
+  then
+    let b1 ←
+      graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId.eq self.id other.id
+    if b1
+    then
+      graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
+        graph.data_type.Field.Insts.CoreCmpPartialEqField
+        core.Tuple.Insts.CoreCmpPartialEqTuple self.field other.field
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaParam> for sail_plan_core::graph::expression::LambdaParam}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 325:23-325:32 -/
+@[reducible]
+impl_def graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam :
+  core.cmp.PartialEq graph.expression.LambdaParam graph.expression.LambdaParam
+  := {
+  eq := graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaExpression> for sail_plan_core::graph::expression::LambdaExpression}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 333:23-333:32
+    Visibility: public -/
+def graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression.eq
+  (self : graph.expression.LambdaExpression)
+  (other : graph.expression.LambdaExpression) :
+  RustM Bool
+  := do
+  let b ←
+    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+      graph.expression.LambdaParam.Insts.CoreCmpPartialEqLambdaParam
+      self.parameters other.parameters
+  if b
+  then
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.body
+      other.body
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LambdaExpression> for sail_plan_core::graph::expression::LambdaExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 333:23-333:32 -/
+@[reducible]
+impl_def
+  graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression :
+  core.cmp.PartialEq graph.expression.LambdaExpression
+  graph.expression.LambdaExpression := {
+  eq :=
+    graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.LambdaExpression.Insts.CoreCmpPartialEqLambdaExpression
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GroupingSetExpr> for sail_plan_core::graph::expression::GroupingSetExpr}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 317:23-317:32
+    Visibility: public -/
+def graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr.eq
+  (self : graph.expression.GroupingSetExpr)
+  (other : graph.expression.GroupingSetExpr) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | graph.expression.GroupingSetExpr.Rollup __self_0 =>
+      match other with
+      | graph.expression.GroupingSetExpr.Rollup __arg1_0 =>
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_0
+          __arg1_0
+      | graph.expression.GroupingSetExpr.Cube _ => fail panic
+      | graph.expression.GroupingSetExpr.GroupingSets _ => fail panic
+    | graph.expression.GroupingSetExpr.Cube __self_0 =>
+      match other with
+      | graph.expression.GroupingSetExpr.Rollup _ => fail panic
+      | graph.expression.GroupingSetExpr.Cube __arg1_0 =>
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_0
+          __arg1_0
+      | graph.expression.GroupingSetExpr.GroupingSets _ => fail panic
+    | graph.expression.GroupingSetExpr.GroupingSets __self_0 =>
+      match other with
+      | graph.expression.GroupingSetExpr.Rollup _ => fail panic
+      | graph.expression.GroupingSetExpr.Cube _ => fail panic
+      | graph.expression.GroupingSetExpr.GroupingSets __arg1_0 =>
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
+          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId) __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GroupingSetExpr> for sail_plan_core::graph::expression::GroupingSetExpr}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 317:23-317:32 -/
+@[reducible]
+impl_def graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr
+  : core.cmp.PartialEq graph.expression.GroupingSetExpr
+  graph.expression.GroupingSetExpr := {
+  eq :=
+    graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.GroupingSetExpr.Insts.CoreCmpPartialEqGroupingSetExpr
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UpdateFields> for sail_plan_core::graph::expression::UpdateFields}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 309:23-309:32
+    Visibility: public -/
+def graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields.eq
+  (self : graph.expression.UpdateFields)
+  (other : graph.expression.UpdateFields) :
+  RustM Bool
+  := do
+  let b ←
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+      self.struct_expr other.struct_expr
+  if b
+  then
+    let b1 ←
+      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.field_path
+        other.field_path
+    if b1
+    then
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+        self.value_expr other.value_expr
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UpdateFields> for sail_plan_core::graph::expression::UpdateFields}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 309:23-309:32 -/
+@[reducible]
+impl_def graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields :
+  core.cmp.PartialEq graph.expression.UpdateFields
+  graph.expression.UpdateFields := {
+  eq := graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.UpdateFields.Insts.CoreCmpPartialEqUpdateFields
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GetStructField> for sail_plan_core::graph::expression::GetStructField}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 301:29-301:38
+    Visibility: public -/
+def graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField.eq
+  (self : graph.expression.GetStructField)
+  (other : graph.expression.GetStructField) :
+  RustM Bool
+  := do
+  if self.field_index = other.field_index
+  then
+    let b ←
+      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+        self.expression other.expression
+    if b
+    then
+      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.field_name
+        other.field_name
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::GetStructField> for sail_plan_core::graph::expression::GetStructField}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 301:29-301:38 -/
+@[reducible]
+impl_def graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField :
+  core.cmp.PartialEq graph.expression.GetStructField
+  graph.expression.GetStructField := {
+  eq := graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.GetStructField.Insts.CoreCmpPartialEqGetStructField
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LikeExpression> for sail_plan_core::graph::expression::LikeExpression}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 290:29-290:38
+    Visibility: public -/
+def graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression.eq
+  (self : graph.expression.LikeExpression)
+  (other : graph.expression.LikeExpression) :
+  RustM Bool
+  := do
+  if self.negated = other.negated
+  then
+    if self.case_insensitive = other.case_insensitive
+    then
+      if self.is_similar_to = other.is_similar_to
+      then
+        let b ←
+          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+            self.expression other.expression
+        if b
+        then
+          let b1 ←
+            graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+              self.pattern other.pattern
+          if b1
+          then
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              core.U32.Insts.CoreCmpPartialEqU32 self.escape_char
+              other.escape_char
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::LikeExpression> for sail_plan_core::graph::expression::LikeExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 290:29-290:38 -/
+@[reducible]
+impl_def graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression :
+  core.cmp.PartialEq graph.expression.LikeExpression
+  graph.expression.LikeExpression := {
+  eq := graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.LikeExpression.Insts.CoreCmpPartialEqLikeExpression
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InListExpression> for sail_plan_core::graph::expression::InListExpression}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 282:23-282:32
+    Visibility: public -/
+def graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression.eq
+  (self : graph.expression.InListExpression)
+  (other : graph.expression.InListExpression) :
+  RustM Bool
+  := do
+  if self.negated = other.negated
+  then
+    let b ←
+      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+        self.expression other.expression
+    if b
+    then
+      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId self.list
+        other.list
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::InListExpression> for sail_plan_core::graph::expression::InListExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 282:23-282:32 -/
+@[reducible]
+impl_def
+  graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression :
+  core.cmp.PartialEq graph.expression.InListExpression
+  graph.expression.InListExpression := {
+  eq :=
+    graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.InListExpression.Insts.CoreCmpPartialEqInListExpression
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CaseExpression> for sail_plan_core::graph::expression::CaseExpression}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 274:23-274:32
+    Visibility: public -/
+def graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression.eq
+  (self : graph.expression.CaseExpression)
+  (other : graph.expression.CaseExpression) :
+  RustM Bool
+  := do
+  let b ←
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId self.operand
+      other.operand
+  if b
+  then
+    let b1 ←
+      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+        (core.Pair.Insts.CoreCmpPartialEqPair
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId)
+        self.when_then other.when_then
+    if b1
+    then
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId self.else_expr
+        other.else_expr
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CaseExpression> for sail_plan_core::graph::expression::CaseExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 274:23-274:32 -/
+@[reducible]
+impl_def graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression :
+  core.cmp.PartialEq graph.expression.CaseExpression
+  graph.expression.CaseExpression := {
+  eq := graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.CaseExpression.Insts.CoreCmpPartialEqCaseExpression
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BetweenSyntax> for sail_plan_core::graph::expression::BetweenSyntax}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 265:29-265:38
+    Visibility: public -/
+def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax.eq
+  (self : graph.expression.BetweenSyntax)
+  (other : graph.expression.BetweenSyntax) :
+  RustM Bool
+  := do
+  if self.negated = other.negated
+  then
+    let b ←
+      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+        self.expression other.expression
+    if b
+    then
+      let b1 ←
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.low
+          other.low
+      if b1
+      then
+        graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.high
+          other.high
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BetweenSyntax> for sail_plan_core::graph::expression::BetweenSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 265:29-265:38 -/
+@[reducible]
+impl_def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax :
+  core.cmp.PartialEq graph.expression.BetweenSyntax
+  graph.expression.BetweenSyntax := {
+  eq := graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::MultiAliasSyntax> for sail_plan_core::graph::expression::MultiAliasSyntax}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 257:23-257:32
+    Visibility: public -/
+def graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax.eq
+  (self : graph.expression.MultiAliasSyntax)
+  (other : graph.expression.MultiAliasSyntax) :
+  RustM Bool
+  := do
+  let b ←
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.expression
+      other.expression
+  if b
+  then
+    let b1 ←
+      alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.names other.names
+    if b1
+    then
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata self.metadata
+        other.metadata
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::MultiAliasSyntax> for sail_plan_core::graph::expression::MultiAliasSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 257:23-257:32 -/
+@[reducible]
+impl_def
+  graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax :
+  core.cmp.PartialEq graph.expression.MultiAliasSyntax
+  graph.expression.MultiAliasSyntax := {
+  eq :=
+    graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::AliasSyntax> for sail_plan_core::graph::expression::AliasSyntax}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 249:23-249:32
+    Visibility: public -/
+def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax.eq
+  (self : graph.expression.AliasSyntax) (other : graph.expression.AliasSyntax)
+  :
+  RustM Bool
+  := do
+  let b ←
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.expression
+      other.expression
+  if b
+  then
+    let b1 ←
+      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.name other.name
+    if b1
+    then
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata self.metadata
+        other.metadata
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::AliasSyntax> for sail_plan_core::graph::expression::AliasSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 249:23-249:32 -/
+@[reducible]
+impl_def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax :
+  core.cmp.PartialEq graph.expression.AliasSyntax graph.expression.AliasSyntax
+  := {
+  eq := graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax
+}
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::FunctionId> for sail_plan_core::graph::id::FunctionId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
+@[reducible]
+impl_def graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId :
+  core.cmp.PartialEq graph.id.FunctionId graph.id.FunctionId := {
+  eq := graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 230:23-230:32
+    Visibility: public -/
+def graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument.eq
+  (self : graph.expression.CallArgument)
+  (other : graph.expression.CallArgument) :
+  RustM Bool
+  := do
+  let b ←
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.name other.name
+  if b
+  then
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.expression
+      other.expression
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 230:23-230:32 -/
+@[reducible]
+impl_def graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument :
+  core.cmp.PartialEq graph.expression.CallArgument
+  graph.expression.CallArgument := {
+  eq := graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionCall> for sail_plan_core::graph::expression::FunctionCall}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 237:23-237:32
+    Visibility: public -/
+def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall.eq
+  (self : graph.expression.FunctionCall)
+  (other : graph.expression.FunctionCall) :
+  RustM Bool
+  := do
+  if self.is_distinct = other.is_distinct
+  then
+    let b ←
+      graph.id.SiteId.Insts.CoreCmpPartialEqSiteId.eq self.site other.site
+    if b
+    then
+      let b1 ←
+        graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
+          graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId
+          graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax
+          self.function other.function
+      if b1
+      then
+        let b2 ←
+          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+            graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument
+            self.arguments other.arguments
+        if b2
+        then
+          let b3 ←
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              core.Bool.Insts.CoreCmpPartialEqBool self.ignore_nulls
+              other.ignore_nulls
+          if b3
+          then
+            let b4 ←
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+                self.filter other.filter
+            if b4
+            then
+              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
+                self.order_by other.order_by
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionCall> for sail_plan_core::graph::expression::FunctionCall}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 237:23-237:32 -/
+@[reducible]
+impl_def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall :
+  core.cmp.PartialEq graph.expression.FunctionCall
+  graph.expression.FunctionCall := {
+  eq := graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowSpec> for sail_plan_core::graph::expression::WindowSpec}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 181:23-181:32
+    Visibility: public -/
+def graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec.eq
+  (self : graph.expression.WindowSpec) (other : graph.expression.WindowSpec) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | graph.expression.WindowSpec.Named __self_0 =>
+      match other with
+      | graph.expression.WindowSpec.Named __arg1_0 =>
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq __self_0 __arg1_0
+      | graph.expression.WindowSpec.Inline _ _ _ _ => fail panic
+    | graph.expression.WindowSpec.Inline __self_0 __self_1 __self_2 __self_3 =>
+      match other with
+      | graph.expression.WindowSpec.Named _ => fail panic
+      | graph.expression.WindowSpec.Inline __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        =>
+        let b ←
+          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+            graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_0
+            __arg1_0
+        if b
+        then
+          let b1 ←
+            alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+              graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId __self_1
+              __arg1_1
+          if b1
+          then
+            let b2 ←
+              alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                graph.expression.SortOrderExpr.Insts.CoreCmpPartialEqSortOrderExpr
+                __self_2 __arg1_2
+            if b2
+            then
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                graph.expression.WindowFrame.Insts.CoreCmpPartialEqWindowFrame
+                __self_3 __arg1_3
+            else ok false
+          else ok false
+        else ok false
+  else ok false
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowExpression> for sail_plan_core::graph::expression::WindowExpression}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 193:23-193:32
+    Visibility: public -/
+def graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression.eq
+  (self : graph.expression.WindowExpression)
+  (other : graph.expression.WindowExpression) :
+  RustM Bool
+  := do
+  let b ←
+    graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq self.function
+      other.function
+  if b
+  then
+    graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec.eq self.spec
+      other.spec
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowExpression> for sail_plan_core::graph::expression::WindowExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 193:23-193:32 -/
+@[reducible]
+impl_def
+  graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression :
+  core.cmp.PartialEq graph.expression.WindowExpression
+  graph.expression.WindowExpression := {
+  eq :=
+    graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.WindowExpression.Insts.CoreCmpPartialEqWindowExpression
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastNaming> for sail_plan_core::graph::expression::CastNaming}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:29-128:38
+    Visibility: public -/
+def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
+  (self : graph.expression.CastNaming) (other : graph.expression.CastNaming) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastExpression> for sail_plan_core::graph::expression::CastExpression}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:29-136:38
+    Visibility: public -/
+def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression.eq
+  (self : graph.expression.CastExpression)
+  (other : graph.expression.CastExpression) :
+  RustM Bool
+  := do
+  if self.is_try = other.is_try
+  then
+    let b ←
+      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+        self.expression other.expression
+    if b
+    then
+      let b1 ←
+        graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+          self.target_type other.target_type
+      if b1
+      then
+        graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
+          self.naming other.naming
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastExpression> for sail_plan_core::graph::expression::CastExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:29-136:38 -/
+@[reducible]
+impl_def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression :
+  core.cmp.PartialEq graph.expression.CastExpression
+  graph.expression.CastExpression := {
+  eq := graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression
+}
+
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionKind> for sail_plan_core::graph::expression::ExpressionKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 426:23-426:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 430:23-430:32
     Visibility: public -/
 def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
   (self : graph.expression.ExpressionKind)
@@ -29538,6 +29423,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29574,6 +29460,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29610,6 +29497,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29652,6 +29540,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29700,6 +29589,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29736,6 +29626,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29772,6 +29663,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29808,6 +29700,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29844,6 +29737,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29880,6 +29774,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29922,6 +29817,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29958,6 +29854,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -29994,6 +29891,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30030,6 +29928,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30066,6 +29965,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30108,6 +30008,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30144,6 +30045,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30180,6 +30082,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30220,6 +30123,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30267,6 +30171,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
         else ok false
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30303,6 +30208,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
         alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
           graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId __self_0 __arg1_0
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30339,6 +30245,43 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.TableArgument __arg1_0 =>
         graph.id.RelationId.Insts.CoreCmpPartialEqRelationId.eq __self_0
           __arg1_0
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
+      | graph.expression.ExpressionKind.Alias _ => ok true
+      | graph.expression.ExpressionKind.MultiAlias _ => ok true
+      | graph.expression.ExpressionKind.Between _ => ok true
+      | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok true
+      | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok true
+      | graph.expression.ExpressionKind.Placeholder _ => ok true
+      | graph.expression.ExpressionKind.DefaultColumnValue => ok true
+      | graph.expression.ExpressionKind.IdentifierClause _ => ok true
+      | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok true
+      | graph.expression.ExpressionKind.SortOrder _ => ok true
+    | graph.expression.ExpressionKind.ArgumentSlot __self_0 =>
+      match other with
+      | graph.expression.ExpressionKind.Literal _ => ok true
+      | graph.expression.ExpressionKind.Column _ => ok true
+      | graph.expression.ExpressionKind.OuterReference _ => ok true
+      | graph.expression.ExpressionKind.Unary _ _ => ok true
+      | graph.expression.ExpressionKind.Binary _ _ _ => ok true
+      | graph.expression.ExpressionKind.Cast _ => ok true
+      | graph.expression.ExpressionKind.Case _ => ok true
+      | graph.expression.ExpressionKind.InList _ => ok true
+      | graph.expression.ExpressionKind.Like _ => ok true
+      | graph.expression.ExpressionKind.GetStructField _ => ok true
+      | graph.expression.ExpressionKind.ExtractValue _ _ => ok true
+      | graph.expression.ExpressionKind.UpdateFields _ => ok true
+      | graph.expression.ExpressionKind.FunctionCall _ => ok true
+      | graph.expression.ExpressionKind.Window _ => ok true
+      | graph.expression.ExpressionKind.Lambda _ => ok true
+      | graph.expression.ExpressionKind.LambdaVariable _ _ => ok true
+      | graph.expression.ExpressionKind.GroupingSet _ => ok true
+      | graph.expression.ExpressionKind.ScalarSubquery _ => ok true
+      | graph.expression.ExpressionKind.Exists _ _ => ok true
+      | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
+      | graph.expression.ExpressionKind.Wildcard _ => ok true
+      | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot __arg1_0 =>
+        core.U32.Insts.CoreCmpPartialEqU32.eq __self_0 __arg1_0
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30373,6 +30316,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias __arg1_0 =>
         graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax.eq
           __self_0 __arg1_0
@@ -30409,6 +30353,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias __arg1_0 =>
         graph.expression.MultiAliasSyntax.Insts.CoreCmpPartialEqMultiAliasSyntax.eq
@@ -30445,6 +30390,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between __arg1_0 =>
@@ -30482,6 +30428,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30534,6 +30481,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30575,6 +30523,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30611,6 +30560,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30647,6 +30597,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30688,6 +30639,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
       | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
       | graph.expression.ExpressionKind.Wildcard _ => ok true
       | graph.expression.ExpressionKind.TableArgument _ => ok true
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
       | graph.expression.ExpressionKind.Alias _ => ok true
       | graph.expression.ExpressionKind.MultiAlias _ => ok true
       | graph.expression.ExpressionKind.Between _ => ok true
@@ -30702,49 +30654,37 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
           __self_0 __arg1_0
   else ok false
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionKind> for sail_plan_core::graph::expression::ExpressionKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 426:23-426:32 -/
-@[reducible]
-impl_def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind :
-  core.cmp.PartialEq graph.expression.ExpressionKind
-  graph.expression.ExpressionKind := {
-  eq := graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind
-}
-
-/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 507:16-507:21
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionProperties> for sail_plan_core::graph::expression::ExpressionProperties}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 395:29-395:38
     Visibility: public -/
-def graph.expression.Expression.Insts.CoreCloneClone.clone
-  (self : graph.expression.Expression) :
-  RustM graph.expression.Expression
+def
+  graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties.eq
+  (self : graph.expression.ExpressionProperties)
+  (other : graph.expression.ExpressionProperties) :
+  RustM Bool
   := do
-  let ek ←
-    graph.expression.ExpressionKind.Insts.CoreCloneClone.clone self.kind
-  let d ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit) 
-      self.field
-  let d1 ←
-    graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.expression.ExpressionProperties.Insts.CoreCloneClone (BuiltinClone
-      Unit) self.properties
-  let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
-  ok { kind := ek, field := d, properties := d1, origin := o }
+  if self.volatile = other.volatile
+  then
+    if self.fallible = other.fallible
+    then ok (self.constant = other.constant)
+    else ok false
+  else ok false
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 507:16-507:21 -/
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionProperties> for sail_plan_core::graph::expression::ExpressionProperties}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 395:29-395:38 -/
 @[reducible]
-impl_def graph.expression.Expression.Insts.CoreCloneClone : core.clone.Clone
-  graph.expression.Expression := {
-  clone := graph.expression.Expression.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.expression.Expression.Insts.CoreCloneClone
+impl_def
+  graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
+  : core.cmp.PartialEq graph.expression.ExpressionProperties
+  graph.expression.ExpressionProperties := {
+  eq :=
+    graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::Expression> for sail_plan_core::graph::expression::Expression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 507:23-507:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 512:23-512:32
     Visibility: public -/
 def graph.expression.Expression.Insts.CoreCmpPartialEqExpression.eq
   (self : graph.expression.Expression) (other : graph.expression.Expression) :
@@ -30775,7 +30715,7 @@ def graph.expression.Expression.Insts.CoreCmpPartialEqExpression.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::Expression> for sail_plan_core::graph::expression::Expression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 507:23-507:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 512:23-512:32 -/
 @[reducible]
 impl_def graph.expression.Expression.Insts.CoreCmpPartialEqExpression :
   core.cmp.PartialEq graph.expression.Expression graph.expression.Expression
@@ -30785,20 +30725,9903 @@ impl_def graph.expression.Expression.Insts.CoreCmpPartialEqExpression :
     graph.expression.Expression.Insts.CoreCmpPartialEqExpression
 }
 
-/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::new]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 516:4-523:5
+/-- [sail_plan_core::graph::expr_fragment::{impl core::cmp::PartialEq<sail_plan_core::graph::expr_fragment::ExpressionFragment> for sail_plan_core::graph::expr_fragment::ExpressionFragment}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 34:23-34:32
     Visibility: public -/
-def graph.expression.Expression.new
-  (kind : graph.expression.ExpressionKind) (origin : graph.origin.Origin) :
-  RustM graph.expression.Expression
+def
+  graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment.eq
+  (self : graph.expr_fragment.ExpressionFragment)
+  (other : graph.expr_fragment.ExpressionFragment) :
+  RustM Bool
   := do
-  let d ← graph.deferred.DeferredTTuple.pending graph.data_type.Field
-  let d1 ←
-    graph.deferred.DeferredTTuple.pending graph.expression.ExpressionProperties
-  ok { kind, field := d, properties := d1, origin }
+  let b ←
+    graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext.eq self.context
+      other.context
+  if b
+  then
+    let b1 ←
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        graph.data_type.RelationSchema.Insts.CoreCmpPartialEqRelationSchema
+        self.input_schema other.input_schema
+    if b1
+    then
+      let b2 ←
+        alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+          graph.data_type.Field.Insts.CoreCmpPartialEqField self.parameters
+          other.parameters
+      if b2
+      then
+        let b3 ←
+          graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable.eq
+            self.symbols other.symbols
+        if b3
+        then
+          let b4 ←
+            alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
+              self.data_types other.data_types
+          if b4
+          then
+            let b5 ←
+              graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore.eq
+                self.values other.values
+            if b5
+            then
+              let b6 ←
+                alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                  graph.expression.Expression.Insts.CoreCmpPartialEqExpression
+                  self.expressions other.expressions
+              if b6
+              then
+                let b7 ←
+                  alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                    graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition
+                    self.functions other.functions
+                if b7
+                then
+                  let b8 ←
+                    alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+                      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
+                      self.roots other.roots
+                  if b8
+                  then
+                    let b9 ←
+                      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                        graph.data_type.Field.Insts.CoreCmpPartialEqField
+                        self.output_field other.output_field
+                    if b9
+                    then
+                      graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq
+                        self.origin other.origin
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expr_fragment::{impl core::cmp::PartialEq<sail_plan_core::graph::expr_fragment::ExpressionFragment> for sail_plan_core::graph::expr_fragment::ExpressionFragment}]
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 34:23-34:32 -/
+@[reducible]
+impl_def
+  graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment
+  : core.cmp.PartialEq graph.expr_fragment.ExpressionFragment
+  graph.expr_fragment.ExpressionFragment := {
+  eq :=
+    graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expr_fragment.ExpressionFragment.Insts.CoreCmpPartialEqExpressionFragment
+}
+
+/-- [sail_plan_core::graph::expr_fragment::are_exprs_below]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 831:4-838:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_exprs_below_loop.body
+  (exprs : Slice graph.id.ExpressionId) (max_rank : Std.Usize) (i : Std.Usize)
+  :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len exprs
+  if i < i1
+  then
+    let ei ← Slice.index_usize exprs i
+    let i2 ← lift (UScalar.cast .Usize ei)
+    if i2 >= max_rank
+    then ok (done false)
+    else let i3 ← i + 1#usize
+         ok (cont i3)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_exprs_below]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 831:4-838:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_exprs_below_loop
+  (exprs : Slice graph.id.ExpressionId) (max_rank : Std.Usize) (i : Std.Usize)
+  :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_exprs_below_loop.body exprs max_rank i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_exprs_below]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 829:0-838:1 -/
+@[reducible]
+def graph.expr_fragment.are_exprs_below
+  (exprs : Slice graph.id.ExpressionId) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_exprs_below_loop exprs max_rank 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::are_grouping_sets_below]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 949:4-956:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_grouping_sets_below_loop.body
+  (sets : Slice (alloc.vec.Vec graph.id.ExpressionId)) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len sets
+  if i < i1
+  then
+    let v ← Slice.index_usize sets i
+    let s ← alloc.vec.Vec.as_slice v
+    let b ← graph.expr_fragment.are_exprs_below s max_rank
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_grouping_sets_below]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 949:4-956:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_grouping_sets_below_loop
+  (sets : Slice (alloc.vec.Vec graph.id.ExpressionId)) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_grouping_sets_below_loop.body sets
+      max_rank i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_grouping_sets_below]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 947:0-956:1 -/
+@[reducible]
+def graph.expr_fragment.are_grouping_sets_below
+  (sets : Slice (alloc.vec.Vec graph.id.ExpressionId)) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_grouping_sets_below_loop sets max_rank 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_grouping_set_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 958:0-965:1 -/
+def graph.expr_fragment.is_grouping_set_valid
+  (grouping : graph.expression.GroupingSetExpr) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match grouping with
+  | graph.expression.GroupingSetExpr.Rollup items =>
+    let s ← alloc.vec.Vec.as_slice items
+    graph.expr_fragment.are_exprs_below s max_rank
+  | graph.expression.GroupingSetExpr.Cube items =>
+    let s ← alloc.vec.Vec.as_slice items
+    graph.expr_fragment.are_exprs_below s max_rank
+  | graph.expression.GroupingSetExpr.GroupingSets sets =>
+    let s ← alloc.vec.Vec.as_slice sets
+    graph.expr_fragment.are_grouping_sets_below s max_rank
+
+/-- [sail_plan_core::graph::expr_fragment::is_metadata_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 715:4-724:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.is_metadata_valid_loop.body
+  (symbols : graph.symbol.SymbolTable) (metadata : graph.metadata.Metadata)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← alloc.vec.Vec.len metadata.entries
+  if i < i1
+  then
+    let me ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.metadata.MetadataEntry) metadata.entries i
+    let b ← graph.symbol.SymbolTable.contains symbols me.key
+    if b
+    then
+      let b1 ← graph.symbol.SymbolTable.contains symbols me.value
+      if b1
+      then let i2 ← i + 1#usize
+           ok (cont i2)
+      else ok (done false)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::is_metadata_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 715:4-724:1 -/
+@[rust_loop]
+def graph.expr_fragment.is_metadata_valid_loop
+  (symbols : graph.symbol.SymbolTable) (metadata : graph.metadata.Metadata)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.is_metadata_valid_loop.body symbols metadata
+      i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::is_metadata_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 713:0-724:1 -/
+@[reducible]
+def graph.expr_fragment.is_metadata_valid
+  (symbols : graph.symbol.SymbolTable) (metadata : graph.metadata.Metadata) :
+  RustM Bool
+  := do
+  graph.expr_fragment.is_metadata_valid_loop symbols metadata 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_field_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 733:0-737:1 -/
+def graph.expr_fragment.is_field_valid
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (field : graph.data_type.Field) :
+  RustM Bool
+  := do
+  let b ← graph.symbol.SymbolTable.contains symbols field.name
+  if b
+  then
+    let i := field.data_type
+    let i1 ← lift (UScalar.cast .Usize i)
+    if i1 < type_count
+    then graph.expr_fragment.is_metadata_valid symbols field.metadata
+    else ok false
+  else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::are_symbols_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 704:4-711:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_symbols_valid_loop.body
+  (symbols : graph.symbol.SymbolTable) (list : Slice graph.id.SymbolId)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len list
+  if i < i1
+  then
+    let si ← Slice.index_usize list i
+    let b ← graph.symbol.SymbolTable.contains symbols si
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_symbols_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 704:4-711:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_symbols_valid_loop
+  (symbols : graph.symbol.SymbolTable) (list : Slice graph.id.SymbolId)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_symbols_valid_loop.body symbols list i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_symbols_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 702:0-711:1 -/
+@[reducible]
+def graph.expr_fragment.are_symbols_valid
+  (symbols : graph.symbol.SymbolTable) (list : Slice graph.id.SymbolId) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_symbols_valid_loop symbols list 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::are_lambda_params_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 933:4-945:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_lambda_params_valid_loop.body
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (params : Slice graph.expression.LambdaParam) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len params
+  if i < i1
+  then
+    let lp ← Slice.index_usize params i
+    let s ← alloc.vec.Vec.as_slice lp.name
+    let b ← graph.expr_fragment.are_symbols_valid symbols s
+    if b
+    then
+      match lp.field with
+      | graph.deferred.Deferred.Pending _ =>
+        let i2 ← i + 1#usize
+        ok (cont i2)
+      | graph.deferred.Deferred.Ready field =>
+        let b1 ← graph.expr_fragment.is_field_valid symbols type_count field
+        if b1
+        then let i2 ← i + 1#usize
+             ok (cont i2)
+        else ok (done false)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_lambda_params_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 933:4-945:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_lambda_params_valid_loop
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (params : Slice graph.expression.LambdaParam) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_lambda_params_valid_loop.body symbols
+      type_count params i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_lambda_params_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 927:0-945:1 -/
+@[reducible]
+def graph.expr_fragment.are_lambda_params_valid
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (params : Slice graph.expression.LambdaParam) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_lambda_params_valid_loop symbols type_count params
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_window_boundary_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 889:0-898:1 -/
+def graph.expr_fragment.is_window_boundary_valid
+  (boundary1 : graph.expression.WindowFrameBoundary) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match boundary1 with
+  | graph.expression.WindowFrameBoundary.UnboundedPreceding => ok true
+  | graph.expression.WindowFrameBoundary.CurrentRow => ok true
+  | graph.expression.WindowFrameBoundary.UnboundedFollowing => ok true
+  | graph.expression.WindowFrameBoundary.Preceding id =>
+    let i ← lift (UScalar.cast .Usize id)
+    ok (i < max_rank)
+  | graph.expression.WindowFrameBoundary.Following id =>
+    let i ← lift (UScalar.cast .Usize id)
+    ok (i < max_rank)
+  | graph.expression.WindowFrameBoundary.Value id =>
+    let i ← lift (UScalar.cast .Usize id)
+    ok (i < max_rank)
+
+/-- [sail_plan_core::graph::expr_fragment::is_opt_window_frame_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 900:0-908:1 -/
+def graph.expr_fragment.is_opt_window_frame_valid
+  (frame : core.option.Option graph.expression.WindowFrame)
+  (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match frame with
+  | core.option.Option.None => ok true
+  | core.option.Option.Some f =>
+    let b ← graph.expr_fragment.is_window_boundary_valid f.lower max_rank
+    if b
+    then graph.expr_fragment.is_window_boundary_valid f.upper max_rank
+    else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::are_sort_orders_below]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 842:4-849:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_sort_orders_below_loop.body
+  (orders : Slice graph.expression.SortOrderExpr) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len orders
+  if i < i1
+  then
+    let soe ← Slice.index_usize orders i
+    let i2 := soe.expression
+    let i3 ← lift (UScalar.cast .Usize i2)
+    if i3 >= max_rank
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_sort_orders_below]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 842:4-849:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_sort_orders_below_loop
+  (orders : Slice graph.expression.SortOrderExpr) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_sort_orders_below_loop.body orders
+      max_rank i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_sort_orders_below]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 840:0-849:1 -/
+@[reducible]
+def graph.expr_fragment.are_sort_orders_below
+  (orders : Slice graph.expression.SortOrderExpr) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_sort_orders_below_loop orders max_rank 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_window_spec_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 910:0-925:1 -/
+def graph.expr_fragment.is_window_spec_valid
+  (symbols : graph.symbol.SymbolTable) (spec : graph.expression.WindowSpec)
+  (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match spec with
+  | graph.expression.WindowSpec.Named sym =>
+    graph.symbol.SymbolTable.contains symbols sym
+  | graph.expression.WindowSpec.Inline cluster_by partition_by order_by frame
+    =>
+    let s ← alloc.vec.Vec.as_slice cluster_by
+    let b ← graph.expr_fragment.are_exprs_below s max_rank
+    if b
+    then
+      let s1 ← alloc.vec.Vec.as_slice partition_by
+      let b1 ← graph.expr_fragment.are_exprs_below s1 max_rank
+      if b1
+      then
+        let s2 ← alloc.vec.Vec.as_slice order_by
+        let b2 ← graph.expr_fragment.are_sort_orders_below s2 max_rank
+        if b2
+        then
+          let o ← core.option.Option.as_ref frame
+          graph.expr_fragment.is_opt_window_frame_valid o max_rank
+        else ok false
+      else ok false
+    else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::are_case_branches_below]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 853:4-861:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_case_branches_below_loop.body
+  (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
+  (max_rank : Std.Usize) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len branches
+  if i < i1
+  then
+    let p ← Slice.index_usize branches i
+    let (w, _) := p
+    let (_, t) := p
+    let i2 ← lift (UScalar.cast .Usize w)
+    if i2 >= max_rank
+    then ok (done false)
+    else
+      let i3 ← lift (UScalar.cast .Usize t)
+      if i3 >= max_rank
+      then ok (done false)
+      else let i4 ← i + 1#usize
+           ok (cont i4)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_case_branches_below]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 853:4-861:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_case_branches_below_loop
+  (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
+  (max_rank : Std.Usize) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_case_branches_below_loop.body branches
+      max_rank i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_case_branches_below]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 851:0-861:1 -/
+@[reducible]
+def graph.expr_fragment.are_case_branches_below
+  (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
+  (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_case_branches_below_loop branches max_rank 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::opt_expr_below]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 822:0-827:1 -/
+def graph.expr_fragment.opt_expr_below
+  (expr : core.option.Option graph.id.ExpressionId) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match expr with
+  | core.option.Option.None => ok true
+  | core.option.Option.Some id =>
+    let i ← lift (UScalar.cast .Usize id)
+    ok (i < max_rank)
+
+/-- [sail_plan_core::graph::expr_fragment::is_case_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 863:0-867:1 -/
+def graph.expr_fragment.is_case_valid
+  (case : graph.expression.CaseExpression) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  let b ← graph.expr_fragment.opt_expr_below case.operand max_rank
+  if b
+  then
+    let b1 ← graph.expr_fragment.opt_expr_below case.else_expr max_rank
+    if b1
+    then
+      let s ← alloc.vec.Vec.as_slice case.when_then
+      graph.expr_fragment.are_case_branches_below s max_rank
+    else ok false
+  else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::is_typed_value_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 812:0-820:1 -/
+def graph.expr_fragment.is_typed_value_valid
+  (type_count : Std.Usize) (values : graph.value.ValueStore)
+  (tv : graph.value.TypedValue) :
+  RustM Bool
+  := do
+  let i := tv.data_type
+  let i1 ← lift (UScalar.cast .Usize i)
+  if i1 >= type_count
+  then ok false
+  else
+    match tv.value with
+    | core.option.Option.None => ok true
+    | core.option.Option.Some id => graph.value.ValueStore.contains values id
+
+/-- [sail_plan_core::graph::expr_fragment::is_opt_metadata_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 726:0-731:1 -/
+def graph.expr_fragment.is_opt_metadata_valid
+  (symbols : graph.symbol.SymbolTable)
+  (metadata : core.option.Option graph.metadata.Metadata) :
+  RustM Bool
+  := do
+  match metadata with
+  | core.option.Option.None => ok true
+  | core.option.Option.Some «meta» =>
+    graph.expr_fragment.is_metadata_valid symbols «meta»
+
+/-- [sail_plan_core::graph::expr_fragment::is_opt_symbol_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 869:0-874:1 -/
+def graph.expr_fragment.is_opt_symbol_valid
+  (symbols : graph.symbol.SymbolTable)
+  («name» : core.option.Option graph.id.SymbolId) :
+  RustM Bool
+  := do
+  match «name» with
+  | core.option.Option.None => ok true
+  | core.option.Option.Some sym =>
+    graph.symbol.SymbolTable.contains symbols sym
+
+/-- [sail_plan_core::graph::expr_fragment::are_call_args_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 878:4-887:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_call_args_valid_loop.body
+  (symbols : graph.symbol.SymbolTable)
+  (args : Slice graph.expression.CallArgument) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len args
+  if i < i1
+  then
+    let ca ← Slice.index_usize args i
+    let i2 := ca.expression
+    let i3 ← lift (UScalar.cast .Usize i2)
+    if i3 >= max_rank
+    then ok (done false)
+    else
+      let b ← graph.expr_fragment.is_opt_symbol_valid symbols ca.name
+      if b
+      then let i4 ← i + 1#usize
+           ok (cont i4)
+      else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_call_args_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 878:4-887:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_call_args_valid_loop
+  (symbols : graph.symbol.SymbolTable)
+  (args : Slice graph.expression.CallArgument) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_call_args_valid_loop.body symbols args
+      max_rank i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_call_args_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 876:0-887:1 -/
+@[reducible]
+def graph.expr_fragment.are_call_args_valid
+  (symbols : graph.symbol.SymbolTable)
+  (args : Slice graph.expression.CallArgument) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_call_args_valid_loop symbols args max_rank 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::ExpressionFragment}::is_fragment_call_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 233:4-246:5 -/
+def graph.expr_fragment.ExpressionFragment.is_fragment_call_valid
+  (self : graph.expr_fragment.ExpressionFragment)
+  (call : graph.expression.FunctionCall) (max_expr_rank : Std.Usize) :
+  RustM Bool
+  := do
+  let fn_valid ←
+    match call.function with
+    | graph.deferred.Deferred.Pending «syntax» =>
+      do
+      let s ← alloc.vec.Vec.as_slice «syntax».name
+      let b ← graph.expr_fragment.are_symbols_valid self.symbols s
+      if b
+      then
+        let b1 ←
+          graph.expr_fragment.opt_expr_below «syntax».filter max_expr_rank
+        if b1
+        then
+          let s1 ← alloc.vec.Vec.as_slice «syntax».order_by
+          graph.expr_fragment.are_sort_orders_below s1 max_expr_rank
+        else ok false
+      else ok false
+    | graph.deferred.Deferred.Ready id =>
+      do
+      let i ← lift (UScalar.cast .Usize id)
+      let i1 ← alloc.vec.Vec.len self.functions
+      ok (i < i1)
+  if fn_valid
+  then
+    let s ← alloc.vec.Vec.as_slice call.arguments
+    let b ←
+      graph.expr_fragment.are_call_args_valid self.symbols s max_expr_rank
+    if b
+    then
+      let b1 ← graph.expr_fragment.opt_expr_below call.filter max_expr_rank
+      if b1
+      then
+        let s1 ← alloc.vec.Vec.as_slice call.order_by
+        graph.expr_fragment.are_sort_orders_below s1 max_expr_rank
+      else ok false
+    else ok false
+  else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::attributes_contain_id]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 693:4-700:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.attributes_contain_id_loop.body
+  (attributes : Slice graph.data_type.Attribute)
+  («attribute» : graph.id.AttributeId) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len attributes
+  if i < i1
+  then
+    let a ← Slice.index_usize attributes i
+    let b ←
+      graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId.eq a.id
+        «attribute»
+    if b
+    then ok (done true)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [sail_plan_core::graph::expr_fragment::attributes_contain_id]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 693:4-700:1 -/
+@[rust_loop]
+def graph.expr_fragment.attributes_contain_id_loop
+  (attributes : Slice graph.data_type.Attribute)
+  («attribute» : graph.id.AttributeId) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.attributes_contain_id_loop.body attributes
+      «attribute» i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::attributes_contain_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 691:0-700:1 -/
+@[reducible]
+def graph.expr_fragment.attributes_contain_id
+  (attributes : Slice graph.data_type.Attribute)
+  («attribute» : graph.id.AttributeId) :
+  RustM Bool
+  := do
+  graph.expr_fragment.attributes_contain_id_loop attributes «attribute»
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::opt_schema_contains_attribute]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 684:0-689:1 -/
+def graph.expr_fragment.opt_schema_contains_attribute
+  (schema : core.option.Option graph.data_type.RelationSchema)
+  («attribute» : graph.id.AttributeId) :
+  RustM Bool
+  := do
+  match schema with
+  | core.option.Option.None => ok false
+  | core.option.Option.Some s =>
+    let s1 ← alloc.vec.Vec.as_slice s.attributes
+    graph.expr_fragment.attributes_contain_id s1 «attribute»
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::ExpressionFragment}::is_fragment_column_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 218:4-231:5 -/
+def graph.expr_fragment.ExpressionFragment.is_fragment_column_valid
+  (self : graph.expr_fragment.ExpressionFragment)
+  (column : graph.expression.ColumnReference) :
+  RustM Bool
+  := do
+  match column with
+  | graph.expression.ColumnReference.Unresolved unresolved =>
+    let b ← graph.symbol.SymbolTable.contains self.symbols unresolved.name
+    if b
+    then
+      let s ← alloc.vec.Vec.as_slice unresolved.qualifier
+      graph.expr_fragment.are_symbols_valid self.symbols s
+    else ok false
+  | graph.expression.ColumnReference.Resolved attr =>
+    let o ← core.option.Option.as_ref self.input_schema
+    graph.expr_fragment.opt_schema_contains_attribute o attr
+  | graph.expression.ColumnReference.Bound «attribute» _ =>
+    let o ← core.option.Option.as_ref self.input_schema
+    graph.expr_fragment.opt_schema_contains_attribute o «attribute»
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::ExpressionFragment}::is_fragment_expression_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 124:4-216:5 -/
+def graph.expr_fragment.ExpressionFragment.is_fragment_expression_valid
+  (self : graph.expr_fragment.ExpressionFragment)
+  (expr : graph.expression.Expression) (max_expr_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match expr.field with
+  | graph.deferred.Deferred.Pending _ =>
+    match expr.kind with
+    | graph.expression.ExpressionKind.Literal tv =>
+      let i ← alloc.vec.Vec.len self.data_types
+      graph.expr_fragment.is_typed_value_valid i self.values tv
+    | graph.expression.ExpressionKind.Column column =>
+      graph.expr_fragment.ExpressionFragment.is_fragment_column_valid self
+        column
+    | graph.expression.ExpressionKind.OuterReference _ => ok false
+    | graph.expression.ExpressionKind.Unary _ child =>
+      let i ← lift (UScalar.cast .Usize child)
+      ok (i < max_expr_rank)
+    | graph.expression.ExpressionKind.Binary _ left right =>
+      let i ← lift (UScalar.cast .Usize left)
+      if i < max_expr_rank
+      then let i1 ← lift (UScalar.cast .Usize right)
+           ok (i1 < max_expr_rank)
+      else ok false
+    | graph.expression.ExpressionKind.Cast cast =>
+      let i := cast.expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let i2 := cast.target_type
+        let i3 ← lift (UScalar.cast .Usize i2)
+        let i4 ← alloc.vec.Vec.len self.data_types
+        ok (i3 < i4)
+      else ok false
+    | graph.expression.ExpressionKind.Case case =>
+      graph.expr_fragment.is_case_valid case max_expr_rank
+    | graph.expression.ExpressionKind.InList in_list =>
+      let i := in_list.expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let s ← alloc.vec.Vec.as_slice in_list.list
+        graph.expr_fragment.are_exprs_below s max_expr_rank
+      else ok false
+    | graph.expression.ExpressionKind.Like like =>
+      let i := like.expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let i2 := like.pattern
+        let i3 ← lift (UScalar.cast .Usize i2)
+        ok (i3 < max_expr_rank)
+      else ok false
+    | graph.expression.ExpressionKind.GetStructField get =>
+      let i := get.expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then graph.symbol.SymbolTable.contains self.symbols get.field_name
+      else ok false
+    | graph.expression.ExpressionKind.ExtractValue child extraction =>
+      let i ← lift (UScalar.cast .Usize child)
+      if i < max_expr_rank
+      then
+        let i1 ← lift (UScalar.cast .Usize extraction)
+        ok (i1 < max_expr_rank)
+      else ok false
+    | graph.expression.ExpressionKind.UpdateFields update =>
+      let i := update.struct_expr
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let s ← alloc.vec.Vec.as_slice update.field_path
+        let b ← graph.expr_fragment.are_symbols_valid self.symbols s
+        if b
+        then graph.expr_fragment.opt_expr_below update.value_expr max_expr_rank
+        else ok false
+      else ok false
+    | graph.expression.ExpressionKind.FunctionCall call =>
+      graph.expr_fragment.ExpressionFragment.is_fragment_call_valid self call
+        max_expr_rank
+    | graph.expression.ExpressionKind.Window window =>
+      let i := window.function
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        graph.expr_fragment.is_window_spec_valid self.symbols window.spec
+          max_expr_rank
+      else ok false
+    | graph.expression.ExpressionKind.Lambda lambda =>
+      let i := lambda.body
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let i2 ← alloc.vec.Vec.len self.data_types
+        let s ← alloc.vec.Vec.as_slice lambda.parameters
+        graph.expr_fragment.are_lambda_params_valid self.symbols i2 s
+      else ok false
+    | graph.expression.ExpressionKind.LambdaVariable «name» _ =>
+      let s ← alloc.vec.Vec.as_slice «name»
+      graph.expr_fragment.are_symbols_valid self.symbols s
+    | graph.expression.ExpressionKind.GroupingSet grouping =>
+      graph.expr_fragment.is_grouping_set_valid grouping max_expr_rank
+    | graph.expression.ExpressionKind.ScalarSubquery _ => ok false
+    | graph.expression.ExpressionKind.Exists _ _ => ok false
+    | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
+    | graph.expression.ExpressionKind.Wildcard qualifier =>
+      let s ← alloc.vec.Vec.as_slice qualifier
+      graph.expr_fragment.are_symbols_valid self.symbols s
+    | graph.expression.ExpressionKind.TableArgument _ => ok false
+    | graph.expression.ExpressionKind.ArgumentSlot index =>
+      let i ← lift (UScalar.cast .Usize index)
+      let i1 ← alloc.vec.Vec.len self.parameters
+      ok (i < i1)
+    | graph.expression.ExpressionKind.Alias «alias» =>
+      let i := «alias».expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let b ← graph.symbol.SymbolTable.contains self.symbols «alias».name
+        if b
+        then
+          graph.expr_fragment.is_opt_metadata_valid self.symbols
+            «alias».metadata
+        else ok false
+      else ok false
+    | graph.expression.ExpressionKind.MultiAlias «alias» =>
+      let i := «alias».expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let s ← alloc.vec.Vec.as_slice «alias».names
+        let b ← graph.expr_fragment.are_symbols_valid self.symbols s
+        if b
+        then
+          graph.expr_fragment.is_opt_metadata_valid self.symbols
+            «alias».metadata
+        else ok false
+      else ok false
+    | graph.expression.ExpressionKind.Between between =>
+      let i := between.expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      if i1 < max_expr_rank
+      then
+        let i2 := between.low
+        let i3 ← lift (UScalar.cast .Usize i2)
+        if i3 < max_expr_rank
+        then
+          let i4 := between.high
+          let i5 ← lift (UScalar.cast .Usize i4)
+          ok (i5 < max_expr_rank)
+        else ok false
+      else ok false
+    | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok false
+    | graph.expression.ExpressionKind.UnresolvedRegex pattern _ =>
+      graph.symbol.SymbolTable.contains self.symbols pattern
+    | graph.expression.ExpressionKind.Placeholder «name» =>
+      graph.symbol.SymbolTable.contains self.symbols «name»
+    | graph.expression.ExpressionKind.DefaultColumnValue => ok true
+    | graph.expression.ExpressionKind.IdentifierClause child =>
+      let i ← lift (UScalar.cast .Usize child)
+      ok (i < max_expr_rank)
+    | graph.expression.ExpressionKind.UnresolvedTemporal _ value =>
+      graph.symbol.SymbolTable.contains self.symbols value
+    | graph.expression.ExpressionKind.SortOrder order =>
+      let i := order.expression
+      let i1 ← lift (UScalar.cast .Usize i)
+      ok (i1 < max_expr_rank)
+  | graph.deferred.Deferred.Ready field =>
+    let i ← alloc.vec.Vec.len self.data_types
+    let b ← graph.expr_fragment.is_field_valid self.symbols i field
+    if b
+    then
+      match expr.kind with
+      | graph.expression.ExpressionKind.Literal tv =>
+        graph.expr_fragment.is_typed_value_valid i self.values tv
+      | graph.expression.ExpressionKind.Column column =>
+        graph.expr_fragment.ExpressionFragment.is_fragment_column_valid self
+          column
+      | graph.expression.ExpressionKind.OuterReference _ => ok false
+      | graph.expression.ExpressionKind.Unary _ child =>
+        let i1 ← lift (UScalar.cast .Usize child)
+        ok (i1 < max_expr_rank)
+      | graph.expression.ExpressionKind.Binary _ left right =>
+        let i1 ← lift (UScalar.cast .Usize left)
+        if i1 < max_expr_rank
+        then
+          let i2 ← lift (UScalar.cast .Usize right)
+          ok (i2 < max_expr_rank)
+        else ok false
+      | graph.expression.ExpressionKind.Cast cast =>
+        let i1 := cast.expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let i3 := cast.target_type
+          let i4 ← lift (UScalar.cast .Usize i3)
+          ok (i4 < i)
+        else ok false
+      | graph.expression.ExpressionKind.Case case =>
+        graph.expr_fragment.is_case_valid case max_expr_rank
+      | graph.expression.ExpressionKind.InList in_list =>
+        let i1 := in_list.expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let s ← alloc.vec.Vec.as_slice in_list.list
+          graph.expr_fragment.are_exprs_below s max_expr_rank
+        else ok false
+      | graph.expression.ExpressionKind.Like like =>
+        let i1 := like.expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let i3 := like.pattern
+          let i4 ← lift (UScalar.cast .Usize i3)
+          ok (i4 < max_expr_rank)
+        else ok false
+      | graph.expression.ExpressionKind.GetStructField get =>
+        let i1 := get.expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then graph.symbol.SymbolTable.contains self.symbols get.field_name
+        else ok false
+      | graph.expression.ExpressionKind.ExtractValue child extraction =>
+        let i1 ← lift (UScalar.cast .Usize child)
+        if i1 < max_expr_rank
+        then
+          let i2 ← lift (UScalar.cast .Usize extraction)
+          ok (i2 < max_expr_rank)
+        else ok false
+      | graph.expression.ExpressionKind.UpdateFields update =>
+        let i1 := update.struct_expr
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let s ← alloc.vec.Vec.as_slice update.field_path
+          let b1 ← graph.expr_fragment.are_symbols_valid self.symbols s
+          if b1
+          then
+            graph.expr_fragment.opt_expr_below update.value_expr max_expr_rank
+          else ok false
+        else ok false
+      | graph.expression.ExpressionKind.FunctionCall call =>
+        graph.expr_fragment.ExpressionFragment.is_fragment_call_valid self call
+          max_expr_rank
+      | graph.expression.ExpressionKind.Window window =>
+        let i1 := window.function
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          graph.expr_fragment.is_window_spec_valid self.symbols window.spec
+            max_expr_rank
+        else ok false
+      | graph.expression.ExpressionKind.Lambda lambda =>
+        let i1 := lambda.body
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let s ← alloc.vec.Vec.as_slice lambda.parameters
+          graph.expr_fragment.are_lambda_params_valid self.symbols i s
+        else ok false
+      | graph.expression.ExpressionKind.LambdaVariable «name» _ =>
+        let s ← alloc.vec.Vec.as_slice «name»
+        graph.expr_fragment.are_symbols_valid self.symbols s
+      | graph.expression.ExpressionKind.GroupingSet grouping =>
+        graph.expr_fragment.is_grouping_set_valid grouping max_expr_rank
+      | graph.expression.ExpressionKind.ScalarSubquery _ => ok false
+      | graph.expression.ExpressionKind.Exists _ _ => ok false
+      | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
+      | graph.expression.ExpressionKind.Wildcard qualifier =>
+        let s ← alloc.vec.Vec.as_slice qualifier
+        graph.expr_fragment.are_symbols_valid self.symbols s
+      | graph.expression.ExpressionKind.TableArgument _ => ok false
+      | graph.expression.ExpressionKind.ArgumentSlot index =>
+        let i1 ← lift (UScalar.cast .Usize index)
+        let i2 ← alloc.vec.Vec.len self.parameters
+        ok (i1 < i2)
+      | graph.expression.ExpressionKind.Alias «alias» =>
+        let i1 := «alias».expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let b1 ←
+            graph.symbol.SymbolTable.contains self.symbols «alias».name
+          if b1
+          then
+            graph.expr_fragment.is_opt_metadata_valid self.symbols
+              «alias».metadata
+          else ok false
+        else ok false
+      | graph.expression.ExpressionKind.MultiAlias «alias» =>
+        let i1 := «alias».expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let s ← alloc.vec.Vec.as_slice «alias».names
+          let b1 ← graph.expr_fragment.are_symbols_valid self.symbols s
+          if b1
+          then
+            graph.expr_fragment.is_opt_metadata_valid self.symbols
+              «alias».metadata
+          else ok false
+        else ok false
+      | graph.expression.ExpressionKind.Between between =>
+        let i1 := between.expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        if i2 < max_expr_rank
+        then
+          let i3 := between.low
+          let i4 ← lift (UScalar.cast .Usize i3)
+          if i4 < max_expr_rank
+          then
+            let i5 := between.high
+            let i6 ← lift (UScalar.cast .Usize i5)
+            ok (i6 < max_expr_rank)
+          else ok false
+        else ok false
+      | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok false
+      | graph.expression.ExpressionKind.UnresolvedRegex pattern _ =>
+        graph.symbol.SymbolTable.contains self.symbols pattern
+      | graph.expression.ExpressionKind.Placeholder «name» =>
+        graph.symbol.SymbolTable.contains self.symbols «name»
+      | graph.expression.ExpressionKind.DefaultColumnValue => ok true
+      | graph.expression.ExpressionKind.IdentifierClause child =>
+        let i1 ← lift (UScalar.cast .Usize child)
+        ok (i1 < max_expr_rank)
+      | graph.expression.ExpressionKind.UnresolvedTemporal _ value =>
+        graph.symbol.SymbolTable.contains self.symbols value
+      | graph.expression.ExpressionKind.SortOrder order =>
+        let i1 := order.expression
+        let i2 ← lift (UScalar.cast .Usize i1)
+        ok (i2 < max_expr_rank)
+    else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::validate_fragment_expressions]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 620:4-629:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.validate_fragment_expressions_loop.body
+  (fragment : graph.expr_fragment.ExpressionFragment) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result Unit error.PlanError))
+  := do
+  let i1 ← alloc.vec.Vec.len fragment.expressions
+  if i < i1
+  then
+    let e ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.expression.Expression) fragment.expressions i
+    let b ←
+      graph.expr_fragment.ExpressionFragment.is_fragment_expression_valid
+        fragment e i
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else
+      ok (done (core.result.Result.Err (error.PlanError.InvalidFragment
+        e.origin)))
+  else ok (done (core.result.Result.Ok ()))
+
+/-- [sail_plan_core::graph::expr_fragment::validate_fragment_expressions]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 620:4-629:1 -/
+@[rust_loop]
+def graph.expr_fragment.validate_fragment_expressions_loop
+  (fragment : graph.expr_fragment.ExpressionFragment) (i : Std.Usize) :
+  RustM (core.result.Result Unit error.PlanError)
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.validate_fragment_expressions_loop.body
+      fragment i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::validate_fragment_expressions]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 618:0-629:1 -/
+@[reducible]
+def graph.expr_fragment.validate_fragment_expressions
+  (fragment : graph.expr_fragment.ExpressionFragment) :
+  RustM (core.result.Result Unit error.PlanError)
+  := do
+  graph.expr_fragment.validate_fragment_expressions_loop fragment 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_opt_field_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 611:0-616:1 -/
+def graph.expr_fragment.is_opt_field_valid
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (field : core.option.Option graph.data_type.Field) :
+  RustM Bool
+  := do
+  match field with
+  | core.option.Option.None => ok true
+  | core.option.Option.Some f =>
+    graph.expr_fragment.is_field_valid symbols type_count f
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_fields_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 602:4-609:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_all_fields_valid_loop.body
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (fields : Slice graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let f ← Slice.index_usize fields i
+    let b ← graph.expr_fragment.is_field_valid symbols type_count f
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_fields_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 602:4-609:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_all_fields_valid_loop
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (fields : Slice graph.data_type.Field) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_all_fields_valid_loop.body symbols
+      type_count fields i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_fields_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 600:0-609:1 -/
+@[reducible]
+def graph.expr_fragment.are_all_fields_valid
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (fields : Slice graph.data_type.Field) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_all_fields_valid_loop symbols type_count fields
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_attributes_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 591:4-598:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_all_attributes_valid_loop.body
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (attributes : Slice graph.data_type.Attribute) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len attributes
+  if i < i1
+  then
+    let a ← Slice.index_usize attributes i
+    let b ← graph.expr_fragment.is_field_valid symbols type_count a.field
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_attributes_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 591:4-598:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_all_attributes_valid_loop
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (attributes : Slice graph.data_type.Attribute) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_all_attributes_valid_loop.body symbols
+      type_count attributes i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_attributes_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 585:0-598:1 -/
+@[reducible]
+def graph.expr_fragment.are_all_attributes_valid
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (attributes : Slice graph.data_type.Attribute) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_all_attributes_valid_loop symbols type_count
+    attributes 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_opt_relation_schema_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 571:0-583:1 -/
+def graph.expr_fragment.is_opt_relation_schema_valid
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (schema : core.option.Option graph.data_type.RelationSchema) :
+  RustM Bool
+  := do
+  match schema with
+  | core.option.Option.None => ok true
+  | core.option.Option.Some schema1 =>
+    let b ← graph.expr_fragment.is_metadata_valid symbols schema1.metadata
+    if b
+    then
+      let s ← alloc.vec.Vec.as_slice schema1.attributes
+      graph.expr_fragment.are_all_attributes_valid symbols type_count s
+    else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_functions_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 560:4-569:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_all_functions_valid_loop.body
+  (symbols : graph.symbol.SymbolTable)
+  (functions : Slice graph.resources.FunctionDefinition) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len functions
+  if i < i1
+  then
+    let fd ← Slice.index_usize functions i
+    let b ← graph.symbol.SymbolTable.contains symbols fd.key.name
+    if b
+    then
+      let b1 ← graph.symbol.SymbolTable.contains symbols fd.primitive.name
+      if b1
+      then let i2 ← i + 1#usize
+           ok (cont i2)
+      else ok (done false)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_functions_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 560:4-569:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_all_functions_valid_loop
+  (symbols : graph.symbol.SymbolTable)
+  (functions : Slice graph.resources.FunctionDefinition) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_all_functions_valid_loop.body symbols
+      functions i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_functions_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 558:0-569:1 -/
+@[reducible]
+def graph.expr_fragment.are_all_functions_valid
+  (symbols : graph.symbol.SymbolTable)
+  (functions : Slice graph.resources.FunctionDefinition) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_all_functions_valid_loop symbols functions 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_opt_value_below]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 779:0-784:1 -/
+def graph.expr_fragment.is_opt_value_below
+  (item : core.option.Option graph.id.ValueId) (max_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match item with
+  | core.option.Option.None => ok true
+  | core.option.Option.Some id =>
+    let i ← lift (UScalar.cast .Usize id)
+    ok (i < max_rank)
+
+/-- [sail_plan_core::graph::expr_fragment::are_opt_values_below]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 788:4-795:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_opt_values_below_loop.body
+  (items : Slice (core.option.Option graph.id.ValueId)) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len items
+  if i < i1
+  then
+    let o ← Slice.index_usize items i
+    let b ← graph.expr_fragment.is_opt_value_below o max_rank
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_opt_values_below]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 788:4-795:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_opt_values_below_loop
+  (items : Slice (core.option.Option graph.id.ValueId)) (max_rank : Std.Usize)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_opt_values_below_loop.body items
+      max_rank i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_opt_values_below]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 786:0-795:1 -/
+@[reducible]
+def graph.expr_fragment.are_opt_values_below
+  (items : Slice (core.option.Option graph.id.ValueId)) (max_rank : Std.Usize)
+  :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_opt_values_below_loop items max_rank 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_value_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 797:0-810:1 -/
+def graph.expr_fragment.is_value_valid
+  (symbols : graph.symbol.SymbolTable) (value : graph.value.Value)
+  (max_value_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match value with
+  | graph.value.Value.Boolean _ => ok true
+  | graph.value.Value.Int8 _ => ok true
+  | graph.value.Value.Int16 _ => ok true
+  | graph.value.Value.Int32 _ => ok true
+  | graph.value.Value.Int64 _ => ok true
+  | graph.value.Value.UInt8 _ => ok true
+  | graph.value.Value.UInt16 _ => ok true
+  | graph.value.Value.UInt32 _ => ok true
+  | graph.value.Value.UInt64 _ => ok true
+  | graph.value.Value.Float16Bits _ => ok true
+  | graph.value.Value.Float32Bits _ => ok true
+  | graph.value.Value.Float64Bits _ => ok true
+  | graph.value.Value.Decimal128 _ => ok true
+  | graph.value.Value.Decimal256 _ => ok true
+  | graph.value.Value.Utf8 sym => graph.symbol.SymbolTable.contains symbols sym
+  | graph.value.Value.Binary _ => ok true
+  | graph.value.Value.Date32 _ => ok true
+  | graph.value.Value.Date64 _ => ok true
+  | graph.value.Value.Time32 _ => ok true
+  | graph.value.Value.Time64 _ => ok true
+  | graph.value.Value.Timestamp _ => ok true
+  | graph.value.Value.Duration _ => ok true
+  | graph.value.Value.IntervalYearMonth _ => ok true
+  | graph.value.Value.IntervalDayTime _ _ => ok true
+  | graph.value.Value.IntervalMonthDayNano _ _ _ => ok true
+  | graph.value.Value.List items =>
+    let s ← alloc.vec.Vec.as_slice items
+    graph.expr_fragment.are_opt_values_below s max_value_rank
+  | graph.value.Value.Struct items =>
+    let s ← alloc.vec.Vec.as_slice items
+    graph.expr_fragment.are_opt_values_below s max_value_rank
+  | graph.value.Value.Map keys values =>
+    let i ← alloc.vec.Vec.len keys
+    let i1 ← alloc.vec.Vec.len values
+    if i = i1
+    then
+      let s ← alloc.vec.Vec.as_slice keys
+      let b ← graph.expr_fragment.are_opt_values_below s max_value_rank
+      if b
+      then
+        let s1 ← alloc.vec.Vec.as_slice values
+        graph.expr_fragment.are_opt_values_below s1 max_value_rank
+      else ok false
+    else ok false
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_values_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 546:4-556:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_all_values_valid_loop.body
+  (symbols : graph.symbol.SymbolTable) (values : graph.value.ValueStore)
+  (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← graph.value.ValueStore.len values
+  if i < i1
+  then
+    let i2 ← lift (UScalar.cast .U32 i)
+    let o ← graph.value.ValueStore.get values i2
+    match o with
+    | core.option.Option.None => ok (done false)
+    | core.option.Option.Some val =>
+      let b ← graph.expr_fragment.is_value_valid symbols val i
+      if b
+      then let i3 ← i + 1#usize
+           ok (cont i3)
+      else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_values_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 546:4-556:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_all_values_valid_loop
+  (symbols : graph.symbol.SymbolTable) (values : graph.value.ValueStore)
+  (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_all_values_valid_loop.body symbols
+      values i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_values_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 544:0-556:1 -/
+@[reducible]
+def graph.expr_fragment.are_all_values_valid
+  (symbols : graph.symbol.SymbolTable) (values : graph.value.ValueStore) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_all_values_valid_loop symbols values 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::are_union_fields_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 741:4-748:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_union_fields_valid_loop.body
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (fields : Slice graph.data_type.UnionField) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let uf ← Slice.index_usize fields i
+    let b ← graph.expr_fragment.is_field_valid symbols type_count uf.field
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_union_fields_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 741:4-748:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_union_fields_valid_loop
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (fields : Slice graph.data_type.UnionField) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_union_fields_valid_loop.body symbols
+      type_count fields i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_union_fields_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 739:0-748:1 -/
+@[reducible]
+def graph.expr_fragment.are_union_fields_valid
+  (symbols : graph.symbol.SymbolTable) (type_count : Std.Usize)
+  (fields : Slice graph.data_type.UnionField) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_union_fields_valid_loop symbols type_count fields
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_data_type_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 750:0-777:1 -/
+def graph.expr_fragment.is_data_type_valid
+  (symbols : graph.symbol.SymbolTable) (dt : graph.data_type.DataType)
+  (max_type_rank : Std.Usize) :
+  RustM Bool
+  := do
+  match dt with
+  | graph.data_type.DataType.Null => ok true
+  | graph.data_type.DataType.Boolean => ok true
+  | graph.data_type.DataType.Int8 => ok true
+  | graph.data_type.DataType.Int16 => ok true
+  | graph.data_type.DataType.Int32 => ok true
+  | graph.data_type.DataType.Int64 => ok true
+  | graph.data_type.DataType.UInt8 => ok true
+  | graph.data_type.DataType.UInt16 => ok true
+  | graph.data_type.DataType.UInt32 => ok true
+  | graph.data_type.DataType.UInt64 => ok true
+  | graph.data_type.DataType.Float16 => ok true
+  | graph.data_type.DataType.Float32 => ok true
+  | graph.data_type.DataType.Float64 => ok true
+  | graph.data_type.DataType.Decimal128 _ _ => ok true
+  | graph.data_type.DataType.Decimal256 _ _ => ok true
+  | graph.data_type.DataType.Utf8 => ok true
+  | graph.data_type.DataType.LargeUtf8 => ok true
+  | graph.data_type.DataType.Utf8View => ok true
+  | graph.data_type.DataType.Binary => ok true
+  | graph.data_type.DataType.LargeBinary => ok true
+  | graph.data_type.DataType.BinaryView => ok true
+  | graph.data_type.DataType.FixedSizeBinary _ => ok true
+  | graph.data_type.DataType.Date32 => ok true
+  | graph.data_type.DataType.Date64 => ok true
+  | graph.data_type.DataType.Time32 _ => ok true
+  | graph.data_type.DataType.Time64 _ => ok true
+  | graph.data_type.DataType.Timestamp _ tz =>
+    match tz with
+    | graph.data_type.TimestampZone.None => ok true
+    | graph.data_type.TimestampZone.Local => ok true
+    | graph.data_type.TimestampZone.Named sym =>
+      graph.symbol.SymbolTable.contains symbols sym
+  | graph.data_type.DataType.Duration _ => ok true
+  | graph.data_type.DataType.Interval _ => ok true
+  | graph.data_type.DataType.List item =>
+    graph.expr_fragment.is_field_valid symbols max_type_rank item
+  | graph.data_type.DataType.LargeList item =>
+    graph.expr_fragment.is_field_valid symbols max_type_rank item
+  | graph.data_type.DataType.FixedSizeList item _ =>
+    graph.expr_fragment.is_field_valid symbols max_type_rank item
+  | graph.data_type.DataType.Struct fields =>
+    let s ← alloc.vec.Vec.as_slice fields
+    graph.expr_fragment.are_all_fields_valid symbols max_type_rank s
+  | graph.data_type.DataType.Map entry_name key value _ =>
+    let b ← graph.symbol.SymbolTable.contains symbols entry_name
+    if b
+    then
+      let b1 ← graph.expr_fragment.is_field_valid symbols max_type_rank key
+      if b1
+      then graph.expr_fragment.is_field_valid symbols max_type_rank value
+      else ok false
+    else ok false
+  | graph.data_type.DataType.Union fields _ =>
+    let s ← alloc.vec.Vec.as_slice fields
+    graph.expr_fragment.are_union_fields_valid symbols max_type_rank s
+  | graph.data_type.DataType.Dictionary _ _ => ok true
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_data_types_valid]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 535:4-542:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.are_all_data_types_valid_loop.body
+  (symbols : graph.symbol.SymbolTable)
+  (data_types : Slice graph.data_type.DataType) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize Bool)
+  := do
+  let i1 ← core.slice.Slice.len data_types
+  if i < i1
+  then
+    let dt ← Slice.index_usize data_types i
+    let b ← graph.expr_fragment.is_data_type_valid symbols dt i
+    if b
+    then let i2 ← i + 1#usize
+         ok (cont i2)
+    else ok (done false)
+  else ok (done true)
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_data_types_valid]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 535:4-542:1 -/
+@[rust_loop]
+def graph.expr_fragment.are_all_data_types_valid_loop
+  (symbols : graph.symbol.SymbolTable)
+  (data_types : Slice graph.data_type.DataType) (i : Std.Usize) :
+  RustM Bool
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.are_all_data_types_valid_loop.body symbols
+      data_types i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::are_all_data_types_valid]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 533:0-542:1 -/
+@[reducible]
+def graph.expr_fragment.are_all_data_types_valid
+  (symbols : graph.symbol.SymbolTable)
+  (data_types : Slice graph.data_type.DataType) :
+  RustM Bool
+  := do
+  graph.expr_fragment.are_all_data_types_valid_loop symbols data_types 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::ExpressionFragment}::validate]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 52:4-88:5
+    Visibility: public -/
+def graph.expr_fragment.ExpressionFragment.validate
+  (self : graph.expr_fragment.ExpressionFragment) :
+  RustM (core.result.Result Unit error.PlanError)
+  := do
+  let s ← alloc.vec.Vec.as_slice self.data_types
+  let b ← graph.expr_fragment.are_all_data_types_valid self.symbols s
+  if b
+  then
+    let b1 ←
+      graph.expr_fragment.are_all_values_valid self.symbols self.values
+    if b1
+    then
+      let s1 ← alloc.vec.Vec.as_slice self.functions
+      let b2 ← graph.expr_fragment.are_all_functions_valid self.symbols s1
+      if b2
+      then
+        let i ← alloc.vec.Vec.len self.data_types
+        let o ← core.option.Option.as_ref self.input_schema
+        let b3 ←
+          graph.expr_fragment.is_opt_relation_schema_valid self.symbols i o
+        if b3
+        then
+          let s2 ← alloc.vec.Vec.as_slice self.parameters
+          let b4 ← graph.expr_fragment.are_all_fields_valid self.symbols i s2
+          if b4
+          then
+            let o1 ← core.option.Option.as_ref self.output_field
+            let b5 ← graph.expr_fragment.is_opt_field_valid self.symbols i o1
+            if b5
+            then
+              let s3 ← alloc.vec.Vec.as_slice self.roots
+              let i1 ← alloc.vec.Vec.len self.expressions
+              let b6 ← graph.expr_fragment.are_exprs_below s3 i1
+              if b6
+              then graph.expr_fragment.validate_fragment_expressions self
+              else
+                ok (core.result.Result.Err (error.PlanError.InvalidFragment
+                  self.origin))
+            else
+              ok (core.result.Result.Err (error.PlanError.InvalidFragment
+                self.origin))
+          else
+            ok (core.result.Result.Err (error.PlanError.InvalidFragment
+              self.origin))
+        else
+          ok (core.result.Result.Err (error.PlanError.InvalidFragment
+            self.origin))
+      else
+        ok (core.result.Result.Err (error.PlanError.InvalidFragment
+          self.origin))
+    else
+      ok (core.result.Result.Err (error.PlanError.InvalidFragment self.origin))
+  else
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment self.origin))
+
+/-- [sail_plan_core::graph::expr_fragment::expr_site_next]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 664:0-669:1 -/
+def graph.expr_fragment.expr_site_next
+  (expr : graph.expression.Expression) : RustM Std.U32 := do
+  match expr.kind with
+  | graph.expression.ExpressionKind.Literal _ => ok 1#u32
+  | graph.expression.ExpressionKind.Column _ => ok 1#u32
+  | graph.expression.ExpressionKind.OuterReference _ => ok 1#u32
+  | graph.expression.ExpressionKind.Unary _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.Cast _ => ok 1#u32
+  | graph.expression.ExpressionKind.Case _ => ok 1#u32
+  | graph.expression.ExpressionKind.InList _ => ok 1#u32
+  | graph.expression.ExpressionKind.Like _ => ok 1#u32
+  | graph.expression.ExpressionKind.GetStructField _ => ok 1#u32
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.UpdateFields _ => ok 1#u32
+  | graph.expression.ExpressionKind.FunctionCall call =>
+    let i := call.site
+    core.num.U32.saturating_add i 1#u32
+  | graph.expression.ExpressionKind.Window _ => ok 1#u32
+  | graph.expression.ExpressionKind.Lambda _ => ok 1#u32
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.GroupingSet _ => ok 1#u32
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok 1#u32
+  | graph.expression.ExpressionKind.Exists _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.Wildcard _ => ok 1#u32
+  | graph.expression.ExpressionKind.TableArgument _ => ok 1#u32
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok 1#u32
+  | graph.expression.ExpressionKind.Alias _ => ok 1#u32
+  | graph.expression.ExpressionKind.MultiAlias _ => ok 1#u32
+  | graph.expression.ExpressionKind.Between _ => ok 1#u32
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.Placeholder _ => ok 1#u32
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok 1#u32
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok 1#u32
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok 1#u32
+  | graph.expression.ExpressionKind.SortOrder _ => ok 1#u32
+
+/-- [sail_plan_core::graph::expr_fragment::compute_next_site_id]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 674:4-680:5 -/
+@[rust_loop_body]
+def graph.expr_fragment.compute_next_site_id_loop.body
+  (expressions : Slice graph.expression.Expression) (next : Std.U32)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Std.U32 × Std.Usize) Std.U32)
+  := do
+  let i1 ← core.slice.Slice.len expressions
+  if i < i1
+  then
+    let e ← Slice.index_usize expressions i
+    let candidate ← graph.expr_fragment.expr_site_next e
+    let next1 ← if candidate > next
+                  then ok candidate
+                  else ok next
+    let i2 ← i + 1#usize
+    ok (cont (next1, i2))
+  else ok (done next)
+
+/-- [sail_plan_core::graph::expr_fragment::compute_next_site_id]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 674:4-680:5 -/
+@[rust_loop]
+def graph.expr_fragment.compute_next_site_id_loop
+  (expressions : Slice graph.expression.Expression) (next : Std.U32)
+  (i : Std.Usize) :
+  RustM Std.U32
+  := do
+  loop
+    (fun (next1, i1) => graph.expr_fragment.compute_next_site_id_loop.body
+      expressions next1 i1)
+    (next, i)
+
+/-- [sail_plan_core::graph::expr_fragment::compute_next_site_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 671:0-682:1 -/
+@[reducible]
+def graph.expr_fragment.compute_next_site_id
+  (expressions : Slice graph.expression.Expression) : RustM Std.U32 := do
+  graph.expr_fragment.compute_next_site_id_loop expressions 1#u32 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::compute_next_attribute_id]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 654:4-660:5 -/
+@[rust_loop_body]
+def graph.expr_fragment.compute_next_attribute_id_loop.body
+  (attributes : Slice graph.data_type.Attribute) (next : Std.U32)
+  (i : Std.Usize) :
+  RustM (ControlFlow (Std.U32 × Std.Usize) Std.U32)
+  := do
+  let i1 ← core.slice.Slice.len attributes
+  if i < i1
+  then
+    let a ← Slice.index_usize attributes i
+    let i2 := a.id
+    let candidate ← core.num.U32.saturating_add i2 1#u32
+    let next1 ← if candidate > next
+                  then ok candidate
+                  else ok next
+    let i3 ← i + 1#usize
+    ok (cont (next1, i3))
+  else ok (done next)
+
+/-- [sail_plan_core::graph::expr_fragment::compute_next_attribute_id]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 654:4-660:5 -/
+@[rust_loop]
+def graph.expr_fragment.compute_next_attribute_id_loop
+  (attributes : Slice graph.data_type.Attribute) (next : Std.U32)
+  (i : Std.Usize) :
+  RustM Std.U32
+  := do
+  loop
+    (fun (next1, i1) => graph.expr_fragment.compute_next_attribute_id_loop.body
+      attributes next1 i1)
+    (next, i)
+
+/-- [sail_plan_core::graph::expr_fragment::compute_next_attribute_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 651:0-662:1 -/
+@[reducible]
+def graph.expr_fragment.compute_next_attribute_id
+  (attributes : Slice graph.data_type.Attribute) : RustM Std.U32 := do
+  graph.expr_fragment.compute_next_attribute_id_loop attributes 1#u32 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::clone_or_empty_schema]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 644:0-649:1 -/
+def graph.expr_fragment.clone_or_empty_schema
+  (schema : core.option.Option graph.data_type.RelationSchema) :
+  RustM graph.data_type.RelationSchema
+  := do
+  match schema with
+  | core.option.Option.None =>
+    let v ← alloc.vec.Vec.new graph.data_type.Attribute
+    graph.data_type.RelationSchema.new v
+  | core.option.Option.Some s =>
+    graph.data_type.RelationSchema.Insts.CoreCloneClone.clone s
+
+/-- [sail_plan_core::graph::expr_fragment::check_no_argument_slots]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 633:4-642:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.check_no_argument_slots_loop.body
+  (expressions : Slice graph.expression.Expression) (i : Std.Usize) :
+  RustM (ControlFlow Std.Usize (core.result.Result Unit error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len expressions
+  if i < i1
+  then
+    let e ← Slice.index_usize expressions i
+    let b ←
+      match e.kind with
+      | graph.expression.ExpressionKind.Literal _ => ok false
+      | graph.expression.ExpressionKind.Column _ => ok false
+      | graph.expression.ExpressionKind.OuterReference _ => ok false
+      | graph.expression.ExpressionKind.Unary _ _ => ok false
+      | graph.expression.ExpressionKind.Binary _ _ _ => ok false
+      | graph.expression.ExpressionKind.Cast _ => ok false
+      | graph.expression.ExpressionKind.Case _ => ok false
+      | graph.expression.ExpressionKind.InList _ => ok false
+      | graph.expression.ExpressionKind.Like _ => ok false
+      | graph.expression.ExpressionKind.GetStructField _ => ok false
+      | graph.expression.ExpressionKind.ExtractValue _ _ => ok false
+      | graph.expression.ExpressionKind.UpdateFields _ => ok false
+      | graph.expression.ExpressionKind.FunctionCall _ => ok false
+      | graph.expression.ExpressionKind.Window _ => ok false
+      | graph.expression.ExpressionKind.Lambda _ => ok false
+      | graph.expression.ExpressionKind.LambdaVariable _ _ => ok false
+      | graph.expression.ExpressionKind.GroupingSet _ => ok false
+      | graph.expression.ExpressionKind.ScalarSubquery _ => ok false
+      | graph.expression.ExpressionKind.Exists _ _ => ok false
+      | graph.expression.ExpressionKind.InSubquery _ _ _ => ok false
+      | graph.expression.ExpressionKind.Wildcard _ => ok false
+      | graph.expression.ExpressionKind.TableArgument _ => ok false
+      | graph.expression.ExpressionKind.ArgumentSlot _ => ok true
+      | graph.expression.ExpressionKind.Alias _ => ok false
+      | graph.expression.ExpressionKind.MultiAlias _ => ok false
+      | graph.expression.ExpressionKind.Between _ => ok false
+      | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok false
+      | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok false
+      | graph.expression.ExpressionKind.Placeholder _ => ok false
+      | graph.expression.ExpressionKind.DefaultColumnValue => ok false
+      | graph.expression.ExpressionKind.IdentifierClause _ => ok false
+      | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok false
+      | graph.expression.ExpressionKind.SortOrder _ => ok false
+    if b
+    then
+      ok (done (core.result.Result.Err (error.PlanError.InvalidFragment
+        e.origin)))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done (core.result.Result.Ok ()))
+
+/-- [sail_plan_core::graph::expr_fragment::check_no_argument_slots]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 633:4-642:1 -/
+@[rust_loop]
+def graph.expr_fragment.check_no_argument_slots_loop
+  (expressions : Slice graph.expression.Expression) (i : Std.Usize) :
+  RustM (core.result.Result Unit error.PlanError)
+  := do
+  loop
+    (fun i1 => graph.expr_fragment.check_no_argument_slots_loop.body
+      expressions i1)
+    i
+
+/-- [sail_plan_core::graph::expr_fragment::check_no_argument_slots]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 631:0-642:1 -/
+@[reducible]
+def graph.expr_fragment.check_no_argument_slots
+  (expressions : Slice graph.expression.Expression) :
+  RustM (core.result.Result Unit error.PlanError)
+  := do
+  graph.expr_fragment.check_no_argument_slots_loop expressions 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::ExpressionFragment}::to_eval_graph]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 92:4-122:5
+    Visibility: public -/
+def graph.expr_fragment.ExpressionFragment.to_eval_graph
+  (self : graph.expr_fragment.ExpressionFragment) :
+  RustM (core.result.Result graph.PlanGraph error.PlanError)
+  := do
+  let r ← graph.expr_fragment.ExpressionFragment.validate self
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let s ← alloc.vec.Vec.as_slice self.expressions
+    let r1 ← graph.expr_fragment.check_no_argument_slots s
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let o ← core.option.Option.as_ref self.input_schema
+      let relation_schema ← graph.expr_fragment.clone_or_empty_schema o
+      let s1 ← alloc.vec.Vec.as_slice relation_schema.attributes
+      let next_attribute_id ←
+        graph.expr_fragment.compute_next_attribute_id s1
+      let next_site_id ← graph.expr_fragment.compute_next_site_id s
+      let pc ←
+        graph.context.PlanContext.Insts.CoreCloneClone.clone self.context
+      let st ←
+        graph.symbol.SymbolTable.Insts.CoreCloneClone.clone self.symbols
+      let v ←
+        alloc.vec.Vec.Insts.CoreCloneClone.clone
+          graph.data_type.DataType.Insts.CoreCloneClone self.data_types
+      let vs ← graph.value.ValueStore.Insts.CoreCloneClone.clone self.values
+      let v1 ←
+        alloc.vec.Vec.Insts.CoreCloneClone.clone
+          graph.expression.Expression.Insts.CoreCloneClone self.expressions
+      let y ←
+        lift (Std.Array.to_slice
+          (Array.make 1#usize [
+             {
+               kind :=
+                 (graph.relation.RelationKind.Empty
+                   { produce_one_row := true }),
+               schema := (graph.deferred.Deferred.Ready relation_schema),
+               origin := self.origin
+             }
+             ] : Array graph.relation.Relation 1#usize))
+      let ret ← alloc.slice.Slice.into_vec y
+      let v2 ← alloc.vec.Vec.new graph.command.Command
+      let v3 ← alloc.vec.Vec.new graph.resources.SourceDefinition
+      let v4 ←
+        alloc.vec.Vec.Insts.CoreCloneClone.clone
+          graph.resources.FunctionDefinition.Insts.CoreCloneClone
+          self.functions
+      let v5 ← alloc.vec.Vec.new graph.resources.SnapshotDefinition
+      ok (core.result.Result.Ok
+        {
+          root := (graph.PlanRoot.Relation 0#u32),
+          context := pc,
+          symbols := st,
+          data_types := v,
+          values := vs,
+          expressions := v1,
+          relations := ret,
+          commands := v2,
+          resources := { sources := v3, functions := v4, snapshots := v5 },
+          next_attribute_id,
+          next_site_id
+        })
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.PlanGraph (core.convert.From.Blanket error.PlanError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      graph.PlanGraph (core.convert.From.Blanket error.PlanError) residual
+
+/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::DataTypeId}]
+    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 26:0-29:1 -/
+@[reducible]
+impl_def graph.id.DataTypeId.Insts.CoreCloneClone : core.clone.Clone
+  graph.id.DataTypeId := {
+  clone := graph.id.DataTypeId.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.id.DataTypeId.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::new]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 260:4-268:5
+    Visibility: public -/
+def graph.expr_fragment.CompactTableBuilder.new
+  (src_type_count : Std.Usize) (src_value_count : Std.Usize) :
+  RustM graph.expr_fragment.CompactTableBuilder
+  := do
+  let st ← graph.symbol.SymbolTable.new
+  let v ← alloc.vec.Vec.new graph.data_type.DataType
+  let vs ← graph.value.ValueStore.new
+  let v1 ←
+    alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
+      graph.id.DataTypeId.Insts.CoreCloneClone) core.option.Option.None
+      src_type_count
+  let v2 ←
+    alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
+      graph.id.ValueId.Insts.CoreCloneClone) core.option.Option.None
+      src_value_count
+  ok
+    {
+      symbols := st,
+      data_types := v,
+      values := vs,
+      type_map := v1,
+      value_map := v2
+    }
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_symbol]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 270:4-277:5
+    Visibility: public -/
+def graph.expr_fragment.CompactTableBuilder.copy_symbol
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src : graph.symbol.SymbolTable) (id : graph.id.SymbolId) :
+  RustM ((core.result.Result graph.id.SymbolId error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  let o ← graph.symbol.SymbolTable.get src id
+  match o with
+  | core.option.Option.None =>
+    let o1 ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidIndex o1), self)
+  | core.option.Option.Some text =>
+    let (r, st) ← graph.symbol.SymbolTable.intern self.symbols text
+    ok (r, { self with symbols := st })
+
+/-- [sail_plan_core::graph::expr_fragment::push_union_field_types]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1068:4-1071:5 -/
+@[rust_loop_body]
+def graph.expr_fragment.push_union_field_types_loop.body
+  (fields : Slice graph.data_type.UnionField)
+  (stack : alloc.vec.Vec graph.id.DataTypeId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.DataTypeId) × Std.Usize)
+    (alloc.vec.Vec graph.id.DataTypeId))
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let uf ← Slice.index_usize fields i
+    let stack1 ← alloc.vec.Vec.push stack uf.field.data_type
+    let i2 ← i + 1#usize
+    ok (cont (stack1, i2))
+  else ok (done stack)
+
+/-- [sail_plan_core::graph::expr_fragment::push_union_field_types]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1068:4-1071:5 -/
+@[rust_loop]
+def graph.expr_fragment.push_union_field_types_loop
+  (fields : Slice graph.data_type.UnionField)
+  (stack : alloc.vec.Vec graph.id.DataTypeId) (i : Std.Usize) :
+  RustM (alloc.vec.Vec graph.id.DataTypeId)
+  := do
+  loop
+    (fun (stack1, i1) => graph.expr_fragment.push_union_field_types_loop.body
+      fields stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::expr_fragment::push_union_field_types]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1066:0-1072:1 -/
+@[reducible]
+def graph.expr_fragment.push_union_field_types
+  (fields : Slice graph.data_type.UnionField)
+  (stack : alloc.vec.Vec graph.id.DataTypeId) :
+  RustM (alloc.vec.Vec graph.id.DataTypeId)
+  := do
+  graph.expr_fragment.push_union_field_types_loop fields stack 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::push_struct_field_types]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1060:4-1063:5 -/
+@[rust_loop_body]
+def graph.expr_fragment.push_struct_field_types_loop.body
+  (fields : Slice graph.data_type.Field)
+  (stack : alloc.vec.Vec graph.id.DataTypeId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.DataTypeId) × Std.Usize)
+    (alloc.vec.Vec graph.id.DataTypeId))
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let f ← Slice.index_usize fields i
+    let stack1 ← alloc.vec.Vec.push stack f.data_type
+    let i2 ← i + 1#usize
+    ok (cont (stack1, i2))
+  else ok (done stack)
+
+/-- [sail_plan_core::graph::expr_fragment::push_struct_field_types]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1060:4-1063:5 -/
+@[rust_loop]
+def graph.expr_fragment.push_struct_field_types_loop
+  (fields : Slice graph.data_type.Field)
+  (stack : alloc.vec.Vec graph.id.DataTypeId) (i : Std.Usize) :
+  RustM (alloc.vec.Vec graph.id.DataTypeId)
+  := do
+  loop
+    (fun (stack1, i1) => graph.expr_fragment.push_struct_field_types_loop.body
+      fields stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::expr_fragment::push_struct_field_types]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1058:0-1064:1 -/
+@[reducible]
+def graph.expr_fragment.push_struct_field_types
+  (fields : Slice graph.data_type.Field)
+  (stack : alloc.vec.Vec graph.id.DataTypeId) :
+  RustM (alloc.vec.Vec graph.id.DataTypeId)
+  := do
+  graph.expr_fragment.push_struct_field_types_loop fields stack 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::push_data_type_children]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1074:0-1087:1 -/
+def graph.expr_fragment.push_data_type_children
+  (dt : graph.data_type.DataType) (stack : alloc.vec.Vec graph.id.DataTypeId) :
+  RustM (alloc.vec.Vec graph.id.DataTypeId)
+  := do
+  match dt with
+  | graph.data_type.DataType.Null => ok stack
+  | graph.data_type.DataType.Boolean => ok stack
+  | graph.data_type.DataType.Int8 => ok stack
+  | graph.data_type.DataType.Int16 => ok stack
+  | graph.data_type.DataType.Int32 => ok stack
+  | graph.data_type.DataType.Int64 => ok stack
+  | graph.data_type.DataType.UInt8 => ok stack
+  | graph.data_type.DataType.UInt16 => ok stack
+  | graph.data_type.DataType.UInt32 => ok stack
+  | graph.data_type.DataType.UInt64 => ok stack
+  | graph.data_type.DataType.Float16 => ok stack
+  | graph.data_type.DataType.Float32 => ok stack
+  | graph.data_type.DataType.Float64 => ok stack
+  | graph.data_type.DataType.Decimal128 _ _ => ok stack
+  | graph.data_type.DataType.Decimal256 _ _ => ok stack
+  | graph.data_type.DataType.Utf8 => ok stack
+  | graph.data_type.DataType.LargeUtf8 => ok stack
+  | graph.data_type.DataType.Utf8View => ok stack
+  | graph.data_type.DataType.Binary => ok stack
+  | graph.data_type.DataType.LargeBinary => ok stack
+  | graph.data_type.DataType.BinaryView => ok stack
+  | graph.data_type.DataType.FixedSizeBinary _ => ok stack
+  | graph.data_type.DataType.Date32 => ok stack
+  | graph.data_type.DataType.Date64 => ok stack
+  | graph.data_type.DataType.Time32 _ => ok stack
+  | graph.data_type.DataType.Time64 _ => ok stack
+  | graph.data_type.DataType.Timestamp _ _ => ok stack
+  | graph.data_type.DataType.Duration _ => ok stack
+  | graph.data_type.DataType.Interval _ => ok stack
+  | graph.data_type.DataType.List item =>
+    alloc.vec.Vec.push stack item.data_type
+  | graph.data_type.DataType.LargeList item =>
+    alloc.vec.Vec.push stack item.data_type
+  | graph.data_type.DataType.FixedSizeList item _ =>
+    alloc.vec.Vec.push stack item.data_type
+  | graph.data_type.DataType.Struct fields =>
+    let s ← alloc.vec.Vec.as_slice fields
+    graph.expr_fragment.push_struct_field_types s stack
+  | graph.data_type.DataType.Map _ key value _ =>
+    let stack1 ← alloc.vec.Vec.push stack key.data_type
+    alloc.vec.Vec.push stack1 value.data_type
+  | graph.data_type.DataType.Union fields _ =>
+    let s ← alloc.vec.Vec.as_slice fields
+    graph.expr_fragment.push_union_field_types s stack
+  | graph.data_type.DataType.Dictionary _ _ => ok stack
+
+/-- [sail_plan_core::graph::expr_fragment::mark_reachable_types_from_id]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1043:4-1056:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.mark_reachable_types_from_id_loop.body
+  (src_types : Slice graph.data_type.DataType)
+  (stack : alloc.vec.Vec graph.id.DataTypeId) (needed : Slice Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.DataTypeId) × (Slice Bool))
+    ((core.result.Result Unit error.PlanError) × (Slice Bool)))
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok (), needed))
+  | core.option.Option.Some id =>
+    let idx ← lift (UScalar.cast .Usize id)
+    let i ← core.slice.Slice.len src_types
+    if idx >= i
+    then
+      let o1 ← graph.origin.Origin.none
+      ok (done (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+        needed))
+    else
+      let i1 ← core.slice.Slice.len needed
+      if idx >= i1
+      then
+        let o1 ← graph.origin.Origin.none
+        ok (done (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+          needed))
+      else
+        let b ← Slice.index_usize needed idx
+        if b
+        then ok (cont (stack1, needed))
+        else
+          let s ← Slice.update needed idx true
+          let dt ← Slice.index_usize src_types idx
+          let stack2 ← graph.expr_fragment.push_data_type_children dt stack1
+          ok (cont (stack2, s))
+
+/-- [sail_plan_core::graph::expr_fragment::mark_reachable_types_from_id]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1043:4-1056:1 -/
+@[rust_loop]
+def graph.expr_fragment.mark_reachable_types_from_id_loop
+  (stack : alloc.vec.Vec graph.id.DataTypeId)
+  (src_types : Slice graph.data_type.DataType) (needed : Slice Bool) :
+  RustM ((core.result.Result Unit error.PlanError) × (Slice Bool))
+  := do
+  loop
+    (fun (stack1, needed1) =>
+      graph.expr_fragment.mark_reachable_types_from_id_loop.body src_types
+      stack1 needed1)
+    (stack, needed)
+
+/-- [sail_plan_core::graph::expr_fragment::mark_reachable_types_from_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1037:0-1056:1 -/
+def graph.expr_fragment.mark_reachable_types_from_id
+  (src_types : Slice graph.data_type.DataType) (root : graph.id.DataTypeId)
+  (needed : Slice Bool) :
+  RustM ((core.result.Result Unit error.PlanError) × (Slice Bool))
+  := do
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
+      graph.id.DataTypeId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  graph.expr_fragment.mark_reachable_types_from_id_loop ret src_types needed
+
+/-- [sail_plan_core::graph::expr_fragment::copy_metadata]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1160:4-1179:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.copy_metadata_loop.body
+  (v : alloc.vec.Vec graph.metadata.MetadataEntry)
+  (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (entries : alloc.vec.Vec graph.metadata.MetadataEntry) (i : Std.Usize) :
+  RustM (ControlFlow (graph.symbol.SymbolTable × (alloc.vec.Vec
+    graph.metadata.MetadataEntry) × Std.Usize) ((core.result.Result
+    graph.metadata.Metadata error.PlanError) × graph.symbol.SymbolTable))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let entry ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.metadata.MetadataEntry) v i
+    let o ← graph.symbol.SymbolTable.get src_symbols entry.key
+    match o with
+    | core.option.Option.None =>
+      let o1 ← graph.origin.Origin.none
+      ok (done (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+        dest_symbols))
+    | core.option.Option.Some key_str =>
+      let o1 ← graph.symbol.SymbolTable.get src_symbols entry.value
+      match o1 with
+      | core.option.Option.None =>
+        let o2 ← graph.origin.Origin.none
+        ok (done (core.result.Result.Err (error.PlanError.InvalidIndex o2),
+          dest_symbols))
+      | core.option.Option.Some val_str =>
+        let (r, dest_symbols1) ←
+          graph.symbol.SymbolTable.intern dest_symbols key_str
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let (r1, dest_symbols2) ←
+            graph.symbol.SymbolTable.intern dest_symbols1 val_str
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let entries1 ←
+              alloc.vec.Vec.push entries ({ key := val, value := val1 } :
+                graph.metadata.MetadataEntry)
+            let i2 ← i + 1#usize
+            ok (cont (dest_symbols2, entries1, i2))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.metadata.Metadata (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (done (r2, dest_symbols2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.metadata.Metadata (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (done (r1, dest_symbols1))
+  else ok (done (core.result.Result.Ok { entries }, dest_symbols))
+
+/-- [sail_plan_core::graph::expr_fragment::copy_metadata]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1160:4-1179:1 -/
+@[rust_loop]
+def graph.expr_fragment.copy_metadata_loop
+  (v : alloc.vec.Vec graph.metadata.MetadataEntry)
+  (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (entries : alloc.vec.Vec graph.metadata.MetadataEntry) (i : Std.Usize) :
+  RustM ((core.result.Result graph.metadata.Metadata error.PlanError) ×
+    graph.symbol.SymbolTable)
+  := do
+  loop
+    (fun (dest_symbols1, entries1, i1) =>
+      graph.expr_fragment.copy_metadata_loop.body v src_symbols dest_symbols1
+      entries1 i1)
+    (dest_symbols, entries, i)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_metadata]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1153:0-1179:1 -/
+def graph.expr_fragment.copy_metadata
+  (metadata : graph.metadata.Metadata) (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable) :
+  RustM ((core.result.Result graph.metadata.Metadata error.PlanError) ×
+    graph.symbol.SymbolTable)
+  := do
+  let i ← alloc.vec.Vec.len metadata.entries
+  let entries ← alloc.vec.Vec.with_capacity graph.metadata.MetadataEntry i
+  graph.expr_fragment.copy_metadata_loop metadata.entries src_symbols
+    dest_symbols entries 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_field_with_opt_type_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1181:0-1205:1 -/
+def graph.expr_fragment.remap_field_with_opt_type_map
+  (field : graph.data_type.Field) (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId)) :
+  RustM ((core.result.Result graph.data_type.Field error.PlanError) ×
+    graph.symbol.SymbolTable)
+  := do
+  let o ← graph.symbol.SymbolTable.get src_symbols field.name
+  match o with
+  | core.option.Option.None =>
+    let o1 ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidIndex o1), dest_symbols)
+  | core.option.Option.Some name_str =>
+    let (r, dest_symbols1) ←
+      graph.symbol.SymbolTable.intern dest_symbols name_str
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let i := field.data_type
+      let i1 ← lift (UScalar.cast .Usize i)
+      let o1 ←
+        core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          (core.option.Option graph.id.DataTypeId)) type_map i1
+      match o1 with
+      | core.option.Option.None =>
+        let o2 ← graph.origin.Origin.none
+        ok (core.result.Result.Err (error.PlanError.InvalidIndex o2),
+          dest_symbols1)
+      | core.option.Option.Some o2 =>
+        match o2 with
+        | core.option.Option.None =>
+          let o3 ← graph.origin.Origin.none
+          ok (core.result.Result.Err (error.PlanError.InvalidIndex o3),
+            dest_symbols1)
+        | core.option.Option.Some data_type =>
+          let (r1, dest_symbols2) ←
+            graph.expr_fragment.copy_metadata field.metadata src_symbols
+              dest_symbols1
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            ok (core.result.Result.Ok
+              { field with «name» := val, data_type, metadata := val1 },
+              dest_symbols2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.data_type.Field (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r2, dest_symbols2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.Field (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols1)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_opt_map]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1235:4-1248:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_union_fields_with_opt_map_loop.body
+  (fields : Slice graph.data_type.UnionField)
+  (src_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId))
+  (dest_symbols : graph.symbol.SymbolTable)
+  (out : alloc.vec.Vec graph.data_type.UnionField) (i : Std.Usize) :
+  RustM (ControlFlow (graph.symbol.SymbolTable × (alloc.vec.Vec
+    graph.data_type.UnionField) × Std.Usize) ((core.result.Result
+    (alloc.vec.Vec graph.data_type.UnionField) error.PlanError) ×
+    graph.symbol.SymbolTable))
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let uf ← Slice.index_usize fields i
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.remap_field_with_opt_type_map uf.field src_symbols
+        dest_symbols type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { uf with field := val }
+      let i2 ← i + 1#usize
+      ok (cont (dest_symbols1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.data_type.UnionField) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, dest_symbols1))
+  else ok (done (core.result.Result.Ok out, dest_symbols))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_opt_map]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1235:4-1248:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_union_fields_with_opt_map_loop
+  (fields : Slice graph.data_type.UnionField)
+  (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId))
+  (out : alloc.vec.Vec graph.data_type.UnionField) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.data_type.UnionField)
+    error.PlanError) × graph.symbol.SymbolTable)
+  := do
+  loop
+    (fun (dest_symbols1, out1, i1) =>
+      graph.expr_fragment.remap_union_fields_with_opt_map_loop.body fields
+      src_symbols type_map dest_symbols1 out1 i1)
+    (dest_symbols, out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_opt_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1227:0-1248:1 -/
+def graph.expr_fragment.remap_union_fields_with_opt_map
+  (fields : Slice graph.data_type.UnionField)
+  (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId)) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.data_type.UnionField)
+    error.PlanError) × graph.symbol.SymbolTable)
+  := do
+  let i ← core.slice.Slice.len fields
+  let out ← alloc.vec.Vec.with_capacity graph.data_type.UnionField i
+  graph.expr_fragment.remap_union_fields_with_opt_map_loop fields src_symbols
+    dest_symbols type_map out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_opt_map]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1215:4-1225:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_struct_fields_with_opt_map_loop.body
+  (fields : Slice graph.data_type.Field)
+  (src_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId))
+  (dest_symbols : graph.symbol.SymbolTable)
+  (out : alloc.vec.Vec graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow (graph.symbol.SymbolTable × (alloc.vec.Vec
+    graph.data_type.Field) × Std.Usize) ((core.result.Result (alloc.vec.Vec
+    graph.data_type.Field) error.PlanError) × graph.symbol.SymbolTable))
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let f ← Slice.index_usize fields i
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.remap_field_with_opt_type_map f src_symbols
+        dest_symbols type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (dest_symbols1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.data_type.Field) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, dest_symbols1))
+  else ok (done (core.result.Result.Ok out, dest_symbols))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_opt_map]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1215:4-1225:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_struct_fields_with_opt_map_loop
+  (fields : Slice graph.data_type.Field)
+  (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId))
+  (out : alloc.vec.Vec graph.data_type.Field) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.data_type.Field)
+    error.PlanError) × graph.symbol.SymbolTable)
+  := do
+  loop
+    (fun (dest_symbols1, out1, i1) =>
+      graph.expr_fragment.remap_struct_fields_with_opt_map_loop.body fields
+      src_symbols type_map dest_symbols1 out1 i1)
+    (dest_symbols, out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_opt_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1207:0-1225:1 -/
+def graph.expr_fragment.remap_struct_fields_with_opt_map
+  (fields : Slice graph.data_type.Field)
+  (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId)) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.data_type.Field)
+    error.PlanError) × graph.symbol.SymbolTable)
+  := do
+  let i ← core.slice.Slice.len fields
+  let out ← alloc.vec.Vec.with_capacity graph.data_type.Field i
+  graph.expr_fragment.remap_struct_fields_with_opt_map_loop fields src_symbols
+    dest_symbols type_map out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_data_type_with_opt_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1250:0-1322:1 -/
+def graph.expr_fragment.remap_data_type_with_opt_map
+  (dt : graph.data_type.DataType) (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (type_map : Slice (core.option.Option graph.id.DataTypeId)) :
+  RustM ((core.result.Result graph.data_type.DataType error.PlanError) ×
+    graph.symbol.SymbolTable)
+  := do
+  match dt with
+  | graph.data_type.DataType.Null =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Null
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Boolean =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Boolean
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Int8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int8
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Int16 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int16
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Int32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int32
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Int64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int64
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.UInt8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt8
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.UInt16 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt16
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.UInt32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt32
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.UInt64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt64
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Float16 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Float16
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Float32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Float32
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Float64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Float64
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Decimal128 _ _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Decimal256 _ _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Utf8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Utf8
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.LargeUtf8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.LargeUtf8
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Utf8View =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Utf8View
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Binary =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Binary
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.LargeBinary =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.LargeBinary
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.BinaryView =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.BinaryView
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.FixedSizeBinary _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Date32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Date32
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Date64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Date64
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Time32 _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Time64 _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Timestamp unit zone =>
+    match zone with
+    | graph.data_type.TimestampZone.None =>
+      ok (core.result.Result.Ok dt, dest_symbols)
+    | graph.data_type.TimestampZone.Local =>
+      ok (core.result.Result.Ok dt, dest_symbols)
+    | graph.data_type.TimestampZone.Named sym =>
+      let o ← graph.symbol.SymbolTable.get src_symbols sym
+      match o with
+      | core.option.Option.None =>
+        let o1 ← graph.origin.Origin.none
+        ok (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+          dest_symbols)
+      | core.option.Option.Some s =>
+        let (r, dest_symbols1) ←
+          graph.symbol.SymbolTable.intern dest_symbols s
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          ok (core.result.Result.Ok (graph.data_type.DataType.Timestamp unit
+            (graph.data_type.TimestampZone.Named val)), dest_symbols1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.data_type.DataType (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r1, dest_symbols1)
+  | graph.data_type.DataType.Duration _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.Interval _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+  | graph.data_type.DataType.List item =>
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.remap_field_with_opt_type_map item src_symbols
+        dest_symbols type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.List val),
+        dest_symbols1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols1)
+  | graph.data_type.DataType.LargeList item =>
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.remap_field_with_opt_type_map item src_symbols
+        dest_symbols type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.LargeList val),
+        dest_symbols1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols1)
+  | graph.data_type.DataType.FixedSizeList item length =>
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.remap_field_with_opt_type_map item src_symbols
+        dest_symbols type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.FixedSizeList val
+        length), dest_symbols1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols1)
+  | graph.data_type.DataType.Struct fields =>
+    let s ← alloc.vec.Vec.as_slice fields
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.remap_struct_fields_with_opt_map s src_symbols
+        dest_symbols type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.Struct val),
+        dest_symbols1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols1)
+  | graph.data_type.DataType.Map entry_name key value keys_sorted =>
+    let o ← graph.symbol.SymbolTable.get src_symbols entry_name
+    match o with
+    | core.option.Option.None =>
+      let o1 ← graph.origin.Origin.none
+      ok (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+        dest_symbols)
+    | core.option.Option.Some s =>
+      let (r, dest_symbols1) ← graph.symbol.SymbolTable.intern dest_symbols s
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (r1, dest_symbols2) ←
+          graph.expr_fragment.remap_field_with_opt_type_map key src_symbols
+            dest_symbols1 type_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let (r2, dest_symbols3) ←
+            graph.expr_fragment.remap_field_with_opt_type_map value src_symbols
+              dest_symbols2 type_map
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            ok (core.result.Result.Ok (graph.data_type.DataType.Map val val1
+              val2 keys_sorted), dest_symbols3)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.data_type.DataType (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r3, dest_symbols3)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.data_type.DataType (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, dest_symbols2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.data_type.DataType (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, dest_symbols1)
+  | graph.data_type.DataType.Union fields mode =>
+    let s ← alloc.vec.Vec.as_slice fields
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.remap_union_fields_with_opt_map s src_symbols
+        dest_symbols type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.Union val mode),
+        dest_symbols1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols1)
+  | graph.data_type.DataType.Dictionary _ _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1, dest_symbols)
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_needed_data_types]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 313:8-328:5 -/
+@[rust_loop_body]
+def graph.expr_fragment.CompactTableBuilder.copy_needed_data_types_loop.body
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_types : Slice graph.data_type.DataType) (needed : Slice Bool)
+  (max_idx : Std.Usize) (self : graph.expr_fragment.CompactTableBuilder)
+  (i : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × Std.Usize)
+    ((core.result.Result Unit error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder))
+  := do
+  if i <= max_idx
+  then
+    let b ← Slice.index_usize needed i
+    if b
+    then
+      let o ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (core.option.Option
+          graph.id.DataTypeId)) self.type_map i
+      let b1 ← core.option.Option.is_none o
+      if b1
+      then
+        let dt ← Slice.index_usize src_types i
+        let s ← alloc.vec.Vec.as_slice self.type_map
+        let (r, st) ←
+          graph.expr_fragment.remap_data_type_with_opt_map dt src_symbols
+            self.symbols s
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let i1 ← alloc.vec.Vec.len self.data_types
+          let i2 ← lift (UScalar.cast .U32 i1)
+          let v ← alloc.vec.Vec.push self.data_types val
+          let (_, index_mut_back) ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+              (core.option.Option graph.id.DataTypeId)) self.type_map i
+          let i3 ← i + 1#usize
+          let v1 := index_mut_back (core.option.Option.Some i2)
+          ok (cont
+            ({ self with symbols := st, data_types := v, type_map := v1 }, i3))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              Unit (core.convert.From.Blanket error.PlanError) residual
+          ok (done (r1, { self with symbols := st }))
+      else let i1 ← i + 1#usize
+           ok (cont (self, i1))
+    else let i1 ← i + 1#usize
+         ok (cont (self, i1))
+  else ok (done (core.result.Result.Ok (), self))
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_needed_data_types]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 313:8-328:5 -/
+@[rust_loop]
+def graph.expr_fragment.CompactTableBuilder.copy_needed_data_types_loop
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_types : Slice graph.data_type.DataType) (needed : Slice Bool)
+  (max_idx : Std.Usize) (i : Std.Usize) :
+  RustM ((core.result.Result Unit error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (self1, i1) =>
+      graph.expr_fragment.CompactTableBuilder.copy_needed_data_types_loop.body
+      src_symbols src_types needed max_idx self1 i1)
+    (self, i)
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_needed_data_types]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 305:4-328:5 -/
+@[reducible]
+def graph.expr_fragment.CompactTableBuilder.copy_needed_data_types
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_types : Slice graph.data_type.DataType) (needed : Slice Bool)
+  (max_idx : Std.Usize) :
+  RustM ((core.result.Result Unit error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  graph.expr_fragment.CompactTableBuilder.copy_needed_data_types_loop self
+    src_symbols src_types needed max_idx 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_data_type]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 279:4-303:5
+    Visibility: public -/
+def graph.expr_fragment.CompactTableBuilder.copy_data_type
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_types : Slice graph.data_type.DataType) (root : graph.id.DataTypeId) :
+  RustM ((core.result.Result graph.id.DataTypeId error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  let idx ← lift (UScalar.cast .Usize root)
+  let i ← core.slice.Slice.len src_types
+  if idx >= i
+  then
+    let o ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidIndex o), self)
+  else
+    let i1 ← alloc.vec.Vec.len self.type_map
+    if idx >= i1
+    then
+      let o ← graph.origin.Origin.none
+      ok (core.result.Result.Err (error.PlanError.InvalidIndex o), self)
+    else
+      let o ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (core.option.Option
+          graph.id.DataTypeId)) self.type_map idx
+      match o with
+      | core.option.Option.None =>
+        let i2 ← idx + 1#usize
+        let needed ←
+          alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i2
+        let (s, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice needed
+        let (r, s1) ←
+          graph.expr_fragment.mark_reachable_types_from_id src_types root s
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let needed1 := as_mut_slice_back s1
+          let s2 ← alloc.vec.Vec.as_slice needed1
+          let (r1, self1) ←
+            graph.expr_fragment.CompactTableBuilder.copy_needed_data_types self
+              src_symbols src_types s2 idx
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let o1 ←
+              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                (core.option.Option graph.id.DataTypeId)) self1.type_map idx
+            match o1 with
+            | core.option.Option.None =>
+              let o2 ← graph.origin.Origin.none
+              ok (core.result.Result.Err (error.PlanError.InvalidIndex o2),
+                self1)
+            | core.option.Option.Some mapped =>
+              ok (core.result.Result.Ok mapped, self1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.id.DataTypeId (core.convert.From.Blanket error.PlanError)
+                residual
+            ok (r2, self1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.id.DataTypeId (core.convert.From.Blanket error.PlanError)
+              residual
+          ok (r1, self)
+      | core.option.Option.Some mapped =>
+        ok (core.result.Result.Ok mapped, self)
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_field]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 330:4-345:5
+    Visibility: public -/
+def graph.expr_fragment.CompactTableBuilder.copy_field
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_types : Slice graph.data_type.DataType) (field : graph.data_type.Field)
+  :
+  RustM ((core.result.Result graph.data_type.Field error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  let (r, self1) ←
+    graph.expr_fragment.CompactTableBuilder.copy_symbol self src_symbols
+      field.name
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, self2) ←
+      graph.expr_fragment.CompactTableBuilder.copy_data_type self1 src_symbols
+        src_types field.data_type
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let (r2, st) ←
+        graph.expr_fragment.copy_metadata field.metadata src_symbols
+          self2.symbols
+      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        ok (core.result.Result.Ok
+          { field with «name» := val, data_type := val1, metadata := val2 },
+          { self2 with symbols := st })
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r3 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.data_type.Field (core.convert.From.Blanket error.PlanError)
+            residual
+        ok (r3, { self2 with symbols := st })
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r2 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.Field (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r2, self2)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.Field (core.convert.From.Blanket error.PlanError)
+        residual
+    ok (r1, self1)
+
+/-- [sail_plan_core::graph::expr_fragment::push_opt_value_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1115:0-1119:1 -/
+def graph.expr_fragment.push_opt_value_id
+  (item : core.option.Option graph.id.ValueId)
+  (stack : alloc.vec.Vec graph.id.ValueId) :
+  RustM (alloc.vec.Vec graph.id.ValueId)
+  := do
+  match item with
+  | core.option.Option.None => ok stack
+  | core.option.Option.Some id => alloc.vec.Vec.push stack id
+
+/-- [sail_plan_core::graph::expr_fragment::push_opt_value_ids]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1123:4-1126:5 -/
+@[rust_loop_body]
+def graph.expr_fragment.push_opt_value_ids_loop.body
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (stack : alloc.vec.Vec graph.id.ValueId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.ValueId) × Std.Usize)
+    (alloc.vec.Vec graph.id.ValueId))
+  := do
+  let i1 ← core.slice.Slice.len items
+  if i < i1
+  then
+    let o ← Slice.index_usize items i
+    let stack1 ← graph.expr_fragment.push_opt_value_id o stack
+    let i2 ← i + 1#usize
+    ok (cont (stack1, i2))
+  else ok (done stack)
+
+/-- [sail_plan_core::graph::expr_fragment::push_opt_value_ids]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1123:4-1126:5 -/
+@[rust_loop]
+def graph.expr_fragment.push_opt_value_ids_loop
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (stack : alloc.vec.Vec graph.id.ValueId) (i : Std.Usize) :
+  RustM (alloc.vec.Vec graph.id.ValueId)
+  := do
+  loop
+    (fun (stack1, i1) => graph.expr_fragment.push_opt_value_ids_loop.body items
+      stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::expr_fragment::push_opt_value_ids]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1121:0-1127:1 -/
+@[reducible]
+def graph.expr_fragment.push_opt_value_ids
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (stack : alloc.vec.Vec graph.id.ValueId) :
+  RustM (alloc.vec.Vec graph.id.ValueId)
+  := do
+  graph.expr_fragment.push_opt_value_ids_loop items stack 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::push_value_children]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1129:0-1140:1 -/
+def graph.expr_fragment.push_value_children
+  (val : graph.value.Value) (stack : alloc.vec.Vec graph.id.ValueId) :
+  RustM (alloc.vec.Vec graph.id.ValueId)
+  := do
+  match val with
+  | graph.value.Value.Boolean _ => ok stack
+  | graph.value.Value.Int8 _ => ok stack
+  | graph.value.Value.Int16 _ => ok stack
+  | graph.value.Value.Int32 _ => ok stack
+  | graph.value.Value.Int64 _ => ok stack
+  | graph.value.Value.UInt8 _ => ok stack
+  | graph.value.Value.UInt16 _ => ok stack
+  | graph.value.Value.UInt32 _ => ok stack
+  | graph.value.Value.UInt64 _ => ok stack
+  | graph.value.Value.Float16Bits _ => ok stack
+  | graph.value.Value.Float32Bits _ => ok stack
+  | graph.value.Value.Float64Bits _ => ok stack
+  | graph.value.Value.Decimal128 _ => ok stack
+  | graph.value.Value.Decimal256 _ => ok stack
+  | graph.value.Value.Utf8 _ => ok stack
+  | graph.value.Value.Binary _ => ok stack
+  | graph.value.Value.Date32 _ => ok stack
+  | graph.value.Value.Date64 _ => ok stack
+  | graph.value.Value.Time32 _ => ok stack
+  | graph.value.Value.Time64 _ => ok stack
+  | graph.value.Value.Timestamp _ => ok stack
+  | graph.value.Value.Duration _ => ok stack
+  | graph.value.Value.IntervalYearMonth _ => ok stack
+  | graph.value.Value.IntervalDayTime _ _ => ok stack
+  | graph.value.Value.IntervalMonthDayNano _ _ _ => ok stack
+  | graph.value.Value.List items =>
+    let s ← alloc.vec.Vec.as_slice items
+    graph.expr_fragment.push_opt_value_ids s stack
+  | graph.value.Value.Struct items =>
+    let s ← alloc.vec.Vec.as_slice items
+    graph.expr_fragment.push_opt_value_ids s stack
+  | graph.value.Value.Map keys values =>
+    let s ← alloc.vec.Vec.as_slice keys
+    let stack1 ← graph.expr_fragment.push_opt_value_ids s stack
+    let s1 ← alloc.vec.Vec.as_slice values
+    graph.expr_fragment.push_opt_value_ids s1 stack1
+
+/-- [sail_plan_core::graph::expr_fragment::mark_reachable_values_from_id]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1095:4-1113:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.mark_reachable_values_from_id_loop.body
+  (src_values : graph.value.ValueStore)
+  (stack : alloc.vec.Vec graph.id.ValueId) (needed : Slice Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.ValueId) × (Slice Bool))
+    ((core.result.Result Unit error.PlanError) × (Slice Bool)))
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok (), needed))
+  | core.option.Option.Some id =>
+    let idx ← lift (UScalar.cast .Usize id)
+    let i ← graph.value.ValueStore.len src_values
+    if idx >= i
+    then
+      let o1 ← graph.origin.Origin.none
+      ok (done (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+        needed))
+    else
+      let i1 ← core.slice.Slice.len needed
+      if idx >= i1
+      then
+        let o1 ← graph.origin.Origin.none
+        ok (done (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+          needed))
+      else
+        let b ← Slice.index_usize needed idx
+        if b
+        then ok (cont (stack1, needed))
+        else
+          let (_, index_mut_back) ← Slice.index_mut_usize needed idx
+          let o1 ← graph.value.ValueStore.get src_values id
+          match o1 with
+          | core.option.Option.None =>
+            let o2 ← graph.origin.Origin.none
+            let needed1 := index_mut_back true
+            ok (done (core.result.Result.Err (error.PlanError.InvalidIndex o2),
+              needed1))
+          | core.option.Option.Some val =>
+            let stack2 ← graph.expr_fragment.push_value_children val stack1
+            let s := index_mut_back true
+            ok (cont (stack2, s))
+
+/-- [sail_plan_core::graph::expr_fragment::mark_reachable_values_from_id]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1095:4-1113:1 -/
+@[rust_loop]
+def graph.expr_fragment.mark_reachable_values_from_id_loop
+  (stack : alloc.vec.Vec graph.id.ValueId)
+  (src_values : graph.value.ValueStore) (needed : Slice Bool) :
+  RustM ((core.result.Result Unit error.PlanError) × (Slice Bool))
+  := do
+  loop
+    (fun (stack1, needed1) =>
+      graph.expr_fragment.mark_reachable_values_from_id_loop.body src_values
+      stack1 needed1)
+    (stack, needed)
+
+/-- [sail_plan_core::graph::expr_fragment::mark_reachable_values_from_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1089:0-1113:1 -/
+def graph.expr_fragment.mark_reachable_values_from_id
+  (src_values : graph.value.ValueStore) (root : graph.id.ValueId)
+  (needed : Slice Bool) :
+  RustM ((core.result.Result Unit error.PlanError) × (Slice Bool))
+  := do
+  let y ←
+    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
+      graph.id.ValueId 1#usize))
+  let ret ← alloc.slice.Slice.into_vec y
+  graph.expr_fragment.mark_reachable_values_from_id_loop ret src_values needed
+
+/-- [sail_plan_core::graph::expr_fragment::remap_one_opt_value_with_opt_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1324:0-1337:1 -/
+def graph.expr_fragment.remap_one_opt_value_with_opt_map
+  (item : core.option.Option graph.id.ValueId)
+  (value_map : Slice (core.option.Option graph.id.ValueId)) :
+  RustM (core.result.Result (core.option.Option graph.id.ValueId)
+    error.PlanError)
+  := do
+  match item with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | core.option.Option.Some id =>
+    let i ← lift (UScalar.cast .Usize id)
+    let o ←
+      core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        (core.option.Option graph.id.ValueId)) value_map i
+    match o with
+    | core.option.Option.None =>
+      let o1 ← graph.origin.Origin.none
+      ok (core.result.Result.Err (error.PlanError.InvalidIndex o1))
+    | core.option.Option.Some o1 =>
+      match o1 with
+      | core.option.Option.None =>
+        let o2 ← graph.origin.Origin.none
+        ok (core.result.Result.Err (error.PlanError.InvalidIndex o2))
+      | core.option.Option.Some _ => ok (core.result.Result.Ok o1)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_opt_map]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1345:4-1350:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_opt_values_with_opt_map_loop.body
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (value_map : Slice (core.option.Option graph.id.ValueId))
+  (out : alloc.vec.Vec (core.option.Option graph.id.ValueId)) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (core.option.Option graph.id.ValueId)) ×
+    Std.Usize) (core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ValueId)) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len items
+  if i < i1
+  then
+    let o ← Slice.index_usize items i
+    let r ← graph.expr_fragment.remap_one_opt_value_with_opt_map o value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec (core.option.Option graph.id.ValueId))
+          (core.convert.From.Blanket error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_opt_map]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1345:4-1350:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_opt_values_with_opt_map_loop
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (value_map : Slice (core.option.Option graph.id.ValueId))
+  (out : alloc.vec.Vec (core.option.Option graph.id.ValueId)) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ValueId)) error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) =>
+      graph.expr_fragment.remap_opt_values_with_opt_map_loop.body items
+      value_map out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_opt_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1339:0-1350:1 -/
+def graph.expr_fragment.remap_opt_values_with_opt_map
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (value_map : Slice (core.option.Option graph.id.ValueId)) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ValueId)) error.PlanError)
+  := do
+  let i ← core.slice.Slice.len items
+  let out ←
+    alloc.vec.Vec.with_capacity (core.option.Option graph.id.ValueId) i
+  graph.expr_fragment.remap_opt_values_with_opt_map_loop items value_map out
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_value_with_opt_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1352:0-1381:1 -/
+def graph.expr_fragment.remap_value_with_opt_map
+  (val : graph.value.Value) (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable)
+  (value_map : Slice (core.option.Option graph.id.ValueId)) :
+  RustM ((core.result.Result graph.value.Value error.PlanError) ×
+    graph.symbol.SymbolTable)
+  := do
+  match val with
+  | graph.value.Value.Boolean _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Int8 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Int16 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Int32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Int64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.UInt8 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.UInt16 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.UInt32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.UInt64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Float16Bits _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Float32Bits _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Float64Bits _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Decimal128 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Decimal256 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Utf8 sym =>
+    let o ← graph.symbol.SymbolTable.get src_symbols sym
+    match o with
+    | core.option.Option.None =>
+      let o1 ← graph.origin.Origin.none
+      ok (core.result.Result.Err (error.PlanError.InvalidIndex o1),
+        dest_symbols)
+    | core.option.Option.Some s =>
+      let (r, dest_symbols1) ← graph.symbol.SymbolTable.intern dest_symbols s
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.value.Value.Utf8 val1), dest_symbols1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.value.Value (core.convert.From.Blanket error.PlanError)
+            residual
+        ok (r1, dest_symbols1)
+  | graph.value.Value.Binary _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Date32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Date64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Time32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Time64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Timestamp _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.Duration _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.IntervalYearMonth _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.IntervalDayTime _ _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.IntervalMonthDayNano _ _ _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v, dest_symbols)
+  | graph.value.Value.List items =>
+    let s ← alloc.vec.Vec.as_slice items
+    let r ← graph.expr_fragment.remap_opt_values_with_opt_map s value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      ok (core.result.Result.Ok (graph.value.Value.List val1), dest_symbols)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.value.Value (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols)
+  | graph.value.Value.Struct items =>
+    let s ← alloc.vec.Vec.as_slice items
+    let r ← graph.expr_fragment.remap_opt_values_with_opt_map s value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      ok (core.result.Result.Ok (graph.value.Value.Struct val1), dest_symbols)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.value.Value (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols)
+  | graph.value.Value.Map keys values =>
+    let s ← alloc.vec.Vec.as_slice keys
+    let r ← graph.expr_fragment.remap_opt_values_with_opt_map s value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let s1 ← alloc.vec.Vec.as_slice values
+      let r1 ← graph.expr_fragment.remap_opt_values_with_opt_map s1 value_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        ok (core.result.Result.Ok (graph.value.Value.Map val1 val2),
+          dest_symbols)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.value.Value (core.convert.From.Blanket error.PlanError)
+            residual
+        ok (r2, dest_symbols)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.value.Value (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, dest_symbols)
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_single_value_at]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 390:4-410:5 -/
+def graph.expr_fragment.CompactTableBuilder.copy_single_value_at
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_values : graph.value.ValueStore) (index : Std.Usize) :
+  RustM ((core.result.Result Unit error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  let i ← lift (UScalar.cast .U32 index)
+  let o ← graph.value.ValueStore.get src_values i
+  match o with
+  | core.option.Option.None =>
+    let o1 ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidIndex o1), self)
+  | core.option.Option.Some val =>
+    let s ← alloc.vec.Vec.as_slice self.value_map
+    let (r, st) ←
+      graph.expr_fragment.remap_value_with_opt_map val src_symbols self.symbols
+        s
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let (r1, vs) ← graph.value.ValueStore.add self.values val1
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+            (core.option.Option graph.id.ValueId)) self.value_map index
+        let v := index_mut_back (core.option.Option.Some val2)
+        ok (core.result.Result.Ok (),
+          { self with symbols := st, values := vs, value_map := v })
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            Unit (core.convert.From.Blanket error.PlanError) residual
+        ok (r2, { self with symbols := st, values := vs })
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Unit (core.convert.From.Blanket error.PlanError) residual
+      ok (r1, { self with symbols := st })
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_needed_values]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 381:8-388:5 -/
+@[rust_loop_body]
+def graph.expr_fragment.CompactTableBuilder.copy_needed_values_loop.body
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_values : graph.value.ValueStore) (needed : Slice Bool)
+  (max_idx : Std.Usize) (self : graph.expr_fragment.CompactTableBuilder)
+  (i : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × Std.Usize)
+    ((core.result.Result Unit error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder))
+  := do
+  if i <= max_idx
+  then
+    let b ← Slice.index_usize needed i
+    if b
+    then
+      let o ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (core.option.Option
+          graph.id.ValueId)) self.value_map i
+      let b1 ← core.option.Option.is_none o
+      if b1
+      then
+        let (r, self1) ←
+          graph.expr_fragment.CompactTableBuilder.copy_single_value_at self
+            src_symbols src_values i
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let i1 ← i + 1#usize
+          ok (cont (self1, i1))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              Unit (core.convert.From.Blanket error.PlanError) residual
+          ok (done (r1, self1))
+      else let i1 ← i + 1#usize
+           ok (cont (self, i1))
+    else let i1 ← i + 1#usize
+         ok (cont (self, i1))
+  else ok (done (core.result.Result.Ok (), self))
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_needed_values]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 381:8-388:5 -/
+@[rust_loop]
+def graph.expr_fragment.CompactTableBuilder.copy_needed_values_loop
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_values : graph.value.ValueStore) (needed : Slice Bool)
+  (max_idx : Std.Usize) (i : Std.Usize) :
+  RustM ((core.result.Result Unit error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (self1, i1) =>
+      graph.expr_fragment.CompactTableBuilder.copy_needed_values_loop.body
+      src_symbols src_values needed max_idx self1 i1)
+    (self, i)
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_needed_values]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 373:4-388:5 -/
+@[reducible]
+def graph.expr_fragment.CompactTableBuilder.copy_needed_values
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_values : graph.value.ValueStore) (needed : Slice Bool)
+  (max_idx : Std.Usize) :
+  RustM ((core.result.Result Unit error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  graph.expr_fragment.CompactTableBuilder.copy_needed_values_loop self
+    src_symbols src_values needed max_idx 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_value]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 347:4-371:5
+    Visibility: public -/
+def graph.expr_fragment.CompactTableBuilder.copy_value
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_values : graph.value.ValueStore) (root : graph.id.ValueId) :
+  RustM ((core.result.Result graph.id.ValueId error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  let idx ← lift (UScalar.cast .Usize root)
+  let i ← graph.value.ValueStore.len src_values
+  if idx >= i
+  then
+    let o ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidIndex o), self)
+  else
+    let i1 ← alloc.vec.Vec.len self.value_map
+    if idx >= i1
+    then
+      let o ← graph.origin.Origin.none
+      ok (core.result.Result.Err (error.PlanError.InvalidIndex o), self)
+    else
+      let o ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (core.option.Option
+          graph.id.ValueId)) self.value_map idx
+      match o with
+      | core.option.Option.None =>
+        let i2 ← idx + 1#usize
+        let needed ←
+          alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i2
+        let (s, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice needed
+        let (r, s1) ←
+          graph.expr_fragment.mark_reachable_values_from_id src_values root s
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let needed1 := as_mut_slice_back s1
+          let s2 ← alloc.vec.Vec.as_slice needed1
+          let (r1, self1) ←
+            graph.expr_fragment.CompactTableBuilder.copy_needed_values self
+              src_symbols src_values s2 idx
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let o1 ←
+              alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                (core.option.Option graph.id.ValueId)) self1.value_map idx
+            match o1 with
+            | core.option.Option.None =>
+              let o2 ← graph.origin.Origin.none
+              ok (core.result.Result.Err (error.PlanError.InvalidIndex o2),
+                self1)
+            | core.option.Option.Some mapped =>
+              ok (core.result.Result.Ok mapped, self1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.id.ValueId (core.convert.From.Blanket error.PlanError)
+                residual
+            ok (r2, self1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.id.ValueId (core.convert.From.Blanket error.PlanError)
+              residual
+          ok (r1, self)
+      | core.option.Option.Some mapped =>
+        ok (core.result.Result.Ok mapped, self)
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::into_parts]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 412:4-414:5
+    Visibility: public -/
+def graph.expr_fragment.CompactTableBuilder.into_parts
+  (self : graph.expr_fragment.CompactTableBuilder) :
+  RustM (graph.symbol.SymbolTable × (alloc.vec.Vec graph.data_type.DataType)
+    × graph.value.ValueStore)
+  := do
+  ok (self.symbols, self.data_types, self.values)
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::expr_fragment::CompactTableBuilder}::copy_typed_value]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 416:4-429:5
+    Visibility: public -/
+def graph.expr_fragment.CompactTableBuilder.copy_typed_value
+  (self : graph.expr_fragment.CompactTableBuilder)
+  (src_symbols : graph.symbol.SymbolTable)
+  (src_types : Slice graph.data_type.DataType)
+  (src_values : graph.value.ValueStore) (tv : graph.value.TypedValue) :
+  RustM ((core.result.Result graph.value.TypedValue error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  let (r, self1) ←
+    graph.expr_fragment.CompactTableBuilder.copy_data_type self src_symbols
+      src_types tv.data_type
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match tv.value with
+    | core.option.Option.None =>
+      ok (core.result.Result.Ok
+        { data_type := val, value := core.option.Option.None }, self1)
+    | core.option.Option.Some vid =>
+      let (r1, self2) ←
+        graph.expr_fragment.CompactTableBuilder.copy_value self1 src_symbols
+          src_values vid
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok
+          { data_type := val, value := (core.option.Option.Some val1) }, self2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.value.TypedValue (core.convert.From.Blanket error.PlanError)
+            residual
+        ok (r2, self2)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.value.TypedValue (core.convert.From.Blanket error.PlanError)
+        residual
+    ok (r1, self1)
+
+/-- [sail_plan_core::graph::expr_fragment::extract_fragment_output_meta]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1663:0-1675:1 -/
+def graph.expr_fragment.extract_fragment_output_meta
+  (expressions : Slice graph.expression.Expression)
+  (mapped_roots : Slice graph.id.ExpressionId) :
+  RustM ((core.option.Option graph.data_type.Field) × graph.origin.Origin)
+  := do
+  let i ← core.slice.Slice.len mapped_roots
+  if i = 1#usize
+  then
+    let ei ← Slice.index_usize mapped_roots 0#usize
+    let idx ← lift (UScalar.cast .Usize ei)
+    let i1 ← core.slice.Slice.len expressions
+    if idx < i1
+    then
+      let root_expr ← Slice.index_usize expressions idx
+      let o ← graph.deferred.Deferred.as_ready root_expr.field
+      let o1 ←
+        core.option.OptionShared0T.cloned
+          graph.data_type.Field.Insts.CoreCloneClone o
+      ok (o1, root_expr.origin)
+    else let o ← graph.origin.Origin.none
+         ok (core.option.Option.None, o)
+  else let o ← graph.origin.Origin.none
+       ok (core.option.Option.None, o)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_symbol_slice]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1426:4-1431:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.copy_symbol_slice_loop.body
+  (src : graph.symbol.SymbolTable) (symbols : Slice graph.id.SymbolId)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (out : alloc.vec.Vec graph.id.SymbolId) (i : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.id.SymbolId) × Std.Usize) ((core.result.Result (alloc.vec.Vec
+    graph.id.SymbolId) error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder))
+  := do
+  let i1 ← core.slice.Slice.len symbols
+  if i < i1
+  then
+    let si ← Slice.index_usize symbols i
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_symbol tables src si
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (tables1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.id.SymbolId) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, tables1))
+  else ok (done (core.result.Result.Ok out, tables))
+
+/-- [sail_plan_core::graph::expr_fragment::copy_symbol_slice]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1426:4-1431:1 -/
+@[rust_loop]
+def graph.expr_fragment.copy_symbol_slice_loop
+  (src : graph.symbol.SymbolTable)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (symbols : Slice graph.id.SymbolId) (out : alloc.vec.Vec graph.id.SymbolId)
+  (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)
+    × graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, out1, i1) => graph.expr_fragment.copy_symbol_slice_loop.body
+      src symbols tables1 out1 i1)
+    (tables, out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_symbol_slice]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1419:0-1431:1 -/
+def graph.expr_fragment.copy_symbol_slice
+  (src : graph.symbol.SymbolTable)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (symbols : Slice graph.id.SymbolId) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)
+    × graph.expr_fragment.CompactTableBuilder)
+  := do
+  let i ← core.slice.Slice.len symbols
+  let out ← alloc.vec.Vec.with_capacity graph.id.SymbolId i
+  graph.expr_fragment.copy_symbol_slice_loop src tables symbols out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::copy_lambda_params_into_fragment]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1614:4-1632:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.copy_lambda_params_into_fragment_loop.body
+  (graph1 : graph.PlanGraph) (params : Slice graph.expression.LambdaParam)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (out : alloc.vec.Vec graph.expression.LambdaParam) (i : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.expression.LambdaParam) × Std.Usize) ((core.result.Result
+    (alloc.vec.Vec graph.expression.LambdaParam) error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder))
+  := do
+  let i1 ← core.slice.Slice.len params
+  if i < i1
+  then
+    let p ← Slice.index_usize params i
+    match p.field with
+    | graph.deferred.Deferred.Pending _ =>
+      let s ← alloc.vec.Vec.as_slice p.name
+      let (r, tables1) ←
+        graph.expr_fragment.copy_symbol_slice graph1.symbols tables s
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let out1 ←
+          alloc.vec.Vec.push out
+            {
+              p
+                with
+                «name» := val, field := (graph.deferred.Deferred.Pending ())
+            }
+        let i2 ← i + 1#usize
+        ok (cont (tables1, out1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.LambdaParam)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done (r1, tables1))
+    | graph.deferred.Deferred.Ready f =>
+      let s ← alloc.vec.Vec.as_slice graph1.data_types
+      let (r, tables1) ←
+        graph.expr_fragment.CompactTableBuilder.copy_field tables
+          graph1.symbols s f
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let s1 ← alloc.vec.Vec.as_slice p.name
+        let (r1, tables2) ←
+          graph.expr_fragment.copy_symbol_slice graph1.symbols tables1 s1
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let out1 ←
+            alloc.vec.Vec.push out
+              {
+                p
+                  with
+                  «name» := val1,
+                  field := (graph.deferred.Deferred.Ready val)
+              }
+          let i2 ← i + 1#usize
+          ok (cont (tables2, out1, i2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec graph.expression.LambdaParam)
+              (core.convert.From.Blanket error.PlanError) residual
+          ok (done (r2, tables2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.LambdaParam)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done (r1, tables1))
+  else ok (done (core.result.Result.Ok out, tables))
+
+/-- [sail_plan_core::graph::expr_fragment::copy_lambda_params_into_fragment]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1614:4-1632:1 -/
+@[rust_loop]
+def graph.expr_fragment.copy_lambda_params_into_fragment_loop
+  (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
+  (params : Slice graph.expression.LambdaParam)
+  (out : alloc.vec.Vec graph.expression.LambdaParam) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.expression.LambdaParam)
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, out1, i1) =>
+      graph.expr_fragment.copy_lambda_params_into_fragment_loop.body graph1
+      params tables1 out1 i1)
+    (tables, out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_lambda_params_into_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1607:0-1632:1 -/
+def graph.expr_fragment.copy_lambda_params_into_fragment
+  (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
+  (params : Slice graph.expression.LambdaParam) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.expression.LambdaParam)
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder)
+  := do
+  let i ← core.slice.Slice.len params
+  let out ← alloc.vec.Vec.with_capacity graph.expression.LambdaParam i
+  graph.expr_fragment.copy_lambda_params_into_fragment_loop graph1 tables
+    params out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::map_expr_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1473:0-1482:1 -/
+def graph.expr_fragment.map_expr_id
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (id : graph.id.ExpressionId) (origin : graph.origin.Origin) :
+  RustM (core.result.Result graph.id.ExpressionId error.PlanError)
+  := do
+  let i ← lift (UScalar.cast .Usize id)
+  let o ←
+    core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+      (core.option.Option graph.id.ExpressionId)) expr_map i
+  match o with
+  | core.option.Option.None =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin))
+  | core.option.Option.Some o1 =>
+    match o1 with
+    | core.option.Option.None =>
+      ok (core.result.Result.Err (error.PlanError.InvalidFragment origin))
+    | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_call_args_into_fragment]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1592:4-1605:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.copy_call_args_into_fragment_loop.body
+  (src_symbols : graph.symbol.SymbolTable)
+  (args : Slice graph.expression.CallArgument)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (out : alloc.vec.Vec graph.expression.CallArgument) (i : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.expression.CallArgument) × Std.Usize) ((core.result.Result
+    (alloc.vec.Vec graph.expression.CallArgument) error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder))
+  := do
+  let i1 ← core.slice.Slice.len args
+  if i < i1
+  then
+    let arg ← Slice.index_usize args i
+    match arg.name with
+    | core.option.Option.None =>
+      let r ← graph.expr_fragment.map_expr_id expr_map arg.expression origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let out1 ←
+          alloc.vec.Vec.push out
+            ({ «name» := core.option.Option.None, expression := val } :
+            graph.expression.CallArgument)
+        let i2 ← i + 1#usize
+        ok (cont (tables, out1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.CallArgument)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done (r1, tables))
+    | core.option.Option.Some sym =>
+      let (r, tables1) ←
+        graph.expr_fragment.CompactTableBuilder.copy_symbol tables src_symbols
+          sym
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ←
+          graph.expr_fragment.map_expr_id expr_map arg.expression origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let out1 ←
+            alloc.vec.Vec.push out
+              ({ «name» := (core.option.Option.Some val), expression := val1
+               } : graph.expression.CallArgument)
+          let i2 ← i + 1#usize
+          ok (cont (tables1, out1, i2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec graph.expression.CallArgument)
+              (core.convert.From.Blanket error.PlanError) residual
+          ok (done (r2, tables1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.CallArgument)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done (r1, tables1))
+  else ok (done (core.result.Result.Ok out, tables))
+
+/-- [sail_plan_core::graph::expr_fragment::copy_call_args_into_fragment]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1592:4-1605:1 -/
+@[rust_loop]
+def graph.expr_fragment.copy_call_args_into_fragment_loop
+  (src_symbols : graph.symbol.SymbolTable)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (args : Slice graph.expression.CallArgument)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec graph.expression.CallArgument) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.expression.CallArgument)
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, out1, i1) =>
+      graph.expr_fragment.copy_call_args_into_fragment_loop.body src_symbols
+      args expr_map origin tables1 out1 i1)
+    (tables, out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_call_args_into_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1583:0-1605:1 -/
+def graph.expr_fragment.copy_call_args_into_fragment
+  (src_symbols : graph.symbol.SymbolTable)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (args : Slice graph.expression.CallArgument)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin : graph.origin.Origin) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.expression.CallArgument)
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder)
+  := do
+  let i ← core.slice.Slice.len args
+  let out ← alloc.vec.Vec.with_capacity graph.expression.CallArgument i
+  graph.expr_fragment.copy_call_args_into_fragment_loop src_symbols tables args
+    expr_map origin out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::map_window_boundary]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1562:0-1581:1 -/
+def graph.expr_fragment.map_window_boundary
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (boundary1 : graph.expression.WindowFrameBoundary)
+  (origin : graph.origin.Origin) :
+  RustM (core.result.Result graph.expression.WindowFrameBoundary
+    error.PlanError)
+  := do
+  match boundary1 with
+  | graph.expression.WindowFrameBoundary.UnboundedPreceding =>
+    ok (core.result.Result.Ok
+      graph.expression.WindowFrameBoundary.UnboundedPreceding)
+  | graph.expression.WindowFrameBoundary.CurrentRow =>
+    ok (core.result.Result.Ok graph.expression.WindowFrameBoundary.CurrentRow)
+  | graph.expression.WindowFrameBoundary.UnboundedFollowing =>
+    ok (core.result.Result.Ok
+      graph.expression.WindowFrameBoundary.UnboundedFollowing)
+  | graph.expression.WindowFrameBoundary.Preceding id =>
+    let r ← graph.expr_fragment.map_expr_id expr_map id origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.WindowFrameBoundary.Preceding
+        val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.expression.WindowFrameBoundary (core.convert.From.Blanket
+        error.PlanError) residual
+  | graph.expression.WindowFrameBoundary.Following id =>
+    let r ← graph.expr_fragment.map_expr_id expr_map id origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.WindowFrameBoundary.Following
+        val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.expression.WindowFrameBoundary (core.convert.From.Blanket
+        error.PlanError) residual
+  | graph.expression.WindowFrameBoundary.Value id =>
+    let r ← graph.expr_fragment.map_expr_id expr_map id origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.WindowFrameBoundary.Value
+        val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.expression.WindowFrameBoundary (core.convert.From.Blanket
+        error.PlanError) residual
+
+/-- [sail_plan_core::graph::expr_fragment::map_sort_orders]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1548:4-1560:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.map_sort_orders_loop.body
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (orders : Slice graph.expression.SortOrderExpr)
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec graph.expression.SortOrderExpr) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.expression.SortOrderExpr) ×
+    Std.Usize) (core.result.Result (alloc.vec.Vec
+    graph.expression.SortOrderExpr) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len orders
+  if i < i1
+  then
+    let order ← Slice.index_usize orders i
+    let r ← graph.expr_fragment.map_expr_id expr_map order.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { order with expression := val }
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.expression.SortOrderExpr)
+          (core.convert.From.Blanket error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::map_sort_orders]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1548:4-1560:1 -/
+@[rust_loop]
+def graph.expr_fragment.map_sort_orders_loop
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (orders : Slice graph.expression.SortOrderExpr)
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec graph.expression.SortOrderExpr) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.expression.SortOrderExpr)
+    error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.map_sort_orders_loop.body expr_map
+      orders origin out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::map_sort_orders]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1541:0-1560:1 -/
+def graph.expr_fragment.map_sort_orders
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (orders : Slice graph.expression.SortOrderExpr)
+  (origin : graph.origin.Origin) :
+  RustM (core.result.Result (alloc.vec.Vec graph.expression.SortOrderExpr)
+    error.PlanError)
+  := do
+  let i ← core.slice.Slice.len orders
+  let out ← alloc.vec.Vec.with_capacity graph.expression.SortOrderExpr i
+  graph.expr_fragment.map_sort_orders_loop expr_map orders origin out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::map_expr_slice]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1502:4-1507:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.map_expr_slice_loop.body
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (ids : Slice graph.id.ExpressionId) (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.ExpressionId) × Std.Usize)
+    (core.result.Result (alloc.vec.Vec graph.id.ExpressionId) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len ids
+  if i < i1
+  then
+    let ei ← Slice.index_usize ids i
+    let r ← graph.expr_fragment.map_expr_id expr_map ei origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.id.ExpressionId) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::map_expr_slice]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1502:4-1507:1 -/
+@[rust_loop]
+def graph.expr_fragment.map_expr_slice_loop
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (ids : Slice graph.id.ExpressionId) (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.id.ExpressionId)
+    error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.map_expr_slice_loop.body expr_map
+      ids origin out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::map_expr_slice]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1495:0-1507:1 -/
+def graph.expr_fragment.map_expr_slice
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (ids : Slice graph.id.ExpressionId) (origin : graph.origin.Origin) :
+  RustM (core.result.Result (alloc.vec.Vec graph.id.ExpressionId)
+    error.PlanError)
+  := do
+  let i ← core.slice.Slice.len ids
+  let out ← alloc.vec.Vec.with_capacity graph.id.ExpressionId i
+  graph.expr_fragment.map_expr_slice_loop expr_map ids origin out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::map_grouping_sets]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1534:4-1539:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.map_grouping_sets_loop.body
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (sets : Slice (alloc.vec.Vec graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec (alloc.vec.Vec graph.id.ExpressionId)) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (alloc.vec.Vec graph.id.ExpressionId)) ×
+    Std.Usize) (core.result.Result (alloc.vec.Vec (alloc.vec.Vec
+    graph.id.ExpressionId)) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len sets
+  if i < i1
+  then
+    let v ← Slice.index_usize sets i
+    let s ← alloc.vec.Vec.as_slice v
+    let r ← graph.expr_fragment.map_expr_slice expr_map s origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec (alloc.vec.Vec graph.id.ExpressionId))
+          (core.convert.From.Blanket error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::map_grouping_sets]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1534:4-1539:1 -/
+@[rust_loop]
+def graph.expr_fragment.map_grouping_sets_loop
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (sets : Slice (alloc.vec.Vec graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec (alloc.vec.Vec graph.id.ExpressionId)) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec (alloc.vec.Vec
+    graph.id.ExpressionId)) error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.map_grouping_sets_loop.body expr_map
+      sets origin out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::map_grouping_sets]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1527:0-1539:1 -/
+def graph.expr_fragment.map_grouping_sets
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (sets : Slice (alloc.vec.Vec graph.id.ExpressionId))
+  (origin : graph.origin.Origin) :
+  RustM (core.result.Result (alloc.vec.Vec (alloc.vec.Vec
+    graph.id.ExpressionId)) error.PlanError)
+  := do
+  let i ← core.slice.Slice.len sets
+  let out ←
+    alloc.vec.Vec.with_capacity (alloc.vec.Vec graph.id.ExpressionId) i
+  graph.expr_fragment.map_grouping_sets_loop expr_map sets origin out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::map_case_branches]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1516:4-1525:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.map_case_branches_loop.body
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) × Std.Usize) (core.result.Result (alloc.vec.Vec
+    (graph.id.ExpressionId × graph.id.ExpressionId)) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len branches
+  if i < i1
+  then
+    let p ← Slice.index_usize branches i
+    let (w, _) := p
+    let (_, t) := p
+    let r ← graph.expr_fragment.map_expr_id expr_map w origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map t origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let out1 ← alloc.vec.Vec.push out (val, val1)
+        let i2 ← i + 1#usize
+        ok (cont (out1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done r2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+          (core.convert.From.Blanket error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::map_case_branches]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1516:4-1525:1 -/
+@[rust_loop]
+def graph.expr_fragment.map_case_branches_loop
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec (graph.id.ExpressionId × graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.map_case_branches_loop.body expr_map
+      branches origin out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::map_case_branches]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1509:0-1525:1 -/
+def graph.expr_fragment.map_case_branches
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (branches : Slice (graph.id.ExpressionId × graph.id.ExpressionId))
+  (origin : graph.origin.Origin) :
+  RustM (core.result.Result (alloc.vec.Vec (graph.id.ExpressionId ×
+    graph.id.ExpressionId)) error.PlanError)
+  := do
+  let i ← core.slice.Slice.len branches
+  let out ←
+    alloc.vec.Vec.with_capacity (graph.id.ExpressionId ×
+      graph.id.ExpressionId) i
+  graph.expr_fragment.map_case_branches_loop expr_map branches origin out
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::map_opt_expr_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1484:0-1493:1 -/
+def graph.expr_fragment.map_opt_expr_id
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (id : core.option.Option graph.id.ExpressionId)
+  (origin : graph.origin.Origin) :
+  RustM (core.result.Result (core.option.Option graph.id.ExpressionId)
+    error.PlanError)
+  := do
+  match id with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | core.option.Option.Some id1 =>
+    let r ← graph.expr_fragment.map_expr_id expr_map id1 origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (core.option.Option.Some val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option graph.id.ExpressionId) (core.convert.From.Blanket
+        error.PlanError) residual
+
+/-- [sail_plan_core::graph::expr_fragment::copy_function_id]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1433:0-1471:1 -/
+def graph.expr_fragment.copy_function_id
+  (graph1 : graph.PlanGraph) (id : graph.id.FunctionId)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (functions : alloc.vec.Vec graph.resources.FunctionDefinition)
+  (func_map : Slice (core.option.Option graph.id.FunctionId)) :
+  RustM ((core.result.Result graph.id.FunctionId error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.resources.FunctionDefinition) × (Slice (core.option.Option
+    graph.id.FunctionId)))
+  := do
+  let idx ← lift (UScalar.cast .Usize id)
+  let i ← core.slice.Slice.len func_map
+  if idx >= i
+  then
+    let o ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment o), tables,
+      functions, func_map)
+  else
+    let existing ← Slice.index_usize func_map idx
+    match existing with
+    | core.option.Option.None =>
+      let o ← graph.resources.PlanResources.function graph1.resources id
+      match o with
+      | core.option.Option.None =>
+        let o1 ← graph.origin.Origin.none
+        ok (core.result.Result.Err (error.PlanError.InvalidFragment o1),
+          tables, functions, func_map)
+      | core.option.Option.Some «def» =>
+        let (r, tables1) ←
+          graph.expr_fragment.CompactTableBuilder.copy_symbol tables
+            graph1.symbols «def».key.name
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let (r1, tables2) ←
+            graph.expr_fragment.CompactTableBuilder.copy_symbol tables1
+              graph1.symbols «def».primitive.name
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let i1 ← alloc.vec.Vec.len functions
+            let i2 ← lift (UScalar.cast .U32 i1)
+            let functions1 ←
+              alloc.vec.Vec.push functions
+                {
+                  «def»
+                    with
+                    key := { «def».key with «name» := val },
+                    primitive := { «def».primitive with «name» := val1 }
+                }
+            let func_map1 ←
+              Slice.update func_map idx (core.option.Option.Some i2)
+            ok (core.result.Result.Ok i2, tables2, functions1, func_map1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.id.FunctionId (core.convert.From.Blanket error.PlanError)
+                residual
+            ok (r2, tables2, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.id.FunctionId (core.convert.From.Blanket error.PlanError)
+              residual
+          ok (r1, tables1, functions, func_map)
+    | core.option.Option.Some mapped =>
+      ok (core.result.Result.Ok mapped, tables, functions, func_map)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_opt_metadata]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1142:0-1151:1 -/
+def graph.expr_fragment.copy_opt_metadata
+  (metadata : core.option.Option graph.metadata.Metadata)
+  (src_symbols : graph.symbol.SymbolTable)
+  (dest_symbols : graph.symbol.SymbolTable) :
+  RustM ((core.result.Result (core.option.Option graph.metadata.Metadata)
+    error.PlanError) × graph.symbol.SymbolTable)
+  := do
+  match metadata with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok core.option.Option.None, dest_symbols)
+  | core.option.Option.Some «meta» =>
+    let (r, dest_symbols1) ←
+      graph.expr_fragment.copy_metadata «meta» src_symbols dest_symbols
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (core.option.Option.Some val), dest_symbols1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (core.option.Option graph.metadata.Metadata)
+          (core.convert.From.Blanket error.PlanError) residual
+      ok (r1, dest_symbols1)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_expression_kind_into_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1703:0-1935:1 -/
+def graph.expr_fragment.copy_expression_kind_into_fragment
+  (graph1 : graph.PlanGraph) (kind : graph.expression.ExpressionKind)
+  (origin : graph.origin.Origin)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (functions : alloc.vec.Vec graph.resources.FunctionDefinition)
+  (func_map : Slice (core.option.Option graph.id.FunctionId))
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId)) :
+  RustM ((core.result.Result graph.expression.ExpressionKind error.PlanError)
+    × graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.resources.FunctionDefinition) × (Slice (core.option.Option
+    graph.id.FunctionId)))
+  := do
+  match kind with
+  | graph.expression.ExpressionKind.Literal tv =>
+    let s ← alloc.vec.Vec.as_slice graph1.data_types
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_typed_value tables
+        graph1.symbols s graph1.values tv
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.Literal val),
+        tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+  | graph.expression.ExpressionKind.Column column =>
+    match column with
+    | graph.expression.ColumnReference.Unresolved u =>
+      let s ← alloc.vec.Vec.as_slice u.qualifier
+      let (r, tables1) ←
+        graph.expr_fragment.copy_symbol_slice graph1.symbols tables s
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let (r1, tables2) ←
+          graph.expr_fragment.CompactTableBuilder.copy_symbol tables1
+            graph1.symbols u.name
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Column
+            (graph.expression.ColumnReference.Unresolved
+            { u with qualifier := val, «name» := val1 })), tables2,
+            functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, tables2, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, tables1, functions, func_map)
+    | graph.expression.ColumnReference.Resolved _ =>
+      ok (core.result.Result.Ok kind, tables, functions, func_map)
+    | graph.expression.ColumnReference.Bound _ _ =>
+      ok (core.result.Result.Ok kind, tables, functions, func_map)
+  | graph.expression.ExpressionKind.OuterReference _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      tables, functions, func_map)
+  | graph.expression.ExpressionKind.Unary operator child =>
+    let r ← graph.expr_fragment.map_expr_id expr_map child origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.Unary operator
+        val), tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.Binary operator left right =>
+    let r ← graph.expr_fragment.map_expr_id expr_map left origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map right origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Binary
+          operator val val1), tables, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.Cast cast =>
+    let r ← graph.expr_fragment.map_expr_id expr_map cast.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice graph1.data_types
+      let (r1, tables1) ←
+        graph.expr_fragment.CompactTableBuilder.copy_data_type tables
+          graph1.symbols s cast.target_type
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Cast
+          { cast with expression := val, target_type := val1 }), tables1,
+          functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.Case case =>
+    let r ← graph.expr_fragment.map_opt_expr_id expr_map case.operand origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice case.when_then
+      let r1 ← graph.expr_fragment.map_case_branches expr_map s origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ←
+          graph.expr_fragment.map_opt_expr_id expr_map case.else_expr origin
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Case
+            { operand := val, when_then := val1, else_expr := val2 }), tables,
+            functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, tables, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.InList in_list =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map in_list.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice in_list.list
+      let r1 ← graph.expr_fragment.map_expr_slice expr_map s origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.InList
+          { in_list with expression := val, list := val1 }), tables, functions,
+          func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.Like like =>
+    let r ← graph.expr_fragment.map_expr_id expr_map like.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map like.pattern origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Like
+          { like with expression := val, pattern := val1 }), tables, functions,
+          func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.GetStructField get =>
+    let r ← graph.expr_fragment.map_expr_id expr_map get.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, tables1) ←
+        graph.expr_fragment.CompactTableBuilder.copy_symbol tables
+          graph1.symbols get.field_name
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok
+          (graph.expression.ExpressionKind.GetStructField
+          { get with expression := val, field_name := val1 }), tables1,
+          functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.ExtractValue child extraction =>
+    let r ← graph.expr_fragment.map_expr_id expr_map child origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map extraction origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.ExtractValue
+          val val1), tables, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.UpdateFields update =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map update.struct_expr origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice update.field_path
+      let (r1, tables1) ←
+        graph.expr_fragment.copy_symbol_slice graph1.symbols tables s
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ←
+          graph.expr_fragment.map_opt_expr_id expr_map update.value_expr origin
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok
+            (graph.expression.ExpressionKind.UpdateFields
+            { struct_expr := val, field_path := val1, value_expr := val2 }),
+            tables1, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, tables1, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.FunctionCall call =>
+    match call.function with
+    | graph.deferred.Deferred.Pending «syntax» =>
+      let s ← alloc.vec.Vec.as_slice «syntax».name
+      let (r, tables1) ←
+        graph.expr_fragment.copy_symbol_slice graph1.symbols tables s
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ←
+          graph.expr_fragment.map_opt_expr_id expr_map «syntax».filter origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let s1 ← alloc.vec.Vec.as_slice «syntax».order_by
+          let r2 ← graph.expr_fragment.map_sort_orders expr_map s1 origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let s2 ← alloc.vec.Vec.as_slice call.arguments
+            let (r3, tables2) ←
+              graph.expr_fragment.copy_call_args_into_fragment graph1.symbols
+                tables1 s2 expr_map origin
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let r4 ←
+                graph.expr_fragment.map_opt_expr_id expr_map call.filter origin
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                let s3 ← alloc.vec.Vec.as_slice call.order_by
+                let r5 ←
+                  graph.expr_fragment.map_sort_orders expr_map s3 origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val5 =>
+                  ok (core.result.Result.Ok
+                    (graph.expression.ExpressionKind.FunctionCall
+                    {
+                      call
+                        with
+                        function :=
+                          (graph.deferred.Deferred.Pending
+                            {
+                              «syntax»
+                                with
+                                «name» := val,
+                                filter := val1,
+                                order_by := val2
+                            }),
+                        arguments := val3,
+                        filter := val4,
+                        order_by := val5
+                    }), tables2, functions, func_map)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      graph.expression.ExpressionKind
+                      (core.convert.From.Blanket error.PlanError) residual
+                  ok (r6, tables2, functions, func_map)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expression.ExpressionKind (core.convert.From.Blanket
+                    error.PlanError) residual
+                ok (r5, tables2, functions, func_map)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r4, tables2, functions, func_map)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r3, tables1, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, tables1, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, tables1, functions, func_map)
+    | graph.deferred.Deferred.Ready id =>
+      let (r, tables1, functions1, func_map1) ←
+        graph.expr_fragment.copy_function_id graph1 id tables functions
+          func_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let s ← alloc.vec.Vec.as_slice call.arguments
+        let (r1, tables2) ←
+          graph.expr_fragment.copy_call_args_into_fragment graph1.symbols
+            tables1 s expr_map origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r2 ←
+            graph.expr_fragment.map_opt_expr_id expr_map call.filter origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let s1 ← alloc.vec.Vec.as_slice call.order_by
+            let r3 ← graph.expr_fragment.map_sort_orders expr_map s1 origin
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              ok (core.result.Result.Ok
+                (graph.expression.ExpressionKind.FunctionCall
+                {
+                  call
+                    with
+                    function := (graph.deferred.Deferred.Ready val),
+                    arguments := val1,
+                    filter := val2,
+                    order_by := val3
+                }), tables2, functions1, func_map1)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r4, tables2, functions1, func_map1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r3, tables2, functions1, func_map1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, tables2, functions1, func_map1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, tables1, functions1, func_map1)
+  | graph.expression.ExpressionKind.Window window =>
+    match window.spec with
+    | graph.expression.WindowSpec.Named sym =>
+      let (r, tables1) ←
+        graph.expr_fragment.CompactTableBuilder.copy_symbol tables
+          graph1.symbols sym
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ←
+          graph.expr_fragment.map_expr_id expr_map window.function origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Window
+            { function := val1, spec := (graph.expression.WindowSpec.Named val)
+            }), tables1, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, tables1, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, tables1, functions, func_map)
+    | graph.expression.WindowSpec.Inline cluster_by partition_by order_by frame
+      =>
+      match frame with
+      | core.option.Option.None =>
+        let s ← alloc.vec.Vec.as_slice cluster_by
+        let r ← graph.expr_fragment.map_expr_slice expr_map s origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let s1 ← alloc.vec.Vec.as_slice partition_by
+          let r1 ← graph.expr_fragment.map_expr_slice expr_map s1 origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let s2 ← alloc.vec.Vec.as_slice order_by
+            let r2 ← graph.expr_fragment.map_sort_orders expr_map s2 origin
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let r3 ←
+                graph.expr_fragment.map_expr_id expr_map window.function origin
+              let cf3 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                ok (core.result.Result.Ok
+                  (graph.expression.ExpressionKind.Window
+                  {
+                    function := val3,
+                    spec :=
+                      (graph.expression.WindowSpec.Inline
+                        val
+                        val1
+                        val2
+                        core.option.Option.None)
+                  }), tables, functions, func_map)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expression.ExpressionKind (core.convert.From.Blanket
+                    error.PlanError) residual
+                ok (r4, tables, functions, func_map)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r3, tables, functions, func_map)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r2, tables, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r1, tables, functions, func_map)
+      | core.option.Option.Some f =>
+        let r ←
+          graph.expr_fragment.map_window_boundary expr_map f.lower origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let r1 ←
+            graph.expr_fragment.map_window_boundary expr_map f.upper origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let s ← alloc.vec.Vec.as_slice cluster_by
+            let r2 ← graph.expr_fragment.map_expr_slice expr_map s origin
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let s1 ← alloc.vec.Vec.as_slice partition_by
+              let r3 ← graph.expr_fragment.map_expr_slice expr_map s1 origin
+              let cf3 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let s2 ← alloc.vec.Vec.as_slice order_by
+                let r4 ←
+                  graph.expr_fragment.map_sort_orders expr_map s2 origin
+                let cf4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let r5 ←
+                    graph.expr_fragment.map_expr_id expr_map window.function
+                      origin
+                  let cf5 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                  match cf5 with
+                  | core.ops.control_flow.ControlFlow.Continue val5 =>
+                    ok (core.result.Result.Ok
+                      (graph.expression.ExpressionKind.Window
+                      {
+                        function := val5,
+                        spec :=
+                          (graph.expression.WindowSpec.Inline
+                            val2
+                            val3
+                            val4
+                            (core.option.Option.Some
+                            { f with lower := val, upper := val1 }))
+                      }), tables, functions, func_map)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r6 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        graph.expression.ExpressionKind
+                        (core.convert.From.Blanket error.PlanError) residual
+                    ok (r6, tables, functions, func_map)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r5 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      graph.expression.ExpressionKind
+                      (core.convert.From.Blanket error.PlanError) residual
+                  ok (r5, tables, functions, func_map)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expression.ExpressionKind (core.convert.From.Blanket
+                    error.PlanError) residual
+                ok (r4, tables, functions, func_map)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r3, tables, functions, func_map)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r2, tables, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.Lambda lambda =>
+    let s ← alloc.vec.Vec.as_slice lambda.parameters
+    let (r, tables1) ←
+      graph.expr_fragment.copy_lambda_params_into_fragment graph1 tables s
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map lambda.body origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Lambda
+          { parameters := val, body := val1 }), tables1, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+  | graph.expression.ExpressionKind.LambdaVariable «name» id =>
+    let s ← alloc.vec.Vec.as_slice «name»
+    let (r, tables1) ←
+      graph.expr_fragment.copy_symbol_slice graph1.symbols tables s
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.LambdaVariable
+        val id), tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+  | graph.expression.ExpressionKind.GroupingSet grouping =>
+    match grouping with
+    | graph.expression.GroupingSetExpr.Rollup items =>
+      let s ← alloc.vec.Vec.as_slice items
+      let r ← graph.expr_fragment.map_expr_slice expr_map s origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.GroupingSet
+          (graph.expression.GroupingSetExpr.Rollup val)), tables, functions,
+          func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, tables, functions, func_map)
+    | graph.expression.GroupingSetExpr.Cube items =>
+      let s ← alloc.vec.Vec.as_slice items
+      let r ← graph.expr_fragment.map_expr_slice expr_map s origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.GroupingSet
+          (graph.expression.GroupingSetExpr.Cube val)), tables, functions,
+          func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, tables, functions, func_map)
+    | graph.expression.GroupingSetExpr.GroupingSets sets =>
+      let s ← alloc.vec.Vec.as_slice sets
+      let r ← graph.expr_fragment.map_grouping_sets expr_map s origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.GroupingSet
+          (graph.expression.GroupingSetExpr.GroupingSets val)), tables,
+          functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.ScalarSubquery _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      tables, functions, func_map)
+  | graph.expression.ExpressionKind.Exists _ _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      tables, functions, func_map)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      tables, functions, func_map)
+  | graph.expression.ExpressionKind.Wildcard qualifier =>
+    let s ← alloc.vec.Vec.as_slice qualifier
+    let (r, tables1) ←
+      graph.expr_fragment.copy_symbol_slice graph1.symbols tables s
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.Wildcard val),
+        tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+  | graph.expression.ExpressionKind.TableArgument _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      tables, functions, func_map)
+  | graph.expression.ExpressionKind.ArgumentSlot _ =>
+    ok (core.result.Result.Ok kind, tables, functions, func_map)
+  | graph.expression.ExpressionKind.Alias «alias» =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map «alias».expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, tables1) ←
+        graph.expr_fragment.CompactTableBuilder.copy_symbol tables
+          graph1.symbols «alias».name
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (r2, st) ←
+          graph.expr_fragment.copy_opt_metadata «alias».metadata
+            graph1.symbols tables1.symbols
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Alias
+            { expression := val, «name» := val1, metadata := val2 }),
+            { tables1 with symbols := st }, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, { tables1 with symbols := st }, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.MultiAlias «alias» =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map «alias».expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice «alias».names
+      let (r1, tables1) ←
+        graph.expr_fragment.copy_symbol_slice graph1.symbols tables s
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (r2, st) ←
+          graph.expr_fragment.copy_opt_metadata «alias».metadata
+            graph1.symbols tables1.symbols
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.MultiAlias
+            { expression := val, names := val1, metadata := val2 }),
+            { tables1 with symbols := st }, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, { tables1 with symbols := st }, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.Between between =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map between.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map between.low origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ← graph.expr_fragment.map_expr_id expr_map between.high origin
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Between
+            { between with expression := val, low := val1, high := val2 }),
+            tables, functions, func_map)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, tables, functions, func_map)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      tables, functions, func_map)
+  | graph.expression.ExpressionKind.UnresolvedRegex pattern plan_id =>
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_symbol tables graph1.symbols
+        pattern
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (graph.expression.ExpressionKind.UnresolvedRegex val plan_id), tables1,
+        functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+  | graph.expression.ExpressionKind.Placeholder «name» =>
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_symbol tables graph1.symbols
+        «name»
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.Placeholder
+        val), tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+  | graph.expression.ExpressionKind.DefaultColumnValue =>
+    ok (core.result.Result.Ok
+      graph.expression.ExpressionKind.DefaultColumnValue, tables, functions,
+      func_map)
+  | graph.expression.ExpressionKind.IdentifierClause child =>
+    let r ← graph.expr_fragment.map_expr_id expr_map child origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (graph.expression.ExpressionKind.IdentifierClause val), tables,
+        functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+  | graph.expression.ExpressionKind.UnresolvedTemporal kind1 value =>
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_symbol tables graph1.symbols
+        value
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (graph.expression.ExpressionKind.UnresolvedTemporal kind1 val),
+        tables1, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+  | graph.expression.ExpressionKind.SortOrder order =>
+    let r ← graph.expr_fragment.map_expr_id expr_map order.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.SortOrder
+        { order with expression := val }), tables, functions, func_map)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables, functions, func_map)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_expression_into_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1677:0-1701:1 -/
+def graph.expr_fragment.copy_expression_into_fragment
+  (graph1 : graph.PlanGraph) (expr : graph.expression.Expression)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (functions : alloc.vec.Vec graph.resources.FunctionDefinition)
+  (func_map : Slice (core.option.Option graph.id.FunctionId))
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId)) :
+  RustM ((core.result.Result graph.expression.Expression error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.resources.FunctionDefinition) × (Slice (core.option.Option
+    graph.id.FunctionId)))
+  := do
+  match expr.field with
+  | graph.deferred.Deferred.Pending _ =>
+    let (r, tables1, functions1, func_map1) ←
+      graph.expr_fragment.copy_expression_kind_into_fragment graph1 expr.kind
+        expr.origin tables functions func_map expr_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        { expr with kind := val, field := (graph.deferred.Deferred.Pending ())
+        }, tables1, functions1, func_map1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.Expression (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions1, func_map1)
+  | graph.deferred.Deferred.Ready f =>
+    let s ← alloc.vec.Vec.as_slice graph1.data_types
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_field tables graph1.symbols
+        s f
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, tables2, functions1, func_map1) ←
+        graph.expr_fragment.copy_expression_kind_into_fragment graph1 
+          expr.kind expr.origin tables1 functions func_map expr_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok
+          {
+            expr
+              with
+              kind := val1, field := (graph.deferred.Deferred.Ready val)
+          }, tables2, functions1, func_map1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.Expression (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, tables2, functions1, func_map1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.Expression (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, tables1, functions, func_map)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_reachable_expressions_into_fragment]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1644:4-1661:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.copy_reachable_expressions_into_fragment_loop.body
+  (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
+  (st : graph.symbol.SymbolTable) (v : alloc.vec.Vec graph.data_type.DataType)
+  (vs : graph.value.ValueStore)
+  (v1 : alloc.vec.Vec graph.expression.Expression)
+  (v2 : alloc.vec.Vec graph.relation.Relation)
+  (v3 : alloc.vec.Vec graph.command.Command)
+  (pr1 : graph.resources.PlanResources) (i : Std.U32) (i1 : Std.U32)
+  (reachable_exprs : Slice Bool)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (functions : alloc.vec.Vec graph.resources.FunctionDefinition)
+  (func_map : Slice (core.option.Option graph.id.FunctionId))
+  (expr_map : alloc.vec.Vec (core.option.Option graph.id.ExpressionId))
+  (expressions : alloc.vec.Vec graph.expression.Expression) (i2 : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.resources.FunctionDefinition) × (Slice (core.option.Option
+    graph.id.FunctionId)) × (alloc.vec.Vec (core.option.Option
+    graph.id.ExpressionId)) × (alloc.vec.Vec graph.expression.Expression) ×
+    Std.Usize) ((core.result.Result ((alloc.vec.Vec
+    graph.expression.Expression) × (alloc.vec.Vec (core.option.Option
+    graph.id.ExpressionId))) error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.resources.FunctionDefinition) × (Slice (core.option.Option
+    graph.id.FunctionId))))
+  := do
+  let i3 ← alloc.vec.Vec.len v1
+  if i2 < i3
+  then
+    let i4 ← core.slice.Slice.len reachable_exprs
+    if i2 < i4
+    then
+      let b ← Slice.index_usize reachable_exprs i2
+      if b
+      then
+        let e ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+            graph.expression.Expression) v1 i2
+        let s ← alloc.vec.Vec.as_slice expr_map
+        let (r, tables1, functions1, func_map1) ←
+          graph.expr_fragment.copy_expression_into_fragment
+            {
+              root := pr,
+              context := pc,
+              symbols := st,
+              data_types := v,
+              values := vs,
+              expressions := v1,
+              relations := v2,
+              commands := v3,
+              resources := pr1,
+              next_attribute_id := i,
+              next_site_id := i1
+            } e tables functions func_map s
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let i5 ← alloc.vec.Vec.len expressions
+          let i6 ← lift (UScalar.cast .U32 i5)
+          let expressions1 ← alloc.vec.Vec.push expressions val
+          let (_, index_mut_back) ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+              (core.option.Option graph.id.ExpressionId)) expr_map i2
+          let i7 ← i2 + 1#usize
+          let expr_map1 := index_mut_back (core.option.Option.Some i6)
+          ok (cont (tables1, functions1, func_map1, expr_map1, expressions1,
+            i7))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              ((alloc.vec.Vec graph.expression.Expression) × (alloc.vec.Vec
+              (core.option.Option graph.id.ExpressionId)))
+              (core.convert.From.Blanket error.PlanError) residual
+          ok (done (r1, tables1, functions1, func_map1))
+      else
+        let i5 ← i2 + 1#usize
+        ok (cont (tables, functions, func_map, expr_map, expressions, i5))
+    else
+      let i5 ← i2 + 1#usize
+      ok (cont (tables, functions, func_map, expr_map, expressions, i5))
+  else
+    ok (done (core.result.Result.Ok (expressions, expr_map), tables, functions,
+      func_map))
+
+/-- [sail_plan_core::graph::expr_fragment::copy_reachable_expressions_into_fragment]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1644:4-1661:1 -/
+@[rust_loop]
+def graph.expr_fragment.copy_reachable_expressions_into_fragment_loop
+  (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
+  (st : graph.symbol.SymbolTable) (v : alloc.vec.Vec graph.data_type.DataType)
+  (vs : graph.value.ValueStore)
+  (v1 : alloc.vec.Vec graph.expression.Expression)
+  (v2 : alloc.vec.Vec graph.relation.Relation)
+  (v3 : alloc.vec.Vec graph.command.Command)
+  (pr1 : graph.resources.PlanResources) (i : Std.U32) (i1 : Std.U32)
+  (reachable_exprs : Slice Bool)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (functions : alloc.vec.Vec graph.resources.FunctionDefinition)
+  (func_map : Slice (core.option.Option graph.id.FunctionId))
+  (expr_map : alloc.vec.Vec (core.option.Option graph.id.ExpressionId))
+  (expressions : alloc.vec.Vec graph.expression.Expression) (i2 : Std.Usize) :
+  RustM ((core.result.Result ((alloc.vec.Vec graph.expression.Expression) ×
+    (alloc.vec.Vec (core.option.Option graph.id.ExpressionId)))
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder ×
+    (alloc.vec.Vec graph.resources.FunctionDefinition) × (Slice
+    (core.option.Option graph.id.FunctionId)))
+  := do
+  loop
+    (fun (tables1, functions1, func_map1, expr_map1, expressions1, i3) =>
+      graph.expr_fragment.copy_reachable_expressions_into_fragment_loop.body pr
+      pc st v vs v1 v2 v3 pr1 i i1 reachable_exprs tables1 functions1 func_map1
+      expr_map1 expressions1 i3)
+    (tables, functions, func_map, expr_map, expressions, i2)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_reachable_expressions_into_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1634:0-1661:1 -/
+def graph.expr_fragment.copy_reachable_expressions_into_fragment
+  (graph1 : graph.PlanGraph) (reachable_exprs : Slice Bool)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (functions : alloc.vec.Vec graph.resources.FunctionDefinition)
+  (func_map : Slice (core.option.Option graph.id.FunctionId)) :
+  RustM ((core.result.Result ((alloc.vec.Vec graph.expression.Expression) ×
+    (alloc.vec.Vec (core.option.Option graph.id.ExpressionId)))
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder ×
+    (alloc.vec.Vec graph.resources.FunctionDefinition) × (Slice
+    (core.option.Option graph.id.FunctionId)))
+  := do
+  let i ← alloc.vec.Vec.len graph1.expressions
+  let expr_map ←
+    alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
+      graph.id.ExpressionId.Insts.CoreCloneClone) core.option.Option.None i
+  let expressions ← alloc.vec.Vec.new graph.expression.Expression
+  graph.expr_fragment.copy_reachable_expressions_into_fragment_loop graph1.root
+    graph1.context graph1.symbols graph1.data_types graph1.values
+    graph1.expressions graph1.relations graph1.commands graph1.resources
+    graph1.next_attribute_id graph1.next_site_id reachable_exprs tables
+    functions func_map expr_map expressions 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::copy_field_slice]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1412:4-1417:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.copy_field_slice_loop.body
+  (graph1 : graph.PlanGraph) (fields : Slice graph.data_type.Field)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (out : alloc.vec.Vec graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.data_type.Field) × Std.Usize) ((core.result.Result (alloc.vec.Vec
+    graph.data_type.Field) error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder))
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let s ← alloc.vec.Vec.as_slice graph1.data_types
+    let f ← Slice.index_usize fields i
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_field tables graph1.symbols
+        s f
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (tables1, out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.data_type.Field) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, tables1))
+  else ok (done (core.result.Result.Ok out, tables))
+
+/-- [sail_plan_core::graph::expr_fragment::copy_field_slice]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1412:4-1417:1 -/
+@[rust_loop]
+def graph.expr_fragment.copy_field_slice_loop
+  (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
+  (fields : Slice graph.data_type.Field)
+  (out : alloc.vec.Vec graph.data_type.Field) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.data_type.Field)
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, out1, i1) => graph.expr_fragment.copy_field_slice_loop.body
+      graph1 fields tables1 out1 i1)
+    (tables, out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_field_slice]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1405:0-1417:1 -/
+def graph.expr_fragment.copy_field_slice
+  (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
+  (fields : Slice graph.data_type.Field) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.data_type.Field)
+    error.PlanError) × graph.expr_fragment.CompactTableBuilder)
+  := do
+  let i ← core.slice.Slice.len fields
+  let out ← alloc.vec.Vec.with_capacity graph.data_type.Field i
+  graph.expr_fragment.copy_field_slice_loop graph1 tables fields out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::copy_relation_schema]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1390:4-1403:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.copy_relation_schema_loop.body
+  (graph1 : graph.PlanGraph) (v : alloc.vec.Vec graph.data_type.Attribute)
+  (m : graph.metadata.Metadata)
+  (tables : graph.expr_fragment.CompactTableBuilder)
+  (attributes : alloc.vec.Vec graph.data_type.Attribute) (i : Std.Usize) :
+  RustM (ControlFlow (graph.expr_fragment.CompactTableBuilder × (alloc.vec.Vec
+    graph.data_type.Attribute) × Std.Usize) ((core.result.Result
+    graph.data_type.RelationSchema error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let attr ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.data_type.Attribute) v i
+    let s ← alloc.vec.Vec.as_slice graph1.data_types
+    let (r, tables1) ←
+      graph.expr_fragment.CompactTableBuilder.copy_field tables graph1.symbols
+        s attr.field
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let attributes1 ←
+        alloc.vec.Vec.push attributes { attr with field := val }
+      let i2 ← i + 1#usize
+      ok (cont (tables1, attributes1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.RelationSchema (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, tables1))
+  else
+    let (r, st) ←
+      graph.expr_fragment.copy_metadata m graph1.symbols tables.symbols
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (done (core.result.Result.Ok { attributes, metadata := val },
+        { tables with symbols := st }))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.RelationSchema (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, { tables with symbols := st }))
+
+/-- [sail_plan_core::graph::expr_fragment::copy_relation_schema]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1390:4-1403:1 -/
+@[rust_loop]
+def graph.expr_fragment.copy_relation_schema_loop
+  (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
+  (v : alloc.vec.Vec graph.data_type.Attribute) (m : graph.metadata.Metadata)
+  (attributes : alloc.vec.Vec graph.data_type.Attribute) (i : Std.Usize) :
+  RustM ((core.result.Result graph.data_type.RelationSchema error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  loop
+    (fun (tables1, attributes1, i1) =>
+      graph.expr_fragment.copy_relation_schema_loop.body graph1 v m tables1
+      attributes1 i1)
+    (tables, attributes, i)
+
+/-- [sail_plan_core::graph::expr_fragment::copy_relation_schema]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1383:0-1403:1 -/
+def graph.expr_fragment.copy_relation_schema
+  (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
+  (schema : graph.data_type.RelationSchema) :
+  RustM ((core.result.Result graph.data_type.RelationSchema error.PlanError) ×
+    graph.expr_fragment.CompactTableBuilder)
+  := do
+  let i ← alloc.vec.Vec.len schema.attributes
+  let attributes ← alloc.vec.Vec.with_capacity graph.data_type.Attribute i
+  graph.expr_fragment.copy_relation_schema_loop graph1 tables schema.attributes
+    schema.metadata attributes 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::is_disallowed_in_expression_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1025:0-1035:1 -/
+def graph.expr_fragment.is_disallowed_in_expression_fragment
+  (kind : graph.expression.ExpressionKind) : RustM Bool := do
+  match kind with
+  | graph.expression.ExpressionKind.Literal _ => ok false
+  | graph.expression.ExpressionKind.Column _ => ok false
+  | graph.expression.ExpressionKind.OuterReference _ => ok true
+  | graph.expression.ExpressionKind.Unary _ _ => ok false
+  | graph.expression.ExpressionKind.Binary _ _ _ => ok false
+  | graph.expression.ExpressionKind.Cast _ => ok false
+  | graph.expression.ExpressionKind.Case _ => ok false
+  | graph.expression.ExpressionKind.InList _ => ok false
+  | graph.expression.ExpressionKind.Like _ => ok false
+  | graph.expression.ExpressionKind.GetStructField _ => ok false
+  | graph.expression.ExpressionKind.ExtractValue _ _ => ok false
+  | graph.expression.ExpressionKind.UpdateFields _ => ok false
+  | graph.expression.ExpressionKind.FunctionCall _ => ok false
+  | graph.expression.ExpressionKind.Window _ => ok false
+  | graph.expression.ExpressionKind.Lambda _ => ok false
+  | graph.expression.ExpressionKind.LambdaVariable _ _ => ok false
+  | graph.expression.ExpressionKind.GroupingSet _ => ok false
+  | graph.expression.ExpressionKind.ScalarSubquery _ => ok true
+  | graph.expression.ExpressionKind.Exists _ _ => ok true
+  | graph.expression.ExpressionKind.InSubquery _ _ _ => ok true
+  | graph.expression.ExpressionKind.Wildcard _ => ok false
+  | graph.expression.ExpressionKind.TableArgument _ => ok true
+  | graph.expression.ExpressionKind.ArgumentSlot _ => ok false
+  | graph.expression.ExpressionKind.Alias _ => ok false
+  | graph.expression.ExpressionKind.MultiAlias _ => ok false
+  | graph.expression.ExpressionKind.Between _ => ok false
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ => ok true
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ => ok false
+  | graph.expression.ExpressionKind.Placeholder _ => ok false
+  | graph.expression.ExpressionKind.DefaultColumnValue => ok false
+  | graph.expression.ExpressionKind.IdentifierClause _ => ok false
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ => ok false
+  | graph.expression.ExpressionKind.SortOrder _ => ok false
+
+/-- [sail_plan_core::graph::expr_fragment::visit_fragment_expr]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 988:0-1011:1 -/
+def graph.expr_fragment.visit_fragment_expr
+  (graph1 : graph.PlanGraph) (id : graph.id.ExpressionId)
+  (reachable : Slice Bool) (stack : alloc.vec.Vec graph.id.ExpressionId) :
+  RustM ((core.result.Result Unit error.PlanError) × (Slice Bool) ×
+    (alloc.vec.Vec graph.id.ExpressionId))
+  := do
+  let idx ← lift (UScalar.cast .Usize id)
+  let i ← core.slice.Slice.len reachable
+  if idx >= i
+  then
+    let o ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment o), reachable,
+      stack)
+  else
+    let b ← Slice.index_usize reachable idx
+    if b
+    then ok (core.result.Result.Ok (), reachable, stack)
+    else
+      let expr ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+          graph.expression.Expression) graph1.expressions idx
+      let b1 ←
+        graph.expr_fragment.is_disallowed_in_expression_fragment expr.kind
+      if b1
+      then
+        ok (core.result.Result.Err (error.PlanError.InvalidFragment
+          expr.origin), reachable, stack)
+      else
+        let reachable1 ← Slice.update reachable idx true
+        let stack1 ← graph.expression.Expression.push_children expr stack
+        ok (core.result.Result.Ok (), reachable1, stack1)
+
+/-- [sail_plan_core::graph::expr_fragment::collect_initial_fragment_stack]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 975:4-986:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.collect_initial_fragment_stack_loop.body
+  (expr_count : Std.Usize) (roots : Slice graph.id.ExpressionId)
+  (stack : alloc.vec.Vec graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.ExpressionId) × Std.Usize)
+    (core.result.Result (alloc.vec.Vec graph.id.ExpressionId) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len roots
+  if i < i1
+  then
+    let root ← Slice.index_usize roots i
+    let i2 ← lift (UScalar.cast .Usize root)
+    if i2 >= expr_count
+    then
+      let o ← graph.origin.Origin.none
+      ok (done (core.result.Result.Err (error.PlanError.InvalidFragment o)))
+    else
+      let stack1 ← alloc.vec.Vec.push stack root
+      let i3 ← i + 1#usize
+      ok (cont (stack1, i3))
+  else ok (done (core.result.Result.Ok stack))
+
+/-- [sail_plan_core::graph::expr_fragment::collect_initial_fragment_stack]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 975:4-986:1 -/
+@[rust_loop]
+def graph.expr_fragment.collect_initial_fragment_stack_loop
+  (expr_count : Std.Usize) (roots : Slice graph.id.ExpressionId)
+  (stack : alloc.vec.Vec graph.id.ExpressionId) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.id.ExpressionId)
+    error.PlanError)
+  := do
+  loop
+    (fun (stack1, i1) =>
+      graph.expr_fragment.collect_initial_fragment_stack_loop.body expr_count
+      roots stack1 i1)
+    (stack, i)
+
+/-- [sail_plan_core::graph::expr_fragment::collect_initial_fragment_stack]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 969:0-986:1 -/
+def graph.expr_fragment.collect_initial_fragment_stack
+  (expr_count : Std.Usize) (roots : Slice graph.id.ExpressionId) :
+  RustM (core.result.Result (alloc.vec.Vec graph.id.ExpressionId)
+    error.PlanError)
+  := do
+  let i ← core.slice.Slice.len roots
+  let stack ← alloc.vec.Vec.with_capacity graph.id.ExpressionId i
+  graph.expr_fragment.collect_initial_fragment_stack_loop expr_count roots
+    stack 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::collect_reachable_fragment_expressions]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1019:4-1023:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.collect_reachable_fragment_expressions_loop.body
+  (pr : graph.PlanRoot) (pc : graph.context.PlanContext)
+  (st : graph.symbol.SymbolTable) (v : alloc.vec.Vec graph.data_type.DataType)
+  (vs : graph.value.ValueStore)
+  (v1 : alloc.vec.Vec graph.expression.Expression)
+  (v2 : alloc.vec.Vec graph.relation.Relation)
+  (v3 : alloc.vec.Vec graph.command.Command)
+  (pr1 : graph.resources.PlanResources) (i : Std.U32) (i1 : Std.U32)
+  (stack : alloc.vec.Vec graph.id.ExpressionId)
+  (reachable : alloc.vec.Vec Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.ExpressionId) × (alloc.vec.Vec
+    Bool)) (core.result.Result (alloc.vec.Vec Bool) error.PlanError))
+  := do
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done (core.result.Result.Ok reachable))
+  | core.option.Option.Some id =>
+    let (s, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice reachable
+    let (r, s1, stack2) ←
+      graph.expr_fragment.visit_fragment_expr
+        {
+          root := pr,
+          context := pc,
+          symbols := st,
+          data_types := v,
+          values := vs,
+          expressions := v1,
+          relations := v2,
+          commands := v3,
+          resources := pr1,
+          next_attribute_id := i,
+          next_site_id := i1
+        } id s stack1
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let reachable1 := as_mut_slice_back s1
+      ok (cont (stack2, reachable1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec Bool) (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (done r1)
+
+/-- [sail_plan_core::graph::expr_fragment::collect_reachable_fragment_expressions]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1019:4-1023:1 -/
+@[rust_loop]
+def graph.expr_fragment.collect_reachable_fragment_expressions_loop
+  (stack : alloc.vec.Vec graph.id.ExpressionId) (pr : graph.PlanRoot)
+  (pc : graph.context.PlanContext) (st : graph.symbol.SymbolTable)
+  (v : alloc.vec.Vec graph.data_type.DataType) (vs : graph.value.ValueStore)
+  (v1 : alloc.vec.Vec graph.expression.Expression)
+  (v2 : alloc.vec.Vec graph.relation.Relation)
+  (v3 : alloc.vec.Vec graph.command.Command)
+  (pr1 : graph.resources.PlanResources) (i : Std.U32) (i1 : Std.U32)
+  (reachable : alloc.vec.Vec Bool) :
+  RustM (core.result.Result (alloc.vec.Vec Bool) error.PlanError)
+  := do
+  loop
+    (fun (stack1, reachable1) =>
+      graph.expr_fragment.collect_reachable_fragment_expressions_loop.body pr
+      pc st v vs v1 v2 v3 pr1 i i1 stack1 reachable1)
+    (stack, reachable)
+
+/-- [sail_plan_core::graph::expr_fragment::collect_reachable_fragment_expressions]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1013:0-1023:1 -/
+def graph.expr_fragment.collect_reachable_fragment_expressions
+  (graph1 : graph.PlanGraph) (roots : Slice graph.id.ExpressionId) :
+  RustM (core.result.Result (alloc.vec.Vec Bool) error.PlanError)
+  := do
+  let i ← alloc.vec.Vec.len graph1.expressions
+  let reachable ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let r ← graph.expr_fragment.collect_initial_fragment_stack i roots
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    graph.expr_fragment.collect_reachable_fragment_expressions_loop val
+      graph1.root graph1.context graph1.symbols graph1.data_types graph1.values
+      graph1.expressions graph1.relations graph1.commands graph1.resources
+      graph1.next_attribute_id graph1.next_site_id reachable
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      (alloc.vec.Vec Bool) (core.convert.From.Blanket error.PlanError) residual
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::PlanGraph}::extract_expression_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 435:4-483:5
+    Visibility: public -/
+def graph.expr_fragment.PlanGraph.extract_expression_fragment
+  (self : graph.PlanGraph) (roots : Slice graph.id.ExpressionId)
+  (input_schema : core.option.Option graph.data_type.RelationSchema)
+  (parameters : alloc.vec.Vec graph.data_type.Field) :
+  RustM (core.result.Result graph.expr_fragment.ExpressionFragment
+    error.PlanError)
+  := do
+  let b ← graph.validate.PlanGraph.is_valid_storage self
+  if b
+  then
+    let r ←
+      graph.expr_fragment.collect_reachable_fragment_expressions self roots
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let i ← alloc.vec.Vec.len self.data_types
+      let i1 ← graph.value.ValueStore.len self.values
+      let tables ← graph.expr_fragment.CompactTableBuilder.new i i1
+      let functions ← alloc.vec.Vec.new graph.resources.FunctionDefinition
+      let i2 ← alloc.vec.Vec.len self.resources.functions
+      let func_map ←
+        alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
+          graph.id.FunctionId.Insts.CoreCloneClone) core.option.Option.None i2
+      match input_schema with
+      | core.option.Option.None =>
+        let s ← alloc.vec.Vec.as_slice parameters
+        let (r1, tables1) ←
+          graph.expr_fragment.copy_field_slice self tables s
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let s1 ← alloc.vec.Vec.as_slice val
+          let (s2, _) ← alloc.vec.Vec.as_mut_slice func_map
+          let (r2, tables2, functions1, _) ←
+            graph.expr_fragment.copy_reachable_expressions_into_fragment self
+              s1 tables1 functions s2
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let (expressions, expr_map) := val2
+            let s3 ← alloc.vec.Vec.as_slice expr_map
+            let o ← graph.origin.Origin.none
+            let r3 ← graph.expr_fragment.map_expr_slice s3 roots o
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let s4 ← alloc.vec.Vec.as_slice expressions
+              let s5 ← alloc.vec.Vec.as_slice val3
+              let (output_field, origin) ←
+                graph.expr_fragment.extract_fragment_output_meta s4 s5
+              let pc ←
+                graph.context.PlanContext.Insts.CoreCloneClone.clone
+                  self.context
+              let r4 ←
+                graph.expr_fragment.ExpressionFragment.validate
+                  {
+                    context := pc,
+                    input_schema := core.option.Option.None,
+                    parameters := val1,
+                    symbols := tables2.symbols,
+                    data_types := tables2.data_types,
+                    values := tables2.values,
+                    expressions,
+                    functions := functions1,
+                    roots := val3,
+                    output_field,
+                    origin
+                  }
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue _ =>
+                ok (core.result.Result.Ok
+                  {
+                    context := pc,
+                    input_schema := core.option.Option.None,
+                    parameters := val1,
+                    symbols := tables2.symbols,
+                    data_types := tables2.data_types,
+                    values := tables2.values,
+                    expressions,
+                    functions := functions1,
+                    roots := val3,
+                    output_field,
+                    origin
+                  })
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expr_fragment.ExpressionFragment
+                  (core.convert.From.Blanket error.PlanError) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expr_fragment.ExpressionFragment
+                (core.convert.From.Blanket error.PlanError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expr_fragment.ExpressionFragment (core.convert.From.Blanket
+              error.PlanError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expr_fragment.ExpressionFragment (core.convert.From.Blanket
+            error.PlanError) residual
+      | core.option.Option.Some schema =>
+        let (r1, tables1) ←
+          graph.expr_fragment.copy_relation_schema self tables schema
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let s ← alloc.vec.Vec.as_slice parameters
+          let (r2, tables2) ←
+            graph.expr_fragment.copy_field_slice self tables1 s
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let s1 ← alloc.vec.Vec.as_slice val
+            let (s2, _) ← alloc.vec.Vec.as_mut_slice func_map
+            let (r3, tables3, functions1, _) ←
+              graph.expr_fragment.copy_reachable_expressions_into_fragment self
+                s1 tables2 functions s2
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let (expressions, expr_map) := val3
+              let s3 ← alloc.vec.Vec.as_slice expr_map
+              let o ← graph.origin.Origin.none
+              let r4 ← graph.expr_fragment.map_expr_slice s3 roots o
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                let s4 ← alloc.vec.Vec.as_slice expressions
+                let s5 ← alloc.vec.Vec.as_slice val4
+                let (output_field, origin) ←
+                  graph.expr_fragment.extract_fragment_output_meta s4 s5
+                let pc ←
+                  graph.context.PlanContext.Insts.CoreCloneClone.clone
+                    self.context
+                let r5 ←
+                  graph.expr_fragment.ExpressionFragment.validate
+                    {
+                      context := pc,
+                      input_schema := (core.option.Option.Some val1),
+                      parameters := val2,
+                      symbols := tables3.symbols,
+                      data_types := tables3.data_types,
+                      values := tables3.values,
+                      expressions,
+                      functions := functions1,
+                      roots := val4,
+                      output_field,
+                      origin
+                    }
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue _ =>
+                  ok (core.result.Result.Ok
+                    {
+                      context := pc,
+                      input_schema := (core.option.Option.Some val1),
+                      parameters := val2,
+                      symbols := tables3.symbols,
+                      data_types := tables3.data_types,
+                      values := tables3.values,
+                      expressions,
+                      functions := functions1,
+                      roots := val4,
+                      output_field,
+                      origin
+                    })
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expr_fragment.ExpressionFragment
+                    (core.convert.From.Blanket error.PlanError) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expr_fragment.ExpressionFragment
+                  (core.convert.From.Blanket error.PlanError) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expr_fragment.ExpressionFragment
+                (core.convert.From.Blanket error.PlanError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expr_fragment.ExpressionFragment (core.convert.From.Blanket
+              error.PlanError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expr_fragment.ExpressionFragment (core.convert.From.Blanket
+            error.PlanError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.expr_fragment.ExpressionFragment (core.convert.From.Blanket
+        error.PlanError) residual
+  else
+    let o ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidStorage o))
+
+/-- [sail_plan_core::graph::expr_fragment::require_sym]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1939:0-1946:1 -/
+def graph.expr_fragment.require_sym
+  (map : Slice graph.id.SymbolId) (id : graph.id.SymbolId) :
+  RustM (core.result.Result graph.id.SymbolId error.PlanError)
+  := do
+  let i ← lift (UScalar.cast .Usize id)
+  let o ←
+    core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+      graph.id.SymbolId) map i
+  match o with
+  | core.option.Option.None =>
+    let o1 ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment o1))
+  | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_sym_slice]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2218:4-2223:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_sym_slice_loop.body
+  (symbols : Slice graph.id.SymbolId) (symbol_map : Slice graph.id.SymbolId)
+  (out : alloc.vec.Vec graph.id.SymbolId) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.id.SymbolId) × Std.Usize)
+    (core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len symbols
+  if i < i1
+  then
+    let si ← Slice.index_usize symbols i
+    let r ← graph.expr_fragment.require_sym symbol_map si
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.id.SymbolId) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_sym_slice]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2218:4-2223:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_sym_slice_loop
+  (symbols : Slice graph.id.SymbolId) (symbol_map : Slice graph.id.SymbolId)
+  (out : alloc.vec.Vec graph.id.SymbolId) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.remap_sym_slice_loop.body symbols
+      symbol_map out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_sym_slice]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2215:0-2223:1 -/
+def graph.expr_fragment.remap_sym_slice
+  (symbols : Slice graph.id.SymbolId) (symbol_map : Slice graph.id.SymbolId) :
+  RustM (core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)
+  := do
+  let i ← core.slice.Slice.len symbols
+  let out ← alloc.vec.Vec.with_capacity graph.id.SymbolId i
+  graph.expr_fragment.remap_sym_slice_loop symbols symbol_map out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_metadata_with_map]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2003:4-2012:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_metadata_with_map_loop.body
+  (v : alloc.vec.Vec graph.metadata.MetadataEntry)
+  (symbol_map : Slice graph.id.SymbolId)
+  (entries : alloc.vec.Vec graph.metadata.MetadataEntry) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.metadata.MetadataEntry) ×
+    Std.Usize) (core.result.Result graph.metadata.Metadata error.PlanError))
+  := do
+  let i1 ← alloc.vec.Vec.len v
+  if i < i1
+  then
+    let entry ←
+      alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+        (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+        graph.metadata.MetadataEntry) v i
+    let r ← graph.expr_fragment.require_sym symbol_map entry.key
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.require_sym symbol_map entry.value
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let entries1 ←
+          alloc.vec.Vec.push entries ({ key := val, value := val1 } :
+            graph.metadata.MetadataEntry)
+        let i2 ← i + 1#usize
+        ok (cont (entries1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.metadata.Metadata (core.convert.From.Blanket error.PlanError)
+            residual
+        ok (done r2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.metadata.Metadata (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok { entries }))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_metadata_with_map]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2003:4-2012:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_metadata_with_map_loop
+  (v : alloc.vec.Vec graph.metadata.MetadataEntry)
+  (symbol_map : Slice graph.id.SymbolId)
+  (entries : alloc.vec.Vec graph.metadata.MetadataEntry) (i : Std.Usize) :
+  RustM (core.result.Result graph.metadata.Metadata error.PlanError)
+  := do
+  loop
+    (fun (entries1, i1) =>
+      graph.expr_fragment.remap_metadata_with_map_loop.body v symbol_map
+      entries1 i1)
+    (entries, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_metadata_with_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2000:0-2012:1 -/
+def graph.expr_fragment.remap_metadata_with_map
+  (metadata : graph.metadata.Metadata) (symbol_map : Slice graph.id.SymbolId) :
+  RustM (core.result.Result graph.metadata.Metadata error.PlanError)
+  := do
+  let i ← alloc.vec.Vec.len metadata.entries
+  let entries ← alloc.vec.Vec.with_capacity graph.metadata.MetadataEntry i
+  graph.expr_fragment.remap_metadata_with_map_loop metadata.entries symbol_map
+    entries 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::require_dt]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1948:0-1955:1 -/
+def graph.expr_fragment.require_dt
+  (map : Slice graph.id.DataTypeId) (id : graph.id.DataTypeId) :
+  RustM (core.result.Result graph.id.DataTypeId error.PlanError)
+  := do
+  let i ← lift (UScalar.cast .Usize id)
+  let o ←
+    core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+      graph.id.DataTypeId) map i
+  match o with
+  | core.option.Option.None =>
+    let o1 ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment o1))
+  | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_field_with_maps]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2014:0-2025:1 -/
+def graph.expr_fragment.remap_field_with_maps
+  (field : graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
+  (type_map : Slice graph.id.DataTypeId) :
+  RustM (core.result.Result graph.data_type.Field error.PlanError)
+  := do
+  let r ← graph.expr_fragment.require_sym symbol_map field.name
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← graph.expr_fragment.require_dt type_map field.data_type
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let r2 ←
+        graph.expr_fragment.remap_metadata_with_map field.metadata symbol_map
+      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        ok (core.result.Result.Ok
+          { field with «name» := val, data_type := val1, metadata := val2 })
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.Field (core.convert.From.Blanket error.PlanError)
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.Field (core.convert.From.Blanket error.PlanError)
+        residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      graph.data_type.Field (core.convert.From.Blanket error.PlanError)
+      residual
+
+/-- [sail_plan_core::graph::expr_fragment::import_lambda_params]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2255:4-2269:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.import_lambda_params_loop.body
+  (params : Slice graph.expression.LambdaParam)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (out : alloc.vec.Vec graph.expression.LambdaParam) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.expression.LambdaParam) ×
+    Std.Usize) (core.result.Result (alloc.vec.Vec graph.expression.LambdaParam)
+    error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len params
+  if i < i1
+  then
+    let p ← Slice.index_usize params i
+    match p.field with
+    | graph.deferred.Deferred.Pending _ =>
+      let s ← alloc.vec.Vec.as_slice p.name
+      let r ← graph.expr_fragment.remap_sym_slice s symbol_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let out1 ←
+          alloc.vec.Vec.push out
+            {
+              p
+                with
+                «name» := val, field := (graph.deferred.Deferred.Pending ())
+            }
+        let i2 ← i + 1#usize
+        ok (cont (out1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.LambdaParam)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done r1)
+    | graph.deferred.Deferred.Ready f =>
+      let r ← graph.expr_fragment.remap_field_with_maps f symbol_map type_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let s ← alloc.vec.Vec.as_slice p.name
+        let r1 ← graph.expr_fragment.remap_sym_slice s symbol_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let out1 ←
+            alloc.vec.Vec.push out
+              {
+                p
+                  with
+                  «name» := val1,
+                  field := (graph.deferred.Deferred.Ready val)
+              }
+          let i2 ← i + 1#usize
+          ok (cont (out1, i2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec graph.expression.LambdaParam)
+              (core.convert.From.Blanket error.PlanError) residual
+          ok (done r2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.LambdaParam)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::import_lambda_params]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2255:4-2269:1 -/
+@[rust_loop]
+def graph.expr_fragment.import_lambda_params_loop
+  (params : Slice graph.expression.LambdaParam)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (out : alloc.vec.Vec graph.expression.LambdaParam) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.expression.LambdaParam)
+    error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.import_lambda_params_loop.body
+      params symbol_map type_map out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::import_lambda_params]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2248:0-2269:1 -/
+def graph.expr_fragment.import_lambda_params
+  (params : Slice graph.expression.LambdaParam)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  :
+  RustM (core.result.Result (alloc.vec.Vec graph.expression.LambdaParam)
+    error.PlanError)
+  := do
+  let i ← core.slice.Slice.len params
+  let out ← alloc.vec.Vec.with_capacity graph.expression.LambdaParam i
+  graph.expr_fragment.import_lambda_params_loop params symbol_map type_map out
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::import_call_args]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2233:4-2246:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.import_call_args_loop.body
+  (args : Slice graph.expression.CallArgument)
+  (symbol_map : Slice graph.id.SymbolId)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec graph.expression.CallArgument) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.expression.CallArgument) ×
+    Std.Usize) (core.result.Result (alloc.vec.Vec
+    graph.expression.CallArgument) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len args
+  if i < i1
+  then
+    let arg ← Slice.index_usize args i
+    match arg.name with
+    | core.option.Option.None =>
+      let r ← graph.expr_fragment.map_expr_id expr_map arg.expression origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let out1 ←
+          alloc.vec.Vec.push out
+            ({ «name» := core.option.Option.None, expression := val } :
+            graph.expression.CallArgument)
+        let i2 ← i + 1#usize
+        ok (cont (out1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.CallArgument)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done r1)
+    | core.option.Option.Some sym =>
+      let r ← graph.expr_fragment.require_sym symbol_map sym
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ←
+          graph.expr_fragment.map_expr_id expr_map arg.expression origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let out1 ←
+            alloc.vec.Vec.push out
+              ({ «name» := (core.option.Option.Some val), expression := val1
+               } : graph.expression.CallArgument)
+          let i2 ← i + 1#usize
+          ok (cont (out1, i2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec graph.expression.CallArgument)
+              (core.convert.From.Blanket error.PlanError) residual
+          ok (done r2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.expression.CallArgument)
+            (core.convert.From.Blanket error.PlanError) residual
+        ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::import_call_args]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2233:4-2246:1 -/
+@[rust_loop]
+def graph.expr_fragment.import_call_args_loop
+  (args : Slice graph.expression.CallArgument)
+  (symbol_map : Slice graph.id.SymbolId)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin : graph.origin.Origin)
+  (out : alloc.vec.Vec graph.expression.CallArgument) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.expression.CallArgument)
+    error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.import_call_args_loop.body args
+      symbol_map expr_map origin out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::import_call_args]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2225:0-2246:1 -/
+def graph.expr_fragment.import_call_args
+  (args : Slice graph.expression.CallArgument)
+  (symbol_map : Slice graph.id.SymbolId)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin : graph.origin.Origin) :
+  RustM (core.result.Result (alloc.vec.Vec graph.expression.CallArgument)
+    error.PlanError)
+  := do
+  let i ← core.slice.Slice.len args
+  let out ← alloc.vec.Vec.with_capacity graph.expression.CallArgument i
+  graph.expr_fragment.import_call_args_loop args symbol_map expr_map origin out
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_opt_metadata_with_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1990:0-1998:1 -/
+def graph.expr_fragment.remap_opt_metadata_with_map
+  (metadata : core.option.Option graph.metadata.Metadata)
+  (symbol_map : Slice graph.id.SymbolId) :
+  RustM (core.result.Result (core.option.Option graph.metadata.Metadata)
+    error.PlanError)
+  := do
+  match metadata with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | core.option.Option.Some «meta» =>
+    let r ← graph.expr_fragment.remap_metadata_with_map «meta» symbol_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (core.option.Option.Some val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option graph.metadata.Metadata) (core.convert.From.Blanket
+        error.PlanError) residual
+
+/-- [sail_plan_core::graph::expr_fragment::require_fn]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1966:0-1973:1 -/
+def graph.expr_fragment.require_fn
+  (map : Slice graph.id.FunctionId) (id : graph.id.FunctionId) :
+  RustM (core.result.Result graph.id.FunctionId error.PlanError)
+  := do
+  let i ← lift (UScalar.cast .Usize id)
+  let o ←
+    core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+      graph.id.FunctionId) map i
+  match o with
+  | core.option.Option.None =>
+    let o1 ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment o1))
+  | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
+
+/-- [sail_plan_core::graph::expr_fragment::require_val]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1957:0-1964:1 -/
+def graph.expr_fragment.require_val
+  (map : Slice graph.id.ValueId) (id : graph.id.ValueId) :
+  RustM (core.result.Result graph.id.ValueId error.PlanError)
+  := do
+  let i ← lift (UScalar.cast .Usize id)
+  let o ←
+    core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+      graph.id.ValueId) map i
+  match o with
+  | core.option.Option.None =>
+    let o1 ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment o1))
+  | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
+
+/-- [sail_plan_core::graph::expr_fragment::import_fragment_expression_kind]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2361:0-2582:1 -/
+def graph.expr_fragment.import_fragment_expression_kind
+  (graph1 : graph.PlanGraph) (kind : graph.expression.ExpressionKind)
+  (origin : graph.origin.Origin) (symbol_map : Slice graph.id.SymbolId)
+  (type_map : Slice graph.id.DataTypeId) (value_map : Slice graph.id.ValueId)
+  (func_map : Slice graph.id.FunctionId)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId)) :
+  RustM ((core.result.Result graph.expression.ExpressionKind error.PlanError)
+    × graph.PlanGraph)
+  := do
+  match kind with
+  | graph.expression.ExpressionKind.Literal tv =>
+    match tv.value with
+    | core.option.Option.None =>
+      let r ← graph.expr_fragment.require_dt type_map tv.data_type
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Literal
+          { data_type := val, value := core.option.Option.None }), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, graph1)
+    | core.option.Option.Some vid =>
+      let r ← graph.expr_fragment.require_val value_map vid
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ← graph.expr_fragment.require_dt type_map tv.data_type
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Literal
+            { data_type := val1, value := (core.option.Option.Some val) }),
+            graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, graph1)
+  | graph.expression.ExpressionKind.Column column =>
+    match column with
+    | graph.expression.ColumnReference.Unresolved u =>
+      let s ← alloc.vec.Vec.as_slice u.qualifier
+      let r ← graph.expr_fragment.remap_sym_slice s symbol_map
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ← graph.expr_fragment.require_sym symbol_map u.name
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Column
+            (graph.expression.ColumnReference.Unresolved
+            { u with qualifier := val, «name» := val1 })), graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, graph1)
+    | graph.expression.ColumnReference.Resolved _ =>
+      ok (core.result.Result.Ok kind, graph1)
+    | graph.expression.ColumnReference.Bound _ _ =>
+      ok (core.result.Result.Ok kind, graph1)
+  | graph.expression.ExpressionKind.OuterReference _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      graph1)
+  | graph.expression.ExpressionKind.Unary operator child =>
+    let r ← graph.expr_fragment.map_expr_id expr_map child origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.Unary operator
+        val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.Binary operator left right =>
+    let r ← graph.expr_fragment.map_expr_id expr_map left origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map right origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Binary
+          operator val val1), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.Cast cast =>
+    let r ← graph.expr_fragment.map_expr_id expr_map cast.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.require_dt type_map cast.target_type
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Cast
+          { cast with expression := val, target_type := val1 }), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.Case case =>
+    let r ← graph.expr_fragment.map_opt_expr_id expr_map case.operand origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice case.when_then
+      let r1 ← graph.expr_fragment.map_case_branches expr_map s origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ←
+          graph.expr_fragment.map_opt_expr_id expr_map case.else_expr origin
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Case
+            { operand := val, when_then := val1, else_expr := val2 }), graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.InList in_list =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map in_list.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice in_list.list
+      let r1 ← graph.expr_fragment.map_expr_slice expr_map s origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.InList
+          { in_list with expression := val, list := val1 }), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.Like like =>
+    let r ← graph.expr_fragment.map_expr_id expr_map like.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map like.pattern origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Like
+          { like with expression := val, pattern := val1 }), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.GetStructField get =>
+    let r ← graph.expr_fragment.map_expr_id expr_map get.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.require_sym symbol_map get.field_name
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok
+          (graph.expression.ExpressionKind.GetStructField
+          { get with expression := val, field_name := val1 }), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.ExtractValue child extraction =>
+    let r ← graph.expr_fragment.map_expr_id expr_map child origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map extraction origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.ExtractValue
+          val val1), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.UpdateFields update =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map update.struct_expr origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice update.field_path
+      let r1 ← graph.expr_fragment.remap_sym_slice s symbol_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ←
+          graph.expr_fragment.map_opt_expr_id expr_map update.value_expr origin
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok
+            (graph.expression.ExpressionKind.UpdateFields
+            { struct_expr := val, field_path := val1, value_expr := val2 }),
+            graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.FunctionCall call =>
+    let (r, graph2) ← graph.builder.PlanGraph.allocate_site_id graph1
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      match call.function with
+      | graph.deferred.Deferred.Pending «syntax» =>
+        let s ← alloc.vec.Vec.as_slice «syntax».name
+        let r1 ← graph.expr_fragment.remap_sym_slice s symbol_map
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r2 ←
+            graph.expr_fragment.map_opt_expr_id expr_map «syntax».filter
+              origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let s1 ← alloc.vec.Vec.as_slice «syntax».order_by
+            let r3 ← graph.expr_fragment.map_sort_orders expr_map s1 origin
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let s2 ← alloc.vec.Vec.as_slice call.arguments
+              let r4 ←
+                graph.expr_fragment.import_call_args s2 symbol_map expr_map
+                  origin
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                let r5 ←
+                  graph.expr_fragment.map_opt_expr_id expr_map call.filter
+                    origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val5 =>
+                  let s3 ← alloc.vec.Vec.as_slice call.order_by
+                  let r6 ←
+                    graph.expr_fragment.map_sort_orders expr_map s3 origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val6 =>
+                    ok (core.result.Result.Ok
+                      (graph.expression.ExpressionKind.FunctionCall
+                      {
+                        call
+                          with
+                          site := val,
+                          function :=
+                            (graph.deferred.Deferred.Pending
+                              {
+                                «syntax»
+                                  with
+                                  «name» := val1,
+                                  filter := val2,
+                                  order_by := val3
+                              }),
+                          arguments := val4,
+                          filter := val5,
+                          order_by := val6
+                      }), graph2)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        graph.expression.ExpressionKind
+                        (core.convert.From.Blanket error.PlanError) residual
+                    ok (r7, graph2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      graph.expression.ExpressionKind
+                      (core.convert.From.Blanket error.PlanError) residual
+                  ok (r6, graph2)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expression.ExpressionKind (core.convert.From.Blanket
+                    error.PlanError) residual
+                ok (r5, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r4, graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r3, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, graph2)
+      | graph.deferred.Deferred.Ready id =>
+        let r1 ← graph.expr_fragment.require_fn func_map id
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let s ← alloc.vec.Vec.as_slice call.arguments
+          let r2 ←
+            graph.expr_fragment.import_call_args s symbol_map expr_map origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r3 ←
+              graph.expr_fragment.map_opt_expr_id expr_map call.filter origin
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let s1 ← alloc.vec.Vec.as_slice call.order_by
+              let r4 ← graph.expr_fragment.map_sort_orders expr_map s1 origin
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                ok (core.result.Result.Ok
+                  (graph.expression.ExpressionKind.FunctionCall
+                  {
+                    call
+                      with
+                      site := val,
+                      function := (graph.deferred.Deferred.Ready val1),
+                      arguments := val2,
+                      filter := val3,
+                      order_by := val4
+                  }), graph2)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expression.ExpressionKind (core.convert.From.Blanket
+                    error.PlanError) residual
+                ok (r5, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r4, graph2)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r3, graph2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, graph2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Window window =>
+    match window.spec with
+    | graph.expression.WindowSpec.Named sym =>
+      let r ← graph.expr_fragment.require_sym symbol_map sym
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ←
+          graph.expr_fragment.map_expr_id expr_map window.function origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Window
+            { function := val1, spec := (graph.expression.WindowSpec.Named val)
+            }), graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, graph1)
+    | graph.expression.WindowSpec.Inline cluster_by partition_by order_by frame
+      =>
+      match frame with
+      | core.option.Option.None =>
+        let s ← alloc.vec.Vec.as_slice cluster_by
+        let r ← graph.expr_fragment.map_expr_slice expr_map s origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let s1 ← alloc.vec.Vec.as_slice partition_by
+          let r1 ← graph.expr_fragment.map_expr_slice expr_map s1 origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let s2 ← alloc.vec.Vec.as_slice order_by
+            let r2 ← graph.expr_fragment.map_sort_orders expr_map s2 origin
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let r3 ←
+                graph.expr_fragment.map_expr_id expr_map window.function origin
+              let cf3 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                ok (core.result.Result.Ok
+                  (graph.expression.ExpressionKind.Window
+                  {
+                    function := val3,
+                    spec :=
+                      (graph.expression.WindowSpec.Inline
+                        val
+                        val1
+                        val2
+                        core.option.Option.None)
+                  }), graph1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expression.ExpressionKind (core.convert.From.Blanket
+                    error.PlanError) residual
+                ok (r4, graph1)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r3, graph1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r2, graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r1, graph1)
+      | core.option.Option.Some f =>
+        let r ←
+          graph.expr_fragment.map_window_boundary expr_map f.lower origin
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let r1 ←
+            graph.expr_fragment.map_window_boundary expr_map f.upper origin
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let s ← alloc.vec.Vec.as_slice cluster_by
+            let r2 ← graph.expr_fragment.map_expr_slice expr_map s origin
+            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+            match cf2 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let s1 ← alloc.vec.Vec.as_slice partition_by
+              let r3 ← graph.expr_fragment.map_expr_slice expr_map s1 origin
+              let cf3 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+              match cf3 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let s2 ← alloc.vec.Vec.as_slice order_by
+                let r4 ←
+                  graph.expr_fragment.map_sort_orders expr_map s2 origin
+                let cf4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let r5 ←
+                    graph.expr_fragment.map_expr_id expr_map window.function
+                      origin
+                  let cf5 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                  match cf5 with
+                  | core.ops.control_flow.ControlFlow.Continue val5 =>
+                    ok (core.result.Result.Ok
+                      (graph.expression.ExpressionKind.Window
+                      {
+                        function := val5,
+                        spec :=
+                          (graph.expression.WindowSpec.Inline
+                            val2
+                            val3
+                            val4
+                            (core.option.Option.Some
+                            { f with lower := val, upper := val1 }))
+                      }), graph1)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r6 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        graph.expression.ExpressionKind
+                        (core.convert.From.Blanket error.PlanError) residual
+                    ok (r6, graph1)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r5 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      graph.expression.ExpressionKind
+                      (core.convert.From.Blanket error.PlanError) residual
+                  ok (r5, graph1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r4 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    graph.expression.ExpressionKind (core.convert.From.Blanket
+                    error.PlanError) residual
+                ok (r4, graph1)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r3 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  graph.expression.ExpressionKind (core.convert.From.Blanket
+                  error.PlanError) residual
+              ok (r3, graph1)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                graph.expression.ExpressionKind (core.convert.From.Blanket
+                error.PlanError) residual
+            ok (r2, graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r1, graph1)
+  | graph.expression.ExpressionKind.Lambda lambda =>
+    let s ← alloc.vec.Vec.as_slice lambda.parameters
+    let r ← graph.expr_fragment.import_lambda_params s symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map lambda.body origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.Lambda
+          { parameters := val, body := val1 }), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.LambdaVariable «name» id =>
+    let s ← alloc.vec.Vec.as_slice «name»
+    let r ← graph.expr_fragment.remap_sym_slice s symbol_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.LambdaVariable
+        val id), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.GroupingSet grouping =>
+    match grouping with
+    | graph.expression.GroupingSetExpr.Rollup items =>
+      let s ← alloc.vec.Vec.as_slice items
+      let r ← graph.expr_fragment.map_expr_slice expr_map s origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.GroupingSet
+          (graph.expression.GroupingSetExpr.Rollup val)), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, graph1)
+    | graph.expression.GroupingSetExpr.Cube items =>
+      let s ← alloc.vec.Vec.as_slice items
+      let r ← graph.expr_fragment.map_expr_slice expr_map s origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.GroupingSet
+          (graph.expression.GroupingSetExpr.Cube val)), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, graph1)
+    | graph.expression.GroupingSetExpr.GroupingSets sets =>
+      let s ← alloc.vec.Vec.as_slice sets
+      let r ← graph.expr_fragment.map_grouping_sets expr_map s origin
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.expression.ExpressionKind.GroupingSet
+          (graph.expression.GroupingSetExpr.GroupingSets val)), graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r1, graph1)
+  | graph.expression.ExpressionKind.ScalarSubquery _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      graph1)
+  | graph.expression.ExpressionKind.Exists _ _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      graph1)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      graph1)
+  | graph.expression.ExpressionKind.Wildcard qualifier =>
+    let s ← alloc.vec.Vec.as_slice qualifier
+    let r ← graph.expr_fragment.remap_sym_slice s symbol_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.Wildcard val),
+        graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.TableArgument _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      graph1)
+  | graph.expression.ExpressionKind.ArgumentSlot _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      graph1)
+  | graph.expression.ExpressionKind.Alias «alias» =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map «alias».expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.require_sym symbol_map «alias».name
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ←
+          graph.expr_fragment.remap_opt_metadata_with_map «alias».metadata
+            symbol_map
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Alias
+            { expression := val, «name» := val1, metadata := val2 }), graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.MultiAlias «alias» =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map «alias».expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← alloc.vec.Vec.as_slice «alias».names
+      let r1 ← graph.expr_fragment.remap_sym_slice s symbol_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ←
+          graph.expr_fragment.remap_opt_metadata_with_map «alias».metadata
+            symbol_map
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.MultiAlias
+            { expression := val, names := val1, metadata := val2 }), graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.Between between =>
+    let r ←
+      graph.expr_fragment.map_expr_id expr_map between.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.map_expr_id expr_map between.low origin
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ← graph.expr_fragment.map_expr_id expr_map between.high origin
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.expression.ExpressionKind.Between
+            { between with expression := val, low := val1, high := val2 }),
+            graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              graph.expression.ExpressionKind (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r3, graph1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.ExpressionKind (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+    ok (core.result.Result.Err (error.PlanError.InvalidFragment origin),
+      graph1)
+  | graph.expression.ExpressionKind.UnresolvedRegex pattern plan_id =>
+    let r ← graph.expr_fragment.require_sym symbol_map pattern
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (graph.expression.ExpressionKind.UnresolvedRegex val plan_id), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.Placeholder «name» =>
+    let r ← graph.expr_fragment.require_sym symbol_map «name»
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.Placeholder
+        val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.DefaultColumnValue =>
+    ok (core.result.Result.Ok
+      graph.expression.ExpressionKind.DefaultColumnValue, graph1)
+  | graph.expression.ExpressionKind.IdentifierClause child =>
+    let r ← graph.expr_fragment.map_expr_id expr_map child origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (graph.expression.ExpressionKind.IdentifierClause val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.UnresolvedTemporal kind1 value =>
+    let r ← graph.expr_fragment.require_sym symbol_map value
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        (graph.expression.ExpressionKind.UnresolvedTemporal kind1 val), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+  | graph.expression.ExpressionKind.SortOrder order =>
+    let r ← graph.expr_fragment.map_expr_id expr_map order.expression origin
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.expression.ExpressionKind.SortOrder
+        { order with expression := val }), graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.ExpressionKind (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+
+/-- [sail_plan_core::graph::expr_fragment::import_fragment_expression]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2335:0-2359:1 -/
+def graph.expr_fragment.import_fragment_expression
+  (graph1 : graph.PlanGraph) (expr : graph.expression.Expression)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (value_map : Slice graph.id.ValueId) (func_map : Slice graph.id.FunctionId)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin_override : core.option.Option graph.origin.Origin) :
+  RustM ((core.result.Result graph.expression.Expression error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  let origin ← core.option.Option.unwrap_or origin_override expr.origin
+  match expr.field with
+  | graph.deferred.Deferred.Pending _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression_kind graph1 expr.kind
+        origin symbol_map type_map value_map func_map expr_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok
+        {
+          expr
+            with
+            kind := val, field := (graph.deferred.Deferred.Pending ()), origin
+        }, graph2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.Expression (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph2)
+  | graph.deferred.Deferred.Ready f =>
+    let r ← graph.expr_fragment.remap_field_with_maps f symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, graph2) ←
+        graph.expr_fragment.import_fragment_expression_kind graph1 expr.kind
+          origin symbol_map type_map value_map func_map expr_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok
+          {
+            expr
+              with
+              kind := val1,
+              field := (graph.deferred.Deferred.Ready val),
+              origin
+          }, graph2)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.expression.Expression (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (r2, graph2)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.expression.Expression (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (r1, graph1)
+
+/-- [sail_plan_core::graph::expr_fragment::import_one_fragment_expression_or_slot]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2302:0-2333:1 -/
+def graph.expr_fragment.import_one_fragment_expression_or_slot
+  (graph1 : graph.PlanGraph) (expr : graph.expression.Expression)
+  (arg_bindings : Slice graph.id.ExpressionId)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (value_map : Slice graph.id.ValueId) (func_map : Slice graph.id.FunctionId)
+  (expr_map : Slice (core.option.Option graph.id.ExpressionId))
+  (origin_override : core.option.Option graph.origin.Origin) :
+  RustM ((core.result.Result graph.id.ExpressionId error.PlanError) ×
+    graph.PlanGraph)
+  := do
+  match expr.kind with
+  | graph.expression.ExpressionKind.Literal _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Column _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.OuterReference _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Unary _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Binary _ _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Cast _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Case _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.InList _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Like _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.GetStructField _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.ExtractValue _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.UpdateFields _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.FunctionCall _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Window _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Lambda _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.LambdaVariable _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.GroupingSet _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.ScalarSubquery _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Exists _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.InSubquery _ _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Wildcard _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.TableArgument _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.ArgumentSlot slot_index =>
+    let idx ← lift (UScalar.cast .Usize slot_index)
+    let i ← core.slice.Slice.len arg_bindings
+    if idx >= i
+    then
+      ok (core.result.Result.Err (error.PlanError.InvalidFragment expr.origin),
+        graph1)
+    else
+      let ei ← Slice.index_usize arg_bindings idx
+      ok (core.result.Result.Ok ei, graph1)
+  | graph.expression.ExpressionKind.Alias _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.MultiAlias _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Between _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.Placeholder _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.DefaultColumnValue =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.IdentifierClause _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+  | graph.expression.ExpressionKind.SortOrder _ =>
+    let (r, graph2) ←
+      graph.expr_fragment.import_fragment_expression graph1 expr symbol_map
+        type_map value_map func_map expr_map origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      graph.builder.PlanGraph.add_expression graph2 val
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.id.ExpressionId (core.convert.From.Blanket error.PlanError)
+          residual
+      ok (r1, graph2)
+
+/-- [sail_plan_core::graph::expr_fragment::import_all_fragment_expressions]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2283:4-2299:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.import_all_fragment_expressions_loop.body
+  (expressions : Slice graph.expression.Expression)
+  (arg_bindings : Slice graph.id.ExpressionId)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (value_map : Slice graph.id.ValueId) (func_map : Slice graph.id.FunctionId)
+  (origin_override : core.option.Option graph.origin.Origin)
+  (graph1 : graph.PlanGraph)
+  (expr_map : alloc.vec.Vec (core.option.Option graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM (ControlFlow (graph.PlanGraph × (alloc.vec.Vec (core.option.Option
+    graph.id.ExpressionId)) × Std.Usize) ((core.result.Result (alloc.vec.Vec
+    (core.option.Option graph.id.ExpressionId)) error.PlanError) ×
+    graph.PlanGraph))
+  := do
+  let i1 ← core.slice.Slice.len expressions
+  if i < i1
+  then
+    let e ← Slice.index_usize expressions i
+    let s ← alloc.vec.Vec.as_slice expr_map
+    let (r, graph2) ←
+      graph.expr_fragment.import_one_fragment_expression_or_slot graph1 e
+        arg_bindings symbol_map type_map value_map func_map s origin_override
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (_, index_mut_back) ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT (core.option.Option
+          graph.id.ExpressionId)) expr_map i
+      let i2 ← i + 1#usize
+      let expr_map1 := index_mut_back (core.option.Option.Some val)
+      ok (cont (graph2, expr_map1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec (core.option.Option graph.id.ExpressionId))
+          (core.convert.From.Blanket error.PlanError) residual
+      ok (done (r1, graph2))
+  else ok (done (core.result.Result.Ok expr_map, graph1))
+
+/-- [sail_plan_core::graph::expr_fragment::import_all_fragment_expressions]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2283:4-2299:1 -/
+@[rust_loop]
+def graph.expr_fragment.import_all_fragment_expressions_loop
+  (graph1 : graph.PlanGraph) (expressions : Slice graph.expression.Expression)
+  (arg_bindings : Slice graph.id.ExpressionId)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (value_map : Slice graph.id.ValueId) (func_map : Slice graph.id.FunctionId)
+  (origin_override : core.option.Option graph.origin.Origin)
+  (expr_map : alloc.vec.Vec (core.option.Option graph.id.ExpressionId))
+  (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ExpressionId)) error.PlanError) × graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, expr_map1, i1) =>
+      graph.expr_fragment.import_all_fragment_expressions_loop.body expressions
+      arg_bindings symbol_map type_map value_map func_map origin_override
+      graph2 expr_map1 i1)
+    (graph1, expr_map, i)
+
+/-- [sail_plan_core::graph::expr_fragment::import_all_fragment_expressions]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2271:0-2299:1 -/
+def graph.expr_fragment.import_all_fragment_expressions
+  (graph1 : graph.PlanGraph) (expressions : Slice graph.expression.Expression)
+  (arg_bindings : Slice graph.id.ExpressionId)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (value_map : Slice graph.id.ValueId) (func_map : Slice graph.id.FunctionId)
+  (origin_override : core.option.Option graph.origin.Origin) :
+  RustM ((core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ExpressionId)) error.PlanError) × graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len expressions
+  let expr_map ←
+    alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
+      graph.id.ExpressionId.Insts.CoreCloneClone) core.option.Option.None i
+  graph.expr_fragment.import_all_fragment_expressions_loop graph1 expressions
+    arg_bindings symbol_map type_map value_map func_map origin_override
+    expr_map 0#usize
+
+/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::match_function_entry]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 276:4-293:5 -/
+def graph.resources.PlanResources.match_function_entry
+  (existing : graph.resources.FunctionDefinition)
+  (definition : graph.resources.FunctionDefinition) (index : Std.Usize) :
+  RustM (graph.resources.LookupMatch graph.id.FunctionId)
+  := do
+  let b ←
+    graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq
+      existing.key definition.key
+  if b
+  then
+    let b1 ←
+      graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
+        existing.primitive definition.primitive
+    if b1
+    then
+      let b2 ←
+        graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
+          existing.kind definition.kind
+      if b2
+      then
+        let b3 ←
+          graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
+            existing.options definition.options
+        if b3
+        then
+          let i ← lift (UScalar.cast .U32 index)
+          ok (graph.resources.LookupMatch.Matched i)
+        else ok graph.resources.LookupMatch.Conflict
+      else ok graph.resources.LookupMatch.Conflict
+    else ok graph.resources.LookupMatch.Conflict
+  else ok graph.resources.LookupMatch.NotFound
+
+/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::find_function]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 296:8-303:5 -/
+@[rust_loop_body]
+def graph.resources.PlanResources.find_function_loop.body
+  (definition : graph.resources.FunctionDefinition)
+  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
+  graph.resources.FunctionDefinition)) :
+  RustM (ControlFlow (core.iter.adapters.enumerate.Enumerate
+    (core.slice.iter.Iter graph.resources.FunctionDefinition))
+    (graph.resources.LookupMatch graph.id.FunctionId))
+  := do
+  let (o, iter1) ←
+    core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.next
+      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
+      graph.resources.FunctionDefinition) iter
+  match o with
+  | core.option.Option.None => ok (done graph.resources.LookupMatch.NotFound)
+  | core.option.Option.Some p =>
+    let (i, existing) := p
+    let outcome ←
+      graph.resources.PlanResources.match_function_entry existing definition i
+    let b ←
+      match outcome with
+      | graph.resources.LookupMatch.NotFound => ok true
+      | graph.resources.LookupMatch.Matched _ => ok false
+      | graph.resources.LookupMatch.Conflict => ok false
+    if b
+    then ok (cont iter1)
+    else ok (done outcome)
+
+/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::find_function]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 296:8-303:5 -/
+@[rust_loop]
+def graph.resources.PlanResources.find_function_loop
+  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
+  graph.resources.FunctionDefinition))
+  (definition : graph.resources.FunctionDefinition) :
+  RustM (graph.resources.LookupMatch graph.id.FunctionId)
+  := do
+  loop
+    (fun iter1 => graph.resources.PlanResources.find_function_loop.body
+      definition iter1)
+    iter
+
+/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::find_function]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 295:4-303:5 -/
+def graph.resources.PlanResources.find_function
+  (self : graph.resources.PlanResources)
+  (definition : graph.resources.FunctionDefinition) :
+  RustM (graph.resources.LookupMatch graph.id.FunctionId)
+  := do
+  let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.functions
+  let i ← core.slice.Slice.iter s
+  let iter ←
+    core.iter.traits.iterator.Iterator.enumerate.default
+      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
+      graph.resources.FunctionDefinition) i
+  graph.resources.PlanResources.find_function_loop iter definition
+
+/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::add_function]:
+    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 305:4-323:5
+    Visibility: public -/
+def graph.resources.PlanResources.add_function
+  (self : graph.resources.PlanResources)
+  (definition : graph.resources.FunctionDefinition) :
+  RustM ((core.result.Result graph.id.FunctionId error.PlanError) ×
+    graph.resources.PlanResources)
+  := do
+  let lm ← graph.resources.PlanResources.find_function self definition
+  match lm with
+  | graph.resources.LookupMatch.NotFound =>
+    let next ← alloc.vec.Vec.len self.functions
+    let i ← lift (UScalar.cast .Usize core.num.U32.MAX)
+    if next >= i
+    then
+      let o ← graph.origin.Origin.none
+      ok (core.result.Result.Err (error.PlanError.ResourceLimit o), self)
+    else
+      let v ← alloc.vec.Vec.push self.functions definition
+      let i1 ← lift (UScalar.cast .U32 next)
+      ok (core.result.Result.Ok i1, { self with functions := v })
+  | graph.resources.LookupMatch.Matched id =>
+    ok (core.result.Result.Ok id, self)
+  | graph.resources.LookupMatch.Conflict =>
+    let o ← graph.origin.Origin.none
+    ok (core.result.Result.Err (error.PlanError.InvalidGraph o), self)
+
+/-- [sail_plan_core::graph::expr_fragment::import_function_defs]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2195:4-2213:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.import_function_defs_loop.body
+  (functions : Slice graph.resources.FunctionDefinition)
+  (symbol_map : Slice graph.id.SymbolId) (graph1 : graph.PlanGraph)
+  (map : alloc.vec.Vec graph.id.FunctionId) (i : Std.Usize) :
+  RustM (ControlFlow (graph.PlanGraph × (alloc.vec.Vec graph.id.FunctionId) ×
+    Std.Usize) ((core.result.Result (alloc.vec.Vec graph.id.FunctionId)
+    error.PlanError) × graph.PlanGraph))
+  := do
+  let i1 ← core.slice.Slice.len functions
+  if i < i1
+  then
+    let func ← Slice.index_usize functions i
+    let r ← graph.expr_fragment.require_sym symbol_map func.key.name
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ← graph.expr_fragment.require_sym symbol_map func.primitive.name
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (pr, resources_mut_back) ←
+          graph.access.PlanGraph.resources_mut graph1
+        let (r2, pr1) ←
+          graph.resources.PlanResources.add_function pr
+            {
+              func
+                with
+                key := { func.key with «name» := val },
+                primitive := { func.primitive with «name» := val1 }
+            }
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          let map1 ← alloc.vec.Vec.push map val2
+          let i2 ← i + 1#usize
+          let graph2 := resources_mut_back pr1
+          ok (cont (graph2, map1, i2))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r3 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec graph.id.FunctionId) (core.convert.From.Blanket
+              error.PlanError) residual
+          let graph2 := resources_mut_back pr1
+          ok (done (r3, graph2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.id.FunctionId) (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (done (r2, graph1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.id.FunctionId) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, graph1))
+  else ok (done (core.result.Result.Ok map, graph1))
+
+/-- [sail_plan_core::graph::expr_fragment::import_function_defs]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2195:4-2213:1 -/
+@[rust_loop]
+def graph.expr_fragment.import_function_defs_loop
+  (graph1 : graph.PlanGraph)
+  (functions : Slice graph.resources.FunctionDefinition)
+  (symbol_map : Slice graph.id.SymbolId)
+  (map : alloc.vec.Vec graph.id.FunctionId) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.FunctionId)
+    error.PlanError) × graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, map1, i1) =>
+      graph.expr_fragment.import_function_defs_loop.body functions symbol_map
+      graph2 map1 i1)
+    (graph1, map, i)
+
+/-- [sail_plan_core::graph::expr_fragment::import_function_defs]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2188:0-2213:1 -/
+def graph.expr_fragment.import_function_defs
+  (graph1 : graph.PlanGraph)
+  (functions : Slice graph.resources.FunctionDefinition)
+  (symbol_map : Slice graph.id.SymbolId) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.FunctionId)
+    error.PlanError) × graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len functions
+  let map ← alloc.vec.Vec.with_capacity graph.id.FunctionId i
+  graph.expr_fragment.import_function_defs_loop graph1 functions symbol_map map
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_one_opt_value_with_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2122:0-2130:1 -/
+def graph.expr_fragment.remap_one_opt_value_with_map
+  (item : core.option.Option graph.id.ValueId)
+  (value_map : Slice graph.id.ValueId) :
+  RustM (core.result.Result (core.option.Option graph.id.ValueId)
+    error.PlanError)
+  := do
+  match item with
+  | core.option.Option.None =>
+    ok (core.result.Result.Ok core.option.Option.None)
+  | core.option.Option.Some id =>
+    let r ← graph.expr_fragment.require_val value_map id
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (core.option.Option.Some val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (core.option.Option graph.id.ValueId) (core.convert.From.Blanket
+        error.PlanError) residual
+
+/-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_map]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2138:4-2143:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_opt_values_with_map_loop.body
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (value_map : Slice graph.id.ValueId)
+  (out : alloc.vec.Vec (core.option.Option graph.id.ValueId)) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec (core.option.Option graph.id.ValueId)) ×
+    Std.Usize) (core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ValueId)) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len items
+  if i < i1
+  then
+    let o ← Slice.index_usize items i
+    let r ← graph.expr_fragment.remap_one_opt_value_with_map o value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec (core.option.Option graph.id.ValueId))
+          (core.convert.From.Blanket error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_map]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2138:4-2143:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_opt_values_with_map_loop
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (value_map : Slice graph.id.ValueId)
+  (out : alloc.vec.Vec (core.option.Option graph.id.ValueId)) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ValueId)) error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) => graph.expr_fragment.remap_opt_values_with_map_loop.body
+      items value_map out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_opt_values_with_map]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2132:0-2143:1 -/
+def graph.expr_fragment.remap_opt_values_with_map
+  (items : Slice (core.option.Option graph.id.ValueId))
+  (value_map : Slice graph.id.ValueId) :
+  RustM (core.result.Result (alloc.vec.Vec (core.option.Option
+    graph.id.ValueId)) error.PlanError)
+  := do
+  let i ← core.slice.Slice.len items
+  let out ←
+    alloc.vec.Vec.with_capacity (core.option.Option graph.id.ValueId) i
+  graph.expr_fragment.remap_opt_values_with_map_loop items value_map out
+    0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_single_value]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2145:0-2166:1 -/
+def graph.expr_fragment.remap_single_value
+  (val : graph.value.Value) (symbol_map : Slice graph.id.SymbolId)
+  (value_map : Slice graph.id.ValueId) :
+  RustM (core.result.Result graph.value.Value error.PlanError)
+  := do
+  match val with
+  | graph.value.Value.Boolean _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Int8 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Int16 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Int32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Int64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.UInt8 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.UInt16 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.UInt32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.UInt64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Float16Bits _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Float32Bits _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Float64Bits _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Decimal128 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Decimal256 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Utf8 sym =>
+    let r ← graph.expr_fragment.require_sym symbol_map sym
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      ok (core.result.Result.Ok (graph.value.Value.Utf8 val1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.value.Value (core.convert.From.Blanket error.PlanError) residual
+  | graph.value.Value.Binary _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Date32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Date64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Time32 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Time64 _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Timestamp _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.Duration _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.IntervalYearMonth _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.IntervalDayTime _ _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.IntervalMonthDayNano _ _ _ =>
+    let v ← graph.value.Value.Insts.CoreCloneClone.clone val
+    ok (core.result.Result.Ok v)
+  | graph.value.Value.List items =>
+    let s ← alloc.vec.Vec.as_slice items
+    let r ← graph.expr_fragment.remap_opt_values_with_map s value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      ok (core.result.Result.Ok (graph.value.Value.List val1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.value.Value (core.convert.From.Blanket error.PlanError) residual
+  | graph.value.Value.Struct items =>
+    let s ← alloc.vec.Vec.as_slice items
+    let r ← graph.expr_fragment.remap_opt_values_with_map s value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      ok (core.result.Result.Ok (graph.value.Value.Struct val1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.value.Value (core.convert.From.Blanket error.PlanError) residual
+  | graph.value.Value.Map keys values =>
+    let s ← alloc.vec.Vec.as_slice keys
+    let r ← graph.expr_fragment.remap_opt_values_with_map s value_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let s1 ← alloc.vec.Vec.as_slice values
+      let r1 ← graph.expr_fragment.remap_opt_values_with_map s1 value_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        ok (core.result.Result.Ok (graph.value.Value.Map val1 val2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.value.Value (core.convert.From.Blanket error.PlanError)
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.value.Value (core.convert.From.Blanket error.PlanError) residual
+
+/-- [sail_plan_core::graph::expr_fragment::import_value_store]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2175:4-2186:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.import_value_store_loop.body
+  (src_values : graph.value.ValueStore) (symbol_map : Slice graph.id.SymbolId)
+  (graph1 : graph.PlanGraph) (value_map : alloc.vec.Vec graph.id.ValueId)
+  (i : Std.Usize) :
+  RustM (ControlFlow (graph.PlanGraph × (alloc.vec.Vec graph.id.ValueId) ×
+    Std.Usize) ((core.result.Result (alloc.vec.Vec graph.id.ValueId)
+    error.PlanError) × graph.PlanGraph))
+  := do
+  let i1 ← graph.value.ValueStore.len src_values
+  if i < i1
+  then
+    let i2 ← lift (UScalar.cast .U32 i)
+    let o ← graph.value.ValueStore.get src_values i2
+    match o with
+    | core.option.Option.None =>
+      let o1 ← graph.origin.Origin.none
+      ok (done (core.result.Result.Err (error.PlanError.InvalidFragment o1),
+        graph1))
+    | core.option.Option.Some val =>
+      let s ← alloc.vec.Vec.as_slice value_map
+      let r ← graph.expr_fragment.remap_single_value val symbol_map s
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (r1, graph2) ← graph.builder.PlanGraph.add_value graph1 val1
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          let value_map1 ← alloc.vec.Vec.push value_map val2
+          let i3 ← i + 1#usize
+          ok (cont (graph2, value_map1, i3))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec graph.id.ValueId) (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (done (r2, graph2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.id.ValueId) (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (done (r1, graph1))
+  else ok (done (core.result.Result.Ok value_map, graph1))
+
+/-- [sail_plan_core::graph::expr_fragment::import_value_store]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2175:4-2186:1 -/
+@[rust_loop]
+def graph.expr_fragment.import_value_store_loop
+  (graph1 : graph.PlanGraph) (src_values : graph.value.ValueStore)
+  (symbol_map : Slice graph.id.SymbolId)
+  (value_map : alloc.vec.Vec graph.id.ValueId) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.ValueId) error.PlanError)
+    × graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, value_map1, i1) =>
+      graph.expr_fragment.import_value_store_loop.body src_values symbol_map
+      graph2 value_map1 i1)
+    (graph1, value_map, i)
+
+/-- [sail_plan_core::graph::expr_fragment::import_value_store]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2168:0-2186:1 -/
+def graph.expr_fragment.import_value_store
+  (graph1 : graph.PlanGraph) (src_values : graph.value.ValueStore)
+  (symbol_map : Slice graph.id.SymbolId) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.ValueId) error.PlanError)
+    × graph.PlanGraph)
+  := do
+  let i ← graph.value.ValueStore.len src_values
+  let value_map ← alloc.vec.Vec.with_capacity graph.id.ValueId i
+  graph.expr_fragment.import_value_store_loop graph1 src_values symbol_map
+    value_map 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_maps]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2048:4-2056:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_union_fields_with_maps_loop.body
+  (fields : Slice graph.data_type.UnionField)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (out : alloc.vec.Vec graph.data_type.UnionField) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.data_type.UnionField) × Std.Usize)
+    (core.result.Result (alloc.vec.Vec graph.data_type.UnionField)
+    error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let uf ← Slice.index_usize fields i
+    let r ←
+      graph.expr_fragment.remap_field_with_maps uf.field symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out { uf with field := val }
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.data_type.UnionField) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_maps]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2048:4-2056:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_union_fields_with_maps_loop
+  (fields : Slice graph.data_type.UnionField)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  (out : alloc.vec.Vec graph.data_type.UnionField) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.data_type.UnionField)
+    error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) =>
+      graph.expr_fragment.remap_union_fields_with_maps_loop.body fields
+      symbol_map type_map out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_union_fields_with_maps]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2041:0-2056:1 -/
+def graph.expr_fragment.remap_union_fields_with_maps
+  (fields : Slice graph.data_type.UnionField)
+  (symbol_map : Slice graph.id.SymbolId) (type_map : Slice graph.id.DataTypeId)
+  :
+  RustM (core.result.Result (alloc.vec.Vec graph.data_type.UnionField)
+    error.PlanError)
+  := do
+  let i ← core.slice.Slice.len fields
+  let out ← alloc.vec.Vec.with_capacity graph.data_type.UnionField i
+  graph.expr_fragment.remap_union_fields_with_maps_loop fields symbol_map
+    type_map out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_maps]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2034:4-2039:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.remap_struct_fields_with_maps_loop.body
+  (fields : Slice graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
+  (type_map : Slice graph.id.DataTypeId)
+  (out : alloc.vec.Vec graph.data_type.Field) (i : Std.Usize) :
+  RustM (ControlFlow ((alloc.vec.Vec graph.data_type.Field) × Std.Usize)
+    (core.result.Result (alloc.vec.Vec graph.data_type.Field) error.PlanError))
+  := do
+  let i1 ← core.slice.Slice.len fields
+  if i < i1
+  then
+    let f ← Slice.index_usize fields i
+    let r ← graph.expr_fragment.remap_field_with_maps f symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let out1 ← alloc.vec.Vec.push out val
+      let i2 ← i + 1#usize
+      ok (cont (out1, i2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.data_type.Field) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done r1)
+  else ok (done (core.result.Result.Ok out))
+
+/-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_maps]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2034:4-2039:1 -/
+@[rust_loop]
+def graph.expr_fragment.remap_struct_fields_with_maps_loop
+  (fields : Slice graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
+  (type_map : Slice graph.id.DataTypeId)
+  (out : alloc.vec.Vec graph.data_type.Field) (i : Std.Usize) :
+  RustM (core.result.Result (alloc.vec.Vec graph.data_type.Field)
+    error.PlanError)
+  := do
+  loop
+    (fun (out1, i1) =>
+      graph.expr_fragment.remap_struct_fields_with_maps_loop.body fields
+      symbol_map type_map out1 i1)
+    (out, i)
+
+/-- [sail_plan_core::graph::expr_fragment::remap_struct_fields_with_maps]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2027:0-2039:1 -/
+def graph.expr_fragment.remap_struct_fields_with_maps
+  (fields : Slice graph.data_type.Field) (symbol_map : Slice graph.id.SymbolId)
+  (type_map : Slice graph.id.DataTypeId) :
+  RustM (core.result.Result (alloc.vec.Vec graph.data_type.Field)
+    error.PlanError)
+  := do
+  let i ← core.slice.Slice.len fields
+  let out ← alloc.vec.Vec.with_capacity graph.data_type.Field i
+  graph.expr_fragment.remap_struct_fields_with_maps_loop fields symbol_map
+    type_map out 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::remap_single_data_type]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2058:0-2105:1 -/
+def graph.expr_fragment.remap_single_data_type
+  (dt : graph.data_type.DataType) (symbol_map : Slice graph.id.SymbolId)
+  (type_map : Slice graph.id.DataTypeId) :
+  RustM (core.result.Result graph.data_type.DataType error.PlanError)
+  := do
+  match dt with
+  | graph.data_type.DataType.Null =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Null
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Boolean =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Boolean
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Int8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int8
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Int16 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int16
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Int32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int32
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Int64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Int64
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.UInt8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt8
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.UInt16 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt16
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.UInt32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt32
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.UInt64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.UInt64
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Float16 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Float16
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Float32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Float32
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Float64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Float64
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Decimal128 _ _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Decimal256 _ _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Utf8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Utf8
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.LargeUtf8 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.LargeUtf8
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Utf8View =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Utf8View
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Binary =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Binary
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.LargeBinary =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.LargeBinary
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.BinaryView =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.BinaryView
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.FixedSizeBinary _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Date32 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Date32
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Date64 =>
+    let dt1 ←
+      graph.data_type.DataType.Insts.CoreCloneClone.clone
+        graph.data_type.DataType.Date64
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Time32 _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Time64 _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Timestamp unit zone =>
+    match zone with
+    | graph.data_type.TimestampZone.None => ok (core.result.Result.Ok dt)
+    | graph.data_type.TimestampZone.Local => ok (core.result.Result.Ok dt)
+    | graph.data_type.TimestampZone.Named sym =>
+      let r ← graph.expr_fragment.require_sym symbol_map sym
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        ok (core.result.Result.Ok (graph.data_type.DataType.Timestamp unit
+          (graph.data_type.TimestampZone.Named val)))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+  | graph.data_type.DataType.Duration _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.Interval _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+  | graph.data_type.DataType.List item =>
+    let r ←
+      graph.expr_fragment.remap_field_with_maps item symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.List val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+        residual
+  | graph.data_type.DataType.LargeList item =>
+    let r ←
+      graph.expr_fragment.remap_field_with_maps item symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.LargeList val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+        residual
+  | graph.data_type.DataType.FixedSizeList item length =>
+    let r ←
+      graph.expr_fragment.remap_field_with_maps item symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.FixedSizeList val
+        length))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+        residual
+  | graph.data_type.DataType.Struct fields =>
+    let s ← alloc.vec.Vec.as_slice fields
+    let r ←
+      graph.expr_fragment.remap_struct_fields_with_maps s symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.Struct val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+        residual
+  | graph.data_type.DataType.Map entry_name key value keys_sorted =>
+    let r ← graph.expr_fragment.require_sym symbol_map entry_name
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r1 ←
+        graph.expr_fragment.remap_field_with_maps key symbol_map type_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r2 ←
+          graph.expr_fragment.remap_field_with_maps value symbol_map type_map
+        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          ok (core.result.Result.Ok (graph.data_type.DataType.Map val val1 val2
+            keys_sorted))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            graph.data_type.DataType (core.convert.From.Blanket
+            error.PlanError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+        residual
+  | graph.data_type.DataType.Union fields mode =>
+    let s ← alloc.vec.Vec.as_slice fields
+    let r ←
+      graph.expr_fragment.remap_union_fields_with_maps s symbol_map type_map
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (graph.data_type.DataType.Union val mode))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        graph.data_type.DataType (core.convert.From.Blanket error.PlanError)
+        residual
+  | graph.data_type.DataType.Dictionary _ _ =>
+    let dt1 ← graph.data_type.DataType.Insts.CoreCloneClone.clone dt
+    ok (core.result.Result.Ok dt1)
+
+/-- [sail_plan_core::graph::expr_fragment::import_data_type_table]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2114:4-2120:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.import_data_type_table_loop.body
+  (src_types : Slice graph.data_type.DataType)
+  (symbol_map : Slice graph.id.SymbolId) (graph1 : graph.PlanGraph)
+  (type_map : alloc.vec.Vec graph.id.DataTypeId) (i : Std.Usize) :
+  RustM (ControlFlow (graph.PlanGraph × (alloc.vec.Vec graph.id.DataTypeId) ×
+    Std.Usize) ((core.result.Result (alloc.vec.Vec graph.id.DataTypeId)
+    error.PlanError) × graph.PlanGraph))
+  := do
+  let i1 ← core.slice.Slice.len src_types
+  if i < i1
+  then
+    let dt ← Slice.index_usize src_types i
+    let s ← alloc.vec.Vec.as_slice type_map
+    let r ← graph.expr_fragment.remap_single_data_type dt symbol_map s
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, graph2) ← graph.builder.PlanGraph.add_data_type graph1 val
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let type_map1 ← alloc.vec.Vec.push type_map val1
+        let i2 ← i + 1#usize
+        ok (cont (graph2, type_map1, i2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.id.DataTypeId) (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (done (r2, graph2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          (alloc.vec.Vec graph.id.DataTypeId) (core.convert.From.Blanket
+          error.PlanError) residual
+      ok (done (r1, graph1))
+  else ok (done (core.result.Result.Ok type_map, graph1))
+
+/-- [sail_plan_core::graph::expr_fragment::import_data_type_table]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2114:4-2120:1 -/
+@[rust_loop]
+def graph.expr_fragment.import_data_type_table_loop
+  (graph1 : graph.PlanGraph) (src_types : Slice graph.data_type.DataType)
+  (symbol_map : Slice graph.id.SymbolId)
+  (type_map : alloc.vec.Vec graph.id.DataTypeId) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.DataTypeId)
+    error.PlanError) × graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, type_map1, i1) =>
+      graph.expr_fragment.import_data_type_table_loop.body src_types symbol_map
+      graph2 type_map1 i1)
+    (graph1, type_map, i)
+
+/-- [sail_plan_core::graph::expr_fragment::import_data_type_table]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2107:0-2120:1 -/
+def graph.expr_fragment.import_data_type_table
+  (graph1 : graph.PlanGraph) (src_types : Slice graph.data_type.DataType)
+  (symbol_map : Slice graph.id.SymbolId) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.DataTypeId)
+    error.PlanError) × graph.PlanGraph)
+  := do
+  let i ← core.slice.Slice.len src_types
+  let type_map ← alloc.vec.Vec.with_capacity graph.id.DataTypeId i
+  graph.expr_fragment.import_data_type_table_loop graph1 src_types symbol_map
+    type_map 0#usize
+
+/-- [sail_plan_core::graph::symbol::{sail_plan_core::graph::symbol::SymbolTable}::len]:
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 24:4-26:5
+    Visibility: public -/
+def graph.symbol.SymbolTable.len
+  (self : graph.symbol.SymbolTable) : RustM Std.Usize := do
+  alloc.vec.Vec.len self.entries
+
+/-- [sail_plan_core::graph::expr_fragment::import_symbol_table]: loop body 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1978:4-1988:1 -/
+@[rust_loop_body]
+def graph.expr_fragment.import_symbol_table_loop.body
+  (src : graph.symbol.SymbolTable) (graph1 : graph.PlanGraph)
+  (map : alloc.vec.Vec graph.id.SymbolId) (i : Std.Usize) :
+  RustM (ControlFlow (graph.PlanGraph × (alloc.vec.Vec graph.id.SymbolId) ×
+    Std.Usize) ((core.result.Result (alloc.vec.Vec graph.id.SymbolId)
+    error.PlanError) × graph.PlanGraph))
+  := do
+  let i1 ← graph.symbol.SymbolTable.len src
+  if i < i1
+  then
+    let i2 ← lift (UScalar.cast .U32 i)
+    let o ← graph.symbol.SymbolTable.get src i2
+    match o with
+    | core.option.Option.None =>
+      let o1 ← graph.origin.Origin.none
+      ok (done (core.result.Result.Err (error.PlanError.InvalidFragment o1),
+        graph1))
+    | core.option.Option.Some text =>
+      let (r, graph2) ← graph.builder.PlanGraph.intern_symbol graph1 text
+      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let map1 ← alloc.vec.Vec.push map val
+        let i3 ← i + 1#usize
+        ok (cont (graph2, map1, i3))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            (alloc.vec.Vec graph.id.SymbolId) (core.convert.From.Blanket
+            error.PlanError) residual
+        ok (done (r1, graph2))
+  else ok (done (core.result.Result.Ok map, graph1))
+
+/-- [sail_plan_core::graph::expr_fragment::import_symbol_table]: loop 0:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1978:4-1988:1 -/
+@[rust_loop]
+def graph.expr_fragment.import_symbol_table_loop
+  (graph1 : graph.PlanGraph) (src : graph.symbol.SymbolTable)
+  (map : alloc.vec.Vec graph.id.SymbolId) (i : Std.Usize) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)
+    × graph.PlanGraph)
+  := do
+  loop
+    (fun (graph2, map1, i1) =>
+      graph.expr_fragment.import_symbol_table_loop.body src graph2 map1 i1)
+    (graph1, map, i)
+
+/-- [sail_plan_core::graph::expr_fragment::import_symbol_table]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 1975:0-1988:1 -/
+def graph.expr_fragment.import_symbol_table
+  (graph1 : graph.PlanGraph) (src : graph.symbol.SymbolTable) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.SymbolId) error.PlanError)
+    × graph.PlanGraph)
+  := do
+  let i ← graph.symbol.SymbolTable.len src
+  let map ← alloc.vec.Vec.with_capacity graph.id.SymbolId i
+  graph.expr_fragment.import_symbol_table_loop graph1 src map 0#usize
+
+/-- [sail_plan_core::graph::expr_fragment::{sail_plan_core::graph::PlanGraph}::import_expression_fragment]:
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 488:4-528:5
+    Visibility: public -/
+def graph.expr_fragment.PlanGraph.import_expression_fragment
+  (self : graph.PlanGraph) (fragment : graph.expr_fragment.ExpressionFragment)
+  (arg_bindings : Slice graph.id.ExpressionId)
+  (origin_override : core.option.Option graph.origin.Origin) :
+  RustM ((core.result.Result (alloc.vec.Vec graph.id.ExpressionId)
+    error.PlanError) × graph.PlanGraph)
+  := do
+  let r ← graph.expr_fragment.ExpressionFragment.validate fragment
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let i ← core.slice.Slice.len arg_bindings
+    let i1 ← alloc.vec.Vec.len fragment.parameters
+    if i != i1
+    then
+      ok (core.result.Result.Err (error.PlanError.InvalidFragment
+        fragment.origin), self)
+    else
+      let i2 ← alloc.vec.Vec.len self.expressions
+      let b ← graph.expr_fragment.are_exprs_below arg_bindings i2
+      if b
+      then
+        let (r1, self1) ←
+          graph.expr_fragment.import_symbol_table self fragment.symbols
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let s ← alloc.vec.Vec.as_slice fragment.data_types
+          let s1 ← alloc.vec.Vec.as_slice val
+          let (r2, self2) ←
+            graph.expr_fragment.import_data_type_table self1 s s1
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let (r3, self3) ←
+              graph.expr_fragment.import_value_store self2 fragment.values s1
+            let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let s2 ← alloc.vec.Vec.as_slice fragment.functions
+              let (r4, self4) ←
+                graph.expr_fragment.import_function_defs self3 s2 s1
+              let cf4 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let s3 ← alloc.vec.Vec.as_slice fragment.expressions
+                let s4 ← alloc.vec.Vec.as_slice val1
+                let s5 ← alloc.vec.Vec.as_slice val2
+                let s6 ← alloc.vec.Vec.as_slice val3
+                let (r5, self5) ←
+                  graph.expr_fragment.import_all_fragment_expressions self4 s3
+                    arg_bindings s1 s4 s5 s6 origin_override
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let s7 ← alloc.vec.Vec.as_slice val4
+                  let s8 ← alloc.vec.Vec.as_slice fragment.roots
+                  let r6 ←
+                    graph.expr_fragment.map_expr_slice s7 s8 fragment.origin
+                  ok (r6, self5)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      (alloc.vec.Vec graph.id.ExpressionId)
+                      (core.convert.From.Blanket error.PlanError) residual
+                  ok (r6, self5)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    (alloc.vec.Vec graph.id.ExpressionId)
+                    (core.convert.From.Blanket error.PlanError) residual
+                ok (r5, self4)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r4 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  (alloc.vec.Vec graph.id.ExpressionId)
+                  (core.convert.From.Blanket error.PlanError) residual
+              ok (r4, self3)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                (alloc.vec.Vec graph.id.ExpressionId)
+                (core.convert.From.Blanket error.PlanError) residual
+            ok (r3, self2)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec graph.id.ExpressionId) (core.convert.From.Blanket
+              error.PlanError) residual
+          ok (r2, self1)
+      else
+        ok (core.result.Result.Err (error.PlanError.InvalidIndex
+          fragment.origin), self)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        (alloc.vec.Vec graph.id.ExpressionId) (core.convert.From.Blanket
+        error.PlanError) residual
+    ok (r1, self)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InputSlot}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 17:16-17:21 -/
+@[reducible]
+impl_def graph.expression.InputSlot.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.InputSlot := {
+  clone := graph.expression.InputSlot.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.InputSlot.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnresolvedColumn}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 24:16-24:21 -/
+@[reducible]
+impl_def graph.expression.UnresolvedColumn.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.UnresolvedColumn := {
+  clone := graph.expression.UnresolvedColumn.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.UnresolvedColumn.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ColumnReference}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 34:16-34:21 -/
+@[reducible]
+impl_def graph.expression.ColumnReference.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.ColumnReference := {
+  clone := graph.expression.ColumnReference.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.ColumnReference.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 45:16-45:21 -/
+@[reducible]
+impl_def graph.expression.UnaryOperator.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.UnaryOperator := {
+  clone := graph.expression.UnaryOperator.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.UnaryOperator.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 61:16-61:21 -/
+@[reducible]
+impl_def graph.expression.BinaryOperator.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.BinaryOperator := {
+  clone := graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.BinaryOperator.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperatorKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:16-89:21
+    Visibility: public -/
+def graph.expression.BinaryOperatorKind.Insts.CoreCloneClone.clone
+  (self : graph.expression.BinaryOperatorKind) :
+  RustM graph.expression.BinaryOperatorKind
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperatorKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:16-89:21 -/
+@[reducible]
+impl_def graph.expression.BinaryOperatorKind.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.BinaryOperatorKind := {
+  clone := graph.expression.BinaryOperatorKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.BinaryOperatorKind.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperatorKind> for sail_plan_core::graph::expression::BinaryOperatorKind}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:29-89:38
+    Visibility: public -/
+def
+  graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind.eq
+  (self : graph.expression.BinaryOperatorKind)
+  (other : graph.expression.BinaryOperatorKind) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperatorKind> for sail_plan_core::graph::expression::BinaryOperatorKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 89:29-89:38 -/
+@[reducible]
+impl_def
+  graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind
+  : core.cmp.PartialEq graph.expression.BinaryOperatorKind
+  graph.expression.BinaryOperatorKind := {
+  eq :=
+    graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.BinaryOperatorKind.Insts.CoreCmpPartialEqBinaryOperatorKind
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastNaming}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:16-128:21
+    Visibility: public -/
+def graph.expression.CastNaming.Insts.CoreCloneClone.clone
+  (self : graph.expression.CastNaming) :
+  RustM graph.expression.CastNaming
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastNaming}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:16-128:21 -/
+@[reducible]
+impl_def graph.expression.CastNaming.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.CastNaming := {
+  clone := graph.expression.CastNaming.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.CastNaming.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastNaming> for sail_plan_core::graph::expression::CastNaming}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 128:29-128:38 -/
+@[reducible]
+impl_def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming :
+  core.cmp.PartialEq graph.expression.CastNaming graph.expression.CastNaming
+  := {
+  eq := graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:16-136:21 -/
+@[reducible]
+impl_def graph.expression.CastExpression.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.CastExpression := {
+  clone := graph.expression.CastExpression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.CastExpression.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameKind}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:16-155:21
+    Visibility: public -/
+def graph.expression.WindowFrameKind.Insts.CoreCloneClone.clone
+  (self : graph.expression.WindowFrameKind) :
+  RustM graph.expression.WindowFrameKind
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:16-155:21 -/
+@[reducible]
+impl_def graph.expression.WindowFrameKind.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.WindowFrameKind := {
+  clone := graph.expression.WindowFrameKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WindowFrameKind.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameKind> for sail_plan_core::graph::expression::WindowFrameKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 155:29-155:38 -/
+@[reducible]
+impl_def graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind
+  : core.cmp.PartialEq graph.expression.WindowFrameKind
+  graph.expression.WindowFrameKind := {
+  eq :=
+    graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.WindowFrameKind.Insts.CoreCmpPartialEqWindowFrameKind
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameBoundary}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:16-162:21
+    Visibility: public -/
+def graph.expression.WindowFrameBoundary.Insts.CoreCloneClone.clone
+  (self : graph.expression.WindowFrameBoundary) :
+  RustM graph.expression.WindowFrameBoundary
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowFrameBoundary}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:16-162:21 -/
+@[reducible]
+impl_def graph.expression.WindowFrameBoundary.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.WindowFrameBoundary := {
+  clone := graph.expression.WindowFrameBoundary.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WindowFrameBoundary.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowFrameBoundary> for sail_plan_core::graph::expression::WindowFrameBoundary}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 162:29-162:38 -/
+@[reducible]
+impl_def
+  graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary
+  : core.cmp.PartialEq graph.expression.WindowFrameBoundary
+  graph.expression.WindowFrameBoundary := {
+  eq :=
+    graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.WindowFrameBoundary.Insts.CoreCmpPartialEqWindowFrameBoundary
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowSpec}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 181:16-181:21 -/
+@[reducible]
+impl_def graph.expression.WindowSpec.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.WindowSpec := {
+  clone := graph.expression.WindowSpec.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WindowSpec.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WindowSpec> for sail_plan_core::graph::expression::WindowSpec}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 181:23-181:32 -/
+@[reducible]
+impl_def graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec :
+  core.cmp.PartialEq graph.expression.WindowSpec graph.expression.WindowSpec
+  := {
+  eq := graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.WindowSpec.Insts.CoreCmpPartialEqWindowSpec
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WindowExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 193:16-193:21 -/
+@[reducible]
+impl_def graph.expression.WindowExpression.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.WindowExpression := {
+  clone := graph.expression.WindowExpression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WindowExpression.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::FunctionSyntax}::simple]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 214:4-226:5
+    Visibility: public -/
+def graph.expression.FunctionSyntax.simple
+  («name» : alloc.vec.Vec graph.id.SymbolId) (is_distinct : Bool) :
+  RustM graph.expression.FunctionSyntax
+  := do
+  let v ← alloc.vec.Vec.new graph.expression.SortOrderExpr
+  ok
+    {
+      «name»,
+      inline_id := core.option.Option.None,
+      inline_is_aggregate := false,
+      is_distinct,
+      is_user_defined := false,
+      is_internal := core.option.Option.None,
+      ignore_nulls := core.option.Option.None,
+      filter := core.option.Option.None,
+      order_by := v
+    }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 237:16-237:21 -/
+@[reducible]
+impl_def graph.expression.FunctionCall.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.FunctionCall := {
+  clone := graph.expression.FunctionCall.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.FunctionCall.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 249:16-249:21 -/
+@[reducible]
+impl_def graph.expression.AliasSyntax.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.AliasSyntax := {
+  clone := graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.AliasSyntax.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::MultiAliasSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 257:16-257:21 -/
+@[reducible]
+impl_def graph.expression.MultiAliasSyntax.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.MultiAliasSyntax := {
+  clone := graph.expression.MultiAliasSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.MultiAliasSyntax.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 265:16-265:21 -/
+@[reducible]
+impl_def graph.expression.BetweenSyntax.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.BetweenSyntax := {
+  clone := graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.BetweenSyntax.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CaseExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 274:16-274:21 -/
+@[reducible]
+impl_def graph.expression.CaseExpression.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.CaseExpression := {
+  clone := graph.expression.CaseExpression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.CaseExpression.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::InListExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 282:16-282:21 -/
+@[reducible]
+impl_def graph.expression.InListExpression.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.InListExpression := {
+  clone := graph.expression.InListExpression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.InListExpression.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LikeExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 290:16-290:21 -/
+@[reducible]
+impl_def graph.expression.LikeExpression.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.LikeExpression := {
+  clone := graph.expression.LikeExpression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.LikeExpression.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GetStructField}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 301:16-301:21 -/
+@[reducible]
+impl_def graph.expression.GetStructField.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.GetStructField := {
+  clone := graph.expression.GetStructField.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.GetStructField.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UpdateFields}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 309:16-309:21 -/
+@[reducible]
+impl_def graph.expression.UpdateFields.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.UpdateFields := {
+  clone := graph.expression.UpdateFields.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.UpdateFields.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::GroupingSetExpr}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 317:16-317:21 -/
+@[reducible]
+impl_def graph.expression.GroupingSetExpr.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.GroupingSetExpr := {
+  clone := graph.expression.GroupingSetExpr.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.GroupingSetExpr.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::LambdaExpression}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 333:16-333:21 -/
+@[reducible]
+impl_def graph.expression.LambdaExpression.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.LambdaExpression := {
+  clone := graph.expression.LambdaExpression.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.LambdaExpression.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SubqueryRefKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 340:16-340:21 -/
+@[reducible]
+impl_def graph.expression.SubqueryRefKind.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.SubqueryRefKind := {
+  clone := graph.expression.SubqueryRefKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.SubqueryRefKind.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::TemporalLiteralKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 348:16-348:21 -/
+@[reducible]
+impl_def graph.expression.TemporalLiteralKind.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.TemporalLiteralKind := {
+  clone := graph.expression.TemporalLiteralKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.TemporalLiteralKind.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 358:16-358:21
+    Visibility: public -/
+def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
+  (self : graph.expression.WildcardReplaceColumn) :
+  RustM graph.expression.WildcardReplaceColumn
+  := do
+  ok self
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardReplaceColumn}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 358:16-358:21 -/
+@[reducible]
+impl_def graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.WildcardReplaceColumn := {
+  clone := graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardReplaceColumn> for sail_plan_core::graph::expression::WildcardReplaceColumn}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 358:29-358:38
+    Visibility: public -/
+def
+  graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn.eq
+  (self : graph.expression.WildcardReplaceColumn)
+  (other : graph.expression.WildcardReplaceColumn) :
+  RustM Bool
+  := do
+  if self.as_keyword = other.as_keyword
+  then
+    let b ←
+      graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
+        self.expression other.expression
+    if b
+    then
+      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq self.column_name
+        other.column_name
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardReplaceColumn> for sail_plan_core::graph::expression::WildcardReplaceColumn}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 358:29-358:38 -/
+@[reducible]
+impl_def
+  graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn
+  : core.cmp.PartialEq graph.expression.WildcardReplaceColumn
+  graph.expression.WildcardReplaceColumn := {
+  eq :=
+    graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardOptions}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 366:16-366:21
+    Visibility: public -/
+def graph.expression.WildcardOptions.Insts.CoreCloneClone.clone
+  (self : graph.expression.WildcardOptions) :
+  RustM graph.expression.WildcardOptions
+  := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      graph.id.SymbolId.Insts.CoreCloneClone self.ilike_pattern
+  let o1 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.id.SymbolId.Insts.CoreCloneClone) self.exclude_columns
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.id.SymbolId.Insts.CoreCloneClone) self.except_columns
+  let o3 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone
+      graph.expression.WildcardReplaceColumn.Insts.CoreCloneClone)
+      self.replace_columns
+  let o4 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      (alloc.vec.Vec.Insts.CoreCloneClone (BuiltinClone (graph.id.SymbolId ×
+      graph.id.SymbolId))) self.rename_columns
+  ok
+    {
+      ilike_pattern := o,
+      exclude_columns := o1,
+      except_columns := o2,
+      replace_columns := o3,
+      rename_columns := o4
+    }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::WildcardOptions}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 366:16-366:21 -/
+@[reducible]
+impl_def graph.expression.WildcardOptions.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.WildcardOptions := {
+  clone := graph.expression.WildcardOptions.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.WildcardOptions.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::default::Default for sail_plan_core::graph::expression::WildcardOptions}::default]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 366:23-366:30
+    Visibility: public -/
+def graph.expression.WildcardOptions.Insts.CoreDefaultDefault.default
+  : RustM graph.expression.WildcardOptions := do
+  let o ←
+    core.option.Option.Insts.CoreDefaultDefault.default graph.id.SymbolId
+  let o1 ←
+    core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec
+      graph.id.SymbolId)
+  let o2 ←
+    core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec
+      graph.expression.WildcardReplaceColumn)
+  let o3 ←
+    core.option.Option.Insts.CoreDefaultDefault.default (alloc.vec.Vec
+      (graph.id.SymbolId × graph.id.SymbolId))
+  ok
+    {
+      ilike_pattern := o,
+      exclude_columns := o1,
+      except_columns := o1,
+      replace_columns := o2,
+      rename_columns := o3
+    }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::default::Default for sail_plan_core::graph::expression::WildcardOptions}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 366:23-366:30 -/
+@[reducible]
+def graph.expression.WildcardOptions.Insts.CoreDefaultDefault :
+  core.default.Default graph.expression.WildcardOptions := {
+  default := graph.expression.WildcardOptions.Insts.CoreDefaultDefault.default
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardOptions> for sail_plan_core::graph::expression::WildcardOptions}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 366:32-366:41
+    Visibility: public -/
+def graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions.eq
+  (self : graph.expression.WildcardOptions)
+  (other : graph.expression.WildcardOptions) :
+  RustM Bool
+  := do
+  let b ←
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+      graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId self.ilike_pattern
+      other.ilike_pattern
+  if b
+  then
+    let b1 ←
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
+        graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId) self.exclude_columns
+        other.exclude_columns
+    if b1
+    then
+      let b2 ←
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
+          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId) self.except_columns
+          other.except_columns
+      if b2
+      then
+        let b3 ←
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
+            graph.expression.WildcardReplaceColumn.Insts.CoreCmpPartialEqWildcardReplaceColumn)
+            self.replace_columns other.replace_columns
+        if b3
+        then
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            (alloc.vec.Vec.Insts.CoreCmpPartialEqVec
+            (core.Pair.Insts.CoreCmpPartialEqPair
+            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId
+            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId))
+            self.rename_columns other.rename_columns
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::WildcardOptions> for sail_plan_core::graph::expression::WildcardOptions}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 366:32-366:41 -/
+@[reducible]
+impl_def graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions
+  : core.cmp.PartialEq graph.expression.WildcardOptions
+  graph.expression.WildcardOptions := {
+  eq :=
+    graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}::clone]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 376:16-376:21
+    Visibility: public -/
+def graph.expression.SelectItem.Insts.CoreCloneClone.clone
+  (self : graph.expression.SelectItem) :
+  RustM graph.expression.SelectItem
+  := do
+  match self with
+  | graph.expression.SelectItem.Expression __self_0 __self_1 __self_2 =>
+    let ei ← graph.id.ExpressionId.Insts.CoreCloneClone.clone __self_0
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_1
+    let o1 ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        graph.metadata.Metadata.Insts.CoreCloneClone __self_2
+    ok (graph.expression.SelectItem.Expression ei o o1)
+  | graph.expression.SelectItem.Wildcard __self_0 __self_1 __self_2 =>
+    let v ←
+      alloc.vec.Vec.Insts.CoreCloneClone.clone
+        graph.id.SymbolId.Insts.CoreCloneClone __self_0
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        core.I64.Insts.CoreCloneClone __self_1
+    let wo ←
+      graph.expression.WildcardOptions.Insts.CoreCloneClone.clone __self_2
+    ok (graph.expression.SelectItem.Wildcard v o wo)
+  | graph.expression.SelectItem.Regex __self_0 __self_1 =>
+    let si ← graph.id.SymbolId.Insts.CoreCloneClone.clone __self_0
+    let o ←
+      core.option.Option.Insts.CoreCloneClone.clone
+        core.I64.Insts.CoreCloneClone __self_1
+    ok (graph.expression.SelectItem.Regex si o)
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 376:16-376:21 -/
+@[reducible]
+impl_def graph.expression.SelectItem.Insts.CoreCloneClone : core.clone.Clone
+  graph.expression.SelectItem := {
+  clone := graph.expression.SelectItem.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.SelectItem.Insts.CoreCloneClone
+}
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SelectItem> for sail_plan_core::graph::expression::SelectItem}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 376:23-376:32
+    Visibility: public -/
+def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem.eq
+  (self : graph.expression.SelectItem) (other : graph.expression.SelectItem) :
+  RustM Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | graph.expression.SelectItem.Expression __self_0 __self_1 __self_2 =>
+      match other with
+      | graph.expression.SelectItem.Expression __arg1_0 __arg1_1 __arg1_2 =>
+        let b ←
+          graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq __self_0
+            __arg1_0
+        if b
+        then
+          let b1 ←
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId __self_1
+              __arg1_1
+          if b1
+          then
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata __self_2
+              __arg1_2
+          else ok false
+        else ok false
+      | graph.expression.SelectItem.Wildcard _ _ _ => fail panic
+      | graph.expression.SelectItem.Regex _ _ => fail panic
+    | graph.expression.SelectItem.Wildcard __self_0 __self_1 __self_2 =>
+      match other with
+      | graph.expression.SelectItem.Expression _ _ _ => fail panic
+      | graph.expression.SelectItem.Wildcard __arg1_0 __arg1_1 __arg1_2 =>
+        let b ←
+          alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
+            graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            core.option.Option.Insts.CoreCmpPartialEqOption.eq
+              core.I64.Insts.CoreCmpPartialEqI64 __self_1 __arg1_1
+          if b1
+          then
+            graph.expression.WildcardOptions.Insts.CoreCmpPartialEqWildcardOptions.eq
+              __self_2 __arg1_2
+          else ok false
+        else ok false
+      | graph.expression.SelectItem.Regex _ _ => fail panic
+    | graph.expression.SelectItem.Regex __self_0 __self_1 =>
+      match other with
+      | graph.expression.SelectItem.Expression _ _ _ => fail panic
+      | graph.expression.SelectItem.Wildcard _ _ _ => fail panic
+      | graph.expression.SelectItem.Regex __arg1_0 __arg1_1 =>
+        let b ←
+          graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId.eq __self_0 __arg1_0
+        if b
+        then
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq
+            core.I64.Insts.CoreCmpPartialEqI64 __self_1 __arg1_1
+        else ok false
+  else ok false
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SelectItem> for sail_plan_core::graph::expression::SelectItem}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 376:23-376:32 -/
+@[reducible]
+impl_def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem :
+  core.cmp.PartialEq graph.expression.SelectItem graph.expression.SelectItem
+  := {
+  eq := graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem
+}
+
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::combine]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 404:4-410:5
+    Visibility: public -/
+def graph.expression.ExpressionProperties.combine
+  (self : graph.expression.ExpressionProperties)
+  (other : graph.expression.ExpressionProperties) :
+  RustM graph.expression.ExpressionProperties
+  := do
+  let (other1, b) ←
+    if self.volatile
+    then ok (other, true)
+    else ok (other, other.volatile)
+  let (other2, b1) ←
+    if self.fallible
+    then ok (other1, true)
+    else ok (other1, other1.fallible)
+  if self.constant
+  then ok { other2 with volatile := b, fallible := b1 }
+  else ok { volatile := b, fallible := b1, constant := false }
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 430:16-430:21 -/
+@[reducible]
+impl_def graph.expression.ExpressionKind.Insts.CoreCloneClone :
+  core.clone.Clone graph.expression.ExpressionKind := {
+  clone := graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    graph.expression.ExpressionKind.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionKind> for sail_plan_core::graph::expression::ExpressionKind}]
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 430:23-430:32 -/
+@[reducible]
+impl_def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind :
+  core.cmp.PartialEq graph.expression.ExpressionKind
+  graph.expression.ExpressionKind := {
+  eq := graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind
+}
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 679:8-681:9
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 685:8-687:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_post_order_loop0.body
@@ -30825,7 +40648,7 @@ def graph.expression.Expression.push_children_post_order_loop0.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 679:8-681:9
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 685:8-687:9
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_post_order_loop0
@@ -30841,7 +40664,7 @@ def graph.expression.Expression.push_children_post_order_loop0
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 679:8-681:9
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 685:8-687:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_post_order_loop1.body
@@ -30868,7 +40691,7 @@ def graph.expression.Expression.push_children_post_order_loop1.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 679:8-681:9
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 685:8-687:9
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_post_order_loop1
@@ -30884,7 +40707,7 @@ def graph.expression.Expression.push_children_post_order_loop1
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 666:4-683:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 672:4-689:5
     Visibility: public -/
 def graph.expression.Expression.push_children_post_order
   (self : graph.expression.Expression)
@@ -32593,7 +42416,7 @@ impl_def graph.relation.Relation.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:16-81:21
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 83:16-83:21
     Visibility: public -/
 def graph.PlanGraph.Insts.CoreCloneClone.clone
   (self : graph.PlanGraph) : RustM graph.PlanGraph := do
@@ -32656,69 +42479,6 @@ impl_def graph.fragment.PlanFragment.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.fragment.PlanFragment.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.fragment.PlanFragment.Insts.CoreCloneClone
-}
-
-/-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::ValueStore> for sail_plan_core::graph::value::ValueStore}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 60:23-60:32
-    Visibility: public -/
-def graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore.eq
-  (self : graph.value.ValueStore) (other : graph.value.ValueStore) :
-  RustM Bool
-  := do
-  alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-    graph.value.Value.Insts.CoreCmpPartialEqValue self.values other.values
-
-/-- [sail_plan_core::graph::symbol::{impl core::cmp::PartialEq<sail_plan_core::graph::symbol::SymbolTable> for sail_plan_core::graph::symbol::SymbolTable}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 12:23-12:32
-    Visibility: public -/
-def graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable.eq
-  (self : graph.symbol.SymbolTable) (other : graph.symbol.SymbolTable) :
-  RustM Bool
-  := do
-  alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
-    alloc.string.String.Insts.CoreCmpPartialEqString self.entries other.entries
-
-/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionDefinition> for sail_plan_core::graph::resources::FunctionDefinition}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 109:29-109:38
-    Visibility: public -/
-def
-  graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition.eq
-  (self : graph.resources.FunctionDefinition)
-  (other : graph.resources.FunctionDefinition) :
-  RustM Bool
-  := do
-  let b ←
-    graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq 
-      self.key other.key
-  if b
-  then
-    let b1 ←
-      graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
-        self.primitive other.primitive
-    if b1
-    then
-      let b2 ←
-        graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
-          self.kind other.kind
-      if b2
-      then
-        graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
-          self.options other.options
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionDefinition> for sail_plan_core::graph::resources::FunctionDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 109:29-109:38 -/
-@[reducible]
-impl_def
-  graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition :
-  core.cmp.PartialEq graph.resources.FunctionDefinition
-  graph.resources.FunctionDefinition := {
-  eq :=
-    graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition
 }
 
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::SnapshotDefinition> for sail_plan_core::graph::resources::SnapshotDefinition}::eq]:
@@ -37068,7 +46828,7 @@ impl_def graph.relation.Relation.Insts.CoreCmpPartialEqRelation :
 }
 
 /-- [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanGraph> for sail_plan_core::graph::PlanGraph}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:23-81:32
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 83:23-83:32
     Visibility: public -/
 def graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq
   (self : graph.PlanGraph) (other : graph.PlanGraph) : RustM Bool := do
@@ -37570,16 +47330,6 @@ impl_def graph.id.CommandId.Insts.CoreCloneClone : core.clone.Clone
     graph.id.CommandId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::DataTypeId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 26:0-29:1 -/
-@[reducible]
-impl_def graph.id.DataTypeId.Insts.CoreCloneClone : core.clone.Clone
-  graph.id.DataTypeId := {
-  clone := graph.id.DataTypeId.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.id.DataTypeId.Insts.CoreCloneClone
-}
-
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::AttributeId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 41:0-44:1 -/
 @[reducible]
@@ -37781,7 +47531,7 @@ def graph.metadata.Metadata.Insts.CoreDefaultDefault : core.default.Default
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 74:16-74:21 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 76:16-76:21 -/
 @[reducible]
 impl_def graph.PlanRoot.Insts.CoreCloneClone : core.clone.Clone graph.PlanRoot
   := {
@@ -37791,7 +47541,7 @@ impl_def graph.PlanRoot.Insts.CoreCloneClone : core.clone.Clone graph.PlanRoot
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:16-81:21 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 83:16-83:21 -/
 @[reducible]
 impl_def graph.PlanGraph.Insts.CoreCloneClone : core.clone.Clone
   graph.PlanGraph := {
@@ -37801,7 +47551,7 @@ impl_def graph.PlanGraph.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanGraph> for sail_plan_core::graph::PlanGraph}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 81:23-81:32 -/
+    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 83:23-83:32 -/
 @[reducible]
 impl_def graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph : core.cmp.PartialEq
   graph.PlanGraph graph.PlanGraph := {
@@ -38903,127 +48653,6 @@ impl_def graph.resources.PlanResources.Insts.CoreCmpPartialEqPlanResources :
     graph.resources.PlanResources.Insts.CoreCmpPartialEqPlanResources
 }
 
-/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::match_function_entry]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 276:4-293:5 -/
-def graph.resources.PlanResources.match_function_entry
-  (existing : graph.resources.FunctionDefinition)
-  (definition : graph.resources.FunctionDefinition) (index : Std.Usize) :
-  RustM (graph.resources.LookupMatch graph.id.FunctionId)
-  := do
-  let b ←
-    graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq
-      existing.key definition.key
-  if b
-  then
-    let b1 ←
-      graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
-        existing.primitive definition.primitive
-    if b1
-    then
-      let b2 ←
-        graph.resources.FunctionKind.Insts.CoreCmpPartialEqFunctionKind.eq
-          existing.kind definition.kind
-      if b2
-      then
-        let b3 ←
-          graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions.eq
-            existing.options definition.options
-        if b3
-        then
-          let i ← lift (UScalar.cast .U32 index)
-          ok (graph.resources.LookupMatch.Matched i)
-        else ok graph.resources.LookupMatch.Conflict
-      else ok graph.resources.LookupMatch.Conflict
-    else ok graph.resources.LookupMatch.Conflict
-  else ok graph.resources.LookupMatch.NotFound
-
-/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::find_function]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 296:8-303:5 -/
-@[rust_loop_body]
-def graph.resources.PlanResources.find_function_loop.body
-  (definition : graph.resources.FunctionDefinition)
-  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
-  graph.resources.FunctionDefinition)) :
-  RustM (ControlFlow (core.iter.adapters.enumerate.Enumerate
-    (core.slice.iter.Iter graph.resources.FunctionDefinition))
-    (graph.resources.LookupMatch graph.id.FunctionId))
-  := do
-  let (o, iter1) ←
-    core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.next
-      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
-      graph.resources.FunctionDefinition) iter
-  match o with
-  | core.option.Option.None => ok (done graph.resources.LookupMatch.NotFound)
-  | core.option.Option.Some p =>
-    let (i, existing) := p
-    let outcome ←
-      graph.resources.PlanResources.match_function_entry existing definition i
-    let b ←
-      match outcome with
-      | graph.resources.LookupMatch.NotFound => ok true
-      | graph.resources.LookupMatch.Matched _ => ok false
-      | graph.resources.LookupMatch.Conflict => ok false
-    if b
-    then ok (cont iter1)
-    else ok (done outcome)
-
-/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::find_function]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 296:8-303:5 -/
-@[rust_loop]
-def graph.resources.PlanResources.find_function_loop
-  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
-  graph.resources.FunctionDefinition))
-  (definition : graph.resources.FunctionDefinition) :
-  RustM (graph.resources.LookupMatch graph.id.FunctionId)
-  := do
-  loop
-    (fun iter1 => graph.resources.PlanResources.find_function_loop.body
-      definition iter1)
-    iter
-
-/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::find_function]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 295:4-303:5 -/
-def graph.resources.PlanResources.find_function
-  (self : graph.resources.PlanResources)
-  (definition : graph.resources.FunctionDefinition) :
-  RustM (graph.resources.LookupMatch graph.id.FunctionId)
-  := do
-  let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.functions
-  let i ← core.slice.Slice.iter s
-  let iter ←
-    core.iter.traits.iterator.Iterator.enumerate.default
-      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
-      graph.resources.FunctionDefinition) i
-  graph.resources.PlanResources.find_function_loop iter definition
-
-/-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::PlanResources}::add_function]:
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 305:4-323:5
-    Visibility: public -/
-def graph.resources.PlanResources.add_function
-  (self : graph.resources.PlanResources)
-  (definition : graph.resources.FunctionDefinition) :
-  RustM ((core.result.Result graph.id.FunctionId error.PlanError) ×
-    graph.resources.PlanResources)
-  := do
-  let lm ← graph.resources.PlanResources.find_function self definition
-  match lm with
-  | graph.resources.LookupMatch.NotFound =>
-    let next ← alloc.vec.Vec.len self.functions
-    let i ← lift (UScalar.cast .Usize core.num.U32.MAX)
-    if next >= i
-    then
-      let o ← graph.origin.Origin.none
-      ok (core.result.Result.Err (error.PlanError.ResourceLimit o), self)
-    else
-      let v ← alloc.vec.Vec.push self.functions definition
-      let i1 ← lift (UScalar.cast .U32 next)
-      ok (core.result.Result.Ok i1, { self with functions := v })
-  | graph.resources.LookupMatch.Matched id =>
-    ok (core.result.Result.Ok id, self)
-  | graph.resources.LookupMatch.Conflict =>
-    let o ← graph.origin.Origin.none
-    ok (core.result.Result.Err (error.PlanError.InvalidGraph o), self)
-
 /-- [sail_plan_core::graph::resources::{impl core::default::Default for sail_plan_core::graph::resources::PlanResources}::default]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 349:4-351:5
     Visibility: public -/
@@ -39058,13 +48687,6 @@ impl_def graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable :
   ne := core.cmp.PartialEq.ne.default
     graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable
 }
-
-/-- [sail_plan_core::graph::symbol::{sail_plan_core::graph::symbol::SymbolTable}::len]:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 24:4-26:5
-    Visibility: public -/
-def graph.symbol.SymbolTable.len
-  (self : graph.symbol.SymbolTable) : RustM Std.Usize := do
-  alloc.vec.Vec.len self.entries
 
 /-- [sail_plan_core::graph::symbol::{sail_plan_core::graph::symbol::SymbolTable}::is_empty]:
     Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 28:4-30:5
@@ -39628,6 +49250,9 @@ def rewrite.expression.collect_referenced_attributes_loop.body
         | graph.expression.ExpressionKind.TableArgument _ =>
           let stack2 ← graph.expression.Expression.push_children val stack1
           ok (cont (stack2, attributes, visits1))
+        | graph.expression.ExpressionKind.ArgumentSlot _ =>
+          let stack2 ← graph.expression.Expression.push_children val stack1
+          ok (cont (stack2, attributes, visits1))
         | graph.expression.ExpressionKind.Alias _ =>
           let stack2 ← graph.expression.Expression.push_children val stack1
           ok (cont (stack2, attributes, visits1))
@@ -40055,6 +49680,9 @@ def rewrite.predicate.split_conjuncts_loop.body
           let conjuncts1 ← alloc.vec.Vec.push conjuncts expression_id
           ok (cont (stack1, conjuncts1, visits1))
         | graph.expression.ExpressionKind.TableArgument _ =>
+          let conjuncts1 ← alloc.vec.Vec.push conjuncts expression_id
+          ok (cont (stack1, conjuncts1, visits1))
+        | graph.expression.ExpressionKind.ArgumentSlot _ =>
           let conjuncts1 ← alloc.vec.Vec.push conjuncts expression_id
           ok (cont (stack1, conjuncts1, visits1))
         | graph.expression.ExpressionKind.Alias _ =>

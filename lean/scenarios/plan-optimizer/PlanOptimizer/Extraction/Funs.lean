@@ -627,7 +627,7 @@ def logical.helpers.remap_relation_children
       graph)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 352:4-356:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 353:4-357:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_expr_list_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -660,7 +660,7 @@ def logical.helpers.remap_expr_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 352:4-356:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 353:4-357:1 -/
 @[rust_loop]
 def logical.helpers.remap_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -676,7 +676,7 @@ def logical.helpers.remap_expr_list_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_expr_list]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 346:0-356:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 347:0-357:1 -/
 def logical.helpers.remap_expr_list
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -693,7 +693,7 @@ def logical.helpers.remap_expr_list
   logical.helpers.remap_expr_list_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 442:4-446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 443:4-447:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_grouping_sets_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -727,7 +727,7 @@ def logical.helpers.remap_grouping_sets_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 442:4-446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 443:4-447:1 -/
 @[rust_loop]
 def logical.helpers.remap_grouping_sets_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -744,7 +744,7 @@ def logical.helpers.remap_grouping_sets_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_grouping_sets]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 436:0-446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 437:0-447:1 -/
 def logical.helpers.remap_grouping_sets
   (sets : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -762,7 +762,7 @@ def logical.helpers.remap_grouping_sets
   logical.helpers.remap_grouping_sets_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_window_boundary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 417:0-434:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 418:0-435:1 -/
 def logical.helpers.remap_window_boundary
   (boundary : sail_plan_core.graph.expression.WindowFrameBoundary)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -821,7 +821,7 @@ def logical.helpers.remap_window_boundary
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::remap_window_frame]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 402:0-415:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 403:0-416:1 -/
 def logical.helpers.remap_window_frame
   (frame : core.option.Option sail_plan_core.graph.expression.WindowFrame)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -854,7 +854,7 @@ def logical.helpers.remap_window_frame
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 390:4-400:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 391:4-401:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_sort_orders_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -888,7 +888,7 @@ def logical.helpers.remap_sort_orders_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 390:4-400:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 391:4-401:1 -/
 @[rust_loop]
 def logical.helpers.remap_sort_orders_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -905,7 +905,7 @@ def logical.helpers.remap_sort_orders_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_sort_orders]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 384:0-400:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 385:0-401:1 -/
 def logical.helpers.remap_sort_orders
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -923,7 +923,7 @@ def logical.helpers.remap_sort_orders
   logical.helpers.remap_sort_orders_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 375:4-382:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 376:4-383:1 -/
 @[rust_loop_body]
 def logical.helpers.remap_case_branches_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -976,7 +976,7 @@ def logical.helpers.remap_case_branches_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 375:4-382:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 376:4-383:1 -/
 @[rust_loop]
 def logical.helpers.remap_case_branches_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.ExpressionId ×
@@ -995,7 +995,7 @@ def logical.helpers.remap_case_branches_loop
     (iter, out)
 
 /-- [sail_plan_optimizer::logical::helpers::remap_case_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 369:0-382:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 370:0-383:1 -/
 def logical.helpers.remap_case_branches
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -1015,7 +1015,7 @@ def logical.helpers.remap_case_branches
   logical.helpers.remap_case_branches_loop iter mapped origin out
 
 /-- [sail_plan_optimizer::logical::helpers::remap_opt_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 358:0-367:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 359:0-368:1 -/
 def logical.helpers.remap_opt_expr
   (expr : core.option.Option sail_plan_core.graph.id.ExpressionId)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -1040,7 +1040,7 @@ def logical.helpers.remap_opt_expr
         (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::logical::helpers::rebuild_analyzed_expression_kind]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 184:0-329:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 184:0-330:1 -/
 def logical.helpers.rebuild_analyzed_expression_kind
   (kind : sail_plan_core.graph.expression.ExpressionKind)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -1433,6 +1433,9 @@ def logical.helpers.rebuild_analyzed_expression_kind
     ok (core.result.Result.Ok kind)
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
     ok (core.result.Result.Ok kind)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    ok (core.result.Result.Err
+      (sail_plan_core.error.PlanError.ConstraintViolation origin))
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.ConstraintViolation origin))
@@ -1465,7 +1468,7 @@ def logical.helpers.rebuild_analyzed_expression_kind
       (sail_plan_core.error.PlanError.ConstraintViolation origin))
 
 /-- [sail_plan_optimizer::logical::helpers::rebuild_analyzed_expression]:
-    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 331:0-344:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/helpers.rs', lines 332:0-345:1 -/
 def logical.helpers.rebuild_analyzed_expression
   (graph : sail_plan_core.graph.PlanGraph)
   (expression : sail_plan_core.graph.expression.Expression)
@@ -1645,6 +1648,8 @@ def logical.optimize_projections.is_identity_item
           | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
             ok false
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok false
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
             ok false
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
           | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -2527,6 +2532,8 @@ def logical.push_down_filter.try_extract_join_equi_pair
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
@@ -5878,6 +5885,10 @@ def
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
@@ -6027,6 +6038,8 @@ def logical.push_down_filter.resolve_passthrough_attribute
           | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
             ok core.option.Option.None
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok core.option.Option.None
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
             ok core.option.Option.None
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok core.option.Option.None
@@ -8118,6 +8131,10 @@ def logical.rewrite_subqueries.expr_uses_only_schema_loop.body
         let stack2 ←
           sail_plan_core.graph.expression.Expression.push_children expr stack1
         ok (cont (stack2, saw_col))
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont (stack2, saw_col))
       | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
         let stack2 ←
           sail_plan_core.graph.expression.Expression.push_children expr stack1
@@ -8370,6 +8387,8 @@ def logical.rewrite_subqueries.try_extract_equi_pair
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
@@ -9480,6 +9499,8 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_loop.body
           ok (out, stack1, expr.kind)
         | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
           ok (out, stack1, expr.kind)
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+          ok (out, stack1, expr.kind)
         | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
           ok (out, stack1, expr.kind)
         | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -9702,6 +9723,10 @@ def
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
@@ -10479,6 +10504,8 @@ def logical.rewrite_subqueries.normalize_float_to_string_cast_expr
       ok (core.result.Result.Ok expr_id, graph)
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok (core.result.Result.Ok expr_id, graph)
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok (core.result.Result.Ok expr_id, graph)
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok (core.result.Result.Ok expr_id, graph)
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -10561,6 +10588,8 @@ def logical.rewrite_subqueries.expression_has_outer_ref_loop.body
         | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
           ok (expr.kind, false)
         | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+          ok (expr.kind, false)
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
           ok (expr.kind, false)
         | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
           ok (expr.kind, false)
@@ -10666,6 +10695,7 @@ def logical.rewrite_subqueries.is_bare_resolved_column
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
@@ -10828,6 +10858,8 @@ def logical.rewrite_subqueries.match_complex_inner_corr_eq
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
@@ -11597,6 +11629,8 @@ def logical.rewrite_subqueries.prepend_window_partitions
       | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
         ok (core.result.Result.Ok expr_id, graph)
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        ok (core.result.Result.Ok expr_id, graph)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
         ok (core.result.Result.Ok expr_id, graph)
       | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
         ok (core.result.Result.Ok expr_id, graph)
@@ -12526,6 +12560,9 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop.body
               | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
                 =>
                 ok (done false)
+              | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
+                =>
+                ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
                 ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -12612,6 +12649,9 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop.body
               | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
                 ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
+                =>
+                ok (done false)
+              | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
                 =>
                 ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
@@ -12707,6 +12747,9 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop.body
               | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
                 =>
                 ok (done false)
+              | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
+                =>
+                ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
                 ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -12797,6 +12840,9 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop.body
               | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
                 ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
+                =>
+                ok (done false)
+              | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
                 =>
                 ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
@@ -12893,6 +12939,9 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop.body
               | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
                 =>
                 ok (done false)
+              | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
+                =>
+                ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
                 ok (done false)
               | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -12956,6 +13005,8 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop.body
             | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
               ok (done false)
             | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+              ok (done false)
+            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
               ok (done false)
             | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
               ok (done false)
@@ -13300,6 +13351,8 @@ def logical.rewrite_subqueries.agg_grouping_set_clone
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
@@ -16838,6 +16891,10 @@ def logical.rewrite_subqueries.expressions_contain_subquery_loop.body
         let stack2 ←
           sail_plan_core.graph.expression.Expression.push_children expr stack1
         ok (cont stack2)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        let stack2 ←
+          sail_plan_core.graph.expression.Expression.push_children expr stack1
+        ok (cont stack2)
       | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
         let stack2 ←
           sail_plan_core.graph.expression.Expression.push_children expr stack1
@@ -17889,6 +17946,10 @@ def
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
@@ -18100,6 +18161,8 @@ def logical.rewrite_subqueries.attach_filter_to_agg_expr
       | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
         ok (core.result.Result.Ok core.option.Option.None, graph1)
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        ok (core.result.Result.Ok core.option.Option.None, graph1)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
         ok (core.result.Result.Ok core.option.Option.None, graph1)
       | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
         ok (core.result.Result.Ok core.option.Option.None, graph1)
@@ -18675,6 +18738,10 @@ def
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
@@ -20462,6 +20529,10 @@ def
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
@@ -21027,6 +21098,10 @@ def
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
@@ -21560,6 +21635,7 @@ def logical.rewrite_subqueries.is_count_aggregate_expr
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
@@ -21688,6 +21764,9 @@ def logical.rewrite_subqueries.is_count_star_call
                 | sail_plan_core.graph.expression.ExpressionKind.TableArgument
                   _ =>
                   ok false
+                | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
+                  =>
+                  ok false
                 | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
                   ok false
                 | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _
@@ -21734,6 +21813,7 @@ def logical.rewrite_subqueries.is_count_star_call
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
@@ -21898,6 +21978,10 @@ def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop.body
           let i2 ← i + 1#usize
           ok (cont (graph, out1, i2))
         | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+          let out1 ← alloc.vec.Vec.push out expr_id
+          let i2 ← i + 1#usize
+          ok (cont (graph, out1, i2))
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
           let out1 ← alloc.vec.Vec.push out expr_id
           let i2 ← i + 1#usize
           ok (cont (graph, out1, i2))
@@ -23478,6 +23562,11 @@ def logical.rewrite_subqueries.collect_outer_ref_attributes_loop.body
             sail_plan_core.graph.expression.Expression.push_children expr
               stack1
           ok (cont (out, stack2, visits1))
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+          let stack2 ←
+            sail_plan_core.graph.expression.Expression.push_children expr
+              stack1
+          ok (cont (out, stack2, visits1))
         | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
           let stack2 ←
             sail_plan_core.graph.expression.Expression.push_children expr
@@ -23717,6 +23806,7 @@ def logical.rewrite_subqueries.expr_is_direct_or_injective_cast_to_string
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
@@ -23907,6 +23997,9 @@ def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop.body
         let i2 ← i + 1#usize
         ok (cont i2)
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        let i2 ← i + 1#usize
+        ok (cont i2)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
         let i2 ← i + 1#usize
         ok (cont i2)
       | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
@@ -33444,6 +33537,7 @@ def logical.rewrite_subqueries.is_struct_function_call
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
@@ -33559,6 +33653,8 @@ def logical.rewrite_subqueries.struct_call_arg_exprs
       | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
         ok core.option.Option.None
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
         ok core.option.Option.None
       | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
         ok core.option.Option.None
@@ -38768,6 +38864,11 @@ def
       logical.helpers.rebuild_analyzed_expression graph
         { expression with field := d } mapped
     ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph
+        { expression with field := d } mapped
+    ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph
@@ -39045,6 +39146,8 @@ def logical.rewrite_subqueries.extract_boolean_literal
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -39253,6 +39356,8 @@ def logical.rewrite_subqueries.step_unwrap_boolean_in_subquery
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
       ok logical.rewrite_subqueries.UnwrapInSubqueryStep.Stop
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok logical.rewrite_subqueries.UnwrapInSubqueryStep.Stop
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
       ok logical.rewrite_subqueries.UnwrapInSubqueryStep.Stop
     | sail_plan_core.graph.expression.ExpressionKind.Alias a =>
       ok (logical.rewrite_subqueries.UnwrapInSubqueryStep.Continue a.expression
@@ -41382,6 +41487,24 @@ def
                     (core.convert.From.Blanket sail_plan_core.error.PlanError)
                     residual
                 ok (r3, graph1, residuals)
+            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+              let (r2, graph1) ←
+                logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_scalar_subqueries_in_expr
+                  self graph current conjunct mapped origin
+              let cf2 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                let (next_input, rewritten_expr) := val2
+                let residuals1 ← alloc.vec.Vec.push residuals rewritten_expr
+                ok (core.result.Result.Ok next_input, graph1, residuals1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r3 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.RelationId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r3, graph1, residuals)
             | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
               let (r2, graph1) ←
                 logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_scalar_subqueries_in_expr
@@ -41990,6 +42113,22 @@ def
               sail_plan_core.error.PlanError) residual
           ok (r2, graph1, residuals)
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        let (r1, graph1) ←
+          logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_scalar_subqueries_in_expr
+            self graph current conjunct mapped origin
+        let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let (next_input, rewritten_expr) := val1
+          let residuals1 ← alloc.vec.Vec.push residuals rewritten_expr
+          ok (core.result.Result.Ok next_input, graph1, residuals1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.RelationId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r2, graph1, residuals)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
         let (r1, graph1) ←
           logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_scalar_subqueries_in_expr
             self graph current conjunct mapped origin
@@ -43561,6 +43700,8 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery_loop.body
               ok (expr.kind, false)
             | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
               ok (expr.kind, false)
+            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+              ok (expr.kind, false)
             | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
               ok (expr.kind, false)
             | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -44442,6 +44583,17 @@ def logical.rewrite_subqueries.push_not_in_recursive
                             sail_plan_core.graph.expression.UnaryOperator.Not
                             val1)
                     }
+                | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _
+                  =>
+                  sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+                    {
+                      expr
+                        with
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Unary
+                            sail_plan_core.graph.expression.UnaryOperator.Not
+                            val1)
+                    }
                 | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
                   sail_plan_core.graph.builder.PlanGraph.add_expression graph1
                     {
@@ -44675,6 +44827,8 @@ def logical.rewrite_subqueries.push_not_in_recursive
           ok (core.result.Result.Ok id, graph)
         | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
           ok (core.result.Result.Ok id, graph)
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+          ok (core.result.Result.Ok id, graph)
         | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
           ok (core.result.Result.Ok id, graph)
         | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -44846,6 +45000,8 @@ def logical.rewrite_subqueries.extract_i64_literal
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
@@ -45154,6 +45310,8 @@ def logical.rewrite_subqueries.fold_simple_const
         ok logical.rewrite_subqueries.FoldedConst.Unknown
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
         ok logical.rewrite_subqueries.FoldedConst.Unknown
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        ok logical.rewrite_subqueries.FoldedConst.Unknown
       | sail_plan_core.graph.expression.ExpressionKind.Alias a =>
         let i ← depth + 1#usize
         logical.rewrite_subqueries.fold_simple_const graph a.expression i
@@ -45406,6 +45564,8 @@ def logical.rewrite_subqueries.strip_alias_expr_loop.body
         ok (cont (expr_id, 16#usize))
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
         ok (cont (expr_id, 16#usize))
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+        ok (cont (expr_id, 16#usize))
       | sail_plan_core.graph.expression.ExpressionKind.Alias a =>
         ok (cont (a.expression, hops1))
       | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -45528,6 +45688,8 @@ def logical.rewrite_subqueries.expr_contains_inner_col_loop.body
             | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
               ok (expr.kind, false)
             | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+              ok (expr.kind, false)
+            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
               ok (expr.kind, false)
             | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
               ok (expr.kind, false)
@@ -45867,6 +46029,8 @@ def logical.rewrite_subqueries.step_expr_equiv
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
             ok (false, stack)
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+            ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -45971,6 +46135,8 @@ def logical.rewrite_subqueries.step_expr_equiv
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
             ok (false, stack)
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+            ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -46042,6 +46208,8 @@ def logical.rewrite_subqueries.step_expr_equiv
           | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok (false, stack)
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok (false, stack)
@@ -46124,6 +46292,8 @@ def logical.rewrite_subqueries.step_expr_equiv
           | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok (false, stack)
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok (false, stack)
@@ -46211,6 +46381,8 @@ def logical.rewrite_subqueries.step_expr_equiv
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
             ok (false, stack)
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+            ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -46295,6 +46467,8 @@ def logical.rewrite_subqueries.step_expr_equiv
           | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+            ok (false, stack)
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok (false, stack)
@@ -46417,6 +46591,8 @@ def logical.rewrite_subqueries.step_expr_equiv
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
             ok (false, stack)
+          | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+            ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
             ok (false, stack)
           | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -46445,6 +46621,8 @@ def logical.rewrite_subqueries.step_expr_equiv
         | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
           ok (false, stack)
         | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+          ok (false, stack)
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
           ok (false, stack)
         | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
           ok (false, stack)
@@ -51062,6 +51240,15 @@ def
               field := (sail_plan_core.graph.deferred.Deferred.Ready field)
           } mapped
       ok (r, self, graph1)
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      let (r, graph1) ←
+        logical.helpers.rebuild_analyzed_expression graph
+          {
+            expression
+              with
+              field := (sail_plan_core.graph.deferred.Deferred.Ready field)
+          } mapped
+      ok (r, self, graph1)
     | sail_plan_core.graph.expression.ExpressionKind.Alias «alias» =>
       let r ←
         sail_plan_core.rewrite.expression.require_mapped_expression mapped
@@ -54589,6 +54776,8 @@ def logical.simplify_predicates.boolean_literal_value
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -54696,1180 +54885,148 @@ def logical.simplify_predicates.all_branches_pure
   := do
   logical.simplify_predicates.all_branches_pure_loop graph branches 0#usize
 
-/-- [sail_plan_optimizer::logical::simplify_predicates::simple_leaf_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 794:0-813:1 -/
-def logical.simplify_predicates.simple_leaf_equal
+/-- [sail_plan_optimizer::logical::simplify_predicates::extract_commutative_binary]:
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 685:0-705:1 -/
+def logical.simplify_predicates.extract_commutative_binary
   (graph : sail_plan_core.graph.PlanGraph)
-  (a_id : sail_plan_core.graph.id.ExpressionId)
-  (b_id : sail_plan_core.graph.id.ExpressionId) :
-  RustM Bool
-  := do
-  let b ←
-    sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-      a_id b_id
-  if b
-  then ok true
-  else
-    let o ← sail_plan_core.graph.access.PlanGraph.expression graph a_id
-    let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph b_id
-    match o with
-    | core.option.Option.None => ok false
-    | core.option.Option.Some a =>
-      match o1 with
-      | core.option.Option.None => ok false
-      | core.option.Option.Some b1 =>
-        match a.kind with
-        | sail_plan_core.graph.expression.ExpressionKind.Literal la =>
-          match b1.kind with
-          | sail_plan_core.graph.expression.ExpressionKind.Literal lb =>
-            let b2 ←
-              sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                la.data_type lb.data_type
-            if b2
-            then
-              match la.value with
-              | core.option.Option.None =>
-                match lb.value with
-                | core.option.Option.None => ok true
-                | core.option.Option.Some _ => ok false
-              | core.option.Option.Some va =>
-                match lb.value with
-                | core.option.Option.None => ok false
-                | core.option.Option.Some vb =>
-                  let o2 ←
-                    sail_plan_core.graph.access.PlanGraph.value graph va
-                  let o3 ←
-                    sail_plan_core.graph.access.PlanGraph.value graph vb
-                  core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                    (core.Shared1A.Insts.CoreCmpPartialEqShared0B
-                    sail_plan_core.graph.value.Value.Insts.CoreCmpPartialEqValue)
-                    o2 o3
-            else ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _
-            _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-            ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Column ca =>
-          match b1.kind with
-          | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Column cb =>
-            sail_plan_core.graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference.eq
-              ca cb
-          | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
-          | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
-            =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _
-            _ =>
-            ok false
-          | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-            ok false
-        | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
-        | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
-          =>
-          ok false
-        | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-          ok false
-
-/-- [sail_plan_optimizer::logical::simplify_predicates::push_expr_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 788:4-791:5 -/
-@[rust_loop_body]
-def logical.simplify_predicates.push_expr_pairs_loop.body
-  (left : Slice sail_plan_core.graph.id.ExpressionId)
-  (right : Slice sail_plan_core.graph.id.ExpressionId)
-  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-  sail_plan_core.graph.id.ExpressionId)) (i : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    sail_plan_core.graph.id.ExpressionId)) × Std.Usize) (alloc.vec.Vec
-    (sail_plan_core.graph.id.ExpressionId ×
-    sail_plan_core.graph.id.ExpressionId)))
-  := do
-  let i1 ← core.slice.Slice.len left
-  if i < i1
-  then
-    let i2 ← core.slice.Slice.len right
-    if i < i2
-    then
-      let ei ← Slice.index_usize left i
-      let ei1 ← Slice.index_usize right i
-      let stack1 ← alloc.vec.Vec.push stack (ei, ei1)
-      let i3 ← i + 1#usize
-      ok (cont (stack1, i3))
-    else ok (done stack)
-  else ok (done stack)
-
-/-- [sail_plan_optimizer::logical::simplify_predicates::push_expr_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 788:4-791:5 -/
-@[rust_loop]
-def logical.simplify_predicates.push_expr_pairs_loop
-  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-  sail_plan_core.graph.id.ExpressionId))
-  (left : Slice sail_plan_core.graph.id.ExpressionId)
-  (right : Slice sail_plan_core.graph.id.ExpressionId) (i : Std.Usize) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+  (id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.option.Option (sail_plan_core.graph.expression.BinaryOperator ×
+    sail_plan_core.graph.id.ExpressionId ×
     sail_plan_core.graph.id.ExpressionId))
   := do
-  loop
-    (fun (stack1, i1) => logical.simplify_predicates.push_expr_pairs_loop.body
-      left right stack1 i1)
-    (stack, i)
-
-/-- [sail_plan_optimizer::logical::simplify_predicates::push_expr_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 782:0-792:1 -/
-@[reducible]
-def logical.simplify_predicates.push_expr_pairs
-  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-  sail_plan_core.graph.id.ExpressionId))
-  (left : Slice sail_plan_core.graph.id.ExpressionId)
-  (right : Slice sail_plan_core.graph.id.ExpressionId) :
-  RustM (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    sail_plan_core.graph.id.ExpressionId))
-  := do
-  logical.simplify_predicates.push_expr_pairs_loop stack left right 0#usize
-
-/-- [sail_plan_optimizer::logical::simplify_predicates::expressions_structurally_equal]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 678:4-780:1 -/
-@[rust_loop_body]
-def logical.simplify_predicates.expressions_structurally_equal_loop.body
-  (graph : sail_plan_core.graph.PlanGraph)
-  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-  sail_plan_core.graph.id.ExpressionId)) (steps : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-    sail_plan_core.graph.id.ExpressionId)) × Std.Usize) Bool)
-  := do
-  let (o, stack1) ← alloc.vec.Vec.pop stack
-  match o with
-  | core.option.Option.None => ok (done true)
-  | core.option.Option.Some p =>
-    let (a_id, b_id) := p
-    let b ←
-      sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-        a_id b_id
-    if b
-    then ok (cont (stack1, steps))
-    else
-      if steps >= 128#usize
-      then ok (done false)
-      else
-        let steps1 ← steps + 1#usize
-        let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph a_id
-        let o2 ← sail_plan_core.graph.access.PlanGraph.expression graph b_id
-        match o1 with
-        | core.option.Option.None => ok (done false)
-        | core.option.Option.Some a =>
-          match o2 with
-          | core.option.Option.None => ok (done false)
-          | core.option.Option.Some b1 =>
-            match a.kind with
-            | sail_plan_core.graph.expression.ExpressionKind.Literal la =>
-              match b1.kind with
-              | sail_plan_core.graph.expression.ExpressionKind.Literal lb =>
-                let b2 ←
-                  core.cmp.PartialEq.ne.default
-                    sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId
-                    la.data_type lb.data_type
-                if b2
-                then ok (done false)
-                else
-                  match la.value with
-                  | core.option.Option.None =>
-                    match lb.value with
-                    | core.option.Option.None => ok (cont (stack1, steps1))
-                    | core.option.Option.Some _ => ok (done false)
-                  | core.option.Option.Some va =>
-                    match lb.value with
-                    | core.option.Option.None => ok (done false)
-                    | core.option.Option.Some vb =>
-                      let o3 ←
-                        sail_plan_core.graph.access.PlanGraph.value graph va
-                      let o4 ←
-                        sail_plan_core.graph.access.PlanGraph.value graph vb
-                      let b3 ←
-                        core.cmp.PartialEq.ne.default
-                          (core.option.Option.Insts.CoreCmpPartialEqOption
-                          (core.Shared1A.Insts.CoreCmpPartialEqShared0B
-                          sail_plan_core.graph.value.Value.Insts.CoreCmpPartialEqValue))
-                          o3 o4
-                      if b3
-                      then ok (done false)
-                      else ok (cont (stack1, steps1))
-              | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
-                _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-                ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Column ca =>
-              match b1.kind with
-              | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Column cb =>
-                let b2 ←
-                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                    sail_plan_core.graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
-                    ca cb
-                if b2
-                then ok (done false)
-                else ok (cont (stack1, steps1))
-              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
-                _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-                ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-              =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Unary op_a child_a
-              =>
-              match b1.kind with
-              | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Unary op_b
-                child_b =>
-                let b2 ←
-                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                    sail_plan_core.graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator
-                    op_a op_b
-                if b2
-                then ok (done false)
-                else
-                  let stack2 ← alloc.vec.Vec.push stack1 (child_a, child_b)
-                  ok (cont (stack2, steps1))
-              | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
-                _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-                ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Binary op_a la ra
-              =>
-              match b1.kind with
-              | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Binary op_b lb
-                rb =>
-                let b2 ←
-                  core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                    sail_plan_core.graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator
-                    op_a op_b
-                if b2
-                then ok (done false)
-                else
-                  let is_commutative ←
-                    match op_a with
-                    | sail_plan_core.graph.expression.BinaryOperator.Equal =>
-                      ok true
-                    | sail_plan_core.graph.expression.BinaryOperator.NotEqual
-                      =>
-                      ok true
-                    | sail_plan_core.graph.expression.BinaryOperator.LessThan
-                      =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual
-                      =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.GreaterThan
-                      =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
-                      =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.Add =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.Subtract
-                      =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.Multiply
-                      =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.Divide =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.And =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.Or =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom
-                      =>
-                      ok true
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
-                      =>
-                      ok true
-                    | sail_plan_core.graph.expression.BinaryOperator.BitwiseAnd
-                      =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.BitwiseOr
-                      =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.BitwiseXor
-                      =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftLeft
-                      =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftRight
-                      =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.StringConcat
-                      =>
-                      ok false
-                    | sail_plan_core.graph.expression.BinaryOperator.RegexMatch
-                      =>
-                      ok false
-                    |
-                      sail_plan_core.graph.expression.BinaryOperator.RegexNotMatch
-                      =>
-                      ok false
-                  if is_commutative
-                  then
-                    let b3 ←
-                      core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                        sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-                        la lb
-                    if b3
-                    then
-                      let b4 ←
-                        core.Shared1A.Insts.CoreCmpPartialEqShared0B.ne
-                          sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-                          ra rb
-                      if b4
-                      then
-                        let b5 ←
-                          logical.simplify_predicates.simple_leaf_equal graph
-                            la rb
-                        if b5
-                        then
-                          let b6 ←
-                            logical.simplify_predicates.simple_leaf_equal graph
-                              ra lb
-                          if b6
-                          then ok (cont (stack1, steps1))
-                          else
-                            let stack2 ← alloc.vec.Vec.push stack1 (ra, rb)
-                            let stack3 ← alloc.vec.Vec.push stack2 (la, lb)
-                            ok (cont (stack3, steps1))
-                        else
-                          let stack2 ← alloc.vec.Vec.push stack1 (ra, rb)
-                          let stack3 ← alloc.vec.Vec.push stack2 (la, lb)
-                          ok (cont (stack3, steps1))
-                      else
-                        let stack2 ← alloc.vec.Vec.push stack1 (ra, rb)
-                        let stack3 ← alloc.vec.Vec.push stack2 (la, lb)
-                        ok (cont (stack3, steps1))
-                    else
-                      let stack2 ← alloc.vec.Vec.push stack1 (ra, rb)
-                      let stack3 ← alloc.vec.Vec.push stack2 (la, lb)
-                      ok (cont (stack3, steps1))
-                  else
-                    let stack2 ← alloc.vec.Vec.push stack1 (ra, rb)
-                    let stack3 ← alloc.vec.Vec.push stack2 (la, lb)
-                    ok (cont (stack3, steps1))
-              | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
-                _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-                ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Cast ca =>
-              match b1.kind with
-              | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Cast cb =>
-                let b2 ←
-                  core.cmp.PartialEq.ne.default
-                    sail_plan_core.graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId
-                    ca.target_type cb.target_type
-                if b2
-                then ok (done false)
-                else
-                  if ca.is_try != cb.is_try
-                  then ok (done false)
-                  else
-                    let stack2 ←
-                      alloc.vec.Vec.push stack1 (ca.expression, cb.expression)
-                    ok (cont (stack2, steps1))
-              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
-                _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-                ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.InList ia =>
-              match b1.kind with
-              | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InList ib =>
-                if ia.negated != ib.negated
-                then ok (done false)
-                else
-                  let i ← alloc.vec.Vec.len ia.list
-                  let i1 ← alloc.vec.Vec.len ib.list
-                  if i != i1
-                  then ok (done false)
-                  else
-                    let stack2 ←
-                      alloc.vec.Vec.push stack1 (ia.expression, ib.expression)
-                    let s ← alloc.vec.Vec.as_slice ia.list
-                    let s1 ← alloc.vec.Vec.as_slice ib.list
-                    let stack3 ←
-                      logical.simplify_predicates.push_expr_pairs stack2 s s1
-                    ok (cont (stack3, steps1))
-              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
-                _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-                ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.GetStructField ga
-              =>
-              match b1.kind with
-              | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GetStructField
-                gb =>
-                let b2 ←
-                  core.cmp.PartialEq.ne.default
-                    sail_plan_core.graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId
-                    ga.field_name gb.field_name
-                if b2
-                then ok (done false)
-                else
-                  let stack2 ←
-                    alloc.vec.Vec.push stack1 (ga.expression, gb.expression)
-                  ok (cont (stack2, steps1))
-              | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _
-                _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.TableArgument _
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-                =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause
-                _ =>
-                ok (done false)
-              |
-                sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-                _ _ =>
-                ok (done false)
-              | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-                ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-              =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
-              =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-              =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-              =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _
-              _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _
-              _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-              =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
-              =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-              _ _ =>
-              ok (done false)
-            | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-              ok (done false)
-
-/-- [sail_plan_optimizer::logical::simplify_predicates::expressions_structurally_equal]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 678:4-780:1 -/
-@[rust_loop]
-def logical.simplify_predicates.expressions_structurally_equal_loop
-  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
-  sail_plan_core.graph.id.ExpressionId))
-  (graph : sail_plan_core.graph.PlanGraph) (steps : Std.Usize) :
-  RustM Bool
-  := do
-  loop
-    (fun (stack1, steps1) =>
-      logical.simplify_predicates.expressions_structurally_equal_loop.body
-      graph stack1 steps1)
-    (stack, steps)
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph id
+  let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Binary operator left right
+      =>
+      match operator with
+      | sail_plan_core.graph.expression.BinaryOperator.Equal =>
+        ok (core.option.Option.Some
+          (sail_plan_core.graph.expression.BinaryOperator.Equal, left, right))
+      | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
+        ok (core.option.Option.Some
+          (sail_plan_core.graph.expression.BinaryOperator.NotEqual, left,
+          right))
+      | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.Add =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.Divide =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.And =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.Or =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom =>
+        ok (core.option.Option.Some
+          (sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom, left,
+          right))
+      | sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom =>
+        ok (core.option.Option.Some
+          (sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom,
+          left, right))
+      | sail_plan_core.graph.expression.BinaryOperator.BitwiseAnd =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.BitwiseOr =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.BitwiseXor =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftLeft =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftRight =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.StringConcat =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.RegexMatch =>
+        ok core.option.Option.None
+      | sail_plan_core.graph.expression.BinaryOperator.RegexNotMatch =>
+        ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+      ok core.option.Option.None
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
+      (sail_plan_core.graph.expression.BinaryOperator ×
+      sail_plan_core.graph.id.ExpressionId ×
+      sail_plan_core.graph.id.ExpressionId) residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::expressions_structurally_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 666:0-780:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 666:0-683:1 -/
 def logical.simplify_predicates.expressions_structurally_equal
   (graph : sail_plan_core.graph.PlanGraph)
   (left_root : sail_plan_core.graph.id.ExpressionId)
@@ -55877,17 +55034,32 @@ def logical.simplify_predicates.expressions_structurally_equal
   RustM Bool
   := do
   let b ←
-    sail_plan_core.graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
-      left_root right_root
+    sail_plan_core.graph.compare.exprs_equal_bound graph left_root right_root
   if b
   then ok true
   else
-    let stack ←
-      alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId ×
-        sail_plan_core.graph.id.ExpressionId)
-    let stack1 ← alloc.vec.Vec.push stack (left_root, right_root)
-    logical.simplify_predicates.expressions_structurally_equal_loop stack1
-      graph 0#usize
+    let o ←
+      logical.simplify_predicates.extract_commutative_binary graph left_root
+    match o with
+    | core.option.Option.None => ok false
+    | core.option.Option.Some t =>
+      let (op_a, la, ra) := t
+      let o1 ←
+        logical.simplify_predicates.extract_commutative_binary graph right_root
+      match o1 with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some t1 =>
+        let (op_b, lb, rb) := t1
+        let b1 ←
+          sail_plan_core.graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
+            op_a op_b
+        if b1
+        then
+          let b2 ← sail_plan_core.graph.compare.exprs_equal_bound graph la rb
+          if b2
+          then sail_plan_core.graph.compare.exprs_equal_bound graph ra lb
+          else ok false
+        else ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]: loop body 0:
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 658:4-664:1 -/
@@ -56607,6 +55779,9 @@ def logical.simplify_predicates.split_disjuncts_loop.body
         | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
           let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
           ok (cont (stack1, disjuncts1, visits1))
+        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+          ok (cont (stack1, disjuncts1, visits1))
         | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
           let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
           ok (cont (stack1, disjuncts1, visits1))
@@ -57246,6 +56421,8 @@ def logical.simplify_predicates.inner_not_child
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok core.option.Option.None
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+      ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
       ok core.option.Option.None
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
@@ -57312,6 +56489,7 @@ def logical.simplify_predicates.is_null_literal
     | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
       ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
     | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
@@ -57645,6 +56823,10 @@ def
         logical.helpers.rebuild_analyzed_expression graph expression mapped
       ok (r, self, graph1)
     | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      let (r, graph1) ←
+        logical.helpers.rebuild_analyzed_expression graph expression mapped
+      ok (r, self, graph1)
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
       let (r, graph1) ←
         logical.helpers.rebuild_analyzed_expression graph expression mapped
       ok (r, self, graph1)
@@ -58754,6 +57936,10 @@ def
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
@@ -59487,6 +58673,10 @@ def physical.bind_columns.verify_source_bound_node
           sail_plan_core.graph.expression.Expression.push_children val stack
         ok (core.result.Result.Ok (), stack1)
       | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+        let stack1 ←
+          sail_plan_core.graph.expression.Expression.push_children val stack
+        ok (core.result.Result.Ok (), stack1)
+      | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
         let stack1 ←
           sail_plan_core.graph.expression.Expression.push_children val stack
         ok (core.result.Result.Ok (), stack1)
@@ -62809,6 +61999,10 @@ def
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+    let (r, graph1) ←
+      logical.helpers.rebuild_analyzed_expression graph expression mapped
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
     let (r, graph1) ←
       logical.helpers.rebuild_analyzed_expression graph expression mapped
     ok (r, self, graph1)

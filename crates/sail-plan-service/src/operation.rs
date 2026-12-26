@@ -7,6 +7,7 @@ use datafusion::prelude::SessionContext;
 use sail_catalog::lakehouse::LakehouseResolvedTable;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
+use sail_common::spec;
 use sail_common_datafusion::catalog::TableStatus;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_backend::registry::{FunctionKernels, ResourceRegistry};
@@ -82,6 +83,8 @@ pub struct CatalogLookupState {
     table_only_cache: HashMap<Vec<String>, (TableStatus, Option<LakehouseResolvedTable>)>,
     session_catalogs: HashMap<String, Arc<dyn CatalogProvider>>,
     session_catalog_scopes: HashMap<u32, HashSet<String>>,
+    inline_udfs: HashMap<u32, spec::CommonInlineUserDefinedFunction>,
+    next_inline_udf_id: u32,
 }
 
 impl std::fmt::Debug for CatalogLookupState {
@@ -90,6 +93,7 @@ impl std::fmt::Debug for CatalogLookupState {
             .field("lookup_cache", &self.lookup_cache.len())
             .field("table_only_cache", &self.table_only_cache.len())
             .field("session_catalogs", &self.session_catalogs.len())
+            .field("inline_udfs", &self.inline_udfs.len())
             .finish()
     }
 }
@@ -141,6 +145,18 @@ impl CatalogLookupState {
 
     pub fn session_catalog(&self, catalog_name: &str) -> Option<&Arc<dyn CatalogProvider>> {
         self.session_catalogs.get(catalog_name)
+    }
+
+    /// Registers an opaque inline user-defined function under a stable operation-wide ID.
+    pub fn register_inline_udf(&mut self, udf: spec::CommonInlineUserDefinedFunction) -> u32 {
+        let id = self.next_inline_udf_id;
+        self.next_inline_udf_id = self.next_inline_udf_id.saturating_add(1);
+        self.inline_udfs.insert(id, udf);
+        id
+    }
+
+    pub fn inline_udf(&self, id: u32) -> Option<&spec::CommonInlineUserDefinedFunction> {
+        self.inline_udfs.get(&id)
     }
 
     pub fn retire_scope(&mut self, scope_id: u32) {

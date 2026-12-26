@@ -197,7 +197,9 @@ impl PlanGraph {
                 }
                 ColumnReference::Resolved(_) | ColumnReference::Bound { .. } => true,
             },
-            ExpressionKind::OuterReference { .. } | ExpressionKind::DefaultColumnValue => true,
+            ExpressionKind::OuterReference { .. }
+            | ExpressionKind::ArgumentSlot(_)
+            | ExpressionKind::DefaultColumnValue => true,
             ExpressionKind::Unary {
                 expression: child, ..
             } => (child.0 as usize) < max_expression_rank,

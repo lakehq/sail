@@ -153,3 +153,64 @@ def test_unified_planner_udf_isolation_and_snapshot_consistency(remote):
     finally:
         session_a.stop()
         session_b.stop()
+
+
+def test_unified_planner_m2_nested_views_inline_udfs_and_global_temp_view(remote):
+    from pyspark.sql import SparkSession
+    from pyspark.sql.types import LongType, StringType, StructField, StructType
+
+    session_a = SparkSession.builder.remote(remote).create()
+    session_b = SparkSession.builder.remote(remote).create()
+    try:
+        # Join nested temporary views with conflicting local IDs, explicit schemas, local data,
+        # and inline UDFs sharing the same display name.
+        schema_a = StructType([StructField("id", LongType(), False), StructField("val", StringType(), True)])
+        schema_b = StructType([StructField("id", LongType(), False), StructField("val", StringType(), True)])
+
+        def make_tagger(prefix):
+            def tag(v):
+                return f"{prefix}:{v}"
+
+            return F.udf(tag, StringType())
+
+        tag_left = make_tagger("L")
+        tag_right = make_tagger("R")
+
+        session_a.createDataFrame([(1, "alpha"), (2, "beta")], schema=schema_a).select(
+            F.col("id"),
+            tag_left(F.col("val")).alias("tagged"),
+        ).createOrReplaceTempView("m2_view_left")
+        session_a.createDataFrame([(1, "one"), (2, "two")], schema=schema_b).select(
+            F.col("id"),
+            tag_right(F.col("val")).alias("tagged"),
+        ).createOrReplaceTempView("m2_view_right")
+        session_a.sql(
+            """
+            CREATE OR REPLACE TEMP VIEW m2_nested_join AS
+            SELECT l.id, l.tagged AS left_tag, r.tagged AS right_tag
+            FROM m2_view_left l
+            JOIN m2_view_right r ON l.id = r.id
+            """
+        )
+
+        rows = sorted(
+            [(r.id, r.left_tag, r.right_tag) for r in session_a.sql("SELECT * FROM m2_nested_join").collect()],
+            key=lambda item: item[0],
+        )
+        assert rows == [(1, "L:alpha", "R:one"), (2, "L:beta", "R:two")]
+
+        # Global temporary view created in session A is readable from session B.
+        session_a.createDataFrame([(10, "shared"), (20, "global")], schema=schema_a).createOrReplaceGlobalTempView(
+            "m2_global_items"
+        )
+        global_rows = sorted(
+            [
+                (r.id, r.val)
+                for r in session_b.sql("SELECT id, val FROM global_temp.m2_global_items WHERE id > 10").collect()
+            ],
+            key=lambda item: item[0],
+        )
+        assert global_rows == [(20, "global")]
+    finally:
+        session_a.stop()
+        session_b.stop()

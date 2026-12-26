@@ -3404,6 +3404,8 @@ impl ExpressionRewriter for DesugarPlanExpressionRewriter<'_> {
                     Deferred::Ready(id) => Deferred::Ready(id),
                     Deferred::Pending(syntax) => Deferred::Pending(FunctionSyntax {
                         name: syntax.name,
+                        inline_id: syntax.inline_id,
+                        inline_is_aggregate: syntax.inline_is_aggregate,
                         is_distinct: syntax.is_distinct,
                         is_user_defined: syntax.is_user_defined,
                         is_internal: syntax.is_internal,
@@ -6731,25 +6733,6 @@ fn derive_expression_name(
     graph.intern_generated_column_name(position)
 }
 
-fn bytes_has_prefix(s: &[u8], prefix: &[u8]) -> bool {
-    if s.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    let mut matched = true;
-    while i < prefix.len() {
-        if s[i] != prefix[i] {
-            matched = false;
-        }
-        i += 1;
-    }
-    matched
-}
-
-fn is_inline_udaf_name(name: &str) -> bool {
-    bytes_has_prefix(name.as_bytes(), b"__sail_inline_udaf_")
-}
-
 fn is_desugar_call_distinct(call: &FunctionCall) -> bool {
     if call.is_distinct {
         return true;
@@ -6783,15 +6766,6 @@ fn format_desugar_call_name(graph: &PlanGraph, call: &FunctionCall) -> Option<St
     };
     let fn_name = if syntax.name.len() == 1 {
         graph.symbols().get(syntax.name[0])?
-    } else if syntax.name.len() == 2 {
-        let last = graph.symbols().get(syntax.name[1])?;
-        if bytes_has_prefix(last.as_bytes(), b"__sail_inline_udaf_")
-            || bytes_has_prefix(last.as_bytes(), b"__sail_inline_udf_")
-        {
-            graph.symbols().get(syntax.name[0])?
-        } else {
-            return None;
-        }
     } else {
         return None;
     };
@@ -6940,8 +6914,7 @@ fn is_regr_aggregate_name(name: &str) -> bool {
 }
 
 fn is_aggregate_function_name(name: &str) -> bool {
-    is_inline_udaf_name(name)
-        || is_basic_aggregate_name(name)
+    is_basic_aggregate_name(name)
         || is_collection_aggregate_name(name)
         || is_stat_aggregate_name(name)
         || is_misc_aggregate_name(name)
@@ -6963,14 +6936,11 @@ fn is_aggregate_call(graph: &PlanGraph, id: ExpressionId) -> bool {
     let Deferred::Pending(syntax) = &call.function else {
         return false;
     };
+    if syntax.inline_id.is_some() {
+        return syntax.inline_is_aggregate;
+    }
     if syntax.is_distinct || syntax.filter.is_some() || !syntax.order_by.is_empty() {
         return true;
-    }
-    if syntax.name.len() == 2 {
-        return match graph.symbols().get(syntax.name[1]) {
-            Some(name) => is_inline_udaf_name(name),
-            None => false,
-        };
     }
     if syntax.name.len() != 1 {
         return false;

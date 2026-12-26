@@ -5,12 +5,15 @@ use sail_plan_core::boundary::{
 };
 use sail_plan_core::error::PlanError;
 use sail_plan_core::graph::{
-    Attribute, BinaryOperator, ColumnReference, DataType, Deferred, ExchangeDistribution,
-    ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite, Expression, ExpressionKind,
-    ExpressionProperties, Field, Filter, FragmentRoot, InputIndex, InputSlot, Origin, PlanContext,
-    PlanGraph, PlanRoot, Project, Relation, RelationId, RelationKind, RelationSchema, Scan,
-    ScanRead, Schema, SelectItem, SiteId, SnapshotSelector, SourceCapabilities, SourceDefinition,
-    SourceKey, SourceSyntax, TaskPlacement, TypedValue, UnaryOperator, Value,
+    Attribute, BinaryOperator, CallArgument, ColumnReference, DataType, Deferred,
+    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite,
+    Expression, ExpressionKind, ExpressionProperties, Field, Filter, FragmentRoot, FunctionCall,
+    FunctionDefinition, FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey,
+    InputIndex, InputSlot, Origin, OriginId, PlanContext, PlanGraph, PlanRoot, Project, Relation,
+    RelationId, RelationKind, RelationSchema, Scan, ScanRead, Schema, SelectItem, SiteId,
+    SnapshotSelector, SortOrderExpr, SourceCapabilities, SourceDefinition, SourceKey, SourceSyntax,
+    TaskPlacement, TypedValue, UnaryOperator, Value, expr_is_safe_to_share, exprs_equal_bound,
+    exprs_equal_syntax,
 };
 
 fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
@@ -256,5 +259,353 @@ fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Resu
             .map(|relation| &relation.kind),
         Some(RelationKind::FragmentInput(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn test_m2_expression_fragment_extract_validate_and_import_with_argument_substitution()
+-> Result<(), PlanError> {
+    // Source graph: build `(arg0 + 42)` where `arg0` is an ArgumentSlot(0) and `42` is a constant.
+    let mut src = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+    let _noise_sym = src.intern_symbol("unrelated_symbol")?;
+    let int64_ty = src.add_data_type(DataType::Int64)?;
+    let slot_name = src.intern_symbol("x")?;
+    let const_name = src.intern_symbol("c")?;
+    let add_name = src.intern_symbol("add")?;
+    let param_field = Field::new(slot_name, int64_ty, false);
+
+    let slot_expr = src.build_argument_slot(0, param_field.clone(), Origin::new(OriginId(10)))?;
+    let val_42 = src.add_value(Value::Int64(42))?;
+    let lit_42 = src.build_literal(
+        TypedValue {
+            data_type: int64_ty,
+            value: Some(val_42),
+        },
+        const_name,
+        Origin::new(OriginId(11)),
+    )?;
+    let add_expr = src.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::Add,
+            left: slot_expr,
+            right: lit_42,
+        },
+        field: Deferred::Ready(Field::new(add_name, int64_ty, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: Origin::new(OriginId(12)),
+    })?;
+
+    let fragment = src.extract_expression_fragment(&[add_expr], None, vec![param_field])?;
+    fragment.validate()?;
+    assert_eq!(fragment.roots.len(), 1);
+    assert_eq!(fragment.parameters.len(), 1);
+    // Unbound ArgumentSlot fragments cannot be turned into an eval graph directly.
+    assert!(matches!(
+        fragment.to_eval_graph(),
+        Err(PlanError::InvalidFragment { .. })
+    ));
+
+    // Destination graph has conflicting local symbol/type/value IDs.
+    let mut dst = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+    let _dst_sym0 = dst.intern_symbol("dst_first")?;
+    let _dst_str_ty = dst.add_data_type(DataType::Utf8)?;
+    let dst_int_ty = dst.add_data_type(DataType::Int64)?;
+    let dst_col_name = dst.intern_symbol("col_a")?;
+    let dst_attr = dst.allocate_attribute_id()?;
+    let col_expr = dst.build_column(
+        ColumnReference::Resolved(dst_attr),
+        Deferred::Ready(Field::new(dst_col_name, dst_int_ty, false)),
+        Deferred::Ready(ExpressionProperties::pure_total()),
+        Origin::new(OriginId(99)),
+    )?;
+
+    let imported_roots =
+        dst.import_expression_fragment(&fragment, &[col_expr], Some(Origin::new(OriginId(77))))?;
+    assert_eq!(imported_roots.len(), 1);
+    let imported_expr = dst
+        .expression(imported_roots[0])
+        .ok_or(PlanError::InvalidStorage {
+            origin: Origin::none(),
+        })?;
+    assert_eq!(imported_expr.origin, Origin::new(OriginId(77)));
+    let ExpressionKind::Binary {
+        operator: BinaryOperator::Add,
+        left,
+        right,
+    } = imported_expr.kind
+    else {
+        return Err(PlanError::InvalidGraph {
+            origin: Origin::none(),
+        });
+    };
+    assert_eq!(left, col_expr);
+    let right_expr = dst.expression(right).ok_or(PlanError::InvalidStorage {
+        origin: Origin::none(),
+    })?;
+    let ExpressionKind::Literal(tv) = right_expr.kind else {
+        return Err(PlanError::InvalidGraph {
+            origin: Origin::none(),
+        });
+    };
+    assert_eq!(tv.data_type, dst_int_ty);
+    let value_id = tv.value.ok_or(PlanError::InvalidStorage {
+        origin: Origin::none(),
+    })?;
+    assert_eq!(dst.value(value_id), Some(&Value::Int64(42)));
+
+    // Closed fragment with input_schema validates and converts to eval_graph, while a missing
+    // input_schema rejects resolved column references as an incomplete fragment.
+    let schema = RelationSchema::new(vec![Attribute {
+        id: dst_attr,
+        field: Field::new(dst_col_name, dst_int_ty, false),
+    }]);
+    let closed_fragment =
+        dst.extract_expression_fragment(&[imported_roots[0]], Some(schema), Vec::new())?;
+    let eval_graph = closed_fragment.to_eval_graph()?;
+    assert!(eval_graph.is_valid_storage());
+
+    let incomplete_err = dst.extract_expression_fragment(&[imported_roots[0]], None, Vec::new());
+    assert!(matches!(
+        incomplete_err,
+        Err(PlanError::InvalidFragment { .. })
+    ));
+
+    // Reject importing with wrong argument binding arity.
+    assert!(matches!(
+        dst.import_expression_fragment(&fragment, &[], None),
+        Err(PlanError::InvalidFragment { .. })
+    ));
+
+    // Reject subquery inside an expression fragment.
+    let sub_rel = dst.add_relation_detached(Relation::new(
+        RelationKind::Empty(sail_plan_core::graph::Empty {
+            produce_one_row: true,
+        }),
+        Origin::none(),
+    ))?;
+    let scalar_sub = dst.add_expression(Expression::new(
+        ExpressionKind::ScalarSubquery { subquery: sub_rel },
+        Origin::new(OriginId(55)),
+    ))?;
+    assert!(matches!(
+        dst.extract_expression_fragment(&[scalar_sub], None, Vec::new()),
+        Err(PlanError::InvalidFragment {
+            origin: Origin {
+                id: Some(OriginId(55))
+            }
+        })
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn test_m2_expression_comparison_modifiers_and_sharing_safety() -> Result<(), PlanError> {
+    let mut graph = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+    let int64_ty = graph.add_data_type(DataType::Int64)?;
+    let bool_ty = graph.add_data_type(DataType::Boolean)?;
+    let col_sym = graph.intern_symbol("x")?;
+    let fn_sym = graph.intern_symbol("agg_fn")?;
+    let prim_sym = graph.intern_symbol("spark.agg.agg_fn")?;
+    let alias_a = graph.intern_symbol("a")?;
+    let alias_b = graph.intern_symbol("b")?;
+    let attr = graph.allocate_attribute_id()?;
+
+    let col = graph.build_column(
+        ColumnReference::Resolved(attr),
+        Deferred::Ready(Field::new(col_sym, int64_ty, true)),
+        Deferred::Ready(ExpressionProperties::pure_total()),
+        Origin::none(),
+    )?;
+    let true_val = graph.add_value(Value::Boolean(true))?;
+    let filter_expr = graph.build_literal(
+        TypedValue {
+            data_type: bool_ty,
+            value: Some(true_val),
+        },
+        col_sym,
+        Origin::none(),
+    )?;
+
+    let fn_id = graph.resources_mut().add_function(FunctionDefinition {
+        key: FunctionKey {
+            name: fn_sym,
+            version: 1,
+        },
+        primitive: FunctionPrimitiveKey {
+            name: prim_sym,
+            version: 1,
+        },
+        kind: FunctionKind::Aggregate,
+        options: FunctionOptions::pure_total(),
+    })?;
+
+    let base_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: Some(alias_a),
+            expression: col,
+        }],
+        false,
+        None,
+        None,
+        vec![],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties::pure_total(),
+        Origin::none(),
+    )?;
+    let same_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: Some(alias_a),
+            expression: col,
+        }],
+        false,
+        None,
+        None,
+        vec![],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties::pure_total(),
+        Origin::none(),
+    )?;
+    let distinct_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: Some(alias_a),
+            expression: col,
+        }],
+        true,
+        None,
+        None,
+        vec![],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties::pure_total(),
+        Origin::none(),
+    )?;
+    let ignore_nulls_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: Some(alias_a),
+            expression: col,
+        }],
+        false,
+        Some(true),
+        None,
+        vec![],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties::pure_total(),
+        Origin::none(),
+    )?;
+    let filtered_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: Some(alias_a),
+            expression: col,
+        }],
+        false,
+        None,
+        Some(filter_expr),
+        vec![],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties::pure_total(),
+        Origin::none(),
+    )?;
+    let ordered_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: Some(alias_a),
+            expression: col,
+        }],
+        false,
+        None,
+        None,
+        vec![SortOrderExpr {
+            expression: col,
+            ascending: true,
+            nulls_first: true,
+            explicit_direction: true,
+            explicit_nulls: true,
+        }],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties::pure_total(),
+        Origin::none(),
+    )?;
+    let diff_alias_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: Some(alias_b),
+            expression: col,
+        }],
+        false,
+        None,
+        None,
+        vec![],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties::pure_total(),
+        Origin::none(),
+    )?;
+
+    assert!(exprs_equal_bound(&graph, base_call, same_call));
+    assert!(!exprs_equal_bound(&graph, base_call, distinct_call));
+    assert!(!exprs_equal_bound(&graph, base_call, ignore_nulls_call));
+    assert!(!exprs_equal_bound(&graph, base_call, filtered_call));
+    assert!(!exprs_equal_bound(&graph, base_call, ordered_call));
+    assert!(!exprs_equal_bound(&graph, base_call, diff_alias_call));
+
+    // Inline UDF calls with identical display name but distinct inline_id must NOT compare equal.
+    let inline_1 = graph.build_inline_call(
+        fn_sym,
+        1,
+        false,
+        vec![CallArgument {
+            name: None,
+            expression: col,
+        }],
+        false,
+        Origin::none(),
+    )?;
+    let inline_2 = graph.build_inline_call(
+        fn_sym,
+        2,
+        false,
+        vec![CallArgument {
+            name: None,
+            expression: col,
+        }],
+        false,
+        Origin::none(),
+    )?;
+    assert!(!exprs_equal_syntax(&graph, inline_1, inline_2, false));
+
+    // Evaluation sharing must reject volatile or fallible calls.
+    assert!(expr_is_safe_to_share(&graph, base_call));
+    let volatile_call = graph.build_bound_call(
+        fn_id,
+        vec![CallArgument {
+            name: None,
+            expression: col,
+        }],
+        false,
+        None,
+        None,
+        vec![],
+        Field::new(fn_sym, int64_ty, true),
+        ExpressionProperties {
+            volatile: true,
+            fallible: false,
+            constant: false,
+        },
+        Origin::none(),
+    )?;
+    assert!(!expr_is_safe_to_share(&graph, volatile_call));
+    let _ = FunctionCall {
+        site: SiteId(0),
+        function: Deferred::Ready(fn_id),
+        arguments: vec![],
+        is_distinct: false,
+        ignore_nulls: None,
+        filter: None,
+        order_by: vec![],
+    };
     Ok(())
 }

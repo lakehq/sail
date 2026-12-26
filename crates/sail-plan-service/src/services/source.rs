@@ -225,11 +225,7 @@ pub async fn resolve_source_request(
                 effect: CommandEffect::ReadOnly,
             }))
         }
-        SourceLookupSyntax::CommandAction {
-            kind: _,
-            command,
-            graph_snapshot,
-        } => {
+        SourceLookupSyntax::CommandAction { kind: _, command } => {
             let desc = resolve_command_action(
                 context,
                 config,
@@ -239,7 +235,6 @@ pub async fn resolve_source_request(
                 scope_id,
                 request.site.0,
                 *command,
-                graph_snapshot,
             )
             .await?;
             Ok(ResolvedSourcePayload::Schema(desc))
@@ -251,6 +246,7 @@ pub async fn resolve_source_request(
                 eval_context,
                 kernels,
                 attachments,
+                catalog_state,
                 registry,
                 scope_id,
                 request.site.0,
@@ -1648,8 +1644,14 @@ impl SourceResolutionContext<'_> {
                         "failed to analyze view '{identifier}' SQL AST: {e}"
                     ))
                 })?;
-                let (mut fragment, _, sub_attachments) =
-                    translate_plan_with_attachments(&spec_plan, self.config.next_plan_context())?;
+                let (mut fragment, _, sub_attachments) = translate_plan_with_attachments(
+                    &spec_plan,
+                    self.config.plan_context_with(
+                        self.eval_context.operation_id,
+                        self.eval_context.operation_timestamp_microseconds,
+                    ),
+                    catalog_state,
+                )?;
                 merge_translation_attachments(attachments, sub_attachments);
                 let alias = Some(
                     fragment
@@ -1749,6 +1751,7 @@ impl SourceResolutionContext<'_> {
                         self.eval_context.operation_id,
                         self.eval_context.operation_timestamp_microseconds,
                     ),
+                    catalog_state,
                 )?;
                 merge_translation_attachments(attachments, sub_attachments);
                 let alias = Some(
@@ -2257,7 +2260,6 @@ fn validate_view_data_type(
 
 fn merge_translation_attachments(target: &mut TranslationAttachments, sub: TranslationAttachments) {
     target.local_relations.extend(sub.local_relations);
-    target.inline_udfs.extend(sub.inline_udfs);
     target.commands.extend(sub.commands);
     target.extensions.extend(sub.extensions);
     target.table_functions.extend(sub.table_functions);
@@ -2273,6 +2275,7 @@ async fn resolve_table_function_source(
     eval_context: &EvaluationContext,
     kernels: Arc<dyn FunctionKernels>,
     attachments: &mut TranslationAttachments,
+    catalog_state: &mut CatalogLookupState,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     site: u32,
@@ -2325,6 +2328,7 @@ async fn resolve_table_function_source(
                 eval_context.operation_id,
                 eval_context.operation_timestamp_microseconds,
             ),
+            catalog_state,
         )?;
         merge_translation_attachments(attachments, sub_attachments);
         return Ok(ResolvedSourcePayload::View(ExternalViewDescription {

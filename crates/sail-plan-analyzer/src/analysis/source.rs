@@ -1582,6 +1582,8 @@ fn import_function_call(
         Deferred::Ready(id) => Deferred::Ready(require_mapped_function(function_map, *id, origin)?),
         Deferred::Pending(syntax) => Deferred::Pending(FunctionSyntax {
             name: remap_symbol_list(syntax.name.as_slice(), symbol_map)?,
+            inline_id: syntax.inline_id,
+            inline_is_aggregate: syntax.inline_is_aggregate,
             is_distinct: syntax.is_distinct,
             is_user_defined: syntax.is_user_defined,
             is_internal: syntax.is_internal,
@@ -1872,6 +1874,10 @@ fn import_expression(
             ExpressionKind::Placeholder {
                 name: require_mapped_symbol(*name, symbol_map)?,
             },
+            origin,
+        )),
+        ExpressionKind::ArgumentSlot(index) => Ok(Expression::new(
+            ExpressionKind::ArgumentSlot(*index),
             origin,
         )),
         ExpressionKind::DefaultColumnValue => {

@@ -200,6 +200,8 @@ pub struct WindowExpression {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSyntax {
     pub name: Vec<SymbolId>,
+    pub inline_id: Option<u32>,
+    pub inline_is_aggregate: bool,
     pub is_distinct: bool,
     pub is_user_defined: bool,
     pub is_internal: Option<bool>,
@@ -212,6 +214,8 @@ impl FunctionSyntax {
     pub fn simple(name: Vec<SymbolId>, is_distinct: bool) -> Self {
         Self {
             name,
+            inline_id: None,
+            inline_is_aggregate: false,
             is_distinct,
             is_user_defined: false,
             is_internal: None,
@@ -475,6 +479,7 @@ pub enum ExpressionKind {
     TableArgument {
         relation: RelationId,
     },
+    ArgumentSlot(u32),
     // Surface syntax forms lowered during analysis.
     Alias(AliasSyntax),
     MultiAlias(MultiAliasSyntax),
@@ -562,6 +567,7 @@ impl Expression {
             | ExpressionKind::Exists { .. }
             | ExpressionKind::Wildcard { .. }
             | ExpressionKind::TableArgument { .. }
+            | ExpressionKind::ArgumentSlot(_)
             | ExpressionKind::UnresolvedRegex { .. }
             | ExpressionKind::Placeholder { .. }
             | ExpressionKind::DefaultColumnValue

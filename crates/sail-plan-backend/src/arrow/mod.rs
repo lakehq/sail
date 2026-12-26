@@ -7,7 +7,7 @@ use datafusion_common::ScalarValue;
 use sail_plan_core::graph::{
     DataType, DataTypeId, Field, IntervalUnit, Metadata, MetadataEntry, PlanGraph, RelationSchema,
     Schema, SymbolId, SymbolTable, TimeUnit, TimestampZone, TypedValue, UnionField, UnionMode,
-    Value,
+    Value, ValueStore,
 };
 
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -584,13 +584,26 @@ pub fn typed_value_to_scalar(
     graph: &PlanGraph,
     typed_value: TypedValue,
 ) -> PlanBackendResult<ScalarValue> {
-    let arrow_type =
-        data_type_to_arrow(graph.symbols(), graph.data_types(), typed_value.data_type)?;
+    typed_value_to_scalar_from_tables(
+        graph.symbols(),
+        graph.data_types(),
+        graph.values(),
+        typed_value,
+    )
+}
+
+pub fn typed_value_to_scalar_from_tables(
+    symbols: &SymbolTable,
+    data_types: &[DataType],
+    values: &ValueStore,
+    typed_value: TypedValue,
+) -> PlanBackendResult<ScalarValue> {
+    let arrow_type = data_type_to_arrow(symbols, data_types, typed_value.data_type)?;
     let Some(value_id) = typed_value.value else {
         return Ok(ScalarValue::try_from(&arrow_type)?);
     };
-    let value = graph
-        .value(value_id)
+    let value = values
+        .get(value_id)
         .ok_or_else(|| PlanBackendError::Admission(format!("invalid value id {}", value_id.0)))?;
     match (value, &arrow_type) {
         (Value::Boolean(boolean), arrow_schema::DataType::Boolean) => {
@@ -643,14 +656,14 @@ pub fn typed_value_to_scalar(
                 *scale,
             ))
         }
-        (Value::Utf8(symbol), arrow_schema::DataType::Utf8) => Ok(ScalarValue::Utf8(Some(
-            require_symbol(graph.symbols(), *symbol)?,
-        ))),
+        (Value::Utf8(symbol), arrow_schema::DataType::Utf8) => {
+            Ok(ScalarValue::Utf8(Some(require_symbol(symbols, *symbol)?)))
+        }
         (Value::Utf8(symbol), arrow_schema::DataType::LargeUtf8) => Ok(ScalarValue::LargeUtf8(
-            Some(require_symbol(graph.symbols(), *symbol)?),
+            Some(require_symbol(symbols, *symbol)?),
         )),
         (Value::Utf8(symbol), arrow_schema::DataType::Utf8View) => Ok(ScalarValue::Utf8View(Some(
-            require_symbol(graph.symbols(), *symbol)?,
+            require_symbol(symbols, *symbol)?,
         ))),
         (Value::Binary(bytes), arrow_schema::DataType::Binary) => {
             Ok(ScalarValue::Binary(Some(bytes.clone())))

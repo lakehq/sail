@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{
@@ -11,8 +11,8 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Deferred, Origin, PlanGraph, RelationKind, SnapshotSelector, SourceOption, SourceSyntax,
-    SymbolId,
+    CompactTableBuilder, Deferred, ExpressionId, ExpressionKind, Origin, PlanGraph, RelationKind,
+    SnapshotSelector, SourceOption, SourceSyntax, SymbolId,
 };
 use sail_plan_optimizer::logical::{
     OptimizeProjections, PushDownFilter, RewriteSubqueries, SimplifyPredicates,
@@ -25,9 +25,9 @@ use sail_plan_optimizer::physical::{
 
 use crate::computation::{Computation, Either, LoopControl, LoopOutcome, Progress, PureStep};
 use crate::runtime::{
-    DecodedSourceOption, FunctionBindLookupRequest, PlanningRuntime, RequestKind, RequestPayload,
-    RequestSlot, ResponseBatch, ResponsePayload, ScanReadLookupRequest, SnapshotLookupSelector,
-    SourceLookupRequest, SourceLookupSyntax,
+    DecodedSourceOption, FunctionBindArgumentDescriptor, FunctionBindLookupRequest,
+    PlanningRuntime, RequestKind, RequestPayload, RequestSlot, ResponseBatch, ResponsePayload,
+    ScanReadLookupRequest, SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
 };
 use crate::schedule::markers::{
     AnalyzedMarker, AnalyzedPlan, Apply, ColumnsResolvedMarker, DispatchPlan, InputValidatedMarker,
@@ -86,6 +86,7 @@ pub(crate) struct LookupSource;
 
 pub(crate) struct LookupSourceSuspension {
     item: PendingSourceItem,
+    origin: Origin,
     slot: RequestSlot,
 }
 
@@ -102,11 +103,17 @@ impl
         runtime: &mut PlanningRuntime,
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
         let (item, request) = input;
+        let origin = request.origin;
         let slot = runtime.request(
             RequestKind::ResolveSource,
+            origin,
             RequestPayload::ResolveSource(request),
         )?;
-        Ok(Progress::Suspended(LookupSourceSuspension { item, slot }))
+        Ok(Progress::Suspended(LookupSourceSuspension {
+            item,
+            origin,
+            slot,
+        }))
     }
 
     fn resume(
@@ -127,7 +134,7 @@ impl
                 }))
             }
             _ => Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
+                origin: suspension.origin,
             }),
         }
     }
@@ -234,6 +241,7 @@ pub(crate) struct LookupFunction;
 
 pub(crate) struct LookupFunctionSuspension {
     item: PendingFunctionItem,
+    origin: Origin,
     slot: RequestSlot,
 }
 
@@ -254,11 +262,17 @@ impl
         runtime: &mut PlanningRuntime,
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
         let (item, request) = input;
+        let origin = request.origin;
         let slot = runtime.request(
             RequestKind::BindFunction,
+            origin,
             RequestPayload::BindFunction(request),
         )?;
-        Ok(Progress::Suspended(LookupFunctionSuspension { item, slot }))
+        Ok(Progress::Suspended(LookupFunctionSuspension {
+            item,
+            origin,
+            slot,
+        }))
     }
 
     fn resume(
@@ -275,7 +289,7 @@ impl
                 binding: binding.clone(),
             })),
             _ => Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
+                origin: suspension.origin,
             }),
         }
     }
@@ -480,6 +494,7 @@ pub(crate) struct LookupScanRead;
 
 pub(crate) struct LookupScanReadSuspension {
     candidate: ScanReadCandidate,
+    origin: Origin,
     slot: RequestSlot,
 }
 
@@ -500,12 +515,15 @@ impl
         runtime: &mut PlanningRuntime,
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
         let (candidate, request) = input;
+        let origin = request.origin;
         let slot = runtime.request(
             RequestKind::PlanScanRead,
+            origin,
             RequestPayload::PlanScanRead(request),
         )?;
         Ok(Progress::Suspended(LookupScanReadSuspension {
             candidate,
+            origin,
             slot,
         }))
     }
@@ -523,7 +541,7 @@ impl
                     || planned.partition_count == 0
                 {
                     return Err(PlanError::InvalidResponse {
-                        origin: Origin::none(),
+                        origin: suspension.origin,
                     });
                 }
                 Ok(Progress::Complete(ScanReadDecision {
@@ -538,7 +556,7 @@ impl
                 }))
             }
             _ => Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
+                origin: suspension.origin,
             }),
         }
     }
@@ -604,6 +622,20 @@ fn build_source_requests(
     Ok(requests)
 }
 
+fn relation_origin(graph: &PlanGraph, id: sail_plan_core::graph::RelationId) -> Origin {
+    match graph.relation(id) {
+        Some(r) => r.origin,
+        None => Origin::none(),
+    }
+}
+
+fn command_origin(graph: &PlanGraph, id: sail_plan_core::graph::CommandId) -> Origin {
+    match graph.command(id) {
+        Some(c) => c.origin,
+        None => Origin::none(),
+    }
+}
+
 fn build_source_request(
     graph: &PlanGraph,
     item: &PendingSourceItem,
@@ -615,6 +647,7 @@ fn build_source_request(
             syntax,
             selector,
         } => {
+            let origin = relation_origin(graph, *relation);
             let syntax = match syntax {
                 SourceSyntax::NamedTable { name, options } => SourceLookupSyntax::NamedTable {
                     name: build_symbol_list(graph, name.as_slice())?,
@@ -628,7 +661,7 @@ fn build_source_request(
                     ..
                 } => {
                     let format = match format {
-                        Some(symbol) => Some(graph.require_symbol_owned(*symbol, Origin::none())?),
+                        Some(symbol) => Some(graph.require_symbol_owned(*symbol, origin)?),
                         None => None,
                     };
                     SourceLookupSyntax::DataSource {
@@ -643,13 +676,11 @@ fn build_source_request(
                         name: build_symbol_list(graph, name.as_slice())?,
                         options: build_options(graph, options.as_slice())?,
                         relation: *relation,
-                        graph_snapshot: Box::new(graph.clone()),
                     }
                 }
                 SourceSyntax::DynamicTable { options, .. } => SourceLookupSyntax::DynamicTable {
                     options: build_options(graph, options.as_slice())?,
                     relation: *relation,
-                    graph_snapshot: Box::new(graph.clone()),
                 },
             };
             let selector = match selector {
@@ -659,62 +690,79 @@ fn build_source_request(
                     SnapshotLookupSelector::TimestampMicroseconds(*timestamp)
                 }
                 SnapshotSelector::BranchOrTag(symbol) => SnapshotLookupSelector::BranchOrTag(
-                    graph.require_symbol_owned(*symbol, Origin::none())?,
+                    graph.require_symbol_owned(*symbol, origin)?,
                 ),
                 SnapshotSelector::VersionExpression(expression) => {
+                    let fragment =
+                        graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
                     SnapshotLookupSelector::VersionExpression {
                         expression: *expression,
-                        graph_snapshot: Box::new(graph.clone()),
+                        fragment,
                     }
                 }
                 SnapshotSelector::TimestampExpression(expression) => {
+                    let fragment =
+                        graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
                     SnapshotLookupSelector::TimestampExpression {
                         expression: *expression,
-                        graph_snapshot: Box::new(graph.clone()),
+                        fragment,
                     }
                 }
             };
             Ok(SourceLookupRequest {
                 site: *site,
+                origin,
                 syntax,
                 selector,
             })
         }
         PendingSourceItem::LocalRelation {
-            site, binding_id, ..
-        } => Ok(SourceLookupRequest {
-            site: *site,
-            syntax: SourceLookupSyntax::LocalRelation {
-                binding_id: graph.require_symbol_owned(*binding_id, Origin::none())?,
-            },
-            selector: SnapshotLookupSelector::Latest,
-        }),
+            relation,
+            site,
+            binding_id,
+        } => {
+            let origin = relation_origin(graph, *relation);
+            Ok(SourceLookupRequest {
+                site: *site,
+                origin,
+                syntax: SourceLookupSyntax::LocalRelation {
+                    binding_id: graph.require_symbol_owned(*binding_id, origin)?,
+                },
+                selector: SnapshotLookupSelector::Latest,
+            })
+        }
         PendingSourceItem::Extension {
             relation,
             site,
             kind,
-        } => Ok(SourceLookupRequest {
-            site: *site,
-            syntax: SourceLookupSyntax::Extension {
-                kind: graph.require_symbol_owned(*kind, Origin::none())?,
-                relation: *relation,
-                graph_snapshot: Box::new(graph.clone()),
-            },
-            selector: SnapshotLookupSelector::Latest,
-        }),
+        } => {
+            let origin = relation_origin(graph, *relation);
+            Ok(SourceLookupRequest {
+                site: *site,
+                origin,
+                syntax: SourceLookupSyntax::Extension {
+                    kind: graph.require_symbol_owned(*kind, origin)?,
+                    relation: *relation,
+                },
+                selector: SnapshotLookupSelector::Latest,
+            })
+        }
         PendingSourceItem::CommandAction {
             command,
             site,
             kind,
-        } => Ok(SourceLookupRequest {
-            site: *site,
-            syntax: SourceLookupSyntax::CommandAction {
-                kind: graph.require_symbol_owned(*kind, Origin::none())?,
-                command: *command,
-                graph_snapshot: Box::new(graph.clone()),
-            },
-            selector: SnapshotLookupSelector::Latest,
-        }),
+        } => {
+            let origin = command_origin(graph, *command);
+            Ok(SourceLookupRequest {
+                site: *site,
+                origin,
+                syntax: SourceLookupSyntax::CommandAction {
+                    kind: graph.require_symbol_owned(*kind, origin)?,
+                    command: *command,
+                },
+                selector: SnapshotLookupSelector::Latest,
+            })
+        }
     }
 }
 
@@ -730,23 +778,253 @@ fn build_function_requests(
     Ok(requests)
 }
 
+fn extract_call_bind_tables(
+    graph: &PlanGraph,
+    expression: ExpressionId,
+) -> PlanResult<(
+    Origin,
+    CompactTableBuilder,
+    Vec<FunctionBindArgumentDescriptor>,
+    Vec<sail_plan_core::graph::Field>,
+)> {
+    let Some(expr) = graph.expression(expression) else {
+        return Err(PlanError::InvalidIndex {
+            origin: Origin::none(),
+        });
+    };
+    let origin = expr.origin;
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return Err(PlanError::InvalidGraph { origin });
+    };
+    let mut tables = CompactTableBuilder::new(graph.data_types().len(), graph.values().len());
+    let arguments =
+        build_function_arg_descriptors(graph, &mut tables, call.arguments.as_slice(), origin)?;
+    let order_by_fields = collect_order_by_fields(graph, &mut tables, call.order_by.as_slice())?;
+    Ok((origin, tables, arguments, order_by_fields))
+}
+
 fn build_function_request(
     graph: &PlanGraph,
     item: &PendingFunctionItem,
 ) -> PlanResult<FunctionBindLookupRequest> {
+    let (origin, tables, arguments, order_by_fields) =
+        extract_call_bind_tables(graph, item.expression)?;
+    let (symbols, data_types, values) = tables.into_parts();
+    let name = build_symbol_list(graph, item.syntax.name.as_slice())?;
+    let is_window = is_expression_used_as_window(graph, item.expression);
+    let is_generator = is_expression_used_as_generator(graph, item.expression);
+    let is_distinct = item.is_distinct || item.syntax.is_distinct;
+    let ignore_nulls = item.ignore_nulls.or(item.syntax.ignore_nulls);
+    let has_filter = item.has_filter || item.syntax.filter.is_some();
+    #[expect(clippy::unnecessary_first_then_check)]
+    let has_order_by = item.has_order_by || item.syntax.order_by.first().is_some();
     Ok(FunctionBindLookupRequest {
         site: item.site,
         expression: item.expression,
-        name: build_symbol_list(graph, item.syntax.name.as_slice())?,
-        is_distinct: item.is_distinct || item.syntax.is_distinct,
+        origin,
+        name,
+        inline_id: item.syntax.inline_id,
+        is_distinct,
         is_user_defined: item.syntax.is_user_defined,
         is_internal: item.syntax.is_internal,
-        ignore_nulls: item.ignore_nulls.or(item.syntax.ignore_nulls),
-        has_filter: item.has_filter || item.syntax.filter.is_some(),
-        #[expect(clippy::unnecessary_first_then_check)]
-        has_order_by: item.has_order_by || item.syntax.order_by.first().is_some(),
-        graph_snapshot: Box::new(graph.clone()),
+        ignore_nulls,
+        has_filter,
+        has_order_by,
+        is_window,
+        is_generator,
+        symbols,
+        data_types,
+        values,
+        arguments,
+        order_by_fields,
     })
+}
+
+fn build_function_arg_descriptors(
+    graph: &PlanGraph,
+    tables: &mut CompactTableBuilder,
+    args: &[sail_plan_core::graph::CallArgument],
+    origin: Origin,
+) -> PlanResult<Vec<FunctionBindArgumentDescriptor>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        out.push(build_function_arg_descriptor(
+            graph, tables, &args[i], origin,
+        )?);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn collect_order_by_fields(
+    graph: &PlanGraph,
+    tables: &mut CompactTableBuilder,
+    orders: &[sail_plan_core::graph::SortOrderExpr],
+) -> PlanResult<Vec<sail_plan_core::graph::Field>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < orders.len() {
+        if let Some(sort_node) = graph.expression(orders[i].expression)
+            && let Deferred::Ready(f) = &sort_node.field
+        {
+            out.push(tables.copy_field(graph.symbols(), graph.data_types(), f)?);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn build_function_arg_descriptor(
+    graph: &PlanGraph,
+    tables: &mut CompactTableBuilder,
+    arg: &sail_plan_core::graph::CallArgument,
+    origin: Origin,
+) -> PlanResult<FunctionBindArgumentDescriptor> {
+    let Some(arg_node) = graph.expression(arg.expression) else {
+        return Err(PlanError::InvalidIndex { origin });
+    };
+    let Deferred::Ready(field) = &arg_node.field else {
+        return Err(PlanError::InvalidGraph {
+            origin: arg_node.origin,
+        });
+    };
+    let copied_field = tables.copy_field(graph.symbols(), graph.data_types(), field)?;
+    let alias = match arg.name {
+        Some(sym) => Some(graph.require_symbol_owned(sym, origin)?),
+        None => None,
+    };
+    let lambda_params = extract_lambda_param_names(graph, arg_node)?;
+    let (literal_value, constant_fragment) = match &arg_node.kind {
+        ExpressionKind::Literal(tv) => {
+            let copied = tables.copy_typed_value(
+                graph.symbols(),
+                graph.data_types(),
+                graph.values(),
+                *tv,
+            )?;
+            (Some(copied), None)
+        }
+        _ => {
+            let frag = if is_foldable_constant_candidate(graph, arg.expression) {
+                graph
+                    .extract_expression_fragment(&[arg.expression], None, Vec::new())
+                    .ok()
+            } else {
+                None
+            };
+            (None, frag)
+        }
+    };
+    Ok(FunctionBindArgumentDescriptor {
+        field: copied_field,
+        alias,
+        lambda_params,
+        literal_value,
+        constant_fragment,
+    })
+}
+
+fn extract_lambda_param_names(
+    graph: &PlanGraph,
+    arg_node: &sail_plan_core::graph::Expression,
+) -> PlanResult<Option<Vec<String>>> {
+    match &arg_node.kind {
+        ExpressionKind::Lambda(lambda) => Ok(Some(collect_lambda_param_names(
+            graph,
+            lambda.parameters.as_slice(),
+            arg_node.origin,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
+fn collect_lambda_param_names(
+    graph: &PlanGraph,
+    params: &[sail_plan_core::graph::LambdaParam],
+    origin: Origin,
+) -> PlanResult<Vec<String>> {
+    let mut names = Vec::with_capacity(params.len());
+    let mut i = 0usize;
+    while i < params.len() {
+        let text = match params[i].name.last() {
+            Some(sym) => graph.require_symbol_owned(*sym, origin)?,
+            None => String::from("_"),
+        };
+        names.push(text);
+        i += 1;
+    }
+    Ok(names)
+}
+
+fn is_foldable_constant_candidate(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut visited = vec![false; graph.expressions().len()];
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() {
+            return false;
+        }
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(id) else {
+            return false;
+        };
+        if !is_node_foldable_constant(expr) {
+            return false;
+        }
+        expr.push_children(&mut stack);
+    }
+    true
+}
+
+fn is_node_foldable_constant(expr: &sail_plan_core::graph::Expression) -> bool {
+    match &expr.kind {
+        ExpressionKind::Column(_)
+        | ExpressionKind::OuterReference { .. }
+        | ExpressionKind::Lambda(_)
+        | ExpressionKind::LambdaVariable { .. }
+        | ExpressionKind::Window(_)
+        | ExpressionKind::ScalarSubquery { .. }
+        | ExpressionKind::Exists { .. }
+        | ExpressionKind::InSubquery { .. }
+        | ExpressionKind::Wildcard { .. }
+        | ExpressionKind::UnresolvedRegex { .. }
+        | ExpressionKind::TableArgument { .. }
+        | ExpressionKind::ArgumentSlot(_) => false,
+        ExpressionKind::FunctionCall(call) => {
+            matches!(call.function, Deferred::Ready(_))
+                && matches!(
+                    expr.properties,
+                    Deferred::Ready(props) if props.constant && !props.volatile
+                )
+        }
+        _ => true,
+    }
+}
+
+fn is_expression_used_as_window(graph: &PlanGraph, target: ExpressionId) -> bool {
+    for expr in graph.expressions() {
+        if let ExpressionKind::Window(win) = &expr.kind
+            && win.function == target
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_expression_used_as_generator(graph: &PlanGraph, target: ExpressionId) -> bool {
+    for rel in graph.relations() {
+        if let RelationKind::Generate(gen_node) = &rel.kind
+            && gen_node.generator == target
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_symbol_list(graph: &PlanGraph, symbols: &[SymbolId]) -> PlanResult<Vec<String>> {
@@ -786,19 +1064,43 @@ fn build_scan_read_request(
     graph: &PlanGraph,
     candidate: &ScanReadCandidate,
 ) -> PlanResult<ScanReadLookupRequest> {
-    let source = graph.require_source(candidate.source_id, Origin::none())?;
-    let source_format = graph.require_symbol_owned(source.key.format, Origin::none())?;
-    let source_identifier = graph.require_symbol_owned(source.key.identifier, Origin::none())?;
+    let Some(scan_relation) = graph.relation(candidate.scan_relation) else {
+        return Err(PlanError::InvalidIndex {
+            origin: Origin::none(),
+        });
+    };
+    let origin = scan_relation.origin;
+    let Deferred::Ready(scan_schema) = &scan_relation.schema else {
+        return Err(PlanError::InvalidGraph { origin });
+    };
+    let source = graph.require_source(candidate.source_id, origin)?;
+    let source_format = graph.require_symbol_owned(source.key.format, origin)?;
+    let source_identifier = graph.require_symbol_owned(source.key.identifier, origin)?;
     let snapshot_version = snapshot_version(graph, candidate)?;
     verify_scan_site(graph, candidate)?;
+    let (candidate_indices, filter_fragment) = if candidate.candidate_filters.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let mut indices = Vec::with_capacity(candidate.candidate_filters.len());
+        for i in 0..candidate.candidate_filters.len() {
+            indices.push(i as u32);
+        }
+        let fragment = graph.extract_expression_fragment(
+            candidate.candidate_filters.as_slice(),
+            Some(scan_schema.clone()),
+            Vec::new(),
+        )?;
+        (indices, Some(fragment))
+    };
     Ok(ScanReadLookupRequest {
         site: candidate.site,
         scan_relation: candidate.scan_relation,
+        origin,
         source_format,
         source_identifier,
         snapshot_version,
-        candidate_filters: candidate.candidate_filters.clone(),
-        graph_snapshot: Box::new(graph.clone()),
+        candidate_indices,
+        filter_fragment,
     })
 }
 

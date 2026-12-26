@@ -64,7 +64,7 @@ use sail_plan_backend::arrow::schema_from_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::kernel::build_physical_cast;
 use sail_plan_backend::registry::{FunctionKernels, PinnedPlanBuilder, ResourceRegistry};
-use sail_plan_core::graph::{CommandEffect, CommandId, PlanGraph, SymbolTable};
+use sail_plan_core::graph::{CommandEffect, CommandId, SymbolTable};
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::config::ServicePlanConfig;
@@ -76,7 +76,6 @@ use crate::migration::{TranslationAttachments, spec_data_type_to_arrow};
 ///
 /// Analysis and physical plan construction (`EXPLAIN`) never mutate catalog or storage state.
 /// All side effects execute strictly inside `ExecutionPlan::execute`.
-#[expect(clippy::too_many_arguments)]
 pub async fn resolve_command_action(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -86,7 +85,6 @@ pub async fn resolve_command_action(
     scope_id: u32,
     site: u32,
     command_id: CommandId,
-    graph_snapshot: &PlanGraph,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
     let command_node = attachments.commands.get(&site).ok_or_else(|| {
         PlanServiceError::InvalidInput(format!("missing command payload for site {site}"))
@@ -1105,7 +1103,6 @@ pub async fn resolve_command_action(
                 config,
                 Arc::clone(&kernels),
                 merge,
-                graph_snapshot,
                 command_id,
             )
             .await?

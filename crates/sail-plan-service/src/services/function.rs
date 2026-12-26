@@ -10,8 +10,8 @@ use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_plan_analyzer::analysis::ExternalFunctionBinding;
 use sail_plan_backend::arrow::{
-    data_type_from_arrow, field_from_arrow, field_to_arrow, require_symbol, scalar_to_typed_value,
-    typed_value_to_scalar,
+    data_type_from_arrow, field_from_arrow, field_to_arrow, scalar_to_typed_value,
+    typed_value_to_scalar_from_tables,
 };
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::{
@@ -21,8 +21,8 @@ use sail_plan_backend::registry::{
 };
 use sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION;
 use sail_plan_core::graph::{
-    Deferred, ExpressionId, ExpressionKind, ExpressionProperties, FunctionKind, FunctionOptions,
-    PlanGraph, RelationKind, SymbolTable, ValueStore,
+    Deferred, ExpressionFragment, ExpressionId, ExpressionKind, ExpressionProperties, FunctionKind,
+    FunctionOptions, PlanGraph, SymbolTable, ValueStore,
 };
 use sail_plan_engine::runtime::FunctionBindLookupRequest;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
@@ -35,8 +35,8 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::config::ServicePlanConfig;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::{TranslationAttachments, spec_data_type_to_arrow};
-use crate::operation::EvaluationContext;
+use crate::migration::spec_data_type_to_arrow;
+use crate::operation::{CatalogLookupState, EvaluationContext};
 
 /// Binds one pending function call against `kernels` or session/inline user-defined functions,
 /// pinning dynamic implementations into `registry` under `scope_id`, and returns a self-contained
@@ -46,90 +46,49 @@ pub fn bind_function_request(
     config: &ServicePlanConfig,
     eval_context: &EvaluationContext,
     kernels: &dyn FunctionKernels,
-    attachments: &TranslationAttachments,
+    catalog_state: &CatalogLookupState,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     request: &FunctionBindLookupRequest,
 ) -> PlanServiceResult<ExternalFunctionBinding> {
-    let graph = &request.graph_snapshot;
-    let expr = graph.expression(request.expression).ok_or_else(|| {
-        PlanServiceError::InvalidInput(format!(
-            "missing expression {} in bind function snapshot",
-            request.expression.0
-        ))
-    })?;
-    let ExpressionKind::FunctionCall(call) = &expr.kind else {
-        return Err(PlanServiceError::InvalidInput(format!(
-            "expression {} is not a FunctionCall",
-            request.expression.0
-        )));
-    };
+    let mut argument_fields = Vec::with_capacity(request.arguments.len());
+    let mut argument_constants = Vec::with_capacity(request.arguments.len());
+    let mut argument_names = Vec::with_capacity(request.arguments.len());
+    let mut argument_aliases = Vec::with_capacity(request.arguments.len());
+    let mut argument_lambdas = Vec::with_capacity(request.arguments.len());
 
-    let mut argument_fields = Vec::with_capacity(call.arguments.len());
-    let mut argument_constants = Vec::with_capacity(call.arguments.len());
-    let mut argument_names = Vec::with_capacity(call.arguments.len());
-    let mut argument_aliases = Vec::with_capacity(call.arguments.len());
-    let mut argument_lambdas = Vec::with_capacity(call.arguments.len());
-
-    for arg in &call.arguments {
-        let arg_node = graph.expression(arg.expression).ok_or_else(|| {
-            PlanServiceError::InvalidInput(format!(
-                "missing argument expression {}",
-                arg.expression.0
-            ))
-        })?;
-        let Deferred::Ready(field) = &arg_node.field else {
-            return Err(PlanServiceError::InvalidInput(format!(
-                "argument expression {} field is not ready",
-                arg.expression.0
-            )));
-        };
-        let arrow_field = field_to_arrow(graph.symbols(), graph.data_types(), field)?;
-        let alias = arg
-            .name
-            .map(|sym| require_symbol(graph.symbols(), sym))
-            .transpose()?;
-        argument_names.push(alias.clone().unwrap_or_else(|| arrow_field.name().clone()));
-        argument_aliases.push(alias);
+    for arg in &request.arguments {
+        let arrow_field = field_to_arrow(&request.symbols, &request.data_types, &arg.field)?;
+        argument_names.push(
+            arg.alias
+                .clone()
+                .unwrap_or_else(|| arrow_field.name().clone()),
+        );
+        argument_aliases.push(arg.alias.clone());
         argument_fields.push(Arc::new(arrow_field));
-        let lambda_params = match &arg_node.kind {
-            ExpressionKind::Lambda(lambda) => Some(
-                lambda
-                    .parameters
-                    .iter()
-                    .map(|p| {
-                        p.name
-                            .last()
-                            .map(|sym| require_symbol(graph.symbols(), *sym))
-                            .transpose()
-                            .map(|opt| opt.unwrap_or_else(|| "_".to_string()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            _ => None,
-        };
-        argument_lambdas.push(lambda_params);
-        let constant = match &arg_node.kind {
-            ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
-            _ => try_evaluate_constant_expression(graph, arg.expression, kernels, registry),
+        argument_lambdas.push(arg.lambda_params.clone());
+        let constant = if let Some(tv) = arg.literal_value {
+            Some(typed_value_to_scalar_from_tables(
+                &request.symbols,
+                &request.data_types,
+                &request.values,
+                tv,
+            )?)
+        } else if let Some(fragment) = &arg.constant_fragment {
+            try_evaluate_constant_fragment(fragment, kernels, registry)
+        } else {
+            None
         };
         argument_constants.push(constant);
     }
 
-    let is_window = is_expression_used_as_window(graph, request.expression);
-    let is_generator = is_expression_used_as_generator(graph, request.expression);
+    let is_window = request.is_window;
+    let is_generator = request.is_generator;
 
-    let mut order_by_fields = Vec::new();
-    if let Some(expr_node) = graph.expression(request.expression)
-        && let ExpressionKind::FunctionCall(call) = &expr_node.kind
-    {
-        for sort_order in &call.order_by {
-            if let Some(sort_node) = graph.expression(sort_order.expression)
-                && let Deferred::Ready(f) = &sort_node.field
-                && let Ok(arrow_field) = field_to_arrow(graph.symbols(), graph.data_types(), f)
-            {
-                order_by_fields.push(Arc::new(arrow_field));
-            }
+    let mut order_by_fields = Vec::with_capacity(request.order_by_fields.len());
+    for field in &request.order_by_fields {
+        if let Ok(arrow_field) = field_to_arrow(&request.symbols, &request.data_types, field) {
+            order_by_fields.push(Arc::new(arrow_field));
         }
     }
 
@@ -163,30 +122,42 @@ pub fn bind_function_request(
         session_user_id: eval_context.session_user_id.clone(),
     };
 
-    // 1. Resolve inline or catalog-registered user-defined functions without mutating SessionContext.
+    // 1. Resolve inline user-defined functions directly by operation-wide ID.
+    if !is_generator && let Some(inline_id) = request.inline_id {
+        let inline_udf = catalog_state.inline_udf(inline_id).ok_or_else(|| {
+            PlanServiceError::Backend(PlanBackendError::MissingBinding(format!(
+                "missing inline UDF registration for id {inline_id}"
+            )))
+        })?;
+        let display_name = request
+            .name
+            .last()
+            .map(String::as_str)
+            .unwrap_or(inline_udf.function_name.as_ref());
+        let built = build_inline_python_udf(
+            display_name,
+            inline_udf,
+            &input_types,
+            &bind_input.argument_names,
+            &bind_input.argument_aliases,
+            is_window,
+            Arc::clone(&config.pyspark_udf_config),
+        )?;
+        return pin_and_encode_dynamic_udf(
+            display_name,
+            built,
+            inline_udf.deterministic,
+            is_window,
+            kernels,
+            &bind_input,
+            registry,
+            scope_id,
+        );
+    }
+
+    // 2. Resolve catalog-registered or session user-defined functions without mutating SessionContext.
     if !is_generator && let Some(raw_name) = request.name.last() {
         let canonical = raw_name.to_ascii_lowercase();
-        if let Some(inline_udf) = attachments.inline_udfs.get(raw_name) {
-            let built = build_inline_python_udf(
-                raw_name,
-                inline_udf,
-                &input_types,
-                &bind_input.argument_names,
-                &bind_input.argument_aliases,
-                is_window,
-                Arc::clone(&config.pyspark_udf_config),
-            )?;
-            return pin_and_encode_dynamic_udf(
-                raw_name,
-                built,
-                inline_udf.deterministic,
-                is_window,
-                kernels,
-                &bind_input,
-                registry,
-                scope_id,
-            );
-        }
         if let Ok(catalog_manager) = context.extension::<CatalogManager>() {
             let catalog_udf = match catalog_manager.get_function(raw_name) {
                 Ok(Some(f)) => Some(f),
@@ -654,6 +625,22 @@ fn expression_is_foldable_constant(graph: &PlanGraph, root: ExpressionId) -> boo
     true
 }
 
+fn try_evaluate_constant_fragment(
+    fragment: &ExpressionFragment,
+    kernels: &dyn FunctionKernels,
+    bound_functions: &dyn BoundFunctionLookup,
+) -> Option<datafusion_common::ScalarValue> {
+    if fragment.roots.len() != 1
+        || fragment.input_schema.is_some()
+        || !fragment.parameters.is_empty()
+    {
+        return None;
+    }
+    let eval_graph = fragment.to_eval_graph().ok()?;
+    let root = fragment.roots[0];
+    try_evaluate_constant_expression(&eval_graph, root, kernels, bound_functions)
+}
+
 fn try_evaluate_constant_expression(
     graph: &PlanGraph,
     expr_id: ExpressionId,
@@ -685,26 +672,4 @@ fn try_evaluate_constant_expression(
         }
         _ => None,
     }
-}
-
-fn is_expression_used_as_window(graph: &PlanGraph, target: ExpressionId) -> bool {
-    for expr in graph.expressions() {
-        if let ExpressionKind::Window(win) = &expr.kind
-            && win.function == target
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_expression_used_as_generator(graph: &PlanGraph, target: ExpressionId) -> bool {
-    for rel in graph.relations() {
-        if let RelationKind::Generate(gen_node) = &rel.kind
-            && gen_node.generator == target
-        {
-            return true;
-        }
-    }
-    false
 }

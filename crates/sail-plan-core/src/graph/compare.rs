@@ -150,6 +150,9 @@ fn compare_expression_kinds(
         ExpressionKind::LambdaVariable { name, id } => {
             compare_lambda_var_rhs(graph, name.as_slice(), *id, b, policy)
         }
+        ExpressionKind::ArgumentSlot(index) => {
+            matches!(b, ExpressionKind::ArgumentSlot(other) if *index == *other)
+        }
         _ => false,
     }
 }
@@ -447,6 +450,8 @@ fn compare_function_targets(
             ExprComparePolicy::UnresolvedSyntax { .. } => {
                 sa.is_distinct == sb.is_distinct
                     && sa.ignore_nulls == sb.ignore_nulls
+                    && sa.inline_id == sb.inline_id
+                    && sa.inline_is_aggregate == sb.inline_is_aggregate
                     && sa.is_user_defined == sb.is_user_defined
                     && sa.is_internal == sb.is_internal
                     && symbol_slices_match(graph, sa.name.as_slice(), sb.name.as_slice(), false)

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{ExternalFunctionBinding, ResolvedSourcePayload};
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::{CommandId, ExpressionId, Origin, PlanGraph, RelationId, SiteId};
+use sail_plan_core::graph::{
+    CommandId, DataType, ExpressionFragment, ExpressionId, Field, Origin, RelationId, SiteId,
+    SymbolTable, TypedValue, ValueStore,
+};
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 use crate::computation::Runtime;
@@ -51,12 +53,10 @@ pub enum SourceLookupSyntax {
         name: Vec<String>,
         options: Vec<DecodedSourceOption>,
         relation: RelationId,
-        graph_snapshot: Box<PlanGraph>,
     },
     DynamicTable {
         options: Vec<DecodedSourceOption>,
         relation: RelationId,
-        graph_snapshot: Box<PlanGraph>,
     },
     LocalRelation {
         binding_id: String,
@@ -64,12 +64,10 @@ pub enum SourceLookupSyntax {
     Extension {
         kind: String,
         relation: RelationId,
-        graph_snapshot: Box<PlanGraph>,
     },
     CommandAction {
         kind: String,
         command: CommandId,
-        graph_snapshot: Box<PlanGraph>,
     },
 }
 
@@ -82,11 +80,11 @@ pub enum SnapshotLookupSelector {
     BranchOrTag(String),
     VersionExpression {
         expression: ExpressionId,
-        graph_snapshot: Box<PlanGraph>,
+        fragment: ExpressionFragment,
     },
     TimestampExpression {
         expression: ExpressionId,
-        graph_snapshot: Box<PlanGraph>,
+        fragment: ExpressionFragment,
     },
 }
 
@@ -95,8 +93,19 @@ pub enum SnapshotLookupSelector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLookupRequest {
     pub site: SiteId,
+    pub origin: Origin,
     pub syntax: SourceLookupSyntax,
     pub selector: SnapshotLookupSelector,
+}
+
+/// Self-contained descriptor for one argument in a `FunctionBindLookupRequest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionBindArgumentDescriptor {
+    pub field: Field,
+    pub alias: Option<String>,
+    pub lambda_params: Option<Vec<String>>,
+    pub literal_value: Option<TypedValue>,
+    pub constant_fragment: Option<ExpressionFragment>,
 }
 
 /// Request payload asking the service to bind one function call contract against `sail-plan-function`.
@@ -104,14 +113,22 @@ pub struct SourceLookupRequest {
 pub struct FunctionBindLookupRequest {
     pub site: SiteId,
     pub expression: ExpressionId,
+    pub origin: Origin,
     pub name: Vec<String>,
+    pub inline_id: Option<u32>,
     pub is_distinct: bool,
     pub is_user_defined: bool,
     pub is_internal: Option<bool>,
     pub ignore_nulls: Option<bool>,
     pub has_filter: bool,
     pub has_order_by: bool,
-    pub graph_snapshot: Box<PlanGraph>,
+    pub is_window: bool,
+    pub is_generator: bool,
+    pub symbols: SymbolTable,
+    pub data_types: Vec<DataType>,
+    pub values: ValueStore,
+    pub arguments: Vec<FunctionBindArgumentDescriptor>,
+    pub order_by_fields: Vec<Field>,
 }
 
 /// Request payload asking the service to negotiate filter pushdown and partitioning for one scan.
@@ -119,11 +136,12 @@ pub struct FunctionBindLookupRequest {
 pub struct ScanReadLookupRequest {
     pub site: SiteId,
     pub scan_relation: RelationId,
+    pub origin: Origin,
     pub source_format: String,
     pub source_identifier: String,
     pub snapshot_version: Option<String>,
-    pub candidate_filters: Vec<ExpressionId>,
-    pub graph_snapshot: Box<PlanGraph>,
+    pub candidate_indices: Vec<u32>,
+    pub filter_fragment: Option<ExpressionFragment>,
 }
 
 /// Request payload issued by the engine to the service.
@@ -174,6 +192,7 @@ pub struct Response {
 pub(crate) struct RequestSlot {
     index: usize,
     id: RequestId,
+    origin: Origin,
 }
 
 /// Validated, immutable batch of responses for one resume step.
@@ -183,14 +202,14 @@ impl ResponseBatch {
     pub(crate) fn get(&self, slot: RequestSlot) -> PlanResult<&Response> {
         let Some(response) = self.0.get(slot.index) else {
             return Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
+                origin: slot.origin,
             });
         };
         if response.id == slot.id {
             Ok(response)
         } else {
             Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
+                origin: slot.origin,
             })
         }
     }
@@ -202,6 +221,7 @@ pub(crate) struct RequestExpectation {
     pub(crate) id: RequestId,
     pub(crate) scope: ScopeId,
     pub(crate) kind: RequestKind,
+    pub(crate) origin: Origin,
 }
 
 /// Shared planning runtime owning budgets, request sequence numbers, scopes, and pending batches.
@@ -245,17 +265,14 @@ impl PlanningRuntime {
     pub(crate) fn request(
         &mut self,
         kind: RequestKind,
+        origin: Origin,
         payload: RequestPayload,
     ) -> PlanResult<RequestSlot> {
         let Some(next_budget) = self.remaining_requests.checked_sub(1) else {
-            return Err(PlanError::ResourceLimit {
-                origin: Origin::none(),
-            });
+            return Err(PlanError::ResourceLimit { origin });
         };
         let Some(next_id) = self.next_request_id.checked_add(1) else {
-            return Err(PlanError::ResourceLimit {
-                origin: Origin::none(),
-            });
+            return Err(PlanError::ResourceLimit { origin });
         };
         let id = RequestId(self.next_request_id);
         self.remaining_requests = next_budget;
@@ -272,8 +289,9 @@ impl PlanningRuntime {
             id,
             scope: self.current_scope,
             kind,
+            origin,
         });
-        Ok(RequestSlot { index, id })
+        Ok(RequestSlot { index, id, origin })
     }
 
     pub(crate) fn has_pending_requests(&self) -> bool {
@@ -294,33 +312,37 @@ impl PlanningRuntime {
     ) -> PlanResult<ResponseBatch> {
         #[expect(clippy::mem_replace_with_default)]
         let expectations = core::mem::replace(&mut self.expectations, Vec::new());
-        if !are_responses_matching(
+        if let Some(mismatch_origin) = find_response_mismatch_origin(
             expectations.as_slice(),
             responses.as_slice(),
             self.operation_id,
         ) {
             return Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
+                origin: mismatch_origin,
             });
         }
         Ok(ResponseBatch(responses))
     }
 }
 
-fn are_responses_matching(
+fn find_response_mismatch_origin(
     expectations: &[RequestExpectation],
     responses: &[Response],
     operation_id: u64,
-) -> bool {
+) -> Option<Origin> {
     if responses.len() != expectations.len() {
-        return false;
+        let origin = match expectations.first() {
+            Some(e) => e.origin,
+            None => Origin::none(),
+        };
+        return Some(origin);
     }
     for (i, expectation) in expectations.iter().enumerate() {
         if !is_matching_response(expectation, &responses[i], operation_id) {
-            return false;
+            return Some(expectation.origin);
         }
     }
-    true
+    None
 }
 
 fn is_matching_response(
