@@ -340,13 +340,150 @@ fn query_plan_has_default_value(plan: &spec::QueryPlan) -> bool {
     }
 }
 
-fn expr_has_default_value(expr: &spec::Expr) -> bool {
+fn expr_is_standalone_default(expr: &spec::Expr) -> bool {
     match expr {
         spec::Expr::DefaultColumnValue => true,
         spec::Expr::Alias { expr, .. } | spec::Expr::Cast { expr, .. } => {
-            expr_has_default_value(expr)
+            expr_is_standalone_default(expr)
         }
         _ => false,
+    }
+}
+
+fn expr_has_default_value(expr: &spec::Expr) -> bool {
+    match expr {
+        spec::Expr::DefaultColumnValue => true,
+        spec::Expr::Alias { expr, .. }
+        | spec::Expr::Cast { expr, .. }
+        | spec::Expr::IsNull(expr)
+        | spec::Expr::IsNotNull(expr)
+        | spec::Expr::IsTrue(expr)
+        | spec::Expr::IsNotTrue(expr)
+        | spec::Expr::IsFalse(expr)
+        | spec::Expr::IsNotFalse(expr)
+        | spec::Expr::IsUnknown(expr)
+        | spec::Expr::IsNotUnknown(expr) => expr_has_default_value(expr),
+        spec::Expr::UnresolvedFunction(f) => f.arguments.iter().any(expr_has_default_value),
+        spec::Expr::UnresolvedExtractValue { child, extraction } => {
+            expr_has_default_value(child) || expr_has_default_value(extraction)
+        }
+        spec::Expr::InList { expr, list, .. } => {
+            expr_has_default_value(expr) || list.iter().any(expr_has_default_value)
+        }
+        spec::Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_default_value(expr)
+                || expr_has_default_value(low)
+                || expr_has_default_value(high)
+        }
+        spec::Expr::IsDistinctFrom { left, right }
+        | spec::Expr::IsNotDistinctFrom { left, right } => {
+            expr_has_default_value(left) || expr_has_default_value(right)
+        }
+        spec::Expr::LambdaFunction { function, .. } => expr_has_default_value(function),
+        _ => false,
+    }
+}
+
+pub(crate) fn scalar_value_to_spec_expr(
+    value: &datafusion_common::ScalarValue,
+) -> PlanServiceResult<spec::Expr> {
+    use datafusion::arrow::array::Array;
+    use datafusion_common::ScalarValue;
+
+    if value.is_null() {
+        return Ok(spec::Expr::Literal(spec::Literal::Null));
+    }
+    match value {
+        ScalarValue::Boolean(v) => Ok(spec::Expr::Literal(spec::Literal::Boolean { value: *v })),
+        ScalarValue::Int8(v) => Ok(spec::Expr::Literal(spec::Literal::Int8 { value: *v })),
+        ScalarValue::Int16(v) => Ok(spec::Expr::Literal(spec::Literal::Int16 { value: *v })),
+        ScalarValue::Int32(v) => Ok(spec::Expr::Literal(spec::Literal::Int32 { value: *v })),
+        ScalarValue::Int64(v) => Ok(spec::Expr::Literal(spec::Literal::Int64 { value: *v })),
+        ScalarValue::UInt8(v) => Ok(spec::Expr::Literal(spec::Literal::UInt8 { value: *v })),
+        ScalarValue::UInt16(v) => Ok(spec::Expr::Literal(spec::Literal::UInt16 { value: *v })),
+        ScalarValue::UInt32(v) => Ok(spec::Expr::Literal(spec::Literal::UInt32 { value: *v })),
+        ScalarValue::UInt64(v) => Ok(spec::Expr::Literal(spec::Literal::UInt64 { value: *v })),
+        ScalarValue::Float32(v) => Ok(spec::Expr::Literal(spec::Literal::Float32 { value: *v })),
+        ScalarValue::Float64(v) => Ok(spec::Expr::Literal(spec::Literal::Float64 { value: *v })),
+        ScalarValue::Utf8(v) | ScalarValue::LargeUtf8(v) | ScalarValue::Utf8View(v) => {
+            Ok(spec::Expr::Literal(spec::Literal::Utf8 {
+                value: v.clone(),
+            }))
+        }
+        ScalarValue::Binary(v)
+        | ScalarValue::LargeBinary(v)
+        | ScalarValue::BinaryView(v)
+        | ScalarValue::FixedSizeBinary(_, v) => Ok(spec::Expr::Literal(spec::Literal::Binary {
+            value: v.clone(),
+        })),
+        ScalarValue::Date32(v) => Ok(spec::Expr::Literal(spec::Literal::Date32 { days: *v })),
+        ScalarValue::Date64(v) => Ok(spec::Expr::Literal(spec::Literal::Date64 {
+            milliseconds: *v,
+        })),
+        ScalarValue::TimestampMicrosecond(v, tz) => {
+            Ok(spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
+                microseconds: *v,
+                timestamp_type: if tz.is_some() {
+                    spec::TimestampType::WithLocalTimeZone
+                } else {
+                    spec::TimestampType::WithoutTimeZone
+                },
+            }))
+        }
+        ScalarValue::Decimal128(v, precision, scale) => {
+            Ok(spec::Expr::Literal(spec::Literal::Decimal128 {
+                precision: *precision,
+                scale: *scale,
+                value: *v,
+            }))
+        }
+        ScalarValue::Struct(struct_arr) => {
+            let mut arguments = Vec::with_capacity(struct_arr.num_columns() * 2);
+            for (field, col) in struct_arr.fields().iter().zip(struct_arr.columns().iter()) {
+                arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
+                    value: Some(field.name().clone()),
+                }));
+                let elem_scalar = ScalarValue::try_from_array(col.as_ref(), 0)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                arguments.push(scalar_value_to_spec_expr(&elem_scalar)?);
+            }
+            Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::bare("named_struct"),
+                arguments,
+                named_arguments: Vec::new(),
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            }))
+        }
+        ScalarValue::List(list_arr) => {
+            let values = list_arr.value(0);
+            let mut arguments = Vec::with_capacity(values.len());
+            for i in 0..values.len() {
+                let elem_scalar = ScalarValue::try_from_array(values.as_ref(), i)
+                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                arguments.push(scalar_value_to_spec_expr(&elem_scalar)?);
+            }
+            Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::bare("array"),
+                arguments,
+                named_arguments: Vec::new(),
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            }))
+        }
+        _ => Err(PlanServiceError::Unsupported(format!(
+            "unsupported typed default literal: {value:?}"
+        ))),
     }
 }
 
@@ -356,6 +493,11 @@ fn resolve_target_default_expr(
     let Some(col) = col else {
         return Ok(spec::Expr::Literal(spec::Literal::Null));
     };
+    let features =
+        sail_common_datafusion::column_features::ColumnFeatures::from_metadata_map(&col.metadata);
+    if let Ok(Some(default_val)) = features.current_default_value() {
+        return scalar_value_to_spec_expr(&default_val);
+    }
     if let Some(default_sql) = &col.default {
         let ast = sail_sql_analyzer::parser::parse_expression(default_sql).map_err(|e| {
             PlanServiceError::InvalidInput(format!(
@@ -423,6 +565,11 @@ fn replace_defaults_in_query_plan(
             for row in rows.iter_mut() {
                 for (slot_idx, expr) in row.iter_mut().enumerate() {
                     if expr_has_default_value(expr) {
+                        if !expr_is_standalone_default(expr) {
+                            return Err(PlanServiceError::InvalidInput(
+                                "DEFAULT must be a standalone INSERT value".to_string(),
+                            ));
+                        }
                         let target = map_slot_to_target_column(
                             slot_idx,
                             target_columns,
@@ -438,6 +585,11 @@ fn replace_defaults_in_query_plan(
         spec::QueryNode::Project { input, expressions } => {
             for (slot_idx, expr) in expressions.iter_mut().enumerate() {
                 if expr_has_default_value(expr) {
+                    if !expr_is_standalone_default(expr) {
+                        return Err(PlanServiceError::InvalidInput(
+                            "DEFAULT must be a standalone INSERT value".to_string(),
+                        ));
+                    }
                     let target = map_slot_to_target_column(
                         slot_idx,
                         target_columns,

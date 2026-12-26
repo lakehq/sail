@@ -266,20 +266,63 @@ pub async fn resolve_command_action(
             CommandEffect::SessionState,
         )?,
         spec::CommandNode::CreateView { view, definition } => {
-            let columns = definition
-                .columns
-                .as_ref()
-                .map(|cols| {
-                    cols.iter()
-                        .map(|c| CreateViewColumnOptions {
-                            name: c.name.clone(),
-                            data_type: arrow_schema::DataType::Null,
-                            nullable: true,
-                            comment: c.comment.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let query_plan = spec::Plan::Query((*definition.input).clone());
+            let (analyzed, _) = Box::pin(crate::compile::analyze_spec(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &query_plan,
+            ))
+            .await?;
+            let g = analyzed.graph();
+            let sail_plan_core::graph::PlanRoot::Relation(root) = g.root() else {
+                return Err(PlanServiceError::InvalidInput(
+                    "CREATE VIEW query did not analyze to relation".to_string(),
+                ));
+            };
+            let rel = g.relation(root).ok_or_else(|| {
+                PlanServiceError::InvalidInput("CREATE VIEW query relation missing".to_string())
+            })?;
+            let sail_plan_core::graph::Deferred::Ready(rel_schema) = &rel.schema else {
+                return Err(PlanServiceError::InvalidInput(
+                    "CREATE VIEW query schema not ready".to_string(),
+                ));
+            };
+            let arrow_schema = sail_plan_backend::arrow::relation_schema_to_arrow(
+                g.symbols(),
+                g.data_types(),
+                rel_schema,
+            )?;
+            let columns = if let Some(cols) = definition.columns.as_ref() {
+                let field_count = arrow_schema.fields().len();
+                if cols.len() != field_count {
+                    return Err(PlanServiceError::InvalidInput(format!(
+                        "CREATE VIEW column list has {} columns, but the query produces {} columns",
+                        cols.len(),
+                        field_count
+                    )));
+                }
+                cols.iter()
+                    .zip(arrow_schema.fields().iter())
+                    .map(|(c, field)| CreateViewColumnOptions {
+                        name: c.name.clone(),
+                        data_type: field.data_type().clone(),
+                        nullable: field.is_nullable(),
+                        comment: c.comment.clone(),
+                    })
+                    .collect()
+            } else {
+                arrow_schema
+                    .fields()
+                    .iter()
+                    .map(|field| CreateViewColumnOptions {
+                        name: field.name().clone(),
+                        data_type: field.data_type().clone(),
+                        nullable: field.is_nullable(),
+                        comment: None,
+                    })
+                    .collect()
+            };
             catalog_builder(
                 context,
                 CatalogCommand::CreateView {
@@ -463,6 +506,7 @@ pub async fn resolve_command_action(
                     context: context.clone(),
                     path: delta_path.to_string(),
                     columns,
+                    comment: definition.comment.clone(),
                     mode: definition.mode,
                     partition_by,
                     properties,
@@ -517,6 +561,7 @@ pub async fn resolve_command_action(
         } => {
             let schema = bool_result_schema();
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(CreateTableLikeBuilder {
+                context: context.clone(),
                 table: table.clone(),
                 source: source.clone(),
                 definition: definition.clone(),
@@ -630,7 +675,14 @@ pub async fn resolve_command_action(
             }
             match manager.get_table_or_view(&reference).await {
                 Ok(status) => match &status.kind {
-                    TableKind::Table { format, .. } => {
+                    TableKind::Table {
+                        format,
+                        columns,
+                        partition_by,
+                        properties,
+                        is_external,
+                        ..
+                    } => {
                         if registry
                             .get_lake_source(&format.to_ascii_lowercase())
                             .is_ok()
@@ -644,13 +696,27 @@ pub async fn resolve_command_action(
                             )
                             .await?
                         } else {
-                            let partition_specs = partition
-                                .iter()
-                                .map(|(ident, expr)| {
-                                    let val = expr.as_ref().and_then(extract_literal_string);
-                                    (ident.as_ref().to_string(), val)
-                                })
-                                .collect();
+                            let partition_specs = if partition.is_empty() {
+                                Vec::new()
+                            } else {
+                                if *is_external {
+                                    return Err(PlanServiceError::Unsupported(format!(
+                                        "[CANNOT_TRUNCATE_EXTERNAL_TABLE] Operation not allowed: TRUNCATE TABLE on external tables: `{}`.",
+                                        status.name
+                                    )));
+                                }
+                                resolve_file_truncate_partition(
+                                    context,
+                                    config,
+                                    Arc::clone(&kernels),
+                                    &status.name,
+                                    columns,
+                                    partition_by,
+                                    properties,
+                                    partition,
+                                )
+                                .await?
+                            };
                             catalog_builder(
                                 context,
                                 CatalogCommand::TruncateTable {
@@ -818,7 +884,7 @@ pub async fn resolve_command_action(
         spec::CommandNode::ShowTableExtended { database, pattern } => catalog_builder(
             context,
             CatalogCommand::ShowTableExtended {
-                redaction: Default::default(),
+                redaction: config.property_redaction.clone(),
                 database: database.clone().map(Into::into).unwrap_or_default(),
                 pattern: pattern.clone(),
             },
@@ -828,7 +894,7 @@ pub async fn resolve_command_action(
             context,
             CatalogCommand::ShowCreateTable {
                 case_sensitive: config.case_sensitive,
-                redaction: Default::default(),
+                redaction: config.property_redaction.clone(),
                 table: table.clone().into(),
                 as_serde: *as_serde,
             },
@@ -842,7 +908,7 @@ pub async fn resolve_command_action(
         } => catalog_builder(
             context,
             CatalogCommand::DescribeTable {
-                redaction: Default::default(),
+                redaction: config.property_redaction.clone(),
                 table: table.clone().into(),
                 extended: *extended,
             },
@@ -1513,10 +1579,23 @@ fn convert_partition_columns(
 }
 
 fn parse_partition_expr(expr: &spec::Expr) -> Option<CatalogPartitionField> {
+    let join_parts = |name: &spec::ObjectName| -> Option<String> {
+        if name.parts().is_empty() {
+            None
+        } else {
+            Some(
+                name.parts()
+                    .iter()
+                    .map(|p| p.as_ref())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            )
+        }
+    };
     match expr {
         spec::Expr::UnresolvedAttribute { name, .. } => {
-            name.parts().last().map(|p| CatalogPartitionField {
-                column: p.as_ref().to_string(),
+            join_parts(name).map(|column| CatalogPartitionField {
+                column,
                 transform: None,
             })
         }
@@ -1528,9 +1607,7 @@ fn parse_partition_expr(expr: &spec::Expr) -> Option<CatalogPartitionField> {
                 .as_ref()
                 .to_ascii_lowercase();
             let extract_col = |e: &spec::Expr| match e {
-                spec::Expr::UnresolvedAttribute { name, .. } => {
-                    name.parts().last().map(|p| p.as_ref().to_string())
-                }
+                spec::Expr::UnresolvedAttribute { name, .. } => join_parts(name),
                 _ => None,
             };
             let extract_u32 = |e: &spec::Expr| match e {
@@ -3410,6 +3487,7 @@ impl ExecutionPlan for ShowTablePropertiesExec {
 }
 
 struct CreateTableLikeBuilder {
+    context: SessionContext,
     table: spec::ObjectName,
     source: spec::ObjectName,
     definition: spec::TableDefinition,
@@ -3424,6 +3502,7 @@ impl PinnedPlanBuilder for CreateTableLikeBuilder {
         _state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(CreateTableLikeExec::new(
+            self.context.clone(),
             self.table.clone(),
             self.source.clone(),
             self.definition.clone(),
@@ -3432,8 +3511,8 @@ impl PinnedPlanBuilder for CreateTableLikeBuilder {
     }
 }
 
-#[derive(Debug)]
 struct CreateTableLikeExec {
+    session_ctx: SessionContext,
     table: spec::ObjectName,
     source: spec::ObjectName,
     definition: spec::TableDefinition,
@@ -3442,8 +3521,18 @@ struct CreateTableLikeExec {
     plan_properties: Arc<PlanProperties>,
 }
 
+impl std::fmt::Debug for CreateTableLikeExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateTableLikeExec")
+            .field("table", &self.table)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
 impl CreateTableLikeExec {
     fn new(
+        session_ctx: SessionContext,
         table: spec::ObjectName,
         source: spec::ObjectName,
         definition: spec::TableDefinition,
@@ -3457,6 +3546,7 @@ impl CreateTableLikeExec {
             Boundedness::Bounded,
         ));
         Self {
+            session_ctx,
             table,
             source,
             definition,
@@ -3509,6 +3599,7 @@ impl ExecutionPlan for CreateTableLikeExec {
         _partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        let session_ctx = self.session_ctx.clone();
         let table = self.table.clone();
         let source = self.source.clone();
         let definition = self.definition.clone();
@@ -3662,14 +3753,59 @@ impl ExecutionPlan for CreateTableLikeExec {
                 })
                 .collect();
 
+            let mut properties = inherited_properties;
+            properties.extend(definition.properties);
+            if let Some(delta_path) = manager
+                .delta_table_path(table.parts())
+                .await
+                .map_err(|e| DataFusionError::Execution(e.to_string()))?
+            {
+                if definition.location.is_some() {
+                    return Err(DataFusionError::Plan(
+                        "Cannot specify LOCATION when creating a path-based Delta table"
+                            .to_string(),
+                    ));
+                }
+                if !format.eq_ignore_ascii_case("delta") {
+                    return Err(DataFusionError::Plan(format!(
+                        "Path-based Delta table requires USING DELTA, got `{format}`"
+                    )));
+                }
+                if !source_constraints.is_empty() {
+                    return Err(DataFusionError::NotImplemented(
+                        "CONSTRAINTS in path-based Delta CREATE TABLE statement".to_string(),
+                    ));
+                }
+                if let Some(c) = comment {
+                    properties.push(("comment".to_string(), c));
+                }
+                let builder = CreateDeltaPathTableBuilder {
+                    context: session_ctx.clone(),
+                    path: delta_path.to_string(),
+                    columns,
+                    comment: None,
+                    mode: definition.mode,
+                    partition_by: source_partition_by,
+                    properties,
+                    options: definition.options,
+                };
+                let state = session_ctx.state();
+                let writer = builder
+                    .build(Vec::new(), &state)
+                    .await
+                    .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                let mut stream = execute_stream(writer, Arc::clone(&context))?;
+                while stream.try_next().await?.is_some() {}
+                let batch = RecordBatch::try_new(
+                    output_schema,
+                    vec![Arc::new(BooleanArray::from(vec![true]))],
+                )?;
+                return Ok(batch);
+            }
             let is_external = definition.external
                 || spec::has_path_or_location(definition.location.as_deref(), &definition.options);
             let (resolved_loc, _reservation) = match definition.location.clone() {
-                Some(loc) => (
-                    normalize_table_location_url(&loc)
-                        .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-                    None,
-                ),
+                Some(loc) => (loc, None),
                 None => resolve_default_table_location_with_reservation(
                     manager.as_ref(),
                     &config,
@@ -3680,8 +3816,6 @@ impl ExecutionPlan for CreateTableLikeExec {
             };
             let location = Some(resolved_loc);
 
-            let mut properties = inherited_properties;
-            properties.extend(definition.properties);
             properties.extend(
                 definition
                     .options
@@ -3776,6 +3910,7 @@ struct CreateDeltaPathTableBuilder {
     context: SessionContext,
     path: String,
     columns: Vec<CreateTableColumnOptions>,
+    comment: Option<String>,
     mode: spec::CreateTableMode,
     partition_by: Vec<CatalogPartitionField>,
     properties: Vec<(String, String)>,
@@ -3827,6 +3962,10 @@ impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
                 SinkMode::Overwrite
             }
         };
+        let mut properties = self.properties.clone();
+        if let Some(comment) = &self.comment {
+            properties.push(("comment".to_string(), comment.clone()));
+        }
         let writer = build_streaming_writer(
             &self.context,
             state,
@@ -3835,7 +3974,7 @@ impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
             "delta".to_string(),
             self.path.clone(),
             sink_mode,
-            self.properties.clone(),
+            properties,
             self.options.clone(),
             self.partition_by.clone(),
             None,
@@ -8279,10 +8418,11 @@ async fn eval_static_partition_scalar(
             | arrow_schema::DataType::Float64
     ) && text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
     {
+        let ansi = config.store_assignment_policy != crate::config::StoreAssignmentPolicy::Legacy;
         return sail_data_source::listing::cast_catalog_partition_value(
             text,
             target_field.data_type(),
-            true,
+            ansi,
             &config.session_timezone,
         );
     }
@@ -8883,7 +9023,14 @@ impl PinnedPlanBuilder for DeltaAddCheckConstraintBuilder {
 }
 
 fn is_column_omittable(col: &TableColumnStatus) -> bool {
-    col.generated_always_as.is_some() || col.identity.is_some() || col.default.is_some()
+    col.generated_always_as.is_some()
+        || col.identity.is_some()
+        || col.default.is_some()
+        || ColumnFeatures::from_metadata_map(&col.metadata)
+            .current_default_value()
+            .ok()
+            .flatten()
+            .is_some()
 }
 
 /// Aligns, renames, and casts streaming input columns to match the target table schema
@@ -9360,6 +9507,11 @@ async fn eval_omitted_column_physical_expr(
     target: &TableColumnStatus,
     input_schema: &arrow_schema::Schema,
 ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
+    if let Some(default_val) =
+        ColumnFeatures::from_metadata_map(&target.metadata).current_default_value()?
+    {
+        return Ok(Arc::new(Literal::new(default_val)));
+    }
     if let Some(default_sql) = target.default.as_deref() {
         let ast = sail_sql_analyzer::parser::parse_expression(default_sql)
             .map_err(|e| DataFusionError::Plan(format!("invalid default expression: {e}")))?;
@@ -9692,6 +9844,239 @@ async fn align_delta_save_as_table_input(
     )
     .await?;
     Ok((final_plan, identity_columns_to_track))
+}
+
+pub(crate) async fn resolve_truncate_partition_scalar(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    value_expr: &spec::Expr,
+    field: &arrow_schema::Field,
+    is_listing: bool,
+) -> PlanServiceResult<ScalarValue> {
+    let empty_schema = Arc::new(arrow_schema::Schema::empty());
+    let df_expr = crate::services::dml::resolve_row_level_expr(
+        context,
+        config,
+        kernels,
+        value_expr,
+        &empty_schema,
+        None,
+        None,
+    )
+    .await?;
+    let df_schema = datafusion_common::DFSchema::empty();
+    let phys = context
+        .state()
+        .create_physical_expr(df_expr, &df_schema)
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    let one_row = RecordBatch::new_empty(Arc::clone(&empty_schema));
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::clone(&empty_schema),
+        Vec::new(),
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)),
+    )
+    .unwrap_or(one_row);
+    let evaluated = phys
+        .evaluate(&one_row)
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    let raw_scalar = match evaluated {
+        datafusion_expr::ColumnarValue::Scalar(s) => s,
+        datafusion_expr::ColumnarValue::Array(arr) => ScalarValue::try_from_array(arr.as_ref(), 0)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
+    };
+    if is_listing && raw_scalar.try_as_str() == Some(Some("")) {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "static partition column {} cannot have an empty string value",
+            field.name()
+        )));
+    }
+    let legacy = config.store_assignment_policy == crate::config::StoreAssignmentPolicy::Legacy;
+    let use_catalog_cast = |ty: &arrow_schema::DataType| {
+        matches!(
+            ty,
+            arrow_schema::DataType::Boolean
+                | arrow_schema::DataType::Float32
+                | arrow_schema::DataType::Float64
+                | arrow_schema::DataType::Date32
+                | arrow_schema::DataType::Time32(_)
+                | arrow_schema::DataType::Time64(_)
+                | arrow_schema::DataType::Timestamp(_, _)
+        ) || ty.is_signed_integer()
+            || ty.is_decimal()
+    };
+    let coerced = match (field.data_type(), raw_scalar) {
+        (ty, ScalarValue::Utf8(Some(text)))
+            if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
+                && use_catalog_cast(ty) =>
+        {
+            sail_data_source::listing::cast_catalog_partition_value(
+                text,
+                ty,
+                !legacy,
+                &config.session_timezone,
+            )
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+        }
+        (ty, ScalarValue::Utf8View(Some(text)))
+            if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
+                && use_catalog_cast(ty) =>
+        {
+            sail_data_source::listing::cast_catalog_partition_value(
+                text,
+                ty,
+                !legacy,
+                &config.session_timezone,
+            )
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+        }
+        (ty, ScalarValue::LargeUtf8(Some(text)))
+            if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME
+                && use_catalog_cast(ty) =>
+        {
+            sail_data_source::listing::cast_catalog_partition_value(
+                text,
+                ty,
+                !legacy,
+                &config.session_timezone,
+            )
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+        }
+        (
+            arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth)
+            | arrow_schema::DataType::Duration(arrow_schema::TimeUnit::Microsecond),
+            ScalarValue::Utf8(Some(text))
+            | ScalarValue::Utf8View(Some(text))
+            | ScalarValue::LargeUtf8(Some(text)),
+        ) if text != sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME => {
+            sail_data_source::listing::cast_interval_partition_value(&text, field)
+                .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?
+        }
+        (_, other) => other,
+    };
+    if coerced.is_null() {
+        return ScalarValue::try_from(field.data_type())
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string()));
+    }
+    if coerced.data_type() == *field.data_type() {
+        return Ok(coerced);
+    }
+    let lit_expr: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(coerced));
+    let casted = build_physical_cast(
+        lit_expr,
+        field,
+        false,
+        true,
+        &config.session_timezone,
+        empty_schema.as_ref(),
+    )
+    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    let eval_cast = casted
+        .evaluate(&one_row)
+        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+    match eval_cast {
+        datafusion_expr::ColumnarValue::Scalar(s) => Ok(s),
+        datafusion_expr::ColumnarValue::Array(arr) => ScalarValue::try_from_array(arr.as_ref(), 0)
+            .map_err(|e| PlanServiceError::InvalidInput(e.to_string())),
+    }
+}
+
+async fn resolve_file_truncate_partition(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    table_name: &str,
+    columns: &[TableColumnStatus],
+    partition_by: &[CatalogPartitionField],
+    properties: &[(String, String)],
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+) -> PlanServiceResult<Vec<(String, Option<String>)>> {
+    if partition_by.is_empty() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "Operation not allowed: TRUNCATE TABLE on a non-partitioned table `{table_name}` with a partition spec."
+        )));
+    }
+    let matches_col = |left: &str, right: &str| {
+        left == right || (!config.case_sensitive && spark_case_insensitive_name_eq(left, right))
+    };
+    let partition_time_zone = properties
+        .iter()
+        .rev()
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("option.timeZone")
+                .then_some(v.as_str())
+        })
+        .unwrap_or(&config.session_timezone);
+    let mut seen = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(partition.len());
+    for (name, value) in partition {
+        let req_name = name.as_ref();
+        let mut part_matches = partition_by
+            .iter()
+            .filter(|f| matches_col(&f.column, req_name));
+        let Some(part_field) = part_matches.next() else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "`{req_name}` is not a valid partition column in table `{table_name}`."
+            )));
+        };
+        if part_matches.next().is_some() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "ambiguous partition column `{req_name}`"
+            )));
+        }
+        if !seen.insert(part_field.column.as_str()) {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "duplicate partition column `{}` in TRUNCATE TABLE PARTITION",
+                part_field.column
+            )));
+        }
+        let Some(value_expr) = value else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
+                part_field.column
+            )));
+        };
+        let mut col_matches = columns
+            .iter()
+            .filter(|c| matches_col(&c.name, &part_field.column));
+        let Some(col_status) = col_matches.next() else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "partition column `{}` missing from table schema",
+                part_field.column
+            )));
+        };
+        if col_matches.next().is_some() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "ambiguous partition column `{}`",
+                part_field.column
+            )));
+        }
+        let field = col_status.field();
+        let scalar = resolve_truncate_partition_scalar(
+            context,
+            config,
+            Arc::clone(&kernels),
+            value_expr,
+            &field,
+            true,
+        )
+        .await?;
+        let hive_val = if scalar.is_null() {
+            None
+        } else {
+            Some(
+                format_partition_scalar_value(
+                    &field,
+                    &scalar,
+                    Some(partition_time_zone),
+                    config.ansi_mode,
+                )
+                .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?,
+            )
+        };
+        resolved.push((part_field.column.clone(), hive_val));
+    }
+    Ok(resolved)
 }
 
 /// Looks up target columns (including storage default/identity metadata when available) for an

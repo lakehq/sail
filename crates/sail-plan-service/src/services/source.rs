@@ -96,33 +96,57 @@ pub async fn resolve_source_request(
                 .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>();
-            if !path_option.is_empty() {
+            if format == "iceberg" {
+                if attachments
+                    .data_source_schemas
+                    .contains_key(&request.site.0)
+                {
+                    return Err(PlanServiceError::Unsupported(
+                        "iceberg does not support user specified schema".to_string(),
+                    ));
+                }
+                if let Some(first) = path_option.first() {
+                    if path_option.iter().skip(1).any(|v| v != first) {
+                        return Err(PlanServiceError::InvalidInput(
+                            "Conflicting case-insensitive path options".to_string(),
+                        ));
+                    }
+                    if !paths.is_empty() {
+                        return Err(PlanServiceError::InvalidInput(
+                            "Cannot specify both a path option and load paths".to_string(),
+                        ));
+                    }
+                    paths.push(first.clone());
+                    options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+                }
+                if let [path] = paths.as_slice()
+                    && !path.contains(['/', '\\'])
+                    && !looks_like_url(path)
+                {
+                    let ast_name = sail_sql_analyzer::parser::parse_object_name(path)
+                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                    let spec_name = sail_sql_analyzer::expression::from_ast_object_name(ast_name)
+                        .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                    let name = spec_name
+                        .parts()
+                        .iter()
+                        .map(|p| p.as_ref().to_string())
+                        .collect::<Vec<_>>();
+                    return resolution
+                        .resolve_named_table(
+                            registry,
+                            attachments,
+                            name,
+                            options,
+                            Some(format.as_str()),
+                        )
+                        .await;
+                }
+            } else if !path_option.is_empty() {
                 if paths.is_empty() {
                     paths.push(path_option[0].clone());
                 }
                 options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
-            }
-            if format == "iceberg"
-                && let [path] = paths.as_slice()
-                && !path.contains(['/', '\\'])
-                && !looks_like_url(path)
-                && let Ok(ast_name) = sail_sql_analyzer::parser::parse_object_name(path)
-                && let Ok(spec_name) = sail_sql_analyzer::expression::from_ast_object_name(ast_name)
-            {
-                let name = spec_name
-                    .parts()
-                    .iter()
-                    .map(|p| p.as_ref().to_string())
-                    .collect::<Vec<_>>();
-                return resolution
-                    .resolve_named_table(
-                        registry,
-                        attachments,
-                        name,
-                        options,
-                        Some(format.as_str()),
-                    )
-                    .await;
             }
             let explicit_schema = attachments
                 .data_source_schemas
@@ -1185,16 +1209,19 @@ impl SourceResolutionContext<'_> {
         catalog_manager: &CatalogManager,
         attachments: &mut TranslationAttachments,
         parts: &[String],
+        catalog_tables_only: bool,
     ) -> Result<(TableStatus, Option<LakehouseResolvedTable>), CatalogError> {
-        if let Some(cached) = attachments.catalog_lookup_cache.get(parts) {
-            return Ok(cached.clone());
-        }
-        if let Some(view) = catalog_manager.find_temporary_view(parts).await? {
-            let entry = (view, None);
-            attachments
-                .catalog_lookup_cache
-                .insert(parts.to_vec(), entry.clone());
-            return Ok(entry);
+        if !catalog_tables_only {
+            if let Some(cached) = attachments.catalog_lookup_cache.get(parts) {
+                return Ok(cached.clone());
+            }
+            if let Some(view) = catalog_manager.find_temporary_view(parts).await? {
+                let entry = (view, None);
+                attachments
+                    .catalog_lookup_cache
+                    .insert(parts.to_vec(), entry.clone());
+                return Ok(entry);
+            }
         }
         let (default_catalog, default_database) = match &attachments.statement_default_database {
             Some(pair) => pair.clone(),
@@ -1221,10 +1248,14 @@ impl SourceResolutionContext<'_> {
             2 => vec![default_catalog, parts[0].clone(), parts[1].clone()],
             _ => parts.to_vec(),
         };
-        if let Some(cached) = attachments.catalog_lookup_cache.get(&fqn).cloned() {
-            attachments
-                .catalog_lookup_cache
-                .insert(parts.to_vec(), cached.clone());
+        if let Some(cached) = attachments.catalog_lookup_cache.get(&fqn).cloned()
+            && (!catalog_tables_only || matches!(cached.0.kind, TableKind::Table { .. }))
+        {
+            if !catalog_tables_only {
+                attachments
+                    .catalog_lookup_cache
+                    .insert(parts.to_vec(), cached.clone());
+            }
             return Ok(cached);
         }
         let request = ResolveLakehouseTableRequest {
@@ -1233,10 +1264,17 @@ impl SourceResolutionContext<'_> {
             requested_format: None,
             options: Vec::new(),
         };
-        let result = match catalog_manager
-            .get_catalog_lakehouse_table_or_view(&fqn, request.clone())
-            .await
-        {
+        let lookup_result = if catalog_tables_only {
+            catalog_manager
+                .get_lakehouse_table(&fqn, request.clone())
+                .await
+                .map(|(status, resolved)| (status, Some(resolved)))
+        } else {
+            catalog_manager
+                .get_catalog_lakehouse_table_or_view(&fqn, request.clone())
+                .await
+        };
+        let result = match lookup_result {
             Ok(found) => Ok(found),
             Err(
                 orig_err @ (CatalogError::NotFound(_, _)
@@ -1259,9 +1297,11 @@ impl SourceResolutionContext<'_> {
             Err(other) => Err(other),
         }?;
         attachments.catalog_lookup_cache.insert(fqn, result.clone());
-        attachments
-            .catalog_lookup_cache
-            .insert(parts.to_vec(), result.clone());
+        if !catalog_tables_only {
+            attachments
+                .catalog_lookup_cache
+                .insert(parts.to_vec(), result.clone());
+        }
         Ok(result)
     }
 
@@ -1274,7 +1314,10 @@ impl SourceResolutionContext<'_> {
         format_required: Option<&str>,
     ) -> PlanServiceResult<ResolvedSourcePayload> {
         let catalog_manager = self.context.extension::<CatalogManager>()?;
-        let lookup = Self::lookup_catalog_object(&catalog_manager, attachments, &parts).await;
+        let catalog_tables_only = format_required.is_some();
+        let lookup =
+            Self::lookup_catalog_object(&catalog_manager, attachments, &parts, catalog_tables_only)
+                .await;
         let ((status, resolved), lake_relation) = match lookup {
             Ok(found) => (found, None),
             Err(error @ CatalogError::NotFound(_, _))
@@ -1286,21 +1329,25 @@ impl SourceResolutionContext<'_> {
                 if base_parts.is_empty() {
                     return Err(error.into());
                 }
-                let base_lookup =
-                    match Self::lookup_catalog_object(&catalog_manager, attachments, base_parts)
-                        .await
-                    {
-                        Ok(found) => found,
-                        Err(
-                            CatalogError::NotFound(_, _)
-                            | CatalogError::NotSupported(_)
-                            | CatalogError::InvalidNamespace(_)
-                            | CatalogError::InvalidArgument(_),
-                        ) => {
-                            return Err(error.into());
-                        }
-                        Err(base_error) => return Err(base_error.into()),
-                    };
+                let base_lookup = match Self::lookup_catalog_object(
+                    &catalog_manager,
+                    attachments,
+                    base_parts,
+                    catalog_tables_only,
+                )
+                .await
+                {
+                    Ok(found) => found,
+                    Err(
+                        CatalogError::NotFound(_, _)
+                        | CatalogError::NotSupported(_)
+                        | CatalogError::InvalidNamespace(_)
+                        | CatalogError::InvalidArgument(_),
+                    ) => {
+                        return Err(error.into());
+                    }
+                    Err(base_error) => return Err(base_error.into()),
+                };
                 let TableKind::Table { format, .. } = &base_lookup.0.kind else {
                     return Err(error.into());
                 };
@@ -1325,11 +1372,11 @@ impl SourceResolutionContext<'_> {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Some(required) = format_required
-            && let TableKind::Table { format, .. } = &status.kind
-            && !format.eq_ignore_ascii_case(required)
-        {
-            return Err(not_format_table_error(&parts.join("."), required));
+        if let Some(required) = format_required {
+            match &status.kind {
+                TableKind::Table { format, .. } if format.eq_ignore_ascii_case(required) => {}
+                _ => return Err(not_format_table_error(&parts.join("."), required)),
+            }
         }
         self.resolve_catalog_table_status(
             registry,
@@ -1648,7 +1695,7 @@ impl SourceResolutionContext<'_> {
         let (current_schema, table_display) = if let Some(fqn) = &captured.table_name {
             let table_display = quote_names(fqn);
             let (table_status, resolved) =
-                Self::lookup_catalog_object(catalog_manager, attachments, fqn)
+                Self::lookup_catalog_object(catalog_manager, attachments, fqn, false)
                     .await
                     .map_err(|err| match err {
                         CatalogError::NotFound(_, _) => PlanServiceError::InvalidInput(format!(

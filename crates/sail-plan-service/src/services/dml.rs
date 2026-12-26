@@ -282,9 +282,10 @@ pub(crate) async fn resolve_update(
         config.case_sensitive,
     )?;
 
+    let target_df_schema = DFSchema::try_from(resolved.schema.as_ref().clone())?;
     let mut resolved_assignments = Vec::with_capacity(normalized_assignments.len());
     for (target_col, effective_expr) in normalized_assignments {
-        let val = resolve_row_level_expr(
+        let mut val = resolve_row_level_expr(
             context,
             config,
             Arc::clone(&kernels),
@@ -294,6 +295,41 @@ pub(crate) async fn resolve_update(
             table_leaf,
         )
         .await?;
+        if let Some(target_field) = resolved.schema.fields().iter().find(|f| {
+            if config.case_sensitive {
+                f.name() == &target_col
+            } else {
+                f.name().eq_ignore_ascii_case(&target_col)
+            }
+        }) && let Ok(val_type) = val.get_type(&target_df_schema)
+        {
+            match (val_type, target_field.data_type()) {
+                (DataType::Timestamp(_, Some(_)), DataType::Timestamp(unit, None)) => {
+                    let local =
+                        sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_ntz(
+                            val,
+                            &config.session_timezone,
+                            false,
+                        );
+                    val = if *unit == arrow_schema::TimeUnit::Microsecond {
+                        local
+                    } else {
+                        datafusion_expr::cast(local, target_field.data_type().clone())
+                    };
+                }
+                (
+                    DataType::Timestamp(_, None),
+                    DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(_)),
+                ) => {
+                    let tz: Arc<str> = Arc::from(config.session_timezone.as_str());
+                    val =
+                        sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz(
+                            val, &tz, false,
+                        );
+                }
+                _ => {}
+            }
+        }
         resolved_assignments.push(UpdateAssignment {
             column: target_col,
             value: val,
@@ -640,41 +676,25 @@ pub(crate) async fn resolve_truncate_lake_table(
                 part_field.column
             )));
         };
-        let target_parts: Vec<spec::Identifier> = part_field
-            .column
-            .split('.')
-            .map(spec::Identifier::from)
-            .collect();
-        let col_spec = spec::Expr::UnresolvedAttribute {
-            name: spec::ObjectName::from(target_parts),
-            plan_id: None,
-            is_metadata_column: false,
-        };
-        let cmp_spec = if matches!(value_expr, spec::Expr::Literal(spec::Literal::Null)) {
-            spec::Expr::IsNull(Box::new(col_spec))
-        } else {
-            spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare("="),
-                arguments: vec![col_spec, value_expr.clone()],
-                named_arguments: Vec::new(),
-                is_distinct: false,
-                is_user_defined_function: false,
-                is_internal: None,
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            })
-        };
-        let pred = resolve_row_level_expr(
+        let (col_expr, leaf_field) = resolve_lakehouse_truncate_partition_column(
+            resolved.schema.as_ref(),
+            &part_field.column,
+            config.case_sensitive,
+        )?;
+        let scalar = crate::services::command::resolve_truncate_partition_scalar(
             context,
             config,
             Arc::clone(&kernels),
-            &cmp_spec,
-            &resolved.schema,
-            None,
-            table.parts().last().map(AsRef::as_ref),
+            value_expr,
+            leaf_field.as_ref(),
+            false,
         )
         .await?;
+        let pred = if scalar.is_null() {
+            col_expr.is_null()
+        } else {
+            col_expr.eq(datafusion_expr::lit(scalar))
+        };
         predicates.push(pred);
     }
     let combined = predicates
@@ -698,6 +718,85 @@ pub(crate) async fn resolve_truncate_lake_table(
         empty_output: true,
     });
     Ok((output_schema, CommandEffect::DataPublication, builder))
+}
+
+fn resolve_lakehouse_truncate_partition_column(
+    schema: &arrow_schema::Schema,
+    column_name: &str,
+    case_sensitive: bool,
+) -> PlanServiceResult<(datafusion_expr::Expr, Arc<arrow_schema::Field>)> {
+    let matches_col = |left: &str, right: &str| {
+        left == right
+            || (!case_sensitive
+                && sail_common::utils::string::spark_case_insensitive_name_eq(left, right))
+    };
+    let mut top_matches = schema
+        .fields()
+        .iter()
+        .filter(|f| matches_col(f.name(), column_name));
+    if let Some(field) = top_matches.next() {
+        if top_matches.next().is_some() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "ambiguous partition column `{column_name}`"
+            )));
+        }
+        return Ok((
+            datafusion_expr::col(datafusion_common::Column::new_unqualified(field.name())),
+            Arc::clone(field),
+        ));
+    }
+    let mut segments = column_name.split('.');
+    let Some(root_name) = segments.next() else {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "partition column `{column_name}` missing from table schema"
+        )));
+    };
+    let rest: Vec<&str> = segments.collect();
+    if rest.is_empty() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "partition column `{column_name}` missing from table schema"
+        )));
+    }
+    let mut root_matches = schema
+        .fields()
+        .iter()
+        .filter(|f| matches_col(f.name(), root_name));
+    let Some(root_field) = root_matches.next() else {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "partition column `{column_name}` missing from table schema"
+        )));
+    };
+    if root_matches.next().is_some() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "ambiguous partition column `{column_name}`"
+        )));
+    }
+    let mut expr = datafusion_expr::col(datafusion_common::Column::new_unqualified(
+        root_field.name(),
+    ));
+    let mut current_field = Arc::clone(root_field);
+    for segment in rest {
+        let DataType::Struct(children) = current_field.data_type() else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "partition column `{column_name}` missing from table schema"
+            )));
+        };
+        let mut child_matches = children.iter().filter(|c| matches_col(c.name(), segment));
+        let Some(child) = child_matches.next() else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "partition column `{column_name}` missing from table schema"
+            )));
+        };
+        if child_matches.next().is_some() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "ambiguous partition column `{column_name}`"
+            )));
+        }
+        expr = datafusion::functions::core::get_field()
+            .call(vec![expr, datafusion_expr::lit(child.name().clone())]);
+        current_field = Arc::clone(child);
+    }
+    Ok((expr, current_field))
 }
 
 struct PhysicalDeleteBuilder {
@@ -844,6 +943,9 @@ fn resolve_default_column_spec_expr(
                 target_field.name()
             ))),
         };
+    }
+    if let Ok(Some(default_val)) = features.current_default_value() {
+        return crate::compile::scalar_value_to_spec_expr(&default_val);
     }
     if let Some(default_sql) = features.current_default() {
         let ast = sail_sql_analyzer::parser::parse_expression(&default_sql).map_err(|e| {
@@ -2846,6 +2948,12 @@ async fn collect_merge_changes(
                 }
                 continue;
             }
+            if spec_expr_contains_unshadowed_default(value, &scope_schemas, config.case_sensitive) {
+                return Err(PlanServiceError::InvalidInput(
+                    "DEFAULT can only be used as a standalone expression, not inside a complex expression"
+                        .to_string(),
+                ));
+            }
             let resolved_value = if is_insert {
                 resolve_merge_source_only_expr(
                     context,
@@ -3200,6 +3308,16 @@ async fn validate_initial_merge_reads(
                         config.case_sensitive,
                     ) {
                         continue;
+                    }
+                    if spec_expr_contains_unshadowed_default(
+                        value,
+                        &[initial_target.as_ref()],
+                        config.case_sensitive,
+                    ) {
+                        return Err(PlanServiceError::InvalidInput(
+                            "DEFAULT can only be used as a standalone expression, not inside a complex expression"
+                                .to_string(),
+                        ));
                     }
                     let disambig = disambiguate_target_only_merge_spec_expr(
                         value,
