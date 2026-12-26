@@ -155,6 +155,29 @@ Feature: from_avro decodes binary Avro datums into Spark SQL values
         | d          | tm | ts_ms                   | ts_us                      | lts_ms                  | lts_us                     | dec_pos | dec_neg | dec_wide | dec_fixed | uid                                  | dur                      | big_dec | bad_scale | too_small |
         | 2024-01-15 | 42 | 2024-01-15 12:30:45.123 | 2024-01-15 12:30:45.123456 | 2024-01-15 12:30:45.123 | 2024-01-15 12:30:45.123456 | 123.45  | -123.45 | 0.01     | 123.45    | 123E4567-E89B-12D3-A456-426614174000 | 010000000200000003000000 | CAFE    | CAFE      | 1234      |
 
+    Scenario Outline: from_avro ignores a logical type next to the Java property <property>
+      When query
+        """
+        SELECT typeof(v) AS type, v.id, hex(v.amount) AS amount, v.day, v.price FROM (
+          SELECT from_avro(X'02027F020201', '{"type":"record","name":"R","fields":[
+            {"name":"id","type":"int"},
+            {"name":"amount","type":{"type":"bytes","logicalType":"decimal","precision":2,"scale":1,"<property>":"x"}},
+            {"name":"day","type":{"type":"int","logicalType":"date","<property>":"x"}},
+            {"name":"price","type":{"type":"bytes","logicalType":"decimal","precision":2,"scale":1,"<property>":1}}
+          ]}', map('mode', 'PERMISSIVE')) AS v
+        )
+        """
+      Then query result
+        | type                                                    | id | amount | day | price |
+        | struct<id:int,amount:binary,day:int,price:decimal(2,1)> | 1  | 7F     | 1   | 0.1   |
+
+      Examples:
+        | property           |
+        | java-class         |
+        | java-key-class     |
+        | java-element-class |
+        | avro.java.string   |
+
     Scenario: from_avro timestamps support arithmetic with a session offset that includes seconds
       Given config spark.sql.session.timeZone = +05:30:45
       When query

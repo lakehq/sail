@@ -16,6 +16,13 @@ use super::spark_type::spark_data_type_from_avro;
 
 const SPARK_CATALYST_TYPE_PROP: &str = "spark.sql.catalyst.type";
 const SPARK_CATALYST_MAP_KEY_TYPE_PROP: &str = "spark.sql.catalyst.mapKey.type";
+/// Avro Java ignores the logical type of a schema that has one of these string properties.
+const JAVA_TYPE_PROPS: [&str; 4] = [
+    "java-class",
+    "java-key-class",
+    "java-element-class",
+    "avro.java.string",
+];
 const SPARK_MAX_DECIMAL_PRECISION: usize = 38;
 const WRAPPER_RECORD_NAME: &str = "__sail_avro_root";
 const NULL_RECORD_NAME: &str = "__sail_avro_null";
@@ -154,9 +161,13 @@ impl SchemaSanitizer {
                 }
                 // `arrow-avro` would decode a plain `long` with this property as a timestamp.
                 object.remove("arrowTimeUnit");
-                if object
-                    .get("logicalType")
-                    .is_some_and(|value| !value.is_string())
+                let has_java_type = JAVA_TYPE_PROPS
+                    .iter()
+                    .any(|property| object.get(*property).is_some_and(Value::is_string));
+                if has_java_type
+                    || object
+                        .get("logicalType")
+                        .is_some_and(|value| !value.is_string())
                 {
                     object.remove("logicalType");
                 }
