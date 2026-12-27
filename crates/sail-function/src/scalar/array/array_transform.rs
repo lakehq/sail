@@ -176,28 +176,34 @@ impl HigherOrderUDFImpl for ArrayTransform {
             })?
             .into_array(list_values.len())?;
 
+        let field = if !field.is_nullable() && transformed_values.null_count() > 0 {
+            Arc::new(field.as_ref().clone().with_nullable(true))
+        } else {
+            field
+        };
+
         let transformed_list = match list_array.data_type() {
             DataType::List(_) => {
                 let list = list_array.as_list::<i32>();
                 // `list_values` returns sliced values for a sliced list, so the
                 // offsets must be adjusted to stay valid.
                 let adjusted_offsets = adjust_offsets_for_slice(list);
-                Arc::new(ListArray::new(
+                Arc::new(ListArray::try_new(
                     field,
                     adjusted_offsets,
                     transformed_values,
                     list.nulls().cloned(),
-                )) as ArrayRef
+                )?) as ArrayRef
             }
             DataType::LargeList(_) => {
                 let large_list = list_array.as_list::<i64>();
                 let adjusted_offsets = adjust_offsets_for_slice(large_list);
-                Arc::new(LargeListArray::new(
+                Arc::new(LargeListArray::try_new(
                     field,
                     adjusted_offsets,
                     transformed_values,
                     large_list.nulls().cloned(),
-                ))
+                )?) as ArrayRef
             }
             other => exec_err!("{} expected list, got {other}", self.name())?,
         };

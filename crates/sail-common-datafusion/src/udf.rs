@@ -210,10 +210,49 @@ fn strip_columnar_metadata(value: ColumnarValue) -> Result<ColumnarValue> {
     relabel_columnar_to_type(value, &stripped)
 }
 
+fn unwrap_field_time_encodings(field: &FieldRef) -> FieldRef {
+    if !data_type_contains_time(field.data_type()) {
+        return Arc::clone(field);
+    }
+    let src_p = field_time_precision(field.as_ref());
+    let unwrapped_dt = unwrap_time_encodings(field.data_type());
+    let updated = field.as_ref().clone().with_data_type(unwrapped_dt);
+    Arc::new(match src_p {
+        Some(p) => field_with_time_precision(updated, p),
+        None => updated,
+    })
+}
+
+fn unwrap_time_encodings(dt: &DataType) -> DataType {
+    if !data_type_contains_time(dt) {
+        return dt.clone();
+    }
+    match dt {
+        DataType::Dictionary(_, inner) => unwrap_time_encodings(inner.as_ref()),
+        DataType::RunEndEncoded(_, values) => unwrap_time_encodings(values.data_type()),
+        DataType::List(f) => DataType::List(unwrap_field_time_encodings(f)),
+        DataType::LargeList(f) => DataType::LargeList(unwrap_field_time_encodings(f)),
+        DataType::FixedSizeList(f, n) => {
+            DataType::FixedSizeList(unwrap_field_time_encodings(f), *n)
+        }
+        DataType::ListView(f) => DataType::ListView(unwrap_field_time_encodings(f)),
+        DataType::LargeListView(f) => DataType::LargeListView(unwrap_field_time_encodings(f)),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(unwrap_field_time_encodings).collect())
+        }
+        DataType::Map(f, sorted) => DataType::Map(unwrap_field_time_encodings(f), *sorted),
+        other => other.clone(),
+    }
+}
+
 fn unify_resolved_candidate_types(candidates: &[DataType]) -> Option<DataType> {
-    let resolved = try_type_union_resolution(candidates).ok()?;
+    let normalized = candidates
+        .iter()
+        .map(unwrap_time_encodings)
+        .collect::<Vec<_>>();
+    let resolved = try_type_union_resolution(&normalized).ok()?;
     let first = resolved.into_iter().next()?;
-    Some(candidates.iter().fold(first, |acc, candidate| {
+    Some(normalized.iter().fold(first, |acc, candidate| {
         with_nested_nullability(acc, candidate)
     }))
 }
@@ -337,7 +376,10 @@ impl MetadataPreservingScalarUdf {
                 if let [lhs, rhs] = arg_types
                     && !lhs.is_null()
                     && !rhs.is_null()
-                    && let Some(common) = comparison_coercion(lhs, rhs)
+                    && let Some(common) = comparison_coercion(
+                        &unwrap_time_encodings(lhs),
+                        &unwrap_time_encodings(rhs),
+                    )
                 {
                     vec![common.clone(), common]
                 } else {

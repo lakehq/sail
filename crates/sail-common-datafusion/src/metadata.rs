@@ -370,6 +370,8 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
         .collect::<Vec<_>>();
     let mut common_time: Option<DataType> = None;
     let mut saw_distinct_unit = false;
+    let mut saw_encoded_time = false;
+    let mut non_null_time_count = 0usize;
     for f in fields.iter().flatten() {
         let dt = crate::data_type::unwrap_dictionary_and_ree(f.data_type());
         if !matches!(dt, DataType::Time32(_) | DataType::Time64(_)) {
@@ -377,6 +379,10 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
                 return arguments;
             }
             continue;
+        }
+        non_null_time_count += 1;
+        if f.data_type() != dt {
+            saw_encoded_time = true;
         }
         common_time = match common_time {
             None => Some(dt.clone()),
@@ -388,7 +394,8 @@ pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Ve
             }
         };
     }
-    let (Some(target_dt), true) = (common_time, saw_distinct_unit) else {
+    let needs_cast = saw_distinct_unit || (non_null_time_count > 1 && saw_encoded_time);
+    let (Some(target_dt), true) = (common_time, needs_cast) else {
         return arguments;
     };
     arguments
@@ -909,12 +916,18 @@ pub(crate) fn with_nested_nullability(data_type: DataType, source: &DataType) ->
         } else {
             with_nested_nullability(field.data_type().clone(), source.data_type())
         };
+        let is_nullable = field.is_nullable()
+            || source.is_nullable()
+            || crate::type_coercion::binary_type_coercion::cast_may_produce_null(
+                source.data_type(),
+                &data_type,
+            );
         Arc::new(
             field
                 .as_ref()
                 .clone()
                 .with_data_type(data_type)
-                .with_nullable(field.is_nullable() || source.is_nullable()),
+                .with_nullable(is_nullable),
         )
     };
     match (&data_type, source) {
@@ -967,7 +980,27 @@ pub(crate) fn with_nested_nullability(data_type: DataType, source: &DataType) ->
             _ => data_type,
         },
         (DataType::Map(f, sorted), DataType::Map(source, _)) => {
-            DataType::Map(field(f, source), *sorted)
+            let mut updated_entries = field(f, source);
+            if let (DataType::Struct(tgt_kv), DataType::Struct(src_kv), DataType::Struct(new_kv)) = (
+                f.data_type(),
+                source.data_type(),
+                updated_entries.data_type(),
+            ) && let ([tk, _], [sk, _], [nk, nv]) =
+                (tgt_kv.as_ref(), src_kv.as_ref(), new_kv.as_ref())
+            {
+                let key_nullable = tk.is_nullable() || sk.is_nullable();
+                if nk.is_nullable() != key_nullable {
+                    let fixed_key = Arc::new(nk.as_ref().clone().with_nullable(key_nullable));
+                    let fixed_entries_dt = DataType::Struct(vec![fixed_key, Arc::clone(nv)].into());
+                    updated_entries = Arc::new(
+                        updated_entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(fixed_entries_dt),
+                    );
+                }
+            }
+            DataType::Map(updated_entries, *sorted)
         }
         (DataType::Union(fields, mode), DataType::Union(source_fields, _)) => {
             let coerced = fields
@@ -1053,7 +1086,34 @@ pub fn coerce_nested_type(
     Ok(coerced.data_type().clone())
 }
 
-fn merge_compatible_container_fields(
+fn is_non_opaque_merged_container(field: &Field, sources: &[&Field]) -> bool {
+    if field
+        .metadata()
+        .keys()
+        .any(|k| k == EXTENSION_TYPE_NAME_KEY || k == SAIL_SPARK_UDT_METADATA_KEY)
+        || crate::schema::is_opaque_storage_field(field)
+        || sources.iter().any(|s| {
+            s.metadata()
+                .keys()
+                .any(|k| k == EXTENSION_TYPE_NAME_KEY || k == SAIL_SPARK_UDT_METADATA_KEY)
+                || crate::variant::is_variant_storage_field(s)
+        })
+    {
+        return false;
+    }
+    matches!(
+        field.data_type(),
+        DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Struct(_)
+            | DataType::Map(_, _)
+    )
+}
+
+pub fn merge_compatible_container_fields(
     left: &Field,
     right: &Field,
     nullable: bool,
@@ -1068,7 +1128,11 @@ fn merge_compatible_container_fields(
         left.name()
     };
     let target = Field::new(name, data_type, nullable);
-    coerced_type_field(&target, &[left, right]).map(Some)
+    if is_non_opaque_merged_container(&target, &[left, right]) {
+        Ok(Some(target))
+    } else {
+        coerced_type_field(&target, &[left, right]).map(Some)
+    }
 }
 
 /// Merges two container or leaf [`DataType`]s that must represent the same logical type up to

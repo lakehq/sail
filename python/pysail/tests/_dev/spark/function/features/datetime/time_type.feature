@@ -1264,3 +1264,29 @@ Feature: TIME data type support
       Then query result
         | u6_ty                    | u6_str               | ex6_ty                            | ex6_str            | ap0_ty                   | ap0_str              | mc0_ty                        | mc0_str                         | ci_inter_ty                         | ci_inter_str            | ci_cat_ty                           | ci_cat_str                                             | null_left_cat_ty         | null_left_inter_ty       |
         | array<struct<t:time(6)>> | [{01:02:03}, {null}] | array<struct<a:time(6),b:time(6)>> | [{null, 01:02:03}] | array<struct<t:time(0)>> | [{01:02:03}, {null}] | map<string,struct<t:time(0)>> | {k1 -> {01:02:03}, k2 -> {null}} | array<struct<A:time(7),B:time(7)>> | [{01:02:03.12, null}]   | array<struct<A:time(7),B:time(6)>> | [{01:02:03.12, null}, {01:02:03.1234567, 04:05:06}]    | array<struct<A:time(6)>> | array<struct<A:time(6)>> |
+
+    @spark-4.1
+    Scenario: concat and array_intersect merge positional case-distinct duplicate STRUCT TIME fields without cross-wiring
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(dup_cat) AS dup_cat_ty,
+          CAST(dup_cat AS STRING) AS dup_cat_str,
+          typeof(dup_inter) AS dup_inter_ty,
+          CAST(dup_inter AS STRING) AS dup_inter_str
+        FROM (
+          SELECT
+            concat(
+              array(named_struct('A', CAST(TIME '01:02:03.12' AS TIME(2)), 'a', CAST(TIME '04:05:06.123' AS TIME(3)))),
+              array(named_struct('a', CAST(TIME '01:02:03.1234' AS TIME(4)), 'A', CAST(TIME '04:05:06.1234567' AS TIME(7))))
+            ) AS dup_cat,
+            array_intersect(
+              array(named_struct('A', CAST(TIME '01:02:03.12' AS TIME(2)), 'a', CAST(TIME '04:05:06.123' AS TIME(3)))),
+              array(named_struct('a', CAST(TIME '01:02:03.1200' AS TIME(4)), 'A', CAST(TIME '04:05:06.1230000' AS TIME(7))))
+            ) AS dup_inter
+        )
+        """
+      Then query result
+        | dup_cat_ty                      | dup_cat_str                                                     | dup_inter_ty                    | dup_inter_str               |
+        | array<struct<A:time(4),a:time(7)>> | [{01:02:03.12, 04:05:06.123}, {01:02:03.1234, 04:05:06.1234567}] | array<struct<A:time(4),a:time(7)>> | [{01:02:03.12, 04:05:06.123}] |

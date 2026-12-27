@@ -1429,3 +1429,65 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | UTC              | 1705278600 |
         | America/New_York | 1705296600 |
         | SystemV/EST5EDT  | 1705296600 |
+
+    @sail-only
+    @spark-4
+    Scenario Outline: Non-ANSI UNION ALL and CASE implicit nested STRING to TIMESTAMP coercion yields NULL elements under <zone>
+      Given config spark.sql.ansi.enabled = false
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT id, CAST(transform(a, x -> unix_seconds(x)) AS STRING) AS arr_epochs
+        FROM (
+          SELECT 1 AS id, array(TIMESTAMP '2024-01-15 00:30:00') AS a
+          UNION ALL
+          SELECT 2 AS id, array('bad') AS a
+        )
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | arr_epochs |
+        | 1  | [<epoch>]  |
+        | 2  | [null]     |
+      When query
+        """
+        SELECT id, unix_seconds(s.t) AS st_epoch
+        FROM (
+          SELECT 1 AS id, named_struct('t', TIMESTAMP '2024-01-15 00:30:00') AS s
+          UNION ALL
+          SELECT 2 AS id, named_struct('t', 'bad') AS s
+        )
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | st_epoch |
+        | 1  | <epoch>  |
+        | 2  | NULL     |
+      When query
+        """
+        SELECT
+          id,
+          CAST(transform(CASE WHEN id = 0 THEN array(TIMESTAMP '2024-01-15 00:30:00') ELSE array('bad') END, x -> unix_seconds(x)) AS STRING) AS case_arr,
+          unix_seconds((CASE WHEN id = 0 THEN named_struct('t', TIMESTAMP '2024-01-15 00:30:00') ELSE named_struct('t', 'bad') END).t) AS case_st
+        FROM range(2)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | case_arr  | case_st |
+        | 0  | [<epoch>] | <epoch> |
+        | 1  | [null]    | NULL    |
+
+      Examples:
+        | zone             | epoch      |
+        | UTC              | 1705278600 |
+        | America/New_York | 1705296600 |
+        | SystemV/EST5EDT  | 1705296600 |
+        | +05:30:45        | 1705258755 |

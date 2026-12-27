@@ -1257,3 +1257,123 @@ def test_nested_2d_metadata_struct_nullability_and_case_insensitive_fields(spark
         "array<struct<A:time(6)>>",
         "[{null}]",
     )
+
+
+def test_concat_and_intersect_positional_case_distinct_duplicate_struct_time_fields(spark):
+    row = spark.sql(
+        """
+        SELECT
+            typeof(dup_cat) AS dup_cat_ty,
+            CAST(dup_cat AS STRING) AS dup_cat_str,
+            typeof(dup_inter) AS dup_inter_ty,
+            CAST(dup_inter AS STRING) AS dup_inter_str
+        FROM (
+            SELECT
+                concat(
+                    array(named_struct('A', CAST(TIME '01:02:03.12' AS TIME(2)), 'a', CAST(TIME '04:05:06.123' AS TIME(3)))),
+                    array(named_struct('a', CAST(TIME '01:02:03.1234' AS TIME(4)), 'A', CAST(TIME '04:05:06.1234567' AS TIME(7))))
+                ) AS dup_cat,
+                array_intersect(
+                    array(named_struct('A', CAST(TIME '01:02:03.12' AS TIME(2)), 'a', CAST(TIME '04:05:06.123' AS TIME(3)))),
+                    array(named_struct('a', CAST(TIME '01:02:03.1200' AS TIME(4)), 'A', CAST(TIME '04:05:06.1230000' AS TIME(7))))
+                ) AS dup_inter
+        )
+        """
+    ).first()
+    assert (row.dup_cat_ty, row.dup_cat_str, row.dup_inter_ty, row.dup_inter_str) == (
+        "array<struct<A:time(4),a:time(7)>>",
+        "[{01:02:03.12, 04:05:06.123}, {01:02:03.1234, 04:05:06.1234567}]",
+        "array<struct<A:time(4),a:time(7)>>",
+        "[{01:02:03.12, 04:05:06.123}]",
+    )
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Arrow Dictionary and RunEndEncoded TIME(p) scaling and precision widening in array functions",
+)
+def test_encoded_dictionary_and_ree_time_in_array_functions(spark):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    # 01:02:03.123456 = 3723_123_456 us = 3723_123_456_000 ns
+    base_us = (1 * 3600 + 2 * 60 + 3) * 1_000_000 + 123_456
+    base_ns = base_us * 1_000
+    diff_ns = base_ns + 10  # 01:02:03.12345601
+
+    dict_t6 = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int32()),
+        pa.array([base_us], type=pa.time64("us")),
+    )
+    dict_t9_match = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int32()),
+        pa.array([base_ns], type=pa.time64("ns")),
+    )
+    dict_t8_diff = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int32()),
+        pa.array([diff_ns], type=pa.time64("ns")),
+    )
+    ree_t6 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], type=pa.int32()),
+        pa.array([base_us], type=pa.time64("us")),
+    )
+    ree_t8_diff = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], type=pa.int32()),
+        pa.array([diff_ns], type=pa.time64("ns")),
+    )
+
+    arr_dict_t9 = pa.ListArray.from_arrays(
+        pa.array([0, 1], type=pa.int32()),
+        dict_t9_match,
+        type=pa.list_(pa.field("item", dict_t9_match.type, metadata={b"SPARK::time::precision": b"9"})),
+    )
+    arr_ree_t6 = pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), ree_t6)
+
+    schema = pa.schema(
+        [
+            pa.field("d_t6", dict_t6.type),
+            pa.field("d_t9_match", dict_t9_match.type, metadata={b"SPARK::time::precision": b"9"}),
+            pa.field("d_t8_diff", dict_t8_diff.type, metadata={b"SPARK::time::precision": b"8"}),
+            pa.field("r_t6", ree_t6.type),
+            pa.field("r_t8_diff", ree_t8_diff.type, metadata={b"SPARK::time::precision": b"8"}),
+            pa.field("arr_d_t9", arr_dict_t9.type),
+            pa.field("arr_r_t6", arr_ree_t6.type),
+        ]
+    )
+    batch = pa.record_batch(
+        [dict_t6, dict_t9_match, dict_t8_diff, ree_t6, ree_t8_diff, arr_dict_t9, arr_ree_t6],
+        schema=schema,
+    )
+    df = DataFrame(LocalRelation(pa.Table.from_batches([batch])), spark)
+
+    row = df.selectExpr(
+        "array_contains(array(TIME '01:02:03.123456'), d_t9_match) AS cont_dict_match",
+        "array_contains(array(TIME '01:02:03.123456'), d_t8_diff) AS cont_dict_diff",
+        "array_contains(array(CAST(TIME '01:02:03.12345601' AS TIME(8))), r_t6) AS cont_ree_diff",
+        "array_contains(array(CAST(TIME '01:02:03.12345600' AS TIME(8))), r_t6) AS cont_ree_match",
+        "typeof(array_append(array(CAST(TIME '01:02:03.12345601' AS TIME(8))), d_t6)) AS app_d6_ty",
+        "CAST(array_append(array(CAST(TIME '01:02:03.12345601' AS TIME(8))), d_t6) AS STRING) AS app_d6_str",
+        "typeof(array_append(array(CAST(TIME '01:02:03.12345601' AS TIME(8))), r_t6)) AS app_r6_ty",
+        "CAST(array_append(array(CAST(TIME '01:02:03.12345601' AS TIME(8))), r_t6) AS STRING) AS app_r6_str",
+        "typeof(array_append(array(CAST(TIME '01:02:03.12' AS TIME(2))), d_t8_diff)) AS app_d8_ty",
+        "CAST(array_append(array(CAST(TIME '01:02:03.12' AS TIME(2))), r_t8_diff) AS STRING) AS app_r8_str",
+        "typeof(array_union(array(TIME '01:02:03.123456'), arr_d_t9)) AS union_d9_ty",
+        "CAST(array_union(array(TIME '01:02:03.123456'), arr_d_t9) AS STRING) AS union_d9_str",
+        "typeof(array_union(array(CAST(TIME '01:02:03.12345600' AS TIME(8))), arr_r_t6)) AS union_r6_ty",
+        "CAST(array_union(array(CAST(TIME '01:02:03.12345600' AS TIME(8))), arr_r_t6) AS STRING) AS union_r6_str",
+    ).first()
+
+    assert row.cont_dict_match is True
+    assert row.cont_dict_diff is False
+    assert row.cont_ree_diff is False
+    assert row.cont_ree_match is True
+    assert row.app_d6_ty == "array<time(8)>"
+    assert row.app_d6_str == "[01:02:03.12345601, 01:02:03.123456]"
+    assert row.app_r6_ty == "array<time(8)>"
+    assert row.app_r6_str == "[01:02:03.12345601, 01:02:03.123456]"
+    assert row.app_d8_ty == "array<time(8)>"
+    assert row.app_r8_str == "[01:02:03.12, 01:02:03.12345601]"
+    assert row.union_d9_ty == "array<time(9)>"
+    assert row.union_d9_str == "[01:02:03.123456]"
+    assert row.union_r6_ty == "array<time(8)>"
+    assert row.union_r6_str == "[01:02:03.123456]"

@@ -186,6 +186,25 @@ impl PlanResolver<'_> {
         } else {
             name
         };
+        let (expr, expr_type) = if matches!(
+            expr_type,
+            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+        ) {
+            let unpacked_dt =
+                sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type).clone();
+            let unpacked_target = sail_common_datafusion::metadata::coerced_type_field(
+                &Field::new("cast", unpacked_dt.clone(), expr_field.is_nullable()),
+                &[expr_field.as_ref()],
+            )?;
+            let unpacked_expr = sail_common_datafusion::metadata::cast_expr_to_field(
+                expr,
+                expr_field.as_ref(),
+                &unpacked_target,
+            );
+            (unpacked_expr, unpacked_dt)
+        } else {
+            (expr, expr_type)
+        };
         let override_string_cast = matches!(
             expr_type,
             DataType::Date32
@@ -516,7 +535,15 @@ fn unique_struct_field_names(data_type: &DataType) -> DataType {
         DataType::List(field) => DataType::List(nested(field)),
         DataType::LargeList(field) => DataType::LargeList(nested(field)),
         DataType::FixedSizeList(field, size) => DataType::FixedSizeList(nested(field), *size),
+        DataType::ListView(field) => DataType::ListView(nested(field)),
+        DataType::LargeListView(field) => DataType::LargeListView(nested(field)),
         DataType::Map(field, sorted) => DataType::Map(nested(field), *sorted),
+        DataType::Dictionary(key, val) => {
+            DataType::Dictionary(key.clone(), Box::new(unique_struct_field_names(val)))
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), nested(values))
+        }
         _ => data_type.clone(),
     }
 }
@@ -551,22 +578,42 @@ fn spark_string_cast_arguments(
     Ok(arguments)
 }
 
+fn list_elem_field(data_type: &DataType) -> Option<&Arc<Field>> {
+    match data_type {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => Some(f),
+        _ => None,
+    }
+}
+
 /// Returns true if the cast from `from` to `to` involves a Struct
-/// (possibly nested in a List/LargeList/FixedSizeList/Map) whose field names
-/// don't share enough overlap for DataFusion's struct cast validator.
+/// (possibly nested in a List/LargeList/FixedSizeList/ListView/LargeListView/Map
+/// or Dictionary/RunEndEncoded) whose field names don't match positionally at
+/// every nesting level.
 fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
     match (from, to) {
+        (DataType::Dictionary(_, inner), to) => needs_struct_field_rename(inner, to),
+        (DataType::RunEndEncoded(_, field), to) => needs_struct_field_rename(field.data_type(), to),
+        (from, DataType::Dictionary(_, inner)) => needs_struct_field_rename(from, inner),
+        (from, DataType::RunEndEncoded(_, field)) => {
+            needs_struct_field_rename(from, field.data_type())
+        }
         (DataType::Struct(a), DataType::Struct(b)) => {
             a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .any(|(fa, fb)| fa.name() != fb.name())
+                && a.iter().zip(b.iter()).any(|(fa, fb)| {
+                    fa.name() != fb.name()
+                        || needs_struct_field_rename(fa.data_type(), fb.data_type())
+                })
         }
-        (DataType::List(a), DataType::List(b))
-        | (DataType::LargeList(a), DataType::LargeList(b)) => {
-            needs_struct_field_rename(a.data_type(), b.data_type())
+        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) => {
+            sa == sb && needs_struct_field_rename(a.data_type(), b.data_type())
         }
-        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) if sa == sb => {
+        (from_list, to_list)
+            if let (Some(a), Some(b)) = (list_elem_field(from_list), list_elem_field(to_list)) =>
+        {
             needs_struct_field_rename(a.data_type(), b.data_type())
         }
         (DataType::Map(a, _), DataType::Map(b, _)) => {
@@ -578,68 +625,68 @@ fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
 
 /// Build a target type that has the names from `to` but the data types from
 /// `from`. The result is what `StructRename` produces; the subsequent
-/// regular CAST then handles any leaf-type conversion.
+/// regular CAST then handles any leaf-type or container-encoding conversion.
 fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
+    let rebuild_child = |src: &Arc<Field>, tgt: &Arc<Field>| {
+        Arc::new(
+            Field::new(
+                tgt.name(),
+                build_rename_target_type(src.data_type(), tgt.data_type()),
+                src.is_nullable(),
+            )
+            .with_metadata(src.metadata().clone()),
+        )
+    };
     match (from, to) {
+        (DataType::Dictionary(k, src_val), DataType::Dictionary(_, tgt_val)) => {
+            DataType::Dictionary(
+                k.clone(),
+                Box::new(build_rename_target_type(src_val, tgt_val)),
+            )
+        }
+        (DataType::Dictionary(k, src_val), tgt) => {
+            DataType::Dictionary(k.clone(), Box::new(build_rename_target_type(src_val, tgt)))
+        }
+        (DataType::RunEndEncoded(re, src_val), DataType::RunEndEncoded(_, tgt_val)) => {
+            DataType::RunEndEncoded(Arc::clone(re), rebuild_child(src_val, tgt_val))
+        }
+        (DataType::RunEndEncoded(re, src_val), tgt) => DataType::RunEndEncoded(
+            Arc::clone(re),
+            Arc::new(
+                src_val
+                    .as_ref()
+                    .clone()
+                    .with_data_type(build_rename_target_type(src_val.data_type(), tgt)),
+            ),
+        ),
         (DataType::Struct(src_fields), DataType::Struct(tgt_fields))
             if src_fields.len() == tgt_fields.len() =>
         {
             let fields: Fields = src_fields
                 .iter()
                 .zip(tgt_fields.iter())
-                .map(|(src, tgt)| {
-                    Arc::new(
-                        Field::new(
-                            tgt.name(),
-                            build_rename_target_type(src.data_type(), tgt.data_type()),
-                            src.is_nullable(),
-                        )
-                        .with_metadata(src.metadata().clone()),
-                    )
-                })
+                .map(|(src, tgt)| rebuild_child(src, tgt))
                 .collect();
             DataType::Struct(fields)
         }
-        (DataType::List(src), DataType::List(tgt)) => DataType::List(Arc::new(
-            Field::new(
-                tgt.name(),
-                build_rename_target_type(src.data_type(), tgt.data_type()),
-                src.is_nullable(),
-            )
-            .with_metadata(src.metadata().clone()),
-        )),
-        (DataType::LargeList(src), DataType::LargeList(tgt)) => DataType::LargeList(Arc::new(
-            Field::new(
-                tgt.name(),
-                build_rename_target_type(src.data_type(), tgt.data_type()),
-                src.is_nullable(),
-            )
-            .with_metadata(src.metadata().clone()),
-        )),
-        (DataType::FixedSizeList(src, sa), DataType::FixedSizeList(tgt, _)) => {
-            DataType::FixedSizeList(
-                Arc::new(
-                    Field::new(
-                        tgt.name(),
-                        build_rename_target_type(src.data_type(), tgt.data_type()),
-                        src.is_nullable(),
-                    )
-                    .with_metadata(src.metadata().clone()),
-                ),
-                *sa,
-            )
+        (DataType::List(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
+            DataType::List(rebuild_child(src, tgt))
         }
-        (DataType::Map(src, sorted), DataType::Map(tgt, _)) => DataType::Map(
-            Arc::new(
-                Field::new(
-                    tgt.name(),
-                    build_rename_target_type(src.data_type(), tgt.data_type()),
-                    src.is_nullable(),
-                )
-                .with_metadata(src.metadata().clone()),
-            ),
-            *sorted,
-        ),
+        (DataType::LargeList(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
+            DataType::LargeList(rebuild_child(src, tgt))
+        }
+        (DataType::FixedSizeList(src, sa), to_list) if let Some(tgt) = list_elem_field(to_list) => {
+            DataType::FixedSizeList(rebuild_child(src, tgt), *sa)
+        }
+        (DataType::ListView(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
+            DataType::ListView(rebuild_child(src, tgt))
+        }
+        (DataType::LargeListView(src), to_list) if let Some(tgt) = list_elem_field(to_list) => {
+            DataType::LargeListView(rebuild_child(src, tgt))
+        }
+        (DataType::Map(src, sorted), DataType::Map(tgt, _)) => {
+            DataType::Map(rebuild_child(src, tgt), *sorted)
+        }
         // Leaves: keep the source data type unchanged.
         _ => from.clone(),
     }
@@ -669,7 +716,8 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::TryCast(try_cast) => need_rename_cast(naming, try_cast.expr.as_ref()),
             expr::Expr::ScalarFunction(function)
                 if function.func.inner().is::<FloatToDecimal>()
-                    || function.func.inner().is::<TimeTruncate>() =>
+                    || function.func.inner().is::<TimeTruncate>()
+                    || function.func.inner().is::<StructRename>() =>
             {
                 function
                     .args

@@ -1544,6 +1544,23 @@ fn fields_have_same_names(lhs_fields: &Fields, rhs_fields: &Fields) -> bool {
         .all(|lf| rhs_names.contains(lf.name().as_str()))
 }
 
+/// Returns `true` when casting a non-null leaf value from `from` to `to` can yield `NULL`
+/// (matching Spark's `Cast.forceNullable` for `StringType -> non-string/non-binary` inside
+/// complex types).
+pub(crate) fn cast_may_produce_null(from: &DataType, to: &DataType) -> bool {
+    let from_leaf = crate::data_type::unwrap_dictionary_and_ree(from);
+    let to_leaf = crate::data_type::unwrap_dictionary_and_ree(to);
+    if from_leaf == to_leaf || from_leaf.is_null() || to_leaf.is_null() {
+        return false;
+    }
+    from_leaf.is_string()
+        && !to_leaf.is_string()
+        && !matches!(
+            to_leaf,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+}
+
 /// Coerce two structs by matching fields by name using `coerce_fn`.
 /// Assumes the name-sets match.
 #[expect(clippy::unwrap_used)]
@@ -1565,7 +1582,10 @@ where
     for lhs in lhs_fields.iter() {
         let rhs = rhs_by_name.get(lhs.name().as_str()).unwrap(); // safe: caller ensured names match
         let coerced_type = coerce_fn(lhs.data_type(), rhs.data_type())?;
-        let is_nullable = lhs.is_nullable() || rhs.is_nullable();
+        let is_nullable = lhs.is_nullable()
+            || rhs.is_nullable()
+            || cast_may_produce_null(lhs.data_type(), &coerced_type)
+            || cast_may_produce_null(rhs.data_type(), &coerced_type);
         coerced.push(Arc::new(Field::new(
             lhs.name().clone(),
             coerced_type,
@@ -1608,7 +1628,10 @@ where
 
 /// returns the result of coercing two fields to a common type
 fn coerce_fields(common_type: DataType, lhs: &FieldRef, rhs: &FieldRef) -> FieldRef {
-    let is_nullable = lhs.is_nullable() || rhs.is_nullable();
+    let is_nullable = lhs.is_nullable()
+        || rhs.is_nullable()
+        || cast_may_produce_null(lhs.data_type(), &common_type)
+        || cast_may_produce_null(rhs.data_type(), &common_type);
     let name = lhs.name(); // pick the name from the left field
     Arc::new(Field::new(name, common_type, is_nullable))
 }
@@ -1622,14 +1645,25 @@ where
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         (Map(lhs_field, lhs_ordered), Map(rhs_field, rhs_ordered)) => {
-            struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn).map(
-                |key_value_type| {
-                    Map(
-                        Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
-                        *lhs_ordered && *rhs_ordered,
-                    )
-                },
-            )
+            let mut key_value_type =
+                struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn)?;
+            if let (Struct(lhs_kv), Struct(rhs_kv), Struct(coerced_kv)) = (
+                lhs_field.data_type(),
+                rhs_field.data_type(),
+                &key_value_type,
+            ) && let ([lk, _], [rk, _], [ck, cv]) =
+                (lhs_kv.as_ref(), rhs_kv.as_ref(), coerced_kv.as_ref())
+            {
+                let key_nullable = lk.is_nullable() || rk.is_nullable();
+                if ck.is_nullable() != key_nullable {
+                    let fixed_key = Arc::new(ck.as_ref().clone().with_nullable(key_nullable));
+                    key_value_type = Struct(vec![fixed_key, Arc::clone(cv)].into());
+                }
+            }
+            Some(Map(
+                Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
+                *lhs_ordered && *rhs_ordered,
+            ))
         }
         _ => None,
     }
@@ -1815,7 +1849,9 @@ where
         }
         (ree @ RunEndEncoded(_, values_field), other_type)
         | (other_type, ree @ RunEndEncoded(_, values_field))
-            if preserve_ree && values_field.data_type() == other_type =>
+            if preserve_ree
+                && values_field.data_type() == other_type
+                && !crate::metadata::data_type_contains_time(other_type) =>
         {
             Some(ree.clone())
         }
@@ -1925,11 +1961,16 @@ fn coerce_list_children<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
+    let coerced_type = coerce_fn(lhs_field.data_type(), rhs_field.data_type())?;
+    let is_nullable = lhs_field.is_nullable()
+        || rhs_field.is_nullable()
+        || cast_may_produce_null(lhs_field.data_type(), &coerced_type)
+        || cast_may_produce_null(rhs_field.data_type(), &coerced_type);
     Some(Arc::new(
         (**lhs_field)
             .clone()
-            .with_data_type(coerce_fn(lhs_field.data_type(), rhs_field.data_type())?)
-            .with_nullable(lhs_field.is_nullable() || rhs_field.is_nullable()),
+            .with_data_type(coerced_type)
+            .with_nullable(is_nullable),
     ))
 }
 

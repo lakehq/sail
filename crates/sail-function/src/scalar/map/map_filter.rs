@@ -110,12 +110,12 @@ impl HigherOrderUDFImpl for MapFilter {
         // Reuse list filtering and capture expansion over the map's entries.
         // DataFusion clears hidden values beneath null lists, but not null maps;
         // clear them here so the predicate never evaluates those entries.
-        let entries: ArrayRef = Arc::new(ListArray::new(
+        let entries: ArrayRef = Arc::new(ListArray::try_new(
             Arc::clone(field),
             map.offsets().clone(),
             Arc::new(map.entries().clone()),
             map.nulls().cloned(),
-        ));
+        )?);
         let entries = if entries.null_count() > 0 {
             remove_list_null_values(&entries)?
         } else {

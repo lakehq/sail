@@ -183,24 +183,24 @@ impl HigherOrderUDFImpl for ArrayFilter {
                 let adjusted_offsets = adjust_offsets_for_slice(list);
                 let (filtered_values, new_offsets) =
                     filter_list_values(&list_values, predicate, &adjusted_offsets)?;
-                Arc::new(ListArray::new(
+                Arc::new(ListArray::try_new(
                     field,
                     new_offsets,
                     filtered_values,
                     list.nulls().cloned(),
-                )) as ArrayRef
+                )?) as ArrayRef
             }
             DataType::LargeList(_) => {
                 let large_list = list_array.as_list::<i64>();
                 let adjusted_offsets = adjust_offsets_for_slice(large_list);
                 let (filtered_values, new_offsets) =
                     filter_list_values(&list_values, predicate, &adjusted_offsets)?;
-                Arc::new(LargeListArray::new(
+                Arc::new(LargeListArray::try_new(
                     field,
                     new_offsets,
                     filtered_values,
                     large_list.nulls().cloned(),
-                ))
+                )?) as ArrayRef
             }
             other => exec_err!("expected list, got {other}")?,
         };
@@ -221,21 +221,21 @@ fn empty_filtered_list(list_array: &ArrayRef, field: FieldRef) -> Result<ArrayRe
     Ok(match list_array.data_type() {
         DataType::List(_) => {
             let list = list_array.as_list::<i32>();
-            Arc::new(ListArray::new(
+            Arc::new(ListArray::try_new(
                 field,
                 OffsetBuffer::new(ScalarBuffer::from(vec![0i32; n + 1])),
                 empty_values,
                 list.nulls().cloned(),
-            ))
+            )?)
         }
         DataType::LargeList(_) => {
             let list = list_array.as_list::<i64>();
-            Arc::new(LargeListArray::new(
+            Arc::new(LargeListArray::try_new(
                 field,
                 OffsetBuffer::new(ScalarBuffer::from(vec![0i64; n + 1])),
                 empty_values,
                 list.nulls().cloned(),
-            ))
+            )?)
         }
         other => return exec_err!("expected list, got {other}"),
     })

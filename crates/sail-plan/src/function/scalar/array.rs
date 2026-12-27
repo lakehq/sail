@@ -13,6 +13,7 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     cast_expr_to_field, cast_with_type_metadata, field_has_type_metadata, field_time_precision,
     field_with_time_precision, widen_mixed_time_arguments,
@@ -708,8 +709,12 @@ fn coerce_array_element_metadata(
     let Ok((_, elem_arg_field)) = element.to_field(schema) else {
         return Ok(element);
     };
-    let (DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _)) =
-        array.get_type(schema)?
+    let array_type = array.get_type(schema)?;
+    let (DataType::List(field)
+    | DataType::LargeList(field)
+    | DataType::FixedSizeList(field, _)
+    | DataType::ListView(field)
+    | DataType::LargeListView(field)) = unwrap_dictionary_and_ree(&array_type)
     else {
         return Ok(element);
     };
@@ -720,7 +725,9 @@ fn coerce_array_element_metadata(
         let target = field.as_ref().clone().with_nullable(true);
         return Ok(cast_with_type_metadata(element, &target));
     }
-    if let Some(common_time) = time_coercion(field.data_type(), elem_arg_field.data_type())
+    let array_elem_dt = unwrap_dictionary_and_ree(field.data_type());
+    let elem_dt = unwrap_dictionary_and_ree(elem_arg_field.data_type());
+    if let Some(common_time) = time_coercion(array_elem_dt, elem_dt)
         && elem_arg_field.data_type() != &common_time
         && let Some(src_p) = field_time_precision(elem_arg_field.as_ref())
     {

@@ -209,20 +209,25 @@ impl HigherOrderUDFImpl for ArrayZipWith {
         } else {
             cast(&output, element_field.data_type())?
         };
+        let element_field = if !element_field.is_nullable() && output.null_count() > 0 {
+            Arc::new(element_field.as_ref().clone().with_nullable(true))
+        } else {
+            Arc::clone(element_field)
+        };
         if large_offsets {
-            Ok(ColumnarValue::Array(Arc::new(LargeListArray::new(
-                Arc::clone(element_field),
+            Ok(ColumnarValue::Array(Arc::new(LargeListArray::try_new(
+                element_field,
                 offset_buffer::<i64>(&offsets)?,
                 output,
                 nulls,
-            ))))
+            )?)))
         } else {
-            Ok(ColumnarValue::Array(Arc::new(ListArray::new(
-                Arc::clone(element_field),
+            Ok(ColumnarValue::Array(Arc::new(ListArray::try_new(
+                element_field,
                 offset_buffer::<i32>(&offsets)?,
                 output,
                 nulls,
-            ))))
+            )?)))
         }
     }
 

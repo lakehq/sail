@@ -691,3 +691,244 @@ def test_arrow_dictionary_and_listview_renamed_struct_session_timestamp_cast(spa
         "unix_seconds(CAST(lv AS ARRAY<STRUCT<new_ts: TIMESTAMP>>)[0].new_ts) AS lv_epoch",
     ).first()
     assert (row.d_epoch, row.lv_epoch) == (1705296600, 1705296600)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail non-ANSI implicit UNION ALL and CASE nested STRING -> TIMESTAMP nullability without panics",
+)
+@pytest.mark.parametrize(
+    ("zone", "expected_epoch"),
+    [
+        ("UTC", 1705278600),
+        ("America/New_York", 1705296600),
+        ("SystemV/EST5EDT", 1705296600),
+        ("+05:30:45", 1705258755),
+    ],
+)
+@pytest.mark.usefixtures("restore_time_zone")
+def test_non_ansi_implicit_nested_string_to_timestamp_nullability(spark, zone, expected_epoch):
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.sql(f"SET TIME ZONE '{zone}'").collect()
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+
+        arr_rows = [
+            r.a
+            for r in spark.sql(
+                """
+                SELECT transform(a, x -> unix_seconds(x)) AS a
+                FROM (
+                    SELECT 1 AS id, array(TIMESTAMP '2024-01-15 00:30:00') AS a
+                    UNION ALL
+                    SELECT 2 AS id, array('bad') AS a
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert arr_rows == [[expected_epoch], [None]]
+
+        st_rows = [
+            r.t
+            for r in spark.sql(
+                """
+                SELECT unix_seconds(s.t) AS t
+                FROM (
+                    SELECT 1 AS id, named_struct('t', TIMESTAMP '2024-01-15 00:30:00') AS s
+                    UNION ALL
+                    SELECT 2 AS id, named_struct('t', 'bad') AS s
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert st_rows == [expected_epoch, None]
+
+        case_rows = [
+            (r.a, r.t)
+            for r in spark.sql(
+                """
+                SELECT
+                    transform(CASE WHEN id = 0 THEN array(TIMESTAMP '2024-01-15 00:30:00') ELSE array('bad') END, x -> unix_seconds(x)) AS a,
+                    unix_seconds((CASE WHEN id = 0 THEN named_struct('t', TIMESTAMP '2024-01-15 00:30:00') ELSE named_struct('t', 'bad') END).t) AS t
+                FROM range(2)
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert case_rows == [([expected_epoch], expected_epoch), ([None], None)]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Arrow Dictionary and RunEndEncoded top-level and nested session-timezone casts",
+)
+@pytest.mark.parametrize(
+    ("zone", "expected_time0", "expected_ntz", "expected_ltz_epoch"),
+    [
+        ("SystemV/EST5EDT", "12:34:56", "2024-07-15 12:34:56.789123", 1705296600),
+        ("+05:30:45", "22:05:41", "2024-07-15 22:05:41.789123", 1705258755),
+    ],
+)
+@pytest.mark.usefixtures("restore_time_zone")
+def test_encoded_dictionary_and_ree_timestamp_casts_under_non_arrow_zones(
+    spark, zone, expected_time0, expected_ntz, expected_ltz_epoch
+):
+    import pyarrow as pa
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    # 2024-07-15 16:34:56.789123 UTC
+    utc_us = 1_721_061_296 * 1_000_000 + 789_123
+    # 2024-01-15 00:30:00 wall-clock ticks
+    wall_us = 1_705_278_600 * 1_000_000
+
+    dict_ltz = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int32()),
+        pa.array([utc_us], type=pa.timestamp("us", tz="UTC")),
+    )
+    ree_ltz = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], type=pa.int32()),
+        pa.array([utc_us], type=pa.timestamp("us", tz="UTC")),
+    )
+    dict_ntz = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int32()),
+        pa.array([wall_us], type=pa.timestamp("us", tz=None)),
+    )
+    ree_ntz = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], type=pa.int32()),
+        pa.array([wall_us], type=pa.timestamp("us", tz=None)),
+    )
+    st_encoded = pa.StructArray.from_arrays(
+        [ree_ltz, ree_ntz],
+        fields=[
+            pa.field("ltz", ree_ltz.type, nullable=True),
+            pa.field("ntz", ree_ntz.type, nullable=True),
+        ],
+    )
+    df = DataFrame(
+        LocalRelation(
+            pa.table(
+                {
+                    "d_ltz": dict_ltz,
+                    "r_ltz": ree_ltz,
+                    "d_ntz": dict_ntz,
+                    "r_ntz": ree_ntz,
+                    "st": st_encoded,
+                }
+            )
+        ),
+        spark,
+    )
+
+    spark.conf.set("spark.sql.timeType.enabled", "true")
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    row = df.selectExpr(
+        "CAST(CAST(d_ltz AS TIME(0)) AS STRING) AS d_t0",
+        "CAST(CAST(r_ltz AS TIME(0)) AS STRING) AS r_t0",
+        "CAST(CAST(d_ltz AS TIMESTAMP_NTZ) AS STRING) AS d_ntz_s",
+        "CAST(CAST(r_ltz AS TIMESTAMP_NTZ) AS STRING) AS r_ntz_s",
+        "unix_seconds(CAST(d_ntz AS TIMESTAMP)) AS d_ltz_s",
+        "unix_seconds(CAST(r_ntz AS TIMESTAMP)) AS r_ltz_s",
+        "CAST(CAST(st AS STRUCT<ltz: TIME(0), ntz: TIMESTAMP>).ltz AS STRING) AS st_t0",
+        "unix_seconds(CAST(st AS STRUCT<ltz: TIMESTAMP_NTZ, ntz: TIMESTAMP>).ntz) AS st_ltz_s",
+        "CAST(CAST(st AS STRUCT<ltz: TIMESTAMP_NTZ, ntz: TIMESTAMP>).ltz AS STRING) AS st_ntz_s",
+    ).first()
+
+    assert row.d_t0 == expected_time0
+    assert row.r_t0 == expected_time0
+    assert row.d_ntz_s == expected_ntz
+    assert row.r_ntz_s == expected_ntz
+    assert row.d_ltz_s == expected_ltz_epoch
+    assert row.r_ltz_s == expected_ltz_epoch
+    assert row.st_t0 == expected_time0
+    assert row.st_ltz_s == expected_ltz_epoch
+    assert row.st_ntz_s == expected_ntz
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail 2-level PyArrow IPC containers with renamed child Structs under non-UTC session timezones",
+)
+@pytest.mark.parametrize("zone", ["America/New_York", "SystemV/EST5EDT"])
+@pytest.mark.usefixtures("restore_time_zone")
+def test_arrow_2level_renamed_child_structs_session_timestamp_cast(spark, zone):
+    import pyarrow as pa
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    wall_us = 1_705_278_600 * 1_000_000
+    sub_st = pa.StructArray.from_arrays(
+        [pa.array([10], type=pa.int32())],
+        fields=[pa.field("old_n", pa.int32(), nullable=False)],
+    )
+    list_sub_st = pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), sub_st)
+
+    cases = [
+        (
+            pa.StructArray.from_arrays(
+                [pa.array([wall_us], type=pa.timestamp("us", tz=None)), sub_st],
+                fields=[
+                    pa.field("ts", pa.timestamp("us", tz=None), nullable=False),
+                    pa.field("sub", sub_st.type, nullable=False),
+                ],
+            ),
+            "STRUCT<ts: TIMESTAMP, sub: STRUCT<new_n: INT>>",
+            "array(unix_seconds(c.ts), c.sub.new_n)",
+            "array(unix_seconds(c[0].ts), c[0].sub.new_n)",
+        ),
+        (
+            pa.StructArray.from_arrays(
+                [pa.array([wall_us], type=pa.timestamp("us", tz=None)), sub_st],
+                fields=[
+                    pa.field("old_ts", pa.timestamp("us", tz=None), nullable=False),
+                    pa.field("old_sub", sub_st.type, nullable=False),
+                ],
+            ),
+            "STRUCT<new_ts: TIMESTAMP, new_sub: STRUCT<new_n: INT>>",
+            "array(unix_seconds(c.new_ts), c.new_sub.new_n)",
+            "array(unix_seconds(c[0].new_ts), c[0].new_sub.new_n)",
+        ),
+        (
+            pa.StructArray.from_arrays(
+                [pa.array([wall_us], type=pa.timestamp("us", tz=None)), list_sub_st],
+                fields=[
+                    pa.field("ts", pa.timestamp("us", tz=None), nullable=False),
+                    pa.field("items", list_sub_st.type, nullable=False),
+                ],
+            ),
+            "STRUCT<ts: TIMESTAMP, items: ARRAY<STRUCT<new_n: INT>>>",
+            "array(unix_seconds(c.ts), c.items[0].new_n)",
+            "array(unix_seconds(c[0].ts), c[0].items[0].new_n)",
+        ),
+    ]
+
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    for st, tgt_sql, proj_st, proj_arr in cases:
+        df = DataFrame(
+            LocalRelation(
+                pa.table(
+                    {
+                        "d": pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), st),
+                        "lv": pa.ListViewArray.from_arrays(
+                            pa.array([0], type=pa.int32()), pa.array([1], type=pa.int32()), st
+                        ),
+                        "llv": pa.LargeListViewArray.from_arrays(
+                            pa.array([0], type=pa.int64()), pa.array([1], type=pa.int64()), st
+                        ),
+                        "ll": pa.LargeListArray.from_arrays(pa.array([0, 1], type=pa.int64()), st),
+                        "fsl": pa.FixedSizeListArray.from_arrays(st, 1),
+                    }
+                )
+            ),
+            spark,
+        )
+        for op in ["CAST", "TRY_CAST"]:
+            for col, is_arr in [("d", False), ("lv", True), ("llv", True), ("ll", True), ("fsl", True)]:
+                t_sql = f"ARRAY<{tgt_sql}>" if is_arr else tgt_sql
+                p_sql = proj_arr if is_arr else proj_st
+                val = df.selectExpr(f"{op}({col} AS {t_sql}) AS c").selectExpr(f"{p_sql} AS out").first().out
+                assert list(val) == [1705296600, 10], (zone, op, col, t_sql, val)

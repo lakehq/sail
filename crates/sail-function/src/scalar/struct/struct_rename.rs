@@ -4,11 +4,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListViewArray,
-    OffsetSizeTrait, StructArray, UInt64Array, downcast_integer,
+    OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UInt64Array, downcast_integer,
+    make_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type, RunEndIndexType,
+};
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
@@ -314,6 +317,27 @@ fn rename_positionally(
                 other => exec_err!("spark_struct_rename: unsupported dictionary key type: {other}")
             }
         }
+        (DataType::RunEndEncoded(src_re, _), DataType::RunEndEncoded(tgt_re, tgt_val)) => {
+            if src_re.data_type() != tgt_re.data_type() {
+                return exec_err!(
+                    "spark_struct_rename: run_ends type mismatch: {} vs {}",
+                    src_re.data_type(),
+                    tgt_re.data_type()
+                );
+            }
+            match src_re.data_type() {
+                DataType::Int16 => {
+                    rename_run_array::<Int16Type>(arr, tgt_re, tgt_val, prepare_for_cast)
+                }
+                DataType::Int32 => {
+                    rename_run_array::<Int32Type>(arr, tgt_re, tgt_val, prepare_for_cast)
+                }
+                DataType::Int64 => {
+                    rename_run_array::<Int64Type>(arr, tgt_re, tgt_val, prepare_for_cast)
+                }
+                other => exec_err!("spark_struct_rename: unsupported run_ends type: {other}"),
+            }
+        }
         (source_type, target_type) if source_type == target_type => Ok(Arc::clone(arr)),
         (source_type, target_type)
             if is_compatible_string_or_binary_storage(source_type, target_type) =>
@@ -327,6 +351,40 @@ fn rename_positionally(
         (source_type, target_type) => {
             exec_err!("spark_struct_rename: leaf type mismatch: {source_type} vs {target_type}")
         }
+    }
+}
+
+fn rename_run_array<K: RunEndIndexType>(
+    arr: &ArrayRef,
+    tgt_run_ends: &FieldRef,
+    tgt_val: &FieldRef,
+    prepare_for_cast: bool,
+) -> Result<ArrayRef> {
+    let src = arr.as_any().downcast_ref::<RunArray<K>>().ok_or_else(|| {
+        datafusion_common::DataFusionError::Internal(
+            "spark_struct_rename: expected RunArray".to_string(),
+        )
+    })?;
+    let new_values =
+        rename_positionally(&src.values_slice(), tgt_val.data_type(), prepare_for_cast)?;
+    let run_ends = PrimitiveArray::<K>::from_iter_values(src.run_ends().sliced_values());
+    let new_run = RunArray::<K>::try_new(&run_ends, new_values.as_ref())?;
+    let desired_val = Arc::new(
+        tgt_val
+            .as_ref()
+            .clone()
+            .with_data_type(new_values.data_type().clone()),
+    );
+    let desired_dt = DataType::RunEndEncoded(Arc::clone(tgt_run_ends), desired_val);
+    if new_run.data_type() == &desired_dt {
+        Ok(Arc::new(new_run))
+    } else {
+        let data = new_run
+            .into_data()
+            .into_builder()
+            .data_type(desired_dt)
+            .build()?;
+        Ok(make_array(data))
     }
 }
 

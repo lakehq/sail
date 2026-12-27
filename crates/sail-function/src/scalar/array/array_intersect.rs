@@ -21,7 +21,8 @@ use datafusion_expr::{
 };
 use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
 use sail_common_datafusion::metadata::{
-    coerced_type_field, data_type_contains_time, merge_compatible_container_types,
+    coerced_type_field, data_type_contains_time, merge_compatible_container_fields,
+    merge_compatible_container_types,
 };
 
 use crate::scalar::utils::make_scalar_function;
@@ -176,19 +177,22 @@ fn merge_intersect_time_types(left: &DataType, right: &DataType) -> Result<Optio
 }
 
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {
-    let (name, data_type) = if field1.data_type().is_null() {
-        (field2.name(), field2.data_type().clone())
-    } else if field2.data_type().is_null() || field1.data_type() == field2.data_type() {
-        (field1.name(), field1.data_type().clone())
-    } else if let Some(common_dt) =
-        merge_intersect_time_types(field1.data_type(), field2.data_type())?
-    {
-        (field1.name(), common_dt)
-    } else {
-        (field1.name(), field1.data_type().clone())
-    };
     let contains_null = field1.is_nullable() && field2.is_nullable();
-    let target = Field::new(name, data_type, contains_null);
+    if field1.data_type().is_null() {
+        let target = Field::new(field2.name(), field2.data_type().clone(), contains_null);
+        return coerced_type_field(&target, &[field2.as_ref()]);
+    }
+    if field2.data_type().is_null() {
+        let target = Field::new(field1.name(), field1.data_type().clone(), contains_null);
+        return coerced_type_field(&target, &[field1.as_ref()]);
+    }
+    if (data_type_contains_time(field1.data_type()) || data_type_contains_time(field2.data_type()))
+        && let Some(merged) =
+            merge_compatible_container_fields(field1.as_ref(), field2.as_ref(), contains_null)?
+    {
+        return Ok(merged.with_name(field1.name()));
+    }
+    let target = Field::new(field1.name(), field1.data_type().clone(), contains_null);
     coerced_type_field(&target, &[field1.as_ref(), field2.as_ref()])
 }
 
