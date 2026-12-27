@@ -32,14 +32,25 @@ pub fn cast_timestamp_ntz_to_ltz(expression: Expr, timezone: &Arc<str>, is_try: 
     ])
 }
 
-/// Spark's cast of TIMESTAMP to TIMESTAMP_NTZ, which takes the wall-clock time of the value in
-/// `timezone`. Arrow would take the wall-clock time in UTC.
-pub fn cast_timestamp_ltz_to_ntz(expression: Expr, timezone: &str, is_try: bool) -> Expr {
-    let utc = cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None));
+/// Spark's cast of TIMESTAMP to TIMESTAMP_NTZ at `unit`, which takes the wall-clock time of the
+/// value in `timezone`. Arrow would take the wall-clock time in UTC.
+pub fn cast_timestamp_ltz_to_ntz_with_unit(
+    expression: Expr,
+    unit: TimeUnit,
+    timezone: &str,
+    is_try: bool,
+) -> Expr {
+    let utc = cast(expression, DataType::Timestamp(unit, None));
     if is_fixed_zero_offset_timezone(timezone) {
         return utc;
     }
     ScalarUDF::from(ConvertTz::cast(is_try)).call(vec![lit("UTC"), lit(timezone), utc])
+}
+
+/// Spark's cast of TIMESTAMP to TIMESTAMP_NTZ, which takes the wall-clock time of the value in
+/// `timezone`. Arrow would take the wall-clock time in UTC.
+pub fn cast_timestamp_ltz_to_ntz(expression: Expr, timezone: &str, is_try: bool) -> Expr {
+    cast_timestamp_ltz_to_ntz_with_unit(expression, TimeUnit::Microsecond, timezone, is_try)
 }
 
 /// Spark's cast of TIMESTAMP to TIMESTAMP_NTZ `data_type`, which takes the wall-clock time of the

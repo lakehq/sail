@@ -22,7 +22,7 @@ use sail_function::scalar::datetime::interval::{
 };
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ltz_to_ntz_with_unit, cast_timestamp_ntz_to_ltz,
 };
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
@@ -228,33 +228,24 @@ impl PlanResolver<'_> {
                 }
             }
             (
-                DataType::Timestamp(
-                    TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
-                    Some(_),
-                ),
+                DataType::Timestamp(unit, Some(_)),
                 to @ (DataType::Time32(_) | DataType::Time64(_)),
                 is_try,
             ) => {
-                let local = cast_timestamp_ltz_to_ntz(expr, &self.config.session_timezone, is_try);
+                let wall_unit = match unit {
+                    TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+                    _ => TimeUnit::Microsecond,
+                };
+                let local = cast_timestamp_ltz_to_ntz_with_unit(
+                    expr,
+                    wall_unit,
+                    &self.config.session_timezone,
+                    is_try,
+                );
                 if is_try {
                     try_cast(local, to)
                 } else {
                     cast(local, to)
-                }
-            }
-            (
-                DataType::Timestamp(TimeUnit::Nanosecond, Some(_)),
-                to @ (DataType::Time32(_) | DataType::Time64(_)),
-                is_try,
-            ) => {
-                let zoned = cast(
-                    expr,
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::clone(&session_timezone))),
-                );
-                if is_try {
-                    try_cast(zoned, to)
-                } else {
-                    cast(zoned, to)
                 }
             }
             // Spark takes the date in the session time zone, whatever zone labels the values. The

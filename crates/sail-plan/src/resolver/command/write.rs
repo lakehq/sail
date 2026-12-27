@@ -2888,20 +2888,21 @@ impl PlanResolver<'_> {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                 session_wall_clock(expr, data_type, &self.config.session_timezone)
             }
-            (
-                DataType::Timestamp(
-                    arrow::datatypes::TimeUnit::Second
-                    | arrow::datatypes::TimeUnit::Millisecond
-                    | arrow::datatypes::TimeUnit::Microsecond,
-                    Some(_),
-                ),
-                DataType::Time32(_) | DataType::Time64(_),
-            ) => session_wall_clock(
-                expr,
-                &DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
-                &self.config.session_timezone_label(),
-            )
-            .cast_to(data_type, schema)?,
+            (DataType::Timestamp(unit, Some(_)), DataType::Time32(_) | DataType::Time64(_)) => {
+                let wall_unit = match unit {
+                    arrow::datatypes::TimeUnit::Nanosecond => {
+                        arrow::datatypes::TimeUnit::Nanosecond
+                    }
+                    _ => arrow::datatypes::TimeUnit::Microsecond,
+                };
+                sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_ntz_with_unit(
+                    expr,
+                    wall_unit,
+                    &self.config.session_timezone,
+                    false,
+                )
+                .cast_to(data_type, schema)?
+            }
             _ => expr.cast_to(data_type, schema)?,
         };
         let (_, casted_field) = expr.to_field(schema)?;

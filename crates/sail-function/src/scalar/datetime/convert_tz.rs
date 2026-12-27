@@ -5,7 +5,7 @@ use std::sync::Arc;
 use chrono::{DateTime, MappedLocalTime, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray,
-    StructArray, UInt64Array, new_null_array,
+    PrimitiveArray, StructArray, UInt64Array, new_null_array,
 };
 use datafusion::arrow::compute::kernels::{cast, numeric, take};
 use datafusion::arrow::datatypes::{
@@ -411,6 +411,33 @@ impl ConvertTz {
                     array.data_type()
                 );
             };
+            if *unit == TimeUnit::Nanosecond {
+                let converted = array
+                    .as_primitive::<TimestampNanosecondType>()
+                    .iter()
+                    .map(|nanos| {
+                        let Some(nanos) = nanos else {
+                            return Ok(None);
+                        };
+                        let micros = nanos.div_euclid(1_000);
+                        let sub_micro_nanos = nanos.rem_euclid(1_000);
+                        let converted_nanos = convert_cast_micros(micros, &from, &to)
+                            .and_then(|m| m.checked_mul(1_000))
+                            .and_then(|n| n.checked_add(sub_micro_nanos));
+                        match converted_nanos {
+                            Some(n) => Ok(Some(n)),
+                            None if self.mode == ConvertTzMode::TryCast => Ok(None),
+                            None => exec_err!(
+                                "[DATETIME_OVERFLOW] long overflow: the timestamp {nanos} is out of range in the time zone"
+                            ),
+                        }
+                    })
+                    .collect::<Result<PrimitiveArray<TimestampNanosecondType>>>()?;
+                return Ok(label_timestamp_array(
+                    Arc::new(converted),
+                    self.output_timezone.as_ref(),
+                ));
+            }
             let converted = timestamp_to_microseconds(array)?
                 .iter()
                 .map(|micros| {

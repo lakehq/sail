@@ -476,3 +476,109 @@ def test_local_cluster_time_truncate_codec():
             ("12:34:56.92", "12:34:56.9876543"),
             ("12:34:56.93", "12:34:56.9876543"),
         ]
+
+
+def test_timestamp_to_time_in_non_arrow_session_time_zones(spark, tmp_path):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    src_path = tmp_path / "src_utc_ts.parquet"
+    dst_est_loc = (tmp_path / "dst_systemv").as_posix()
+    dst_sub_loc = (tmp_path / "dst_submin").as_posix()
+    try:
+        spark.sql("SET TIME ZONE 'UTC'")
+        spark.sql(
+            "SELECT 1 AS id, TIMESTAMP '2024-01-15 16:34:56.789123' AS ts "
+            "UNION ALL "
+            "SELECT 2 AS id, TIMESTAMP '2024-07-15 16:34:56.789123' AS ts"
+        ).write.parquet(str(src_path))
+        src_df = spark.read.parquet(str(src_path))
+        src_df.createOrReplaceTempView("tz_time_src")
+
+        spark.sql("SET TIME ZONE 'SystemV/EST5EDT'")
+        est_cast = [
+            (r.id, r.ty, r.s)
+            for r in spark.sql(
+                "SELECT id, typeof(CAST(ts AS TIME(3))) AS ty, CAST(CAST(ts AS TIME(3)) AS STRING) AS s "
+                "FROM tz_time_src ORDER BY id"
+            ).collect()
+        ]
+        assert est_cast == [
+            (1, "time(3)", "11:34:56.789"),
+            (2, "time(3)", "12:34:56.789"),
+        ]
+
+        spark.sql(f"CREATE TABLE tz_time_dst_systemv (id INT, t TIME(2)) USING PARQUET LOCATION '{dst_est_loc}'")
+        spark.sql("INSERT INTO tz_time_dst_systemv SELECT id, ts FROM tz_time_src")
+        est_inserted = [
+            (r.id, r.ty, r.s)
+            for r in spark.sql(
+                "SELECT id, typeof(t) AS ty, CAST(t AS STRING) AS s FROM tz_time_dst_systemv ORDER BY id"
+            ).collect()
+        ]
+        assert est_inserted == [
+            (1, "time(2)", "11:34:56.78"),
+            (2, "time(2)", "12:34:56.78"),
+        ]
+
+        spark.sql("SET TIME ZONE '+05:30:45'")
+        sub_cast = [
+            (r.id, r.ty, r.s)
+            for r in spark.sql(
+                "SELECT id, typeof(CAST(ts AS TIME(3))) AS ty, CAST(CAST(ts AS TIME(3)) AS STRING) AS s "
+                "FROM tz_time_src ORDER BY id"
+            ).collect()
+        ]
+        assert sub_cast == [
+            (1, "time(3)", "22:05:41.789"),
+            (2, "time(3)", "22:05:41.789"),
+        ]
+
+        spark.sql(f"CREATE TABLE tz_time_dst_submin (id INT, t TIME(2)) USING PARQUET LOCATION '{dst_sub_loc}'")
+        spark.sql("INSERT INTO tz_time_dst_submin SELECT id, ts FROM tz_time_src")
+        sub_inserted = [
+            (r.id, r.ty, r.s)
+            for r in spark.sql(
+                "SELECT id, typeof(t) AS ty, CAST(t AS STRING) AS s FROM tz_time_dst_submin ORDER BY id"
+            ).collect()
+        ]
+        assert sub_inserted == [
+            (1, "time(2)", "22:05:41.78"),
+            (2, "time(2)", "22:05:41.78"),
+        ]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS tz_time_dst_systemv")
+        spark.sql("DROP TABLE IF EXISTS tz_time_dst_submin")
+        spark.catalog.dropTempView("tz_time_src")
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail raw Arrow Timestamp(Nanosecond, tz) to TIME(0..9) conversion in non-Arrow zones",
+)
+def test_arrow_nanosecond_timestamp_to_time_in_non_arrow_session_time_zones(spark):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    # 2024-07-15 16:34:56.789123456 UTC
+    utc_ns = 1_721_061_296 * 1_000_000_000 + 789_123_456
+    df = DataFrame(
+        LocalRelation(pa.table({"ts_ns": pa.array([utc_ns], type=pa.timestamp("ns", tz="UTC"))})),
+        spark,
+    )
+    try:
+        spark.sql("SET TIME ZONE 'SystemV/EST5EDT'")
+        r_est = df.selectExpr(
+            "CAST(CAST(ts_ns AS TIME(9)) AS STRING) AS t9",
+            "CAST(CAST(ts_ns AS TIME(7)) AS STRING) AS t7",
+        ).collect()[0]
+        assert (r_est.t9, r_est.t7) == ("12:34:56.789123456", "12:34:56.7891234")
+
+        spark.sql("SET TIME ZONE '+05:30:45'")
+        r_sub = df.selectExpr(
+            "CAST(CAST(ts_ns AS TIME(9)) AS STRING) AS t9",
+            "CAST(CAST(ts_ns AS TIME(7)) AS STRING) AS t7",
+        ).collect()[0]
+        assert (r_sub.t9, r_sub.t7) == ("22:05:41.789123456", "22:05:41.7891234")
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)

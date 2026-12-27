@@ -225,21 +225,21 @@
       "input": "DECIMAL(10, 2147483648)",
       "exception": "[DATATYPE_PARAMETER_VALUE_OUT_OF_RANGE] The scale value 2147483648 of the DECIMAL data type is out of the range of a 32-bit integer. SQLSTATE: 22003",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 14:15 expected ':', or data type"
+        "failure": "parse error: invalid argument: scale"
       }
     },
     {
       "input": "DECIMAL(2147483648)",
       "exception": "[DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION] Decimal precision 2147483648 exceeds max precision 38. SQLSTATE: 22003",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 14:15 expected ':', or data type"
+        "failure": "parse error: invalid argument: precision"
       }
     },
     {
       "input": "DECIMAL(2147483648, 2)",
       "exception": "[DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION] Decimal precision 2147483648 exceeds max precision 38. SQLSTATE: 22003",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 14:15 expected ':', or data type"
+        "failure": "parse error: invalid argument: precision"
       }
     },
     {
@@ -461,7 +461,7 @@
       "input": "TIME(2147483648)",
       "exception": "[UNSUPPORTED_TIME_PRECISION] The seconds precision 2147483648 of the TIME data type is out of the supported range [0, 9]. SQLSTATE: 0A001",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "failure": "parse error: invalid argument: [UNSUPPORTED_TIME_PRECISION] The seconds precision 2147483648 of the TIME data type is out of the supported range [0, 9]."
       }
     },
     {
@@ -531,7 +531,7 @@
       "input": "TIMESTAMP(10) WITH LOCAL TIME ZONE",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 10 of TIMESTAMP_LTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_LTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -559,25 +559,25 @@
     {
       "input": "TIMESTAMP(7) WITH LOCAL TIME ZONE",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP(7) WITHOUT TIME ZONE",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP(8) WITH LOCAL TIME ZONE",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP(8) WITHOUT TIME ZONE",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -630,7 +630,7 @@
       "input": "TIMESTAMP_LTZ(-100)",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near '-'. SQLSTATE: 42601 (line 1, pos 14)\n\n== SQL ==\nTIMESTAMP_LTZ(-100)\n--------------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -649,21 +649,21 @@
       "input": "TIMESTAMP_LTZ(1)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 1 of TIMESTAMP_LTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_LTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP_LTZ(10)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 10 of TIMESTAMP_LTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_LTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP_LTZ(5)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 5 of TIMESTAMP_LTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_LTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -680,13 +680,13 @@
     {
       "input": "TIMESTAMP_LTZ(7)",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP_LTZ(8)",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -704,7 +704,7 @@
       "input": "TIMESTAMP_LTZ(99)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 99 of TIMESTAMP_LTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_LTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -722,7 +722,7 @@
       "input": "TIMESTAMP_NTZ(-1)",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near '-'. SQLSTATE: 42601 (line 1, pos 14)\n\n== SQL ==\nTIMESTAMP_NTZ(-1)\n--------------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -741,21 +741,21 @@
       "input": "TIMESTAMP_NTZ(1)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 1 of TIMESTAMP_NTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_NTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP_NTZ(10)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 10 of TIMESTAMP_NTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_NTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP_NTZ(5)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 5 of TIMESTAMP_NTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_NTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -772,13 +772,13 @@
     {
       "input": "TIMESTAMP_NTZ(7)",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP_NTZ(8)",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -796,14 +796,14 @@
       "input": "TIMESTAMP_NTZ(99)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 99 of TIMESTAMP_NTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_NTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "TIMESTAMP_NTZ(99999999999)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 99999999999 of TIMESTAMP_NTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_NTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -1404,14 +1404,14 @@
       "input": "time(-1)",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near '-'. SQLSTATE: 42601 (line 1, pos 5)\n\n== SQL ==\ntime(-1)\n-----^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "failure": "parse error: invalid argument: [UNSUPPORTED_TIME_PRECISION] The seconds precision -1 of the TIME data type is out of the supported range [0, 9]."
       }
     },
     {
       "input": "time(-100) WITHOUT TIME ZONE",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near '-'. SQLSTATE: 42601 (line 1, pos 5)\n\n== SQL ==\ntime(-100) WITHOUT TIME ZONE\n-----^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "failure": "parse error: invalid argument: [UNSUPPORTED_TIME_PRECISION] The seconds precision -100 of the TIME data type is out of the supported range [0, 9]."
       }
     },
     {
@@ -1454,14 +1454,14 @@
       "input": "time(10)",
       "exception": "[UNSUPPORTED_TIME_PRECISION] The seconds precision 10 of the TIME data type is out of the supported range [0, 9]. SQLSTATE: 0A001",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "failure": "parse error: invalid argument: [UNSUPPORTED_TIME_PRECISION] The seconds precision 10 of the TIME data type is out of the supported range [0, 9]."
       }
     },
     {
       "input": "time(11) without time zone",
       "exception": "[UNSUPPORTED_TIME_PRECISION] The seconds precision 11 of the TIME data type is out of the supported range [0, 9]. SQLSTATE: 0A001",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 11:12 expected ':', or data type"
+        "failure": "parse error: invalid argument: [UNSUPPORTED_TIME_PRECISION] The seconds precision 11 of the TIME data type is out of the supported range [0, 9]."
       }
     },
     {
@@ -1541,7 +1541,7 @@
       "input": "timestamp(10)",
       "exception": "[INVALID_TIMESTAMP_PRECISION] The seconds precision 10 of TIMESTAMP_NTZ is invalid. Expected an integer in [7, 9] for nanosecond precision; use precision 6 or parameterless TIMESTAMP_NTZ for the standard microsecond type. SQLSTATE: 22023",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -1558,13 +1558,13 @@
     {
       "input": "timestamp(8) with local time zone",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
       "input": "timestamp(8) without time zone",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 16:17 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
@@ -1592,7 +1592,7 @@
     {
       "input": "timestamp_ltz(7)",
       "output": {
-        "failure": "parse error: error in SQL parser: found ( at 20:21 expected ':', or data type"
+        "failure": "parse error: invalid argument: timestamp precision"
       }
     },
     {
