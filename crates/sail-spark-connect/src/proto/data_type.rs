@@ -261,22 +261,7 @@ impl TryFrom<DataType> for spec::DataType {
             Kind::Time(sdt::Time {
                 precision,
                 type_variation_reference: _,
-            }) => {
-                let precision = precision.unwrap_or(6);
-                match precision {
-                    p @ 0..=6 => Ok(spec::DataType::Time64 {
-                        time_unit: spec::TimeUnit::Microsecond,
-                        precision: (p != 6).then_some(p as u8),
-                    }),
-                    p @ 7..=9 => Ok(spec::DataType::Time64 {
-                        time_unit: spec::TimeUnit::Nanosecond,
-                        precision: (p != 9).then_some(p as u8),
-                    }),
-                    p => Err(SparkError::invalid(format!(
-                        "[UNSUPPORTED_TIME_PRECISION] The seconds precision {p} of the TIME data type is out of the supported range [0, 9]."
-                    ))),
-                }
-            }
+            }) => Ok(spec::DataType::try_spark_time(precision.map(i64::from))?),
         }
     }
 }

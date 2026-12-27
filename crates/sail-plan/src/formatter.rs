@@ -42,9 +42,7 @@ impl SparkPlanFormatter {
                 self.data_type_to_simple_string(key_type)?,
                 self.time_precision_data_type_to_simple_string(value_type, precision)?
             )),
-            DataType::RunEndEncoded(_, values) => {
-                self.time_precision_data_type_to_simple_string(values.data_type(), precision)
-            }
+            DataType::RunEndEncoded(_, _) => self.data_type_to_simple_string(data_type),
             _ => Ok(format!("time({precision})")),
         }
     }
@@ -56,7 +54,9 @@ impl PlanFormatter for SparkPlanFormatter {
             Ok("uuid".to_string())
         } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
             Ok("variant".to_string())
-        } else if let Some(p) = field_time_precision(field) {
+        } else if !matches!(field.data_type(), DataType::RunEndEncoded(_, _))
+            && let Some(p) = field_time_precision(field)
+        {
             self.time_precision_data_type_to_simple_string(field.data_type(), p)
         } else {
             self.data_type_to_simple_string(field.data_type())

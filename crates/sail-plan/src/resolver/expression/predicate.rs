@@ -11,7 +11,9 @@ use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit}
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::metadata::coerce_nested_type;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -640,26 +642,39 @@ fn coerce_case_result_values(
     schema: &DFSchema,
 ) -> DataFusionResult<expr::Expr> {
     // Leave values that are not typed yet, such as `grouping_id()`, to the analyzer.
-    let Ok(then_types) = case
+    let Ok(then_fields) = case
         .when_then_expr
         .iter()
-        .map(|(_, then)| then.get_type(schema))
+        .map(|(_, then)| then.to_field(schema).map(|(_, f)| f))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
         return Ok(expr::Expr::Case(case));
     };
-    let Ok(else_type) = case
+    let Ok(else_field) = case
         .else_expr
         .as_ref()
-        .map(|value| value.get_type(schema))
+        .map(|value| value.to_field(schema).map(|(_, f)| f))
         .transpose()
     else {
         return Ok(expr::Expr::Case(case));
     };
+    let then_types = then_fields
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect::<Vec<_>>();
+    let else_type = else_field.as_ref().map(|f| f.data_type().clone());
     // The analyzer reports the error if there is no common type.
-    let Some(common_type) = case_result_type(&then_types, else_type.as_ref()) else {
+    let Some(raw_common_type) = case_result_type(&then_types, else_type.as_ref()) else {
         return Ok(expr::Expr::Case(case));
     };
+    let branch_refs = then_fields
+        .iter()
+        .chain(else_field.iter())
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>();
+    let coerced_target =
+        coerced_type_field(&Field::new("case", raw_common_type, true), &branch_refs)?;
+    let common_type = coerced_target.data_type();
     let coerce =
         |value: Box<expr::Expr>, data_type: &DataType| -> DataFusionResult<Box<expr::Expr>> {
             if data_type.is_null() {
@@ -669,7 +684,7 @@ fn coerce_case_result_values(
                 Ok(Box::new(cast_case_result_value(
                     *value,
                     data_type,
-                    &common_type,
+                    common_type,
                     schema,
                 )?))
             }
@@ -685,7 +700,15 @@ fn coerce_case_result_values(
         .zip(else_type.as_ref())
         .map(|(value, data_type)| coerce(value, data_type))
         .transpose()?;
-    Ok(expr::Expr::Case(case))
+    let case_expr = expr::Expr::Case(case);
+    if TYPE_METADATA_KEYS
+        .iter()
+        .any(|&key| coerced_target.metadata().contains_key(key))
+    {
+        Ok(cast_with_type_metadata(case_expr, &coerced_target))
+    } else {
+        Ok(case_expr)
+    }
 }
 
 /// Casts the nested arguments of `coalesce` that already have the type that the analyzer

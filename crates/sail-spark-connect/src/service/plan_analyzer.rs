@@ -191,10 +191,14 @@ pub(crate) async fn handle_analyze_ddl_parse(
     let data_type = parse_spark_data_type(request.ddl_string.as_str())?;
     let spark = ctx.extension::<SparkSession>()?;
     let resolver = PlanResolver::new(ctx, spark.plan_config()?);
-    let data_type = resolver.resolve_data_type_for_plan(&data_type)?;
-    Ok(DdlParseResponse {
-        parsed: Some(data_type.try_into()?),
-    })
+    let field = resolver.resolve_field_for_plan(&spec::Field {
+        name: String::new(),
+        data_type,
+        nullable: true,
+        metadata: vec![],
+    })?;
+    let parsed = sc::data_type::StructField::try_from(field)?.data_type;
+    Ok(DdlParseResponse { parsed })
 }
 
 pub(crate) async fn handle_analyze_same_semantics(

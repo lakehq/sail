@@ -10,7 +10,7 @@ use arrow_schema::extension::{
 };
 use datafusion_common::error::_plan_err;
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::{DataFusionError, ScalarValue};
+use datafusion_common::{DFSchema, DataFusionError, ScalarValue};
 use datafusion_expr::{Cast, Expr};
 pub use sail_common::spec::SPARK_TIME_PRECISION_METADATA_KEY;
 use sail_common::spec::{
@@ -90,9 +90,6 @@ pub fn coerced_fields_metadata<'a>(
 }
 // SPDX-SnippetEnd
 
-/// Legacy inbound alias accepted when reading Arrow schemas tagged with `"sail:time_precision"`.
-const LEGACY_SAIL_TIME_PRECISION_METADATA_KEY: &str = "sail:time_precision";
-
 /// Metadata keys that identify the logical type of a field value rather than
 /// column, catalog, or storage properties.
 pub const TYPE_METADATA_KEYS: [&str; 5] = [
@@ -123,10 +120,9 @@ fn field_encoded_metadata_raw<'a>(field: &'a Field, key: &str) -> Option<&'a str
 }
 
 /// Returns the raw time precision metadata value from `field` (`"SPARK::time::precision"`,
-/// falling back to `"sail:time_precision"` and inner `RunEndEncoded` `values` metadata).
+/// falling back to inner `RunEndEncoded` `values` metadata).
 fn field_time_precision_metadata_raw(field: &Field) -> Option<&str> {
     field_encoded_metadata_raw(field, SPARK_TIME_PRECISION_METADATA_KEY)
-        .or_else(|| field_encoded_metadata_raw(field, LEGACY_SAIL_TIME_PRECISION_METADATA_KEY))
 }
 
 /// Maps a Spark `TIME(p)` precision (`0..=9`) to its 2-tier physical Arrow `Time64` type
@@ -151,7 +147,7 @@ pub fn time_precision_for_data_type(data_type: &DataType) -> Option<u8> {
 }
 
 /// Returns the validated Spark `TIME(p)` fractional-second precision from `field`'s
-/// [`SPARK_TIME_PRECISION_METADATA_KEY`] (or legacy `"sail:time_precision"`) metadata if present,
+/// [`SPARK_TIME_PRECISION_METADATA_KEY`] metadata if present,
 /// enforcing `p <= unit_default_p` for the underlying Arrow `Time32`/`Time64` unit.
 ///
 /// Returns `Ok(None)` when the field has no explicit precision metadata or is not a time type.
@@ -214,8 +210,6 @@ fn field_tree_any(field: &Field, pred: &impl Fn(&Field) -> bool) -> bool {
 pub fn contains_time_precision_metadata(field: &Field) -> bool {
     field_tree_any(field, &|f| {
         f.metadata().contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
-            || f.metadata()
-                .contains_key(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY)
     })
 }
 
@@ -228,7 +222,6 @@ pub fn field_with_time_precision(field: Field, precision: u8) -> Field {
     )) {
         Some(default_p) if precision < default_p => {
             let mut metadata = field.metadata().clone();
-            metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
             metadata.insert(
                 SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
                 precision.to_string(),
@@ -237,14 +230,10 @@ pub fn field_with_time_precision(field: Field, precision: u8) -> Field {
         }
         _ if field
             .metadata()
-            .contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
-            || field
-                .metadata()
-                .contains_key(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY) =>
+            .contains_key(SPARK_TIME_PRECISION_METADATA_KEY) =>
         {
             let mut metadata = field.metadata().clone();
             metadata.remove(SPARK_TIME_PRECISION_METADATA_KEY);
-            metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
             field.with_metadata(metadata)
         }
         _ => field,
@@ -340,6 +329,62 @@ pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
     Expr::Cast(Cast::new_from_field(Box::new(expr), field))
 }
 
+/// When `arguments` mixes distinct Arrow `Time32`/`Time64` units (such as `Time64(Microsecond)`
+/// for `TIME(0..6)` and `Time64(Nanosecond)` for `TIME(7..9)`), explicitly casts narrower `Time`
+/// arguments to the widest `Time` unit while stamping each argument's effective
+/// `"SPARK::time::precision"` onto its `Expr::Cast` target `Field`.
+pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Vec<Expr> {
+    use datafusion_expr::ExprSchemable as _;
+
+    let fields = arguments
+        .iter()
+        .map(|e| e.to_field(schema).ok().map(|(_, f)| f))
+        .collect::<Vec<_>>();
+    let mut common_time: Option<DataType> = None;
+    let mut saw_distinct_unit = false;
+    for f in fields.iter().flatten() {
+        let dt = crate::data_type::unwrap_dictionary_and_ree(f.data_type());
+        if !matches!(dt, DataType::Time32(_) | DataType::Time64(_)) {
+            if !dt.is_null() {
+                return arguments;
+            }
+            continue;
+        }
+        common_time = match common_time {
+            None => Some(dt.clone()),
+            Some(prev) => {
+                if &prev != dt {
+                    saw_distinct_unit = true;
+                }
+                crate::type_coercion::binary_type_coercion::time_coercion(&prev, dt).or(Some(prev))
+            }
+        };
+    }
+    let (Some(target_dt), true) = (common_time, saw_distinct_unit) else {
+        return arguments;
+    };
+    arguments
+        .into_iter()
+        .zip(fields)
+        .map(|(arg, opt_f)| {
+            let Some(src_field) = opt_f else {
+                return arg;
+            };
+            if src_field.data_type().is_null() || src_field.data_type() == &target_dt {
+                return arg;
+            }
+            let Some(src_p) = field_time_precision(src_field.as_ref()) else {
+                return arg;
+            };
+            let target_field = field_with_time_precision(
+                Field::new("cast", target_dt.clone(), src_field.is_nullable()),
+                src_p,
+            );
+            cast_with_type_metadata(arg, &target_field)
+        })
+        .collect()
+}
+
 /// Casts `expr` (whose current field is `src_field`) to `target_field`, emitting an
 /// explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`) carrying only
 /// [`TYPE_METADATA_KEYS`] from `target_field` whenever either side carries logical-type metadata
@@ -348,7 +393,7 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
     if fields_have_same_logical_type(src_field, target_field) {
         return expr;
     }
-    if field_has_type_metadata(src_field) || field_has_type_metadata(target_field) {
+    let casted = if field_has_type_metadata(src_field) || field_has_type_metadata(target_field) {
         let field = Arc::new(field_with_type_metadata(
             "cast",
             target_field,
@@ -357,7 +402,8 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
         Expr::Cast(Cast::new_from_field(Box::new(expr), field))
     } else {
         Expr::Cast(Cast::new(Box::new(expr), target_field.data_type().clone()))
-    }
+    };
+    crate::time_truncate::truncate_time_expr_if_needed(casted, Some(src_field), target_field)
 }
 
 fn has_aligned_field_names(target_fields: &[FieldRef], source_fields: &[FieldRef]) -> bool {
@@ -451,7 +497,6 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         }
     }
     metadata.remove(SPARK_TIME_PRECISION_METADATA_KEY);
-    metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
     let widest_time_precision = if time_precision_for_data_type(
         crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
     )
@@ -621,9 +666,6 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                     coerced_values
                         .metadata_mut()
                         .remove(SPARK_TIME_PRECISION_METADATA_KEY);
-                    coerced_values
-                        .metadata_mut()
-                        .remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
                 }
                 DataType::RunEndEncoded(Arc::clone(run_ends), Arc::new(coerced_values))
             }
@@ -787,7 +829,6 @@ fn overlay_type_metadata_data_type(base_dt: &DataType, typed_dt: &DataType) -> D
 /// synchronizing only [`TYPE_METADATA_KEYS`] from `typed`.
 pub fn sync_top_level_type_metadata(base: &Metadata, typed: &Metadata) -> Metadata {
     let mut metadata = base.clone();
-    metadata.remove(LEGACY_SAIL_TIME_PRECISION_METADATA_KEY);
     for key in TYPE_METADATA_KEYS {
         if let Some(value) = typed.get(key) {
             metadata.insert(key, value.clone());

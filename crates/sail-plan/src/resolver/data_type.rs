@@ -30,6 +30,11 @@ impl PlanResolver<'_> {
         self.resolve_data_type(data_type, &mut state)
     }
 
+    pub fn resolve_field_for_plan(&self, field: &spec::Field) -> PlanResult<adt::Field> {
+        let mut state = PlanResolverState::new();
+        self.resolve_field(field, &mut state)
+    }
+
     pub(super) fn resolve_data_type(
         &self,
         data_type: &spec::DataType,

@@ -5049,6 +5049,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     ),
                 )));
             }
+            UdfKind::TimeTruncate(r#gen::TimeTruncateUdf { target }) => {
+                return Ok(Arc::new(ScalarUDF::from(
+                    sail_common_datafusion::time_truncate::TimeTruncate::new(try_decode_field_ref(
+                        &target,
+                    )?),
+                )));
+            }
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
                 let target_type = self.try_decode_data_type(&target_type)?;
                 return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
@@ -5717,6 +5724,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdfKind::UuidCast(r#gen::UuidCastUdf {
                 target: try_encode_field_ref(func.target())?,
                 safe: func.safe(),
+            })
+        } else if let Some(func) = node
+            .inner()
+            .downcast_ref::<sail_common_datafusion::time_truncate::TimeTruncate>()
+        {
+            UdfKind::TimeTruncate(r#gen::TimeTruncateUdf {
+                target: try_encode_field_ref(func.target())?,
             })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;

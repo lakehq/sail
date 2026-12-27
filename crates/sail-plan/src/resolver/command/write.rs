@@ -45,10 +45,15 @@ use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, fields_have_same_logical_type,
+    type_metadata,
+};
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::job::AccessCleanupNode;
+use sail_common_datafusion::time_truncate::TimeTruncate;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
@@ -2875,12 +2880,39 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(match (expr.get_type(schema)?, data_type) {
+        let (_, source_field) = expr.to_field(schema)?;
+        if fields_have_same_logical_type(source_field.as_ref(), field) {
+            return Ok(expr);
+        }
+        let expr = match (source_field.data_type(), data_type) {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                 session_wall_clock(expr, data_type, &self.config.session_timezone)
             }
+            (
+                DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Second
+                    | arrow::datatypes::TimeUnit::Millisecond
+                    | arrow::datatypes::TimeUnit::Microsecond,
+                    Some(_),
+                ),
+                DataType::Time32(_) | DataType::Time64(_),
+            ) => session_wall_clock(
+                expr,
+                &DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+                &self.config.session_timezone_label(),
+            )
+            .cast_to(data_type, schema)?,
             _ => expr.cast_to(data_type, schema)?,
-        })
+        };
+        let (_, casted_field) = expr.to_field(schema)?;
+        let expr = cast_expr_to_field(expr, casted_field.as_ref(), field);
+        Ok(
+            sail_common_datafusion::time_truncate::truncate_time_expr_if_needed(
+                expr,
+                Some(source_field.as_ref()),
+                field,
+            ),
+        )
     }
 
     fn delta_write_widening(
@@ -3314,7 +3346,9 @@ impl PlanResolver<'_> {
             let Ok((index, column)) = matches.one() else {
                 return false;
             };
-            if !supplied.insert(index) || field.data_type() != column.field().data_type() {
+            if !supplied.insert(index)
+                || !fields_have_same_logical_type(field.as_ref(), &column.field())
+            {
                 return false;
             }
         }
@@ -4009,8 +4043,20 @@ impl PlanResolver<'_> {
 
     fn make_nullable_if_needed(expr: Expr, field: &Field, schema: &DFSchema) -> PlanResult<Expr> {
         if field.is_nullable() && !expr.nullable(schema)? {
-            let null = lit(ScalarValue::try_from(field.data_type())?);
-            Ok(when(lit(true), expr).otherwise(null)?)
+            let meta = type_metadata(&FieldMetadata::new_from_field(field));
+            let has_top_type_meta = TYPE_METADATA_KEYS
+                .iter()
+                .any(|&key| field.metadata().contains_key(key));
+            let null = Expr::Literal(
+                ScalarValue::try_from(field.data_type())?,
+                (!meta.is_empty()).then_some(meta),
+            );
+            let widened = when(lit(true), expr).otherwise(null)?;
+            Ok(if has_top_type_meta {
+                cast_with_type_metadata(widened, field)
+            } else {
+                widened
+            })
         } else {
             Ok(expr)
         }
@@ -4038,6 +4084,10 @@ impl PlanResolver<'_> {
         match expr {
             Expr::Cast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
             Expr::TryCast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
+            Expr::ScalarFunction(f) if f.func.inner().is::<TimeTruncate>() => f
+                .args
+                .first()
+                .is_some_and(Self::is_standalone_default_column_value_expr),
             _ => false,
         }
     }

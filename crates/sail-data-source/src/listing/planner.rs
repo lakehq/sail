@@ -811,6 +811,45 @@ async fn do_collect_statistics_and_ordering(
     Ok((statistics, file_meta.ordering))
 }
 
+fn hash_field_for_statistics_cache(
+    field: &arrow::datatypes::Field,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    std::hash::Hash::hash(field.name(), hasher);
+    std::hash::Hash::hash(&field.data_type().to_string(), hasher);
+    std::hash::Hash::hash(&field.is_nullable(), hasher);
+    for key in sail_common_datafusion::metadata::TYPE_METADATA_KEYS {
+        std::hash::Hash::hash(&field.metadata().get(key), hasher);
+    }
+    match field.data_type() {
+        arrow::datatypes::DataType::Struct(fields) => {
+            for child in fields {
+                hash_field_for_statistics_cache(child, hasher);
+            }
+        }
+        arrow::datatypes::DataType::List(item)
+        | arrow::datatypes::DataType::LargeList(item)
+        | arrow::datatypes::DataType::FixedSizeList(item, _)
+        | arrow::datatypes::DataType::ListView(item)
+        | arrow::datatypes::DataType::LargeListView(item) => {
+            hash_field_for_statistics_cache(item, hasher);
+        }
+        arrow::datatypes::DataType::Map(entries, _) => {
+            hash_field_for_statistics_cache(entries, hasher);
+        }
+        arrow::datatypes::DataType::RunEndEncoded(_, values) => {
+            hash_field_for_statistics_cache(values, hasher);
+        }
+        arrow::datatypes::DataType::Union(fields, _) => {
+            for (type_id, child) in fields.iter() {
+                std::hash::Hash::hash(&type_id, hasher);
+                hash_field_for_statistics_cache(child, hasher);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn statistics_cache_table_ref(
     table: Option<&datafusion_common::TableReference>,
     schema: &arrow::datatypes::Schema,
@@ -820,9 +859,7 @@ fn statistics_cache_table_ref(
 
     std::hash::Hash::hash(&matching, &mut hasher);
     for field in schema.fields() {
-        std::hash::Hash::hash(field.name(), &mut hasher);
-        std::hash::Hash::hash(&field.data_type().to_string(), &mut hasher);
-        std::hash::Hash::hash(&field.is_nullable(), &mut hasher);
+        hash_field_for_statistics_cache(field, &mut hasher);
     }
 
     let table = table

@@ -12,7 +12,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, FieldRef, Fields, Int16Type, Int32Type, Int64Type,
+    ArrowTimestampType, DataType, Field, FieldRef, Fields, Int16Type, Int32Type, Int64Type,
     RunEndIndexType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UnionFields,
 };
@@ -20,6 +20,12 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion_common::{DataFusionError, Result};
+
+use crate::metadata::{
+    SPARK_TIME_PRECISION_METADATA_KEY, field_with_time_precision, time_data_type_for_precision,
+    time_precision_for_data_type,
+};
+use crate::time_truncate::truncate_array_time_to_field;
 
 pub fn cast_record_batch_positionally(
     batch: RecordBatch,
@@ -30,7 +36,10 @@ pub fn cast_record_batch_positionally(
     let columns = fields
         .iter()
         .zip(columns)
-        .map(|(field, column)| cast_array_positionally_recursively(column, field.data_type()))
+        .map(|(field, column)| {
+            let casted = cast_array_positionally_recursively(column, field.data_type())?;
+            truncate_array_time_to_field(&casted, field)
+        })
         .collect::<Result<Vec<_>>>()?;
     if columns.is_empty() {
         Ok(RecordBatch::try_new_with_options(
@@ -40,6 +49,120 @@ pub fn cast_record_batch_positionally(
         )?)
     } else {
         Ok(RecordBatch::try_new(schema, columns)?)
+    }
+}
+
+/// Normalizes an inbound Spark Connect `LocalRelation` Arrow schema when no explicit Spark
+/// schema accompanies the IPC stream, matching Spark's `ArrowUtils.fromArrowSchema`:
+/// - `Time64(Nanosecond)` tagged with valid `"SPARK::time::precision"` (`0..=9`) resolves to the
+///   2-tier physical `Time64` representation for `TIME(p)`.
+/// - Untagged `Time64(Nanosecond)` defaults to `TIME(6)` (`Time64(Microsecond)`), because PySpark's
+///   Arrow wire conversion (`to_arrow_type(TimeType)`) serializes `TimeType(6)` as untagged
+///   `time64[ns]`.
+pub fn normalize_local_relation_schema(schema: &Schema) -> Schema {
+    let fields: Fields = schema
+        .fields()
+        .iter()
+        .map(|f| Arc::new(normalize_local_relation_field(f)))
+        .collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn replace_encoded_leaf_time_type(dt: &DataType, target_leaf: DataType) -> DataType {
+    match dt {
+        DataType::Dictionary(k, v) => DataType::Dictionary(
+            k.clone(),
+            Box::new(replace_encoded_leaf_time_type(v, target_leaf)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => {
+            let mut inner = values
+                .as_ref()
+                .clone()
+                .with_data_type(replace_encoded_leaf_time_type(
+                    values.data_type(),
+                    target_leaf,
+                ));
+            inner
+                .metadata_mut()
+                .remove(SPARK_TIME_PRECISION_METADATA_KEY);
+            DataType::RunEndEncoded(Arc::clone(run_ends), Arc::new(inner))
+        }
+        _ => target_leaf,
+    }
+}
+
+fn normalize_local_relation_field(field: &Field) -> Field {
+    let leaf = crate::data_type::unwrap_encoded_field(field);
+    let raw_p = leaf
+        .metadata()
+        .get(SPARK_TIME_PRECISION_METADATA_KEY)
+        .and_then(|raw| raw.parse::<u8>().ok());
+    match leaf.data_type() {
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let p = raw_p.filter(|&p| p <= 9).unwrap_or(6);
+            let target_dt =
+                replace_encoded_leaf_time_type(field.data_type(), time_data_type_for_precision(p));
+            field_with_time_precision(field.clone().with_data_type(target_dt), p)
+        }
+        DataType::Time64(TimeUnit::Microsecond)
+        | DataType::Time32(TimeUnit::Millisecond | TimeUnit::Second) => {
+            if let Some(default_p) = time_precision_for_data_type(leaf.data_type()) {
+                let p = raw_p.filter(|&p| p <= default_p).unwrap_or(default_p);
+                let target_dt =
+                    replace_encoded_leaf_time_type(field.data_type(), leaf.data_type().clone());
+                field_with_time_precision(field.clone().with_data_type(target_dt), p)
+            } else {
+                field.clone()
+            }
+        }
+        _ => field
+            .clone()
+            .with_data_type(normalize_local_relation_data_type(field.data_type())),
+    }
+}
+
+fn normalize_local_relation_data_type(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(normalize_local_relation_field(f)))
+                .collect(),
+        ),
+        DataType::List(item) => DataType::List(Arc::new(normalize_local_relation_field(item))),
+        DataType::LargeList(item) => {
+            DataType::LargeList(Arc::new(normalize_local_relation_field(item)))
+        }
+        DataType::FixedSizeList(item, size) => {
+            DataType::FixedSizeList(Arc::new(normalize_local_relation_field(item)), *size)
+        }
+        DataType::ListView(item) => {
+            DataType::ListView(Arc::new(normalize_local_relation_field(item)))
+        }
+        DataType::LargeListView(item) => {
+            DataType::LargeListView(Arc::new(normalize_local_relation_field(item)))
+        }
+        DataType::Map(entries, sorted) => {
+            DataType::Map(Arc::new(normalize_local_relation_field(entries)), *sorted)
+        }
+        DataType::Dictionary(key_type, val_type) => DataType::Dictionary(
+            key_type.clone(),
+            Box::new(normalize_local_relation_data_type(val_type)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
+            Arc::clone(run_ends),
+            Arc::new(normalize_local_relation_field(values)),
+        ),
+        DataType::Union(fields, mode) => {
+            let (type_ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
+                .iter()
+                .map(|(id, f)| (id, Arc::new(normalize_local_relation_field(f))))
+                .unzip();
+            UnionFields::try_new(type_ids, new_fields)
+                .map(|uf| DataType::Union(uf, *mode))
+                .unwrap_or_else(|_| data_type.clone())
+        }
+        _ => data_type.clone(),
     }
 }
 

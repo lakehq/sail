@@ -328,6 +328,24 @@ pub enum TimestampType {
 }
 
 impl DataType {
+    /// Builds a 2-tier Spark `TIME(p)` specification (`0..=6` -> microsecond `Time64`,
+    /// `7..=9` -> nanosecond `Time64`), defaulting `None` to `TIME(6)`.
+    pub fn try_spark_time(precision: Option<i64>) -> CommonResult<Self> {
+        match precision.unwrap_or(6) {
+            p @ 0..=6 => Ok(Self::Time64 {
+                time_unit: TimeUnit::Microsecond,
+                precision: (p != 6).then_some(p as u8),
+            }),
+            p @ 7..=9 => Ok(Self::Time64 {
+                time_unit: TimeUnit::Nanosecond,
+                precision: (p != 9).then_some(p as u8),
+            }),
+            p => Err(CommonError::invalid(format!(
+                "[UNSUPPORTED_TIME_PRECISION] The seconds precision {p} of the TIME data type is out of the supported range [0, 9]."
+            ))),
+        }
+    }
+
     pub fn into_schema(self, default_field_name: &str, nullable: bool) -> Schema {
         let fields = match self {
             DataType::Struct { fields } => fields,

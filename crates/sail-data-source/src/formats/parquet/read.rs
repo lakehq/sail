@@ -34,7 +34,10 @@ use sail_cache::scope::{
 use sail_common::geoarrow::extension::{GeoArrowEdges, GeoArrowWkbType};
 use sail_common::spec::{self, SAIL_SPARK_INTERVAL_METADATA_KEY};
 use sail_common_datafusion::data_type::DataTypeResolver;
-use sail_common_datafusion::metadata::{type_metadata, widest_interval_metadata};
+use sail_common_datafusion::metadata::{
+    field_has_type_metadata, field_time_precision, field_with_time_precision, type_metadata,
+    widest_interval_metadata,
+};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::parquet_schema::{
     SAIL_PARQUET_STORAGE_METADATA_KEY, is_parquet_integer_target, normalize_parquet_field,
@@ -711,6 +714,28 @@ impl ReadFormat for ParquetReadFormat {
                     non_null_count,
                 );
             }
+            if sail_common_datafusion::time_truncate::field_needs_time_truncation(None, field) {
+                let truncate_bound = |bound: &Precision<datafusion_common::ScalarValue>| {
+                    let convert = |value: &datafusion_common::ScalarValue| -> Result<datafusion_common::ScalarValue> {
+                        if value.is_null() {
+                            return Ok(value.clone());
+                        }
+                        let array = value.to_array_of_size(1)?;
+                        let truncated =
+                            sail_common_datafusion::time_truncate::truncate_array_time_to_field(
+                                &array, field,
+                            )?;
+                        datafusion_common::ScalarValue::try_from_array(truncated.as_ref(), 0)
+                    };
+                    match bound {
+                        Precision::Exact(v) => convert(v).map(Precision::Exact),
+                        Precision::Inexact(v) => convert(v).map(Precision::Inexact),
+                        Precision::Absent => Ok(Precision::Absent),
+                    }
+                };
+                column.min_value = truncate_bound(&column.min_value).unwrap_or(Precision::Absent);
+                column.max_value = truncate_bound(&column.max_value).unwrap_or(Precision::Absent);
+            }
         }
         // Exact-name footer statistics cannot describe an ambiguous case-insensitive match.
         let ordering =
@@ -927,6 +952,10 @@ fn merge_parquet_field(
     }
     let ty = match (left.data_type(), right.data_type()) {
         (a, b) if a == b => a.clone(),
+        (DataType::Time64(TimeUnit::Microsecond), DataType::Time64(TimeUnit::Nanosecond))
+        | (DataType::Time64(TimeUnit::Nanosecond), DataType::Time64(TimeUnit::Microsecond)) => {
+            DataType::Time64(TimeUnit::Nanosecond)
+        }
         (DataType::Decimal128(a, s), DataType::Decimal128(b, t)) if s == t => {
             DataType::Decimal128(*a.max(b), *s)
         }
@@ -947,6 +976,9 @@ fn merge_parquet_field(
         }
     };
     let mut field = left.clone().with_data_type(ty).with_nullable(nullable);
+    if let (Some(lp), Some(rp)) = (field_time_precision(left), field_time_precision(right)) {
+        field = field_with_time_precision(field, lp.max(rp));
+    }
     if matches!(
         field.data_type(),
         DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
@@ -1012,25 +1044,65 @@ fn normalize_widened_timestamp_timezones<K>(schemas: &mut [(K, Schema)], session
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/eae7bf4fa1c037c0a065d1f36d0669f5bb97a9cf/datafusion/datasource-parquet/src/file_format.rs
-/// Clears all metadata (Schema level and field level) for a schema.
+/// Clears all non-type metadata (schema level and field level, recursively) for a schema,
+/// preserving [`sail_common_datafusion::metadata::TYPE_METADATA_KEYS`].
 fn clear_metadata(schema: Schema, has_spark_schema: bool) -> Schema {
     let fields = schema
         .fields()
         .iter()
-        .map(|field| {
-            let metadata = if has_spark_schema
-                || field
-                    .metadata()
-                    .contains_key(SAIL_SPARK_INTERVAL_METADATA_KEY)
-            {
-                type_metadata(&FieldMetadata::from(field.as_ref())).to_hashmap()
-            } else {
-                Default::default()
-            };
-            Arc::new(field.as_ref().clone().with_metadata(metadata))
-        })
+        .map(|field| Arc::new(clear_field_metadata(field.as_ref(), has_spark_schema)))
         .collect::<Fields>();
     Schema::new(fields)
+}
+
+fn clear_field_metadata(field: &Field, has_spark_schema: bool) -> Field {
+    let preserve_type_meta = has_spark_schema || field_has_type_metadata(field);
+    let data_type = match field.data_type() {
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(clear_field_metadata(f.as_ref(), has_spark_schema)))
+                .collect(),
+        ),
+        DataType::List(item) => DataType::List(Arc::new(clear_field_metadata(
+            item.as_ref(),
+            has_spark_schema,
+        ))),
+        DataType::LargeList(item) => DataType::LargeList(Arc::new(clear_field_metadata(
+            item.as_ref(),
+            has_spark_schema,
+        ))),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(
+            Arc::new(clear_field_metadata(item.as_ref(), has_spark_schema)),
+            *size,
+        ),
+        DataType::ListView(item) => DataType::ListView(Arc::new(clear_field_metadata(
+            item.as_ref(),
+            has_spark_schema,
+        ))),
+        DataType::LargeListView(item) => DataType::LargeListView(Arc::new(clear_field_metadata(
+            item.as_ref(),
+            has_spark_schema,
+        ))),
+        DataType::Map(entries, sorted) => DataType::Map(
+            Arc::new(clear_field_metadata(entries.as_ref(), has_spark_schema)),
+            *sorted,
+        ),
+        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
+            Arc::clone(run_ends),
+            Arc::new(clear_field_metadata(values.as_ref(), has_spark_schema)),
+        ),
+        other => other.clone(),
+    };
+    let metadata = if preserve_type_meta {
+        type_metadata(&FieldMetadata::from(field)).to_hashmap()
+    } else {
+        Default::default()
+    };
+    field
+        .clone()
+        .with_data_type(data_type)
+        .with_metadata(metadata)
 }
 // SPDX-SnippetEnd
 

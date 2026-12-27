@@ -31,6 +31,7 @@ pub mod schema_evolution;
 pub mod session;
 pub mod statistics;
 pub mod streaming;
+pub mod time_truncate;
 pub mod type_coercion;
 pub mod udf;
 pub mod utils;

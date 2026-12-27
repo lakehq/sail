@@ -1,0 +1,478 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import datetime
+
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
+import pytest
+from pyspark.sql import types as T  # noqa: N812
+
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+
+pytestmark = pytest.mark.spark(version=">=4.1", reason="TimeType requires PySpark 4.1+")
+
+
+@pytest.fixture(autouse=True)
+def enable_time_type(spark):
+    try:
+        prev = spark.conf.get("spark.sql.timeType.enabled")
+    except Exception:  # noqa: BLE001
+        prev = None
+    spark.conf.set("spark.sql.timeType.enabled", "true")
+    yield
+    if prev is None:
+        spark.conf.unset("spark.sql.timeType.enabled")
+    else:
+        spark.conf.set("spark.sql.timeType.enabled", prev)
+
+
+def test_ddl_parse_time_precisions(spark):  # noqa: ARG001
+    assert T._parse_datatype_string("time") == T.TimeType(6)  # noqa: SLF001
+    assert T._parse_datatype_string("time without time zone") == T.TimeType(6)  # noqa: SLF001
+    for p in range(10):
+        assert T._parse_datatype_string(f"time({p})") == T.TimeType(p)  # noqa: SLF001
+        assert T._parse_datatype_string(f"TIME({p}) WITHOUT TIME ZONE") == T.TimeType(p)  # noqa: SLF001
+
+    nested = T._parse_datatype_string(  # noqa: SLF001
+        "struct<t0: time(0), t4: time(4), arr: array<time(7)>, mp: map<time(2), time(9)>>"
+    )
+    assert nested == T.StructType(
+        [
+            T.StructField("t0", T.TimeType(0), True),
+            T.StructField("t4", T.TimeType(4), True),
+            T.StructField("arr", T.ArrayType(T.TimeType(7), True), True),
+            T.StructField("mp", T.MapType(T.TimeType(2), T.TimeType(9), True), True),
+        ]
+    )
+
+    with pytest.raises(Exception, match="UNSUPPORTED_TIME_PRECISION"):
+        T._parse_datatype_string("time(10)")  # noqa: SLF001
+
+
+def test_create_dataframe_pyarrow_time64_us_and_ns_default_precision(spark):
+    # Regression test: un-schematized pa.time64("us") and pa.time64("ns") tables
+    # infer TimeType(6) rather than TimeType(9).
+    us_ticks = 12 * 3_600_000_000 + 34 * 60_000_000 + 56 * 1_000_000 + 987_654
+    df_us = spark.createDataFrame(pa.table({"t": pa.array([us_ticks, None], type=pa.time64("us"))}))
+    assert df_us.schema == T.StructType([T.StructField("t", T.TimeType(6), True)])
+    rows_us = df_us.selectExpr("typeof(t) AS ty", "CAST(t AS STRING) AS s").collect()
+    assert [(r.ty, r.s) for r in rows_us] == [("time(6)", "12:34:56.987654"), ("time(6)", None)]
+
+    ns_ticks = us_ticks * 1_000
+    df_ns_default = spark.createDataFrame(pa.table({"t": pa.array([ns_ticks], type=pa.time64("ns"))}))
+    assert df_ns_default.schema == T.StructType([T.StructField("t", T.TimeType(6), True)])
+    assert df_ns_default.selectExpr("typeof(t)").collect()[0][0] == "time(6)"
+
+    # Explicit TimeType(6) schema with pa.time32("s") and pa.time32("ms") also works on PySpark Connect.
+    s_ticks = 12 * 3_600 + 34 * 60 + 56
+    schema_t6 = T.StructType([T.StructField("t", T.TimeType(6), True)])
+    df_s6 = spark.createDataFrame(pa.table({"t": pa.array([s_ticks, None], type=pa.time32("s"))}), schema=schema_t6)
+    assert df_s6.schema == schema_t6
+    assert [r.s for r in df_s6.selectExpr("CAST(t AS STRING) AS s").collect()] == ["12:34:56", None]
+
+    df_ms6 = spark.createDataFrame(
+        pa.table({"t": pa.array([s_ticks * 1_000 + 987], type=pa.time32("ms"))}),
+        schema=schema_t6,
+    )
+    assert df_ms6.schema == schema_t6
+    assert df_ms6.selectExpr("CAST(t AS STRING)").collect()[0][0] == "12:34:56.987"
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="SPARK-62223: JVM Spark 4.3.0 Connect LocalRelation rejects non-6 TimeType(p) schemas",
+)
+def test_create_dataframe_pyarrow_explicit_time_precisions_truncation(spark):
+    # Explicit TimeType(0..9) schemas with pa.time64("ns") truncate sub-precision digits toward zero.
+    full_ns = 12 * 3_600_000_000_000 + 34 * 60_000_000_000 + 56 * 1_000_000_000 + 987_654_321
+    expected_strings = [
+        "12:34:56",
+        "12:34:56.9",
+        "12:34:56.98",
+        "12:34:56.987",
+        "12:34:56.9876",
+        "12:34:56.98765",
+        "12:34:56.987654",
+        "12:34:56.9876543",
+        "12:34:56.98765432",
+        "12:34:56.987654321",
+    ]
+    expected_ns = [
+        (12 * 3_600 + 34 * 60 + 56) * 1_000_000_000 + (987_654_321 // (10 ** (9 - p))) * (10 ** (9 - p))
+        for p in range(10)
+    ]
+    src_table = pa.table({"t": pa.array([full_ns, None], type=pa.time64("ns"))})
+    for p in range(10):
+        schema = T.StructType([T.StructField("t", T.TimeType(p), True)])
+        df_p = spark.createDataFrame(src_table, schema=schema)
+        assert df_p.schema == schema
+        arrow_out = df_p.toArrow()
+        assert arrow_out.column("t").cast(pa.int64()).to_pylist() == [expected_ns[p], None]
+        str_rows = df_p.selectExpr("typeof(t) AS ty", "CAST(t AS STRING) AS s").collect()
+        assert [(r.ty, r.s) for r in str_rows] == [(f"time({p})", expected_strings[p]), (f"time({p})", None)]
+
+    # Explicit TimeType(0..3) schemas with pa.time32("s") and pa.time32("ms")
+    s_ticks = 12 * 3_600 + 34 * 60 + 56
+    df_s = spark.createDataFrame(
+        pa.table({"t": pa.array([s_ticks, None], type=pa.time32("s"))}),
+        schema=T.StructType([T.StructField("t", T.TimeType(0), True)]),
+    )
+    assert df_s.schema == T.StructType([T.StructField("t", T.TimeType(0), True)])
+    assert [(r.ty, r.s) for r in df_s.selectExpr("typeof(t) AS ty", "CAST(t AS STRING) AS s").collect()] == [
+        ("time(0)", "12:34:56"),
+        ("time(0)", None),
+    ]
+
+    ms_ticks = s_ticks * 1_000 + 987
+    for p, expected_str in [(0, "12:34:56"), (1, "12:34:56.9"), (2, "12:34:56.98"), (3, "12:34:56.987")]:
+        schema = T.StructType([T.StructField("t", T.TimeType(p), True)])
+        df_ms = spark.createDataFrame(
+            pa.table({"t": pa.array([ms_ticks], type=pa.time32("ms"))}),
+            schema=schema,
+        )
+        assert df_ms.schema == schema
+        row = df_ms.selectExpr("typeof(t) AS ty", "CAST(t AS STRING) AS s").collect()[0]
+        assert (row.ty, row.s) == (f"time({p})", expected_str)
+
+
+def test_create_dataframe_python_time_default_precision(spark):
+    val = datetime.time(12, 34, 56, 987654)
+    schema = T.StructType([T.StructField("t", T.TimeType(6), True)])
+    df = spark.createDataFrame([(val,), (None,)], schema=schema)
+    assert df.schema == schema
+    assert [r.t for r in df.collect()] == [val, None]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="SPARK-62223: JVM Spark 4.3.0 Connect rejects Python rows for TimeType(0..5)",
+)
+def test_create_dataframe_python_time_all_precisions_and_nested(spark):
+    val = datetime.time(12, 34, 56, 987654)
+    expected_us = [0, 900_000, 980_000, 987_000, 987_600, 987_650, 987_654]
+    for p in range(7):
+        schema = T.StructType([T.StructField("t", T.TimeType(p), True)])
+        df = spark.createDataFrame([(val,), (None,)], schema=schema)
+        assert df.schema == schema
+        assert [r.t for r in df.collect()] == [datetime.time(12, 34, 56, expected_us[p]), None]
+
+    nested_schema = T.StructType(
+        [
+            T.StructField("s", T.StructType([T.StructField("t2", T.TimeType(2), True)]), True),
+            T.StructField("a", T.ArrayType(T.TimeType(1), True), True),
+            T.StructField("m", T.MapType(T.StringType(), T.TimeType(3), True), True),
+        ]
+    )
+    nested_df = spark.createDataFrame(
+        [({"t2": val}, [val, None], {"k": val})],
+        schema=nested_schema,
+    )
+    assert nested_df.schema == nested_schema
+    row = nested_df.collect()[0]
+    assert row.s.t2 == datetime.time(12, 34, 56, 980_000)
+    assert row.a == [datetime.time(12, 34, 56, 900_000), None]
+    assert row.m == {"k": datetime.time(12, 34, 56, 987_000)}
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail raw Arrow Time32, Dictionary, and RunEndEncoded TIME(p) handling",
+)
+def test_arrow_time32_and_encoded_time_coverage(spark, tmp_path):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    s_ticks = 12 * 3_600 + 34 * 60 + 56
+    ms_ticks = s_ticks * 1_000 + 987
+
+    # Direct Spark Connect LocalRelation with raw pa.time32("s") and pa.time32("ms") IPC batches
+    raw_t32 = pa.table(
+        {
+            "ts": pa.array([s_ticks, None], type=pa.time32("s")),
+            "tms": pa.array([ms_ticks, None], type=pa.time32("ms")),
+        }
+    )
+    df_raw = DataFrame(LocalRelation(raw_t32), spark)
+    assert df_raw.schema == T.StructType(
+        [
+            T.StructField("ts", T.TimeType(0), True),
+            T.StructField("tms", T.TimeType(3), True),
+        ]
+    )
+    rows = df_raw.selectExpr(
+        "typeof(ts) AS ty_s",
+        "CAST(ts AS STRING) AS str_s",
+        "typeof(tms) AS ty_ms",
+        "CAST(tms AS STRING) AS str_ms",
+        "CAST(CAST(tms AS TIME(1)) AS STRING) AS trunc_ms",
+    ).collect()
+    assert [(r.ty_s, r.str_s, r.ty_ms, r.str_ms, r.trunc_ms) for r in rows] == [
+        ("time(0)", "12:34:56", "time(3)", "12:34:56.987", "12:34:56.9"),
+        ("time(0)", None, "time(3)", None, None),
+    ]
+
+    # External Parquet with physical TIME(MILLIS) -> TimeType(3)
+    ms_parquet = tmp_path / "time32_ms.parquet"
+    pq.write_table(pa.table({"t_ms": pa.array([ms_ticks], type=pa.time32("ms"))}), ms_parquet)
+    df_ms_pq = spark.read.parquet(str(ms_parquet))
+    assert df_ms_pq.schema == T.StructType([T.StructField("t_ms", T.TimeType(3), True)])
+    assert df_ms_pq.selectExpr("CAST(t_ms AS STRING)").collect()[0][0] == "12:34:56.987"
+
+    # Arrow IPC file with Dictionary and RunEndEncoded TIME(p) columns
+    us_val = s_ticks * 1_000_000 + 980_000
+    ns_val = (s_ticks * 1_000_000 + 987_654) * 1_000 + 320
+    dict_col = pa.DictionaryArray.from_arrays(
+        pa.array([0, None, 0], type=pa.int32()),
+        pa.array([us_val], type=pa.time64("us")),
+    )
+    ree_col = pa.RunEndEncodedArray.from_arrays(
+        pa.array([2, 3], type=pa.int32()),
+        pa.array([ns_val, None], type=pa.time64("ns")),
+    )
+    ipc_schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("d_t2", dict_col.type, metadata={b"SPARK::time::precision": b"2"}),
+            pa.field("r_t8", ree_col.type, metadata={b"SPARK::time::precision": b"8"}),
+        ]
+    )
+    ipc_path = tmp_path / "encoded_time.arrow"
+    enc_batch = pa.record_batch([pa.array([1, 2, 3], type=pa.int32()), dict_col, ree_col], schema=ipc_schema)
+    with pa_ipc.new_file(ipc_path, ipc_schema) as writer:
+        writer.write_batch(enc_batch)
+
+    expected_enc_schema = T.StructType(
+        [
+            T.StructField("id", T.IntegerType(), True),
+            T.StructField("d_t2", T.TimeType(2), True),
+            T.StructField("r_t8", T.TimeType(8), True),
+        ]
+    )
+    df_enc = spark.read.format("arrow").load(str(ipc_path))
+    assert df_enc.schema == expected_enc_schema
+
+    df_enc_local = DataFrame(LocalRelation(pa.Table.from_batches([enc_batch])), spark)
+    assert df_enc_local.schema == T.StructType(
+        [
+            T.StructField("id", T.IntegerType(), False),
+            T.StructField("d_t2", T.TimeType(2), True),
+            T.StructField("r_t8", T.TimeType(8), True),
+        ]
+    )
+
+    enc_arrow = (
+        df_enc.selectExpr("id", "CAST(d_t2 AS TIME(2)) AS d_t2", "CAST(r_t8 AS TIME(8)) AS r_t8")
+        .orderBy("id")
+        .toArrow()
+    )
+    assert enc_arrow.column("d_t2").cast(pa.int64()).to_pylist() == [us_val * 1_000, None, us_val * 1_000]
+    assert enc_arrow.column("r_t8").cast(pa.int64()).to_pylist() == [ns_val, ns_val, None]
+
+    enc_rows = (
+        df_enc.selectExpr(
+            "id",
+            "typeof(d_t2) AS d_ty",
+            "CAST(CAST(d_t2 AS TIME(1)) AS STRING) AS d1",
+            "CAST(CAST(r_t8 AS TIME(7)) AS STRING) AS r7",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.d_ty, r.d1, r.r7) for r in enc_rows] == [
+        (1, "dictionary<int,time(2)>", "12:34:56.9", "12:34:56.9876543"),
+        (2, "dictionary<int,time(2)>", None, "12:34:56.9876543"),
+        (3, "dictionary<int,time(2)>", "12:34:56.9", None),
+    ]
+
+
+def test_parquet_read_write_roundtrip_all_precisions(spark, tmp_path):
+    parquet_dir = tmp_path / "all_time_precisions.parquet"
+    select_exprs = [f"CAST(TIME '12:34:56.987654321' AS TIME({p})) AS t{p}" for p in range(10)]
+    select_exprs.append(
+        "named_struct("
+        "'t1', CAST(TIME '12:34:56.987654321' AS TIME(1)), "
+        "'arr', array(CAST(TIME '12:34:56.987654321' AS TIME(4))), "
+        "'mp', map('k', CAST(TIME '12:34:56.987654321' AS TIME(8)))"
+        ") AS nested"
+    )
+    df_in = spark.sql(f"SELECT {', '.join(select_exprs)}")
+    df_in.write.parquet(str(parquet_dir))
+
+    df_out = spark.read.parquet(str(parquet_dir))
+    expected_fields = [T.StructField(f"t{p}", T.TimeType(p), True) for p in range(10)]
+    expected_fields.append(
+        T.StructField(
+            "nested",
+            T.StructType(
+                [
+                    T.StructField("t1", T.TimeType(1), True),
+                    T.StructField("arr", T.ArrayType(T.TimeType(4), True), True),
+                    T.StructField("mp", T.MapType(T.StringType(), T.TimeType(8), True), True),
+                ]
+            ),
+            True,
+        )
+    )
+    assert df_out.schema == T.StructType(expected_fields)
+
+    arrow_out = df_out.toArrow()
+    base_ns = (12 * 3_600 + 34 * 60 + 56) * 1_000_000_000
+    for p in range(10):
+        scale = 10 ** (9 - p)
+        expected_ns = base_ns + (987_654_321 // scale) * scale
+        assert arrow_out.column(f"t{p}").cast(pa.int64()).to_pylist() == [expected_ns]
+
+    nested_vals = df_out.selectExpr(
+        "CAST(nested.t1 AS STRING) AS t1",
+        "CAST(nested.arr[0] AS STRING) AS a0",
+        "CAST(nested.mp['k'] AS STRING) AS mk",
+    ).collect()[0]
+    assert (nested_vals.t1, nested_vals.a0, nested_vals.mk) == (
+        "12:34:56.9",
+        "12:34:56.9876",
+        "12:34:56.98765432",
+    )
+
+
+def test_external_pyarrow_parquet_time64_inference_and_explicit_schema(spark, tmp_path):
+    # External Parquet written directly by PyArrow without Spark's row metadata:
+    # TIME(MICROS) -> time(6), TIME(NANOS) -> time(9).
+    ext_path = tmp_path / "external_time64.parquet"
+    s_ticks = 12 * 3_600 + 34 * 60 + 56
+    ext_table = pa.table(
+        {
+            "t_us": pa.array([s_ticks * 1_000_000 + 987_654], type=pa.time64("us")),
+            "t_ns": pa.array([s_ticks * 1_000_000_000 + 987_654_321], type=pa.time64("ns")),
+        }
+    )
+    pq.write_table(ext_table, ext_path)
+
+    df_inferred = spark.read.parquet(str(ext_path))
+    assert df_inferred.schema == T.StructType(
+        [
+            T.StructField("t_us", T.TimeType(6), True),
+            T.StructField("t_ns", T.TimeType(9), True),
+        ]
+    )
+    row = df_inferred.selectExpr(
+        "CAST(t_us AS STRING) AS s_us",
+        "CAST(t_ns AS STRING) AS s_ns",
+    ).collect()[0]
+    assert (row.s_us, row.s_ns) == ("12:34:56.987654", "12:34:56.987654321")
+
+    # Explicit read schema TIME(p) truncates stored ticks (both 1-row stats-constant
+    # files and multi-row files, including filter pushdown).
+    df_narrow_1 = spark.read.schema("t_us TIME(2), t_ns TIME(7)").parquet(str(ext_path))
+    assert df_narrow_1.schema == T.StructType(
+        [
+            T.StructField("t_us", T.TimeType(2), True),
+            T.StructField("t_ns", T.TimeType(7), True),
+        ]
+    )
+    row_narrow = df_narrow_1.selectExpr("CAST(t_us AS STRING) AS u", "CAST(t_ns AS STRING) AS n").collect()[0]
+    assert (row_narrow.u, row_narrow.n) == ("12:34:56.98", "12:34:56.9876543")
+    assert df_narrow_1.where("t_us = TIME '12:34:56.98'").count() == 1
+
+    multi_path = tmp_path / "external_time64_multi.parquet"
+    s2_ticks = 1 * 3_600 + 2 * 60 + 3
+    pq.write_table(
+        pa.table(
+            {
+                "t_us": pa.array(
+                    [s_ticks * 1_000_000 + 987_654, s2_ticks * 1_000_000 + 456_789],
+                    type=pa.time64("us"),
+                )
+            }
+        ),
+        multi_path,
+    )
+    df_narrow_multi = spark.read.schema("t_us TIME(2)").parquet(str(multi_path))
+    assert [r[0] for r in df_narrow_multi.selectExpr("CAST(t_us AS STRING) AS s").orderBy("s").collect()] == [
+        "01:02:03.45",
+        "12:34:56.98",
+    ]
+    assert df_narrow_multi.where("t_us = TIME '12:34:56.98'").count() == 1
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="JVM Spark 4.3.0 StructType.merge rejects differing TimeType precisions in Parquet mergeSchema",
+)
+def test_parquet_merge_schema_widens_time_precision(spark, tmp_path):
+    merge_dir = tmp_path / "merged_time_parquet"
+    merge_dir.mkdir()
+
+    spark.sql(
+        "SELECT 1 AS id, "
+        "CAST(TIME '01:02:03.12' AS TIME(2)) AS t_same_unit, "
+        "CAST(TIME '01:02:03.123' AS TIME(3)) AS t_cross_unit, "
+        "CAST(TIME '01:02:03.1234567' AS TIME(7)) AS t_ns_unit, "
+        "named_struct('t', CAST(TIME '01:02:03.1' AS TIME(1))) AS s"
+    ).write.mode("append").parquet(str(merge_dir))
+
+    spark.sql(
+        "SELECT 2 AS id, "
+        "CAST(TIME '04:05:06.12345' AS TIME(5)) AS t_same_unit, "
+        "CAST(TIME '04:05:06.12345678' AS TIME(8)) AS t_cross_unit, "
+        "CAST(TIME '04:05:06.123456789' AS TIME(9)) AS t_ns_unit, "
+        "named_struct('t', CAST(TIME '04:05:06.1234' AS TIME(4))) AS s"
+    ).write.mode("append").parquet(str(merge_dir))
+
+    merged = spark.read.option("mergeSchema", "true").parquet(str(merge_dir))
+    assert merged.schema == T.StructType(
+        [
+            T.StructField("id", T.IntegerType(), True),
+            T.StructField("t_same_unit", T.TimeType(5), True),
+            T.StructField("t_cross_unit", T.TimeType(8), True),
+            T.StructField("t_ns_unit", T.TimeType(9), True),
+            T.StructField("s", T.StructType([T.StructField("t", T.TimeType(4), True)]), True),
+        ]
+    )
+    rows = (
+        merged.selectExpr(
+            "id",
+            "CAST(t_same_unit AS STRING) AS su",
+            "CAST(t_cross_unit AS STRING) AS cu",
+            "CAST(t_ns_unit AS STRING) AS nu",
+            "CAST(s.t AS STRING) AS st",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.su, r.cu, r.nu, r.st) for r in rows] == [
+        (1, "01:02:03.12", "01:02:03.123", "01:02:03.1234567", "01:02:03.1"),
+        (2, "04:05:06.12345", "04:05:06.12345678", "04:05:06.123456789", "04:05:06.1234"),
+    ]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Tests TimeTruncate UDF protobuf serialization across Sail local-cluster workers",
+)
+def test_local_cluster_time_truncate_codec():
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        cluster_spark = sessions.create()
+        cluster_spark.conf.set("spark.sql.timeType.enabled", "true")
+        rows = (
+            cluster_spark.range(0, 4, 1, 2)
+            .selectExpr(
+                "CAST(CONCAT('12:34:56.9', CAST(id AS STRING), '9999') AS TIME(2)) AS t2",
+                "CAST(named_struct('t7', CAST('12:34:56.987654321' AS TIME(7))) AS STRUCT<t7: TIME(7)>) AS s",
+            )
+            .repartition(2, "t2")
+            .selectExpr("CAST(t2 AS STRING) AS s2", "CAST(s.t7 AS STRING) AS s7")
+            .orderBy("s2")
+            .collect()
+        )
+        assert [(r.s2, r.s7) for r in rows] == [
+            ("12:34:56.9", "12:34:56.9876543"),
+            ("12:34:56.91", "12:34:56.9876543"),
+            ("12:34:56.92", "12:34:56.9876543"),
+            ("12:34:56.93", "12:34:56.9876543"),
+        ]

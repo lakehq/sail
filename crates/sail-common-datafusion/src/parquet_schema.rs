@@ -395,6 +395,8 @@ fn parquet_primitive_type_compatible(field: &Field, requested: &DataType) -> boo
             .get(SAIL_PARQUET_STORAGE_METADATA_KEY)
             .is_none_or(|ty| ty != "INT64"),
         (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => true,
+        (DataType::Time64(_), DataType::Time64(_))
+        | (DataType::Time32(_), DataType::Time32(_) | DataType::Time64(_)) => true,
         (DataType::Date32, DataType::Timestamp(_, None)) => true,
         (physical, requested) if physical.is_string() && requested.is_string() => true,
         (physical, requested) if physical.is_binary() && requested.is_binary() => true,

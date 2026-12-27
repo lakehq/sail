@@ -3021,7 +3021,13 @@ fn format_sql_field_type(field: &datafusion::arrow::datatypes::Field) -> Catalog
         Ok(format!("{kind}({srid})"))
     } else if let Some(raw) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
         format_sql_interval_type(field.data_type(), raw)
-    } else if let Some(precision) = sail_common_datafusion::metadata::field_time_precision(field) {
+    } else if matches!(
+        field.data_type(),
+        datafusion::arrow::datatypes::DataType::Time32(_)
+            | datafusion::arrow::datatypes::DataType::Time64(_)
+    ) && let Some(precision) =
+        sail_common_datafusion::metadata::field_time_precision(field)
+    {
         Ok(format!("TIME({precision})"))
     } else {
         format_sql_data_type(field.data_type())
@@ -3096,10 +3102,6 @@ fn format_sql_data_type(
         | DataType::FixedSizeBinary(_)
         | DataType::BinaryView => Ok("BINARY".to_string()),
         DataType::Date32 | DataType::Date64 => Ok("DATE".to_string()),
-        DataType::Time32(TimeUnit::Second) => Ok("TIME(0)".to_string()),
-        DataType::Time32(TimeUnit::Millisecond) => Ok("TIME(3)".to_string()),
-        DataType::Time64(TimeUnit::Microsecond) => Ok("TIME(6)".to_string()),
-        DataType::Time64(TimeUnit::Nanosecond) => Ok("TIME(9)".to_string()),
         DataType::Timestamp(TimeUnit::Second, Some(_)) => Ok("TIMESTAMP_LTZ(0)".to_string()),
         DataType::Timestamp(TimeUnit::Millisecond, Some(_)) => Ok("TIMESTAMP_LTZ(3)".to_string()),
         DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => Ok("TIMESTAMP_LTZ".to_string()),

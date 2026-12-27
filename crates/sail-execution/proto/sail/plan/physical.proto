@@ -381,6 +381,7 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    TimeTruncateUdf time_truncate = 61;
   }
 }
 
@@ -611,6 +612,10 @@ message SparkIntervalUdf {
 message UuidCastUdf {
   bytes target = 1;
   bool safe = 2;
+}
+
+message TimeTruncateUdf {
+  bytes target = 1;
 }
 
 message SparkStructRenameUdf {

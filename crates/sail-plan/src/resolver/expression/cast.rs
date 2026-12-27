@@ -10,6 +10,7 @@ use sail_common::spec;
 use sail_common::utils::datetime::time_unit_to_multiplier;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
+use sail_common_datafusion::time_truncate::{TimeTruncate, truncate_time_expr_if_needed};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -226,6 +227,36 @@ impl PlanResolver<'_> {
                     cast(local, cast_to_type)
                 }
             }
+            (
+                DataType::Timestamp(
+                    TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
+                    Some(_),
+                ),
+                to @ (DataType::Time32(_) | DataType::Time64(_)),
+                is_try,
+            ) => {
+                let local = cast_timestamp_ltz_to_ntz(expr, &self.config.session_timezone, is_try);
+                if is_try {
+                    try_cast(local, to)
+                } else {
+                    cast(local, to)
+                }
+            }
+            (
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(_)),
+                to @ (DataType::Time32(_) | DataType::Time64(_)),
+                is_try,
+            ) => {
+                let zoned = cast(
+                    expr,
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::clone(&session_timezone))),
+                );
+                if is_try {
+                    try_cast(zoned, to)
+                } else {
+                    cast(zoned, to)
+                }
+            }
             // Spark takes the date in the session time zone, whatever zone labels the values. The
             // analyzer converts a cast, and unwraps it in a comparison with a DATE constant, but
             // not a `try_cast`.
@@ -364,12 +395,16 @@ impl PlanResolver<'_> {
             }
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Decimal128(..) | DataType::Decimal256(..),
+                DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+                | DataType::Time32(_)
+                | DataType::Time64(_),
                 _,
             ) if !self.config.ansi_mode => try_cast(expr, cast_to_type),
             (_, to, true) => try_cast(expr, to),
             (_, to, _) => cast(expr, to),
         };
+        let expr = truncate_time_expr_if_needed(expr, Some(expr_field.as_ref()), &target);
         let mut target_metadata = Vec::new();
         if let Some(metadata) = spark_interval_metadata {
             target_metadata.push((
@@ -634,7 +669,8 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::Cast(cast) => need_rename_cast(naming, cast.expr.as_ref()),
             expr::Expr::TryCast(try_cast) => need_rename_cast(naming, try_cast.expr.as_ref()),
             expr::Expr::ScalarFunction(function)
-                if function.func.inner().is::<FloatToDecimal>() =>
+                if function.func.inner().is::<FloatToDecimal>()
+                    || function.func.inner().is::<TimeTruncate>() =>
             {
                 function
                     .args

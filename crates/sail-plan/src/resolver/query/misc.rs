@@ -9,9 +9,10 @@ use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE
 use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::array::record_batch::{
-    cast_record_batch_positionally, read_record_batches,
+    cast_record_batch_positionally, normalize_local_relation_schema, read_record_batches,
 };
 use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::time_truncate::field_needs_time_truncation;
 use sail_logical_plan::range::RangeNode;
 use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitionNode};
 
@@ -130,7 +131,21 @@ impl PlanResolver<'_> {
                 .collect::<PlanResult<_>>()?;
             (schema, batches)
         } else if let [batch, ..] = batches.as_slice() {
-            (batch.schema(), batches)
+            let schema = Arc::new(normalize_local_relation_schema(batch.schema().as_ref()));
+            let needs_cast = schema.as_ref() != batch.schema().as_ref()
+                || schema
+                    .fields()
+                    .iter()
+                    .any(|f| field_needs_time_truncation(None, f));
+            let batches = if needs_cast {
+                batches
+                    .into_iter()
+                    .map(|b| Ok(cast_record_batch_positionally(b, Arc::clone(&schema))?))
+                    .collect::<PlanResult<_>>()?
+            } else {
+                batches
+            };
+            (schema, batches)
         } else {
             return Err(PlanError::invalid("missing schema for local relation"));
         };

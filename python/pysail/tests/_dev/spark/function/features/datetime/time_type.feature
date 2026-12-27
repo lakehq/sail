@@ -268,3 +268,388 @@ Feature: TIME data type support
         | t       |
         | time(6) |
         | time(6) |
+
+  Rule: CAST and TRY_CAST to TIME(0..9) truncation and relational semantics
+
+    @spark-4.1
+    Scenario Outline: CAST and TRY_CAST truncate fractional seconds toward zero at precision <p>
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(CAST(TIME '12:34:56.987654321' AS TIME(<p>))) AS cast_type,
+          CAST(CAST(TIME '12:34:56.987654321' AS TIME(<p>)) AS STRING) AS from_time,
+          CAST(CAST('12:34:56.987654321' AS TIME(<p>)) AS STRING) AS from_str,
+          CAST(TRY_CAST(TIME '12:34:56.987654321' AS TIME(<p>)) AS STRING) AS try_from_time,
+          CAST(TRY_CAST('12:34:56.987654321' AS TIME(<p>)) AS STRING) AS try_from_str,
+          CAST(CAST(TIMESTAMP_NTZ '2024-06-15 12:34:56.987654' AS TIME(<p>)) AS STRING) AS from_ntz
+        """
+      Then query result
+        | cast_type | from_time  | from_str   | try_from_time | try_from_str | from_ntz      |
+        | time(<p>) | <expected> | <expected> | <expected>    | <expected>   | <expected_us> |
+
+      Examples:
+        | p | expected           | expected_us     |
+        | 0 | 12:34:56           | 12:34:56        |
+        | 1 | 12:34:56.9         | 12:34:56.9      |
+        | 2 | 12:34:56.98        | 12:34:56.98     |
+        | 3 | 12:34:56.987       | 12:34:56.987    |
+        | 4 | 12:34:56.9876      | 12:34:56.9876   |
+        | 5 | 12:34:56.98765     | 12:34:56.98765  |
+        | 6 | 12:34:56.987654    | 12:34:56.987654 |
+        | 7 | 12:34:56.9876543   | 12:34:56.987654 |
+        | 8 | 12:34:56.98765432  | 12:34:56.987654 |
+        | 9 | 12:34:56.987654321 | 12:34:56.987654 |
+
+    @spark-4.1
+    Scenario: CAST TIMESTAMP to TIME(p) extracts wall-clock time in session timezone and truncates
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = Asia/Tokyo
+      When query
+        """
+        SELECT
+          typeof(CAST(TIMESTAMP '2024-06-15 03:34:56.987654Z' AS TIME(2))) AS t2_type,
+          CAST(CAST(TIMESTAMP '2024-06-15 03:34:56.987654Z' AS TIME(2)) AS STRING) AS t2_val,
+          CAST(TRY_CAST(TIMESTAMP '2024-06-15 03:34:56.987654Z' AS TIME(0)) AS STRING) AS t0_val
+        """
+      Then query result
+        | t2_type | t2_val      | t0_val   |
+        | time(2) | 12:34:56.98 | 12:34:56 |
+
+    @spark-4.1
+    Scenario: TRY_CAST and non-ANSI CAST from invalid string to TIME(p) return typed NULL
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          typeof(TRY_CAST('not-a-time' AS TIME(3))) AS try_t3_type,
+          TRY_CAST('not-a-time' AS TIME(3)) IS NULL AS try_t3_null,
+          typeof(CAST('not-a-time' AS TIME(8))) AS non_ansi_t8_type,
+          CAST('not-a-time' AS TIME(8)) IS NULL AS non_ansi_t8_null
+        """
+      Then query result
+        | try_t3_type | try_t3_null | non_ansi_t8_type | non_ansi_t8_null |
+        | time(3)     | true        | time(8)          | true             |
+
+    @spark-4.1
+    Scenario: Equality, GROUP BY, and JOIN on truncated TIME(p) values
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CAST(TIME '12:34:56.199999' AS TIME(1)) = TIME '12:34:56.1' AS eq_us,
+          CAST(TIME '12:34:56.123456799' AS TIME(7)) = TIME '12:34:56.1234567' AS eq_ns,
+          CAST(TIME '12:34:56.199999' AS TIME(1)) = TIME '12:34:56.199999' AS neq_untruncated
+        """
+      Then query result
+        | eq_us | eq_ns | neq_untruncated |
+        | true  | true  | false           |
+      When query
+        """
+        SELECT CAST(k AS STRING) AS bucket, COUNT(*) AS cnt
+        FROM (
+          SELECT CAST(t AS TIME(1)) AS k
+          FROM VALUES
+            (TIME '12:34:56.111111'),
+            (TIME '12:34:56.199999'),
+            (TIME '12:34:56.250001')
+          AS v(t)
+        )
+        GROUP BY k
+        ORDER BY k
+        """
+      Then query result ordered
+        | bucket     | cnt |
+        | 12:34:56.1 | 2   |
+        | 12:34:56.2 | 1   |
+      When query
+        """
+        SELECT l.id, r.tag
+        FROM (
+          SELECT 1 AS id, CAST(TIME '09:15:30.987654321' AS TIME(2)) AS k
+          UNION ALL
+          SELECT 2 AS id, CAST(TIME '09:15:30.999999999' AS TIME(2)) AS k
+        ) l
+        JOIN (
+          SELECT 'hit-98' AS tag, TIME '09:15:30.98' AS k
+        ) r
+        ON l.k = r.k
+        """
+      Then query result
+        | id | tag    |
+        | 1  | hit-98 |
+
+    @spark-4.1
+    Scenario: CAST and TRY_CAST truncate TIME(p) inside nested STRUCT, ARRAY, and MAP
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(s) AS s_type,
+          CAST(s.t2 AS STRING) AS s_t2,
+          CAST(s.t8 AS STRING) AS s_t8,
+          typeof(a) AS a_type,
+          CAST(a[0] AS STRING) AS a0,
+          typeof(m) AS m_type,
+          CAST(m['k'] AS STRING) AS mk
+        FROM (
+          SELECT
+            CAST(named_struct('t2', TIME '12:34:56.987654', 't8', TIME '12:34:56.987654321') AS STRUCT<t2: TIME(2), t8: TIME(8)>) AS s,
+            TRY_CAST(array(TIME '12:34:56.987654') AS ARRAY<TIME(1)>) AS a,
+            CAST(map('k', TIME '12:34:56.987654321') AS MAP<STRING, TIME(7)>) AS m
+        )
+        """
+      Then query result
+        | s_type                       | s_t2        | s_t8              | a_type         | a0         | m_type              | mk               |
+        | struct<t2:time(2),t8:time(8)> | 12:34:56.98 | 12:34:56.98765432 | array<time(1)> | 12:34:56.9 | map<string,time(7)> | 12:34:56.9876543 |
+
+  Rule: INSERT INTO TIME(0..9) Parquet tables truncates values and preserves precision
+
+    @spark-4.1
+    Scenario: INSERT INTO Parquet table with TIME(0..9) and nested containers preserves types and truncated values
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_parquet_roundtrip
+        """
+      Given statement
+        """
+        CREATE TABLE time_parquet_roundtrip (
+          id INT,
+          t0 TIME(0),
+          t2 TIME(2),
+          t5 TIME(5),
+          t6 TIME(6),
+          t7 TIME(7),
+          t9 TIME(9),
+          nested STRUCT<t1: TIME(1), arr: ARRAY<TIME(3)>>
+        ) USING parquet
+        """
+      Given statement
+        """
+        INSERT INTO time_parquet_roundtrip VALUES
+          (
+            1,
+            TIME '12:34:56.987654321',
+            TIME '12:34:56.987654321',
+            TIME '12:34:56.987654321',
+            TIME '12:34:56.987654321',
+            TIME '12:34:56.987654321',
+            TIME '12:34:56.987654321',
+            named_struct('t1', TIME '12:34:56.987654', 'arr', array(TIME '12:34:56.987654'))
+          ),
+          (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
+        """
+      When query
+        """
+        SELECT * FROM time_parquet_roundtrip ORDER BY id
+        """
+      Then query schema
+        """
+        root
+         |-- id: integer (nullable = true)
+         |-- t0: time(0) (nullable = true)
+         |-- t2: time(2) (nullable = true)
+         |-- t5: time(5) (nullable = true)
+         |-- t6: time(6) (nullable = true)
+         |-- t7: time(7) (nullable = true)
+         |-- t9: time(9) (nullable = true)
+         |-- nested: struct (nullable = true)
+         |    |-- t1: time(1) (nullable = true)
+         |    |-- arr: array (nullable = true)
+         |    |    |-- element: time(3) (containsNull = true)
+        """
+      When query
+        """
+        SELECT
+          id,
+          typeof(t0) AS ty0,
+          typeof(t7) AS ty7,
+          CAST(t0 AS STRING) AS s0,
+          CAST(t2 AS STRING) AS s2,
+          CAST(t5 AS STRING) AS s5,
+          CAST(t6 AS STRING) AS s6,
+          CAST(t7 AS STRING) AS s7,
+          CAST(t9 AS STRING) AS s9,
+          CAST(nested.t1 AS STRING) AS sn1,
+          CAST(nested.arr[0] AS STRING) AS sna0
+        FROM time_parquet_roundtrip
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ty0     | ty7     | s0       | s2          | s5             | s6              | s7               | s9                 | sn1        | sna0         |
+        | 1  | time(0) | time(7) | 12:34:56 | 12:34:56.98 | 12:34:56.98765 | 12:34:56.987654 | 12:34:56.9876543 | 12:34:56.987654321 | 12:34:56.9 | 12:34:56.987 |
+        | 2  | time(0) | time(7) | NULL     | NULL        | NULL           | NULL            | NULL             | NULL               | NULL       | NULL         |
+
+  Rule: Set operations and conditional expressions widen TIME(0..9) precision metadata
+
+    @spark-4.1
+    Scenario: INTERSECT and EXCEPT widen TIME(p) precision across same-unit, cross-unit, and nested fields
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT c FROM (
+          SELECT CAST(TIME '01:02:03.12' AS TIME(2)) AS c
+          INTERSECT
+          SELECT CAST(TIME '01:02:03.12000' AS TIME(5)) AS c
+        )
+        """
+      Then query schema
+        """
+        root
+         |-- c: time(5) (nullable = false)
+        """
+      When query
+        """
+        SELECT typeof(c) AS ty, CAST(c AS STRING) AS val FROM (
+          SELECT CAST(TIME '01:02:03.12' AS TIME(2)) AS c
+          INTERSECT
+          SELECT CAST(TIME '01:02:03.12000000' AS TIME(8)) AS c
+        )
+        """
+      Then query result
+        | ty      | val         |
+        | time(8) | 01:02:03.12 |
+      When query
+        """
+        SELECT typeof(c) AS ty, CAST(c AS STRING) AS val FROM (
+          SELECT CAST(TIME '01:02:03.1234567' AS TIME(7)) AS c
+          UNION ALL
+          SELECT CAST(TIME '04:05:06.1234567' AS TIME(7)) AS c
+          EXCEPT
+          SELECT CAST(TIME '01:02:03.123456700' AS TIME(9)) AS c
+        )
+        """
+      Then query result
+        | ty      | val              |
+        | time(9) | 04:05:06.1234567 |
+      When query
+        """
+        SELECT typeof(s) AS ty, CAST(s.t AS STRING) AS val FROM (
+          SELECT named_struct('t', CAST(TIME '01:02:03.4' AS TIME(1))) AS s
+          INTERSECT
+          SELECT named_struct('t', CAST(TIME '01:02:03.4000' AS TIME(4))) AS s
+        )
+        """
+      Then query result
+        | ty                | val        |
+        | struct<t:time(4)> | 01:02:03.4 |
+
+    @spark-4.1
+    Scenario: CASE WHEN, IF, and COALESCE widen TIME(0..9) precision metadata cleanly
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CASE WHEN id = 1 THEN CAST(TIME '01:02:03.12' AS TIME(2)) ELSE CAST(TIME '01:02:03.12345' AS TIME(5)) END AS case_2_5,
+          CASE WHEN id = 1 THEN CAST(TIME '01:02:03.1234567' AS TIME(7)) ELSE CAST(TIME '01:02:03.12345678' AS TIME(8)) END AS case_7_8,
+          IF(id = 1, CAST(TIME '01:02:03.1' AS TIME(1)), CAST(TIME '01:02:03.12345678' AS TIME(8))) AS if_1_8,
+          IF(id = 1, NULL, CAST(TIME '01:02:03.12' AS TIME(2))) AS if_null_2,
+          COALESCE(CAST(NULL AS TIME(2)), CAST(TIME '01:02:03.1234' AS TIME(4))) AS coal_2_4,
+          COALESCE(CAST(NULL AS TIME(7)), CAST(TIME '01:02:03.12345678' AS TIME(8))) AS coal_7_8,
+          COALESCE(CAST(NULL AS TIME(3)), CAST(TIME '01:02:03.12345678' AS TIME(8))) AS coal_3_8
+        FROM VALUES (1), (2) AS v(id)
+        ORDER BY id
+        """
+      Then query schema
+        """
+        root
+         |-- case_2_5: time(5) (nullable = false)
+         |-- case_7_8: time(8) (nullable = false)
+         |-- if_1_8: time(8) (nullable = false)
+         |-- if_null_2: time(2) (nullable = true)
+         |-- coal_2_4: time(4) (nullable = false)
+         |-- coal_7_8: time(8) (nullable = false)
+         |-- coal_3_8: time(8) (nullable = false)
+        """
+      When query
+        """
+        SELECT
+          typeof(CASE WHEN true THEN CAST(TIME '01:02:03.12' AS TIME(2)) ELSE CAST(TIME '01:02:03.12345' AS TIME(5)) END) AS ty_case_2_5,
+          typeof(CASE WHEN true THEN CAST(TIME '01:02:03.1234567' AS TIME(7)) ELSE CAST(TIME '01:02:03.12345678' AS TIME(8)) END) AS ty_case_7_8,
+          typeof(IF(true, CAST(TIME '01:02:03.1' AS TIME(1)), CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS ty_if_1_8,
+          typeof(COALESCE(CAST(NULL AS TIME(2)), CAST(TIME '01:02:03.1234' AS TIME(4)))) AS ty_coal_2_4,
+          typeof(COALESCE(CAST(NULL AS TIME(3)), CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS ty_coal_3_8,
+          typeof(CASE WHEN true THEN named_struct('t', CAST(TIME '01:02:03.1' AS TIME(1))) ELSE named_struct('t', CAST(TIME '01:02:03.1234' AS TIME(4))) END) AS ty_nested
+        """
+      Then query result
+        | ty_case_2_5 | ty_case_7_8 | ty_if_1_8 | ty_coal_2_4 | ty_coal_3_8 | ty_nested         |
+        | time(5)     | time(8)     | time(8)   | time(4)     | time(8)     | struct<t:time(4)> |
+
+  Rule: ALTER TABLE ALTER COLUMN TYPE updates and clears TIME(p) metadata
+
+    @sail-only
+    @spark-4.1
+    Scenario: ALTER TABLE ALTER COLUMN TYPE updates TIME(p) precision and clears stale metadata
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_alter_col_test
+        """
+      Given statement
+        """
+        CREATE TABLE time_alter_col_test (
+          id INT,
+          c TIME(0) COMMENT 'event time'
+        ) USING parquet
+        """
+      Given statement
+        """
+        ALTER TABLE time_alter_col_test ALTER COLUMN c TYPE TIME(6)
+        """
+      When query
+        """
+        SELECT c FROM time_alter_col_test
+        """
+      Then query schema
+        """
+        root
+         |-- c: time(6) (nullable = true)
+        """
+      Given statement
+        """
+        ALTER TABLE time_alter_col_test ALTER COLUMN c TYPE TIME(9)
+        """
+      When query
+        """
+        SELECT c FROM time_alter_col_test
+        """
+      Then query schema
+        """
+        root
+         |-- c: time(9) (nullable = true)
+        """
+      Given statement
+        """
+        ALTER TABLE time_alter_col_test ALTER COLUMN c TYPE TIME(3)
+        """
+      When query
+        """
+        DESCRIBE TABLE time_alter_col_test
+        """
+      Then query result
+        | col_name | data_type | comment    |
+        | id       | int       | NULL       |
+        | c        | time(3)   | event time |
+      Given statement
+        """
+        ALTER TABLE time_alter_col_test ALTER COLUMN c TYPE STRING
+        """
+      When query
+        """
+        SELECT c FROM time_alter_col_test
+        """
+      Then query schema
+        """
+        root
+         |-- c: string (nullable = true)
+        """
+      When query
+        """
+        DESCRIBE TABLE time_alter_col_test
+        """
+      Then query result
+        | col_name | data_type | comment    |
+        | id       | int       | NULL       |
+        | c        | string    | event time |

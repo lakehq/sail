@@ -3,7 +3,9 @@
 use datafusion::arrow::datatypes as adt;
 use sail_common::geoarrow::extension::{GeoArrowMetadata, GeoArrowWkbType};
 use sail_common::spec;
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::{
+    unpacked_values_nullable, unwrap_dictionary_and_ree, unwrap_encoded_field,
+};
 use sail_common_datafusion::metadata::{
     field_spark_interval_metadata, field_time_precision_checked,
 };
@@ -79,8 +81,10 @@ impl TryFrom<adt::Field> for sdt::StructField {
     type Error = SparkError;
 
     fn try_from(field: adt::Field) -> SparkResult<sdt::StructField> {
-        let udt_metadata = field.metadata().get(spec::SAIL_SPARK_UDT_METADATA_KEY);
-        let extension_type_name = field.extension_type_name();
+        let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
+        let leaf_field = unwrap_encoded_field(&field);
+        let udt_metadata = leaf_field.metadata().get(spec::SAIL_SPARK_UDT_METADATA_KEY);
+        let extension_type_name = leaf_field.extension_type_name();
 
         let data_type = if let Some(udt_metadata) = udt_metadata {
             let udt_metadata: spec::SparkUdtMetadata = serde_json::from_str(udt_metadata)?;
@@ -90,11 +94,11 @@ impl TryFrom<adt::Field> for sdt::StructField {
                     jvm_class: udt_metadata.jvm_class,
                     python_class: udt_metadata.python_class,
                     serialized_python_class: udt_metadata.serialized_python_class,
-                    sql_type: Some(Box::new(field.data_type().clone().try_into()?)),
+                    sql_type: Some(Box::new(leaf_field.data_type().clone().try_into()?)),
                 }))),
             }
         } else if extension_type_name == Some(GeoArrowWkbType::NAME) {
-            let ext = field.try_extension_type::<GeoArrowWkbType>()?;
+            let ext = leaf_field.try_extension_type::<GeoArrowWkbType>()?;
             let meta: SparkGeoMetadata = ext.metadata.try_into()?;
 
             match meta.kind {
@@ -111,15 +115,15 @@ impl TryFrom<adt::Field> for sdt::StructField {
                     })),
                 },
             }
-        } else if is_variant_storage_field(&field) {
+        } else if is_variant_storage_field(&leaf_field) {
             DataType {
                 kind: Some(sdt::Kind::Variant(sdt::Variant {
                     type_variation_reference: 0,
                 })),
             }
-        } else if let Some(metadata) = field_spark_interval_metadata(&field)? {
-            spark_interval_data_type(field.data_type(), metadata)?
-        } else if let Some(precision) = field_time_precision_checked(&field)? {
+        } else if let Some(metadata) = field_spark_interval_metadata(&leaf_field)? {
+            spark_interval_data_type(leaf_field.data_type(), metadata)?
+        } else if let Some(precision) = field_time_precision_checked(&leaf_field)? {
             DataType {
                 kind: Some(sdt::Kind::Time(sdt::Time {
                     precision: Some(i32::from(precision)),
@@ -127,13 +131,16 @@ impl TryFrom<adt::Field> for sdt::StructField {
                 })),
             }
         } else {
-            field.data_type().clone().try_into()?
+            leaf_field.data_type().clone().try_into()?
         };
         Ok(sdt::StructField {
             name: field.name().clone(),
             data_type: Some(data_type),
-            nullable: field.is_nullable() || unpacked_values_nullable(field.data_type()),
-            metadata: field.metadata().get(spec::SPARK_METADATA_JSON_KEY).cloned(),
+            nullable,
+            metadata: leaf_field
+                .metadata()
+                .get(spec::SPARK_METADATA_JSON_KEY)
+                .cloned(),
         })
     }
 }
@@ -306,9 +313,15 @@ impl TryFrom<adt::DataType> for DataType {
                     type_variation_reference: 0,
                 }))
             }
+            adt::DataType::Dictionary(_, value) => {
+                return DataType::try_from(value.as_ref().clone());
+            }
+            adt::DataType::RunEndEncoded(_, ref values) => {
+                return sdt::StructField::try_from(values.as_ref().clone())?
+                    .data_type
+                    .ok_or_else(|| error(&data_type));
+            }
             adt::DataType::Union { .. }
-            | adt::DataType::Dictionary { .. }
-            | adt::DataType::RunEndEncoded(_, _)
             | adt::DataType::Decimal32(_, _)
             | adt::DataType::Decimal64(_, _) => return Err(error(&data_type)),
         };

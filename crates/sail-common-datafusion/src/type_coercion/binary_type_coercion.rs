@@ -2212,7 +2212,7 @@ fn time_type_for_unit(unit: TimeUnit) -> DataType {
     }
 }
 
-fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+pub(crate) fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::{Time32, Time64};
 
     match (lhs_type, rhs_type) {

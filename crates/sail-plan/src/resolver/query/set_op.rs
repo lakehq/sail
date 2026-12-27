@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
@@ -16,6 +16,9 @@ use datafusion_expr::{
 };
 use datafusion_functions::core::get_field;
 use sail_common::spec;
+use sail_common_datafusion::metadata::{
+    cast_expr_to_field, coerce_nested_type, coerced_type_field, overlay_type_metadata,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -207,14 +210,7 @@ impl PlanResolver<'_> {
                         inputs,
                         schema: Arc::new(schema),
                     }),
-                    Err(_) => {
-                        let [left, right]: [Arc<LogicalPlan>; 2] = inputs
-                            .try_into()
-                            .map_err(|_| PlanError::internal("expected two union inputs"))?;
-                        LogicalPlanBuilder::new(Arc::unwrap_or_clone(left))
-                            .union(Arc::unwrap_or_clone(right))?
-                            .build()?
-                    }
+                    Err(_) => LogicalPlan::Union(Union::try_new_with_loose_types(inputs)?),
                 };
                 if is_all {
                     Ok(union_plan)
@@ -244,13 +240,13 @@ impl PlanResolver<'_> {
                 let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
 
                 let timezone = self.config.session_timezone_label();
-                let types = left
+                let fields = left
                     .schema()
                     .fields()
                     .iter()
                     .zip(right.schema().fields())
                     .map(|(left, right)| {
-                        set_operation_coercion(
+                        let raw_data_type = set_operation_coercion(
                             left.data_type(),
                             right.data_type(),
                             self.config.ansi_mode,
@@ -262,7 +258,18 @@ impl PlanResolver<'_> {
                                 left.data_type(),
                                 right.data_type()
                             ))
-                        })
+                        })?;
+                        let nullable = left.is_nullable() || right.is_nullable();
+                        let preserved = Field::new(left.name(), raw_data_type.clone(), nullable)
+                            .with_metadata(left.metadata().clone());
+                        let data_type = coerce_nested_type(
+                            raw_data_type,
+                            &[left.data_type(), right.data_type()],
+                        )?;
+                        let target = Field::new(left.name(), data_type, nullable);
+                        let coerced =
+                            coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
+                        Ok(overlay_type_metadata(&preserved, &coerced))
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
                 let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
@@ -270,19 +277,27 @@ impl PlanResolver<'_> {
                         .schema()
                         .columns()
                         .into_iter()
-                        .zip(&types)
-                        .map(|(column, data_type)| {
+                        .zip(&fields)
+                        .map(|(column, target_field)| {
                             let value = Expr::Column(column.clone());
                             let source_type = value.get_type(plan.schema())?;
                             let value = self
                                 .rewrite_set_operation_temporal_cast(
                                     &value,
                                     &source_type,
-                                    data_type,
+                                    target_field.data_type(),
                                     0,
                                 )?
-                                .unwrap_or(value)
-                                .cast_to(data_type, plan.schema())?;
+                                .unwrap_or(value);
+                            let (_, source_field) = value.to_field(plan.schema())?;
+                            let value = if source_field.data_type() != target_field.data_type() {
+                                value.cast_to(target_field.data_type(), plan.schema())?
+                            } else {
+                                value
+                            };
+                            let (_, casted_field) = value.to_field(plan.schema())?;
+                            let value =
+                                cast_expr_to_field(value, casted_field.as_ref(), target_field);
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;
