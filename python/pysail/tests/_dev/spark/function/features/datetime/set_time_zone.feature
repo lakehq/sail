@@ -1223,3 +1223,75 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result
         | st_t       | st_d       | arr_ts                   | add_month           | add_str             | add_date            | ut_ts      | ut_fmt     | ut_d       |
         | 1705258755 | 1720981755 | [1705258755, 1720983555] | 2024-04-01 02:00:00 | 2024-03-02 02:00:00 | 2024-03-02 00:00:00 | 1705258755 | 1705258755 | 1705256955 |
+
+    @spark-4
+    Scenario Outline: Nested STRUCT, ARRAY, and MAP casts honor session zone <zone> across mixed siblings, strings, and dates
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT
+          CAST(TRY_CAST(named_struct('a', '2024-01-15 00:30:00', 'b', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'c', DATE '2024-07-15') AS STRUCT<a: TIMESTAMP_NTZ, b: TIMESTAMP, c: TIMESTAMP>).a AS STRING) AS mix_try_a,
+          unix_seconds(TRY_CAST(named_struct('a', '2024-01-15 00:30:00', 'b', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'c', DATE '2024-07-15') AS STRUCT<a: TIMESTAMP_NTZ, b: TIMESTAMP, c: TIMESTAMP>).b) AS mix_try_b,
+          unix_seconds(TRY_CAST(named_struct('a', '2024-01-15 00:30:00', 'b', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'c', DATE '2024-07-15') AS STRUCT<a: TIMESTAMP_NTZ, b: TIMESTAMP, c: TIMESTAMP>).c) AS mix_try_c,
+          unix_seconds(CAST(named_struct('a', TIMESTAMP_NTZ '2024-01-15 00:30:00', 'b', TIMESTAMP_NTZ '2024-01-15 00:30:00') AS STRUCT<a: TIMESTAMP_NTZ, b: TIMESTAMP>).b) AS mix_cast_b,
+          TRY_CAST(named_struct('a', 'bad', 'b', TIMESTAMP_NTZ '2024-01-15 00:30:00') AS STRUCT<a: TIMESTAMP_NTZ, b: TIMESTAMP>).a AS mix_bad_a,
+          unix_seconds(TRY_CAST(named_struct('a', 'bad', 'b', TIMESTAMP_NTZ '2024-01-15 00:30:00') AS STRUCT<a: TIMESTAMP_NTZ, b: TIMESTAMP>).b) AS mix_bad_b,
+          CAST(CAST(NULL AS STRUCT<a: STRING, b: TIMESTAMP_NTZ>) AS STRUCT<a: TIMESTAMP_NTZ, b: TIMESTAMP>) IS NULL AS null_struct,
+          unix_seconds(CAST(named_struct('s1', '2024-01-15 00:30:00', 's2', '2024-01-15 00:30:00Z', 's3', '2024-01-15 00:30:00+02:00') AS STRUCT<s1: TIMESTAMP, s2: TIMESTAMP, s3: TIMESTAMP>).s1) AS st_s1,
+          unix_seconds(TRY_CAST(named_struct('s1', '2024-01-15 00:30:00', 's2', '2024-01-15 00:30:00Z', 's3', '2024-01-15 00:30:00+02:00', 's4', 'bad') AS STRUCT<s1: TIMESTAMP, s2: TIMESTAMP, s3: TIMESTAMP, s4: TIMESTAMP>).s2) AS st_s2,
+          unix_seconds(TRY_CAST(named_struct('s1', '2024-01-15 00:30:00', 's2', '2024-01-15 00:30:00Z', 's3', '2024-01-15 00:30:00+02:00', 's4', 'bad') AS STRUCT<s1: TIMESTAMP, s2: TIMESTAMP, s3: TIMESTAMP, s4: TIMESTAMP>).s3) AS st_s3,
+          TRY_CAST(named_struct('s1', '2024-01-15 00:30:00', 's2', '2024-01-15 00:30:00Z', 's3', '2024-01-15 00:30:00+02:00', 's4', 'bad') AS STRUCT<s1: TIMESTAMP, s2: TIMESTAMP, s3: TIMESTAMP, s4: TIMESTAMP>).s4 AS st_s4,
+          CAST(transform(TRY_CAST(array('2024-01-15 00:30:00', '2024-01-15 00:30:00Z', '2024-01-15 00:30:00+02:00', 'bad', CAST(NULL AS STRING)) AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS STRING) AS arr_str,
+          CAST(transform(CAST(array('2024-01-15 00:30:00', '2024-01-15 00:30:00Z') AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS STRING) AS arr_cast_str,
+          unix_seconds(TRY_CAST(map('a', '2024-01-15 00:30:00', 'b', '2024-01-15 00:30:00Z', 'c', 'bad') AS MAP<STRING, TIMESTAMP>)['a']) AS map_sa,
+          unix_seconds(TRY_CAST(map('a', '2024-01-15 00:30:00', 'b', '2024-01-15 00:30:00Z', 'c', 'bad') AS MAP<STRING, TIMESTAMP>)['b']) AS map_sb,
+          TRY_CAST(map('a', '2024-01-15 00:30:00', 'b', '2024-01-15 00:30:00Z', 'c', 'bad') AS MAP<STRING, TIMESTAMP>)['c'] AS map_sc,
+          transform_keys(CAST(map('2024-01-15 00:30:00', 1, '2024-01-15 00:30:00Z', 2) AS MAP<TIMESTAMP, INT>), (k, v) -> unix_seconds(k))[CAST(<ts_epoch> AS BIGINT)] AS map_k_local,
+          CAST(CAST(named_struct('t1', TIMESTAMP '2024-01-15 00:30:00', 't2', CAST('2024-01-15 00:00:00Z' AS TIMESTAMP)) AS STRUCT<t1: DATE, t2: DATE>).t1 AS STRING) AS st_d1,
+          CAST(TRY_CAST(named_struct('t1', TIMESTAMP '2024-01-15 00:30:00', 't2', CAST('2024-01-15 00:00:00Z' AS TIMESTAMP)) AS STRUCT<t1: DATE, t2: DATE>).t2 AS STRING) AS st_d2,
+          CAST(transform(CAST(array(TIMESTAMP '2024-01-15 00:30:00', CAST('2024-01-15 00:00:00Z' AS TIMESTAMP), CAST(NULL AS TIMESTAMP)) AS ARRAY<DATE>), x -> CAST(x AS STRING)) AS STRING) AS arr_d,
+          CAST(TRY_CAST(map('a', TIMESTAMP '2024-01-15 00:30:00', 'b', CAST('2024-01-15 00:00:00Z' AS TIMESTAMP)) AS MAP<STRING, DATE>)['b'] AS STRING) AS map_d2
+        """
+      Then query result
+        | mix_try_a           | mix_try_b  | mix_try_c  | mix_cast_b | mix_bad_a | mix_bad_b  | null_struct | st_s1      | st_s2      | st_s3      | st_s4 | arr_str                                        | arr_cast_str              | map_sa     | map_sb     | map_sc | map_k_local | st_d1      | st_d2       | arr_d                          | map_d2      |
+        | 2024-01-15 00:30:00 | <ts_epoch> | <d_summer> | <ts_epoch> | NULL      | <ts_epoch> | true        | <ts_epoch> | 1705278600 | 1705271400 | NULL  | [<ts_epoch>, 1705278600, 1705271400, null, null] | [<ts_epoch>, 1705278600] | <ts_epoch> | 1705278600 | NULL   | 1           | 2024-01-15 | <utc_mid_d> | [2024-01-15, <utc_mid_d>, null] | <utc_mid_d> |
+
+      Examples:
+        | zone             | ts_epoch   | d_summer   | utc_mid_d  |
+        | SystemV/EST5EDT  | 1705296600 | 1721016000 | 2024-01-14 |
+        | +05:30:45        | 1705258755 | 1720981755 | 2024-01-15 |
+        | -00:00:01        | 1705278601 | 1721001601 | 2024-01-14 |
+        | America/New_York | 1705296600 | 1721016000 | 2024-01-14 |
+
+    @spark-4
+    Scenario Outline: Nested strict CAST rejects invalid timestamp string in <container_expr> under SystemV/EST5EDT
+      Given config spark.sql.ansi.enabled = true
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE 'SystemV/EST5EDT'
+        """
+      When query
+        """
+        SELECT <container_expr> AS result
+        """
+      Then query error (?i)(timestamp|CAST_INVALID_INPUT)
+
+      Examples:
+        | container_expr                                                |
+        | CAST(named_struct('s', 'bad') AS STRUCT<s: TIMESTAMP>)        |
+        | CAST(array('2024-01-15 00:30:00', 'bad') AS ARRAY<TIMESTAMP>) |
+        | CAST(map('k', 'bad') AS MAP<STRING, TIMESTAMP>)               |
+        | CAST(map('bad', 1) AS MAP<TIMESTAMP, INT>)                    |

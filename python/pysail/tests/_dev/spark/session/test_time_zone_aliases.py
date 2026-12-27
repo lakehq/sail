@@ -225,6 +225,17 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
         spark.sql("SET TIME ZONE LOCAL").collect()
         got = spark.sql("SELECT current_timezone() AS z").first().z
         assert got == baseline, (invalid, got, baseline)
+
+    # `/usr/share/zoneinfo/Factory` exists on macOS/Linux (offset +00:00) so macOS CoreFoundation
+    # reports `Factory` from `get_timezone()` and falls back to `UTC`, whereas Linux reads
+    # `/etc/localtime` (`baseline`). In both cases `Factory` itself must be rejected and replaced
+    # by a valid Spark time zone.
+    for factory in ["Factory", ":Factory", "posix/Factory", "right/Factory"]:
+        os.environ["TZ"] = factory
+        spark.sql("SET TIME ZONE LOCAL").collect()
+        got = spark.sql("SELECT current_timezone() AS z").first().z
+        assert "Factory" not in got and got in {baseline, "UTC"}, (factory, got, baseline)
+        assert spark.sql("SELECT TIMESTAMP '2024-01-15 00:30:00' AS t").collect()[0].t is not None
 """
     env = {**os.environ}
     env.pop("SPARK_REMOTE", None)
@@ -247,6 +258,7 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
         ("right/ROC", "GMT+08:00"),
         ("GMT+0", "GMT+0"),
         ("GMT-0", "GMT-0"),
+        ("Factory", None),
         ("Invalid/Zone", None),
     ],
 )
@@ -426,3 +438,61 @@ def test_current_date_matches_subminute_offsets_across_utc_midnight(spark):
             "SELECT CAST(current_date() AS STRING) AS d, substr(CAST(current_timestamp() AS STRING), 1, 10) AS ts_d"
         ).first()
         assert row.d == row.ts_d, (zone, row)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Tests Arrow-only list, string, dictionary, and Date64 container encodings")
+@pytest.mark.parametrize(
+    ("zone", "expected_epoch", "expected_d64_epoch"),
+    [
+        ("SystemV/EST5EDT", 1705296600, 1705294800),
+        ("+05:30:45", 1705258755, 1705256955),
+        ("-00:00:01", 1705278601, 1705276801),
+    ],
+)
+@pytest.mark.usefixtures("restore_time_zone")
+def test_arrow_container_and_leaf_encodings_nested_session_casts(
+    spark, tmp_path, zone, expected_epoch, expected_d64_epoch
+):
+    import pyarrow as pa
+
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    large_list = pa.array([["2024-01-15 00:30:00", "2024-01-15 00:30:00Z"]], type=pa.large_list(pa.large_string()))
+    fixed_list = pa.array([["2024-01-15 00:30:00", "2024-01-15 00:30:00+02:00"]], type=pa.list_(pa.string_view(), 2))
+    list_view = pa.array([["2024-01-15 00:30:00"]], type=pa.list_view(pa.string()))
+    large_list_view = pa.array([["2024-01-15 00:30:00"]], type=pa.large_list_view(pa.string()))
+    dict_str = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), pa.array(["2024-01-15 00:30:00"]))
+    date64_val = pa.array([1705276800000], type=pa.date64())
+    struct_col = pa.StructArray.from_arrays([dict_str, date64_val], names=["ds", "d64"])
+
+    table = pa.table(
+        {
+            "ll": large_list,
+            "fl": fixed_list,
+            "lv": list_view,
+            "llv": large_list_view,
+            "st": struct_col,
+        }
+    )
+    ipc_path = tmp_path / "arrow_containers.arrow"
+    with pa.OSFile(str(ipc_path), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+
+    row = (
+        spark.read.format("arrow")
+        .load(str(ipc_path))
+        .selectExpr(
+            "transform(CAST(ll AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS ll_s",
+            "transform(CAST(fl AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS fl_s",
+            "transform(CAST(lv AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS lv_s",
+            "transform(CAST(llv AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS llv_s",
+            "unix_seconds(TRY_CAST(st AS STRUCT<ds: TIMESTAMP, d64: TIMESTAMP>).ds) AS st_ds",
+            "unix_seconds(TRY_CAST(st AS STRUCT<ds: TIMESTAMP, d64: TIMESTAMP>).d64) AS st_d64",
+        )
+        .first()
+    )
+    assert row.ll_s == [expected_epoch, 1705278600]
+    assert row.fl_s == [expected_epoch, 1705271400]
+    assert row.lv_s == [expected_epoch]
+    assert row.llv_s == [expected_epoch]
+    assert row.st_ds == expected_epoch
+    assert row.st_d64 == expected_d64_epoch

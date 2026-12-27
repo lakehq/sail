@@ -498,10 +498,12 @@ pub fn parse_interval_with_qualifier(
 }
 
 fn validate_interval_fraction(value: &str) -> SqlResult<()> {
-    // Casts require 1–9 fractional digits, whereas SQL interval literals also
-    // allow a trailing decimal point.
-    if let Some((_, fraction)) = value.trim_end().split_once('.')
-        && !(1..=9).contains(&fraction.len())
+    // Qualified interval string casts require at least one digit before `.` and at least one
+    // fractional digit after `.` (over-9-digit fractions are rejected downstream with
+    // `INVALID_PRECISION`), whereas SQL interval literals also allow leading `.fraction` and a
+    // trailing decimal point.
+    if let Some((integer, fraction)) = value.trim().split_once('.')
+        && (!integer.ends_with(|c: char| c.is_ascii_digit()) || fraction.is_empty())
     {
         return Err(SqlError::invalid(format!("interval: {value}")));
     }

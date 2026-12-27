@@ -97,7 +97,7 @@ pub fn get_system_timezone() -> CommonResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SparkTimeZone, normalize_os_timezone, timezone_from_env_var};
+    use super::{SparkTimeZone, timezone_from_env_var};
 
     #[test]
     fn timezone_from_env_var_accepts_zone_names_and_rejects_posix_rules() {
@@ -127,17 +127,5 @@ mod tests {
                 assert!(SparkTimeZone::parse(id).is_ok(), "invalid resolved id {id}");
             }
         }
-    }
-
-    #[test]
-    fn normalize_os_timezone_validates_and_maps_legacy_os_zones() {
-        assert_eq!(normalize_os_timezone("ROC"), Some("GMT+08:00"));
-        assert_eq!(normalize_os_timezone("posix/ROC"), Some("GMT+08:00"));
-        assert_eq!(
-            normalize_os_timezone("posix/America/New_York"),
-            Some("America/New_York")
-        );
-        assert_eq!(normalize_os_timezone("Invalid/Garbage"), None);
-        assert_eq!(normalize_os_timezone("Factory"), None);
     }
 }

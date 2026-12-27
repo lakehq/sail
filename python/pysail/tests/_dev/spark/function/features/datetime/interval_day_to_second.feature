@@ -54,11 +54,13 @@ Feature: INTERVAL DAY TO SECOND literal parsing and operations
           CAST(INTERVAL '1.123456789' SECOND AS INTERVAL DAY TO SECOND) AS s_quoted,
           CAST(INTERVAL 1.123456789 SECOND AS INTERVAL DAY TO SECOND) AS s_unquoted,
           CAST(INTERVAL '.5' SECOND AS INTERVAL DAY TO SECOND) AS point_quoted,
-          CAST(INTERVAL .5 SECOND AS INTERVAL DAY TO SECOND) AS point_unquoted
+          CAST(INTERVAL '-.5' SECOND AS INTERVAL DAY TO SECOND) AS neg_point_quoted,
+          CAST(INTERVAL .5 SECOND AS INTERVAL DAY TO SECOND) AS point_unquoted,
+          CAST(INTERVAL -.5 SECOND AS INTERVAL DAY TO SECOND) AS neg_point_unquoted
         """
       Then query result
-        | s_quoted                                    | s_unquoted                                  | point_quoted                              | point_unquoted                            |
-        | INTERVAL '0 00:00:01.123456' DAY TO SECOND  | INTERVAL '0 00:00:01.123456' DAY TO SECOND  | INTERVAL '0 00:00:00.5' DAY TO SECOND     | INTERVAL '0 00:00:00.5' DAY TO SECOND     |
+        | s_quoted                                    | s_unquoted                                  | point_quoted                           | neg_point_quoted                        | point_unquoted                         | neg_point_unquoted                      |
+        | INTERVAL '0 00:00:01.123456' DAY TO SECOND  | INTERVAL '0 00:00:01.123456' DAY TO SECOND  | INTERVAL '0 00:00:00.5' DAY TO SECOND  | INTERVAL '-0 00:00:00.5' DAY TO SECOND  | INTERVAL '0 00:00:00.5' DAY TO SECOND  | INTERVAL '-0 00:00:00.5' DAY TO SECOND  |
 
     @spark-4
     Scenario Outline: Sub-nanosecond fractional second precision is rejected for <expr>
@@ -94,6 +96,43 @@ Feature: INTERVAL DAY TO SECOND literal parsing and operations
         | case                                 | expr                                                | result                              |
         | roundtrip cast to string and back    | CAST(INTERVAL '2 10:20:30' DAY TO SECOND AS STRING) | INTERVAL '2 10:20:30' DAY TO SECOND |
         | cast HOUR TO SECOND to DAY TO SECOND | INTERVAL '12:30:45' HOUR TO SECOND                  | INTERVAL '0 12:30:45' DAY TO SECOND |
+
+    Scenario: Qualified interval TRY_CAST rejects point-prefixed, trailing-dot, and over-precision strings
+      When query
+        """
+        SELECT
+          CAST(TRY_CAST('0.5' AS INTERVAL SECOND) AS STRING) AS valid_bare,
+          CAST(TRY_CAST("INTERVAL '0.5' SECOND" AS INTERVAL SECOND) AS STRING) AS valid_lit,
+          TRY_CAST('.5' AS INTERVAL SECOND) AS point_bare,
+          TRY_CAST("INTERVAL '.5' SECOND" AS INTERVAL SECOND) AS point_lit,
+          TRY_CAST("INTERVAL '-.5' SECOND" AS INTERVAL SECOND) AS neg_point_lit,
+          TRY_CAST("INTERVAL -'.5' SECOND" AS INTERVAL SECOND) AS outer_neg_point_lit,
+          TRY_CAST('1.' AS INTERVAL SECOND) AS trailing_dot_bare,
+          TRY_CAST("INTERVAL '1.' SECOND" AS INTERVAL SECOND) AS trailing_dot_lit,
+          TRY_CAST('1.1234567891' AS INTERVAL SECOND) AS over_prec_bare,
+          TRY_CAST("INTERVAL '1.1234567891' SECOND" AS INTERVAL SECOND) AS over_prec_lit
+        """
+      Then query result
+        | valid_bare             | valid_lit              | point_bare | point_lit | neg_point_lit | outer_neg_point_lit | trailing_dot_bare | trailing_dot_lit | over_prec_bare | over_prec_lit |
+        | INTERVAL '00.5' SECOND | INTERVAL '00.5' SECOND | NULL       | NULL      | NULL          | NULL                | NULL              | NULL             | NULL           | NULL          |
+
+    Scenario Outline: Qualified interval CAST rejects malformed fractional second string <input>
+      When query
+        """
+        SELECT CAST(<input> AS INTERVAL SECOND) AS result
+        """
+      Then query error (?i)(interval|INVALID_INTERVAL_FORMAT|SQL parser)
+
+      Examples:
+        | input                            |
+        | '.5'                             |
+        | "INTERVAL '.5' SECOND"           |
+        | "INTERVAL '-.5' SECOND"          |
+        | "INTERVAL -'.5' SECOND"          |
+        | '1.'                             |
+        | "INTERVAL '1.' SECOND"           |
+        | '1.1234567891'                   |
+        | "INTERVAL '1.1234567891' SECOND" |
 
   Rule: Arithmetic and comparison
 
