@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::session::time_zone::QueryStartTimestamp;
-use sail_common_datafusion::utils::datetime::{arrow_timezone_label, resolve_spark_timezone};
 use sail_python_udf::config::PySparkUdfConfig;
 
 use crate::error::PlanResult;
@@ -32,14 +30,11 @@ pub enum MapKeyDedupPolicy {
     LastWin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanConfig {
-    /// The time zone of the session, resolved as Spark resolves the zone id, so that `IST` is
-    /// `Asia/Kolkata`. Set it with [`PlanConfig::with_session_timezone`].
+    /// The raw Spark session time zone string. Set it with [`PlanConfig::with_session_timezone`].
     pub session_timezone: Arc<str>,
-    /// The time zone id of the session as it was set, which `current_timezone()` returns.
-    pub session_timezone_id: Arc<str>,
-    /// The validated [`SparkTimeZone`] parsed from [`PlanConfig::session_timezone_id`].
+    /// The validated [`SparkTimeZone`] parsed from [`PlanConfig::session_timezone`].
     pub spark_timezone: SparkTimeZone,
     /// Optional driver-captured query execution start instant.
     pub query_start: Option<QueryStartTimestamp>,
@@ -110,11 +105,10 @@ impl PlanConfig {
         })
     }
 
-    /// Validates and sets the session time zone id and the zone it resolves to.
+    /// Validates and sets the session time zone id.
     pub fn with_session_timezone(mut self, id: &str) -> PlanResult<Self> {
         self.spark_timezone = SparkTimeZone::parse(id)?;
-        self.session_timezone = Arc::from(resolve_spark_timezone(id).as_ref());
-        self.session_timezone_id = Arc::from(id);
+        self.session_timezone = Arc::from(id);
         Ok(self)
     }
 
@@ -123,22 +117,15 @@ impl PlanConfig {
         self
     }
 
+    pub fn session_timezone_label(&self) -> Arc<str> {
+        Arc::clone(&self.session_timezone)
+    }
+
     pub fn is_timestamp_ntz(&self) -> bool {
         matches!(
             self.default_timestamp_type,
             DefaultTimestampType::TimestampNtz
         )
-    }
-
-    /// The time zone label of the TIMESTAMP values that Sail creates in the session time zone.
-    /// The session time zone is spelled as Spark accepts it, which Arrow may not parse.
-    pub fn session_timezone_label(&self) -> Arc<str> {
-        match arrow_timezone_label(&self.session_timezone) {
-            Cow::Borrowed(label) if label == self.session_timezone.as_ref() => {
-                Arc::clone(&self.session_timezone)
-            }
-            label => Arc::from(label.as_ref()),
-        }
     }
 }
 
@@ -146,7 +133,6 @@ impl Default for PlanConfig {
     fn default() -> Self {
         Self {
             session_timezone: Arc::from("UTC"),
-            session_timezone_id: Arc::from("UTC"),
             spark_timezone: SparkTimeZone::FixedOffset(0),
             query_start: None,
             lakehouse_options: vec![],

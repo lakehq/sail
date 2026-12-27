@@ -11,7 +11,6 @@ use datafusion_functions_nested::expr_fn::{array_element, map_extract};
 use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
-use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 
 use crate::error::{PlanError, PlanResult};
@@ -165,8 +164,11 @@ impl PlanResolver<'_> {
         }
         // Spark resolves literal function names (e.g. `current_date`) that the output does
         // not have to the functions, before missing attributes and outer references.
-        if plan_id.is_none() && Self::is_literal_function_name(&name) {
-            let function_name = name.parts()[0].as_ref().to_ascii_lowercase();
+        if plan_id.is_none()
+            && Self::is_literal_function_name(&name)
+            && let [first_part] = name.parts()
+        {
+            let function_name = first_part.as_ref().to_ascii_lowercase();
             if function_name == "grouping__id" {
                 // TODO: Resolve the Hive grouping ID name to Spark's grouping aggregate.
                 return Err(PlanError::analysis(format!(
@@ -175,6 +177,7 @@ impl PlanResolver<'_> {
             }
             let function_name = match function_name.as_str() {
                 "user" | "session_user" => "current_user",
+                "localtime" => "current_time",
                 name => name,
             };
             if let Some(validate) = state.config().validate_scalar_function {
@@ -705,9 +708,11 @@ impl PlanResolver<'_> {
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 if !ansi_mode => {
                 legacy_integer_key(name, key_type).map(lit)
             }
-            DataType::Date32 => {
-                Some(ScalarUDF::new_from_impl(Date::new(!ansi_mode)).call(vec![key]))
-            }
+            DataType::Date32 => Some(if ansi_mode {
+                cast(key, DataType::Date32)
+            } else {
+                try_cast(key, DataType::Date32)
+            }),
             key_type if key_type.is_numeric() && ansi_mode => Some(cast(key, key_type.clone())),
             key_type if key_type.is_numeric() => Some(try_cast(key, key_type.clone())),
             _ => None,

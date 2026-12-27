@@ -45,6 +45,9 @@ use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::{
+    field_has_type_metadata, field_with_type_metadata, fields_have_same_logical_type,
+};
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
@@ -55,9 +58,9 @@ use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
 use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
-use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
+use sail_logical_plan::row_level::{StructFieldAlignment, align_row_level_value};
 
 use super::delta::parse_delta_generation_expr;
 use crate::config::StoreAssignmentPolicy;
@@ -2364,30 +2367,13 @@ impl PlanResolver<'_> {
                     .resolve_expression(condition.expr, &schema, state)
                     .await?;
                 self.validate_row_level_condition("OVERWRITE", &expr)?;
-                // Delta uses the predicate for both incoming checks and existing rows.
-                // Apply the session's coercions once before those branches are built.
-                let expr = if format.eq_ignore_ascii_case("delta") {
-                    let plan = LogicalPlanBuilder::from(LogicalPlan::EmptyRelation(
-                        datafusion_expr::EmptyRelation {
-                            produce_one_row: false,
-                            schema,
-                        },
-                    ))
-                    .filter(expr)?
-                    .build()?;
-                    let session = self.ctx.state();
-                    let analyzed = session.analyzer().execute_and_check(
-                        plan,
-                        session.config_options().as_ref(),
-                        |_, _| {},
-                    )?;
-                    let LogicalPlan::Filter(filter) = analyzed else {
-                        return Err(PlanError::internal("expected Delta overwrite filter"));
-                    };
-                    filter.predicate
-                } else {
-                    expr
-                };
+                // Apply the session's coercions and timestamp rewrites once before
+                // format writers build incoming checks and existing-row predicates.
+                // Skip pre-simplification so Delta `replaceWhere` constraint extraction
+                // sees un-folded conjunctions (e.g. `false AND p = 1`) and Iceberg's
+                // `simplify_overwrite_expr` sees un-expanded mixed-NULL `IN` lists;
+                // each format simplifies the predicate after its own structural check.
+                let expr = self.analyze_command_predicate_with_simplify(expr, &schema, false)?;
                 let expr = unnormalize_col(expr);
                 let expr = self.rewrite_expression_for_external_schema(expr, state)?;
                 Ok(SinkMode::OverwriteIf {
@@ -2857,15 +2843,13 @@ impl PlanResolver<'_> {
 
     /// Casts a value to the type of its table column. Spark takes the wall-clock time of a
     /// TIMESTAMP value in the session time zone for a TIMESTAMP_NTZ column, and Arrow in UTC.
-    // TODO: Spark does the same for nested TIMESTAMP_NTZ fields, which still take the UTC
-    //  wall-clock time here.
+    /// Casts a value to the type of its table column.
     pub(super) fn cast_to_column(
         &self,
         expr: Expr,
         field: &datafusion::arrow::datatypes::Field,
         schema: &DFSchema,
     ) -> PlanResult<Expr> {
-        let data_type = field.data_type();
         let expr = if sail_common_datafusion::uuid::contains_uuid(field) {
             datafusion_expr::ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(
                 Arc::new(field.clone()),
@@ -2875,12 +2859,37 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(match (expr.get_type(schema)?, data_type) {
-            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                session_wall_clock(expr, data_type, &self.config.session_timezone_label())
-            }
-            _ => expr.cast_to(data_type, schema)?,
-        })
+        let (_, source_field) = expr.to_field(schema)?;
+        if self.config.store_assignment_policy != StoreAssignmentPolicy::Legacy {
+            super::merge::validate_temporal_store_assignment_narrowing(
+                source_field.as_ref(),
+                field,
+                field.name(),
+                self.config.case_sensitive,
+            )?;
+        }
+        if fields_have_same_logical_type(source_field.as_ref(), field) {
+            return Ok(expr);
+        }
+        let casted = expr.cast_to(field.data_type(), schema)?;
+        if field_has_type_metadata(source_field.as_ref()) || field_has_type_metadata(field) {
+            let cast_field = Arc::new(field_with_type_metadata(
+                "cast",
+                field,
+                source_field.is_nullable(),
+            ));
+            Ok(match casted {
+                Expr::Cast(cast) => {
+                    Expr::Cast(datafusion_expr::Cast::new_from_field(cast.expr, cast_field))
+                }
+                other => Expr::Cast(datafusion_expr::Cast::new_from_field(
+                    Box::new(other),
+                    cast_field,
+                )),
+            })
+        } else {
+            Ok(casted)
+        }
     }
 
     fn delta_write_widening(
@@ -3025,21 +3034,22 @@ impl PlanResolver<'_> {
                 widening.as_deref(),
             )?;
             let mut value = expr.clone();
-            let mut current_type = field.data_type().clone();
+            let mut current_field = field.as_ref().clone();
             let mut col_changed = false;
-            if &assigned != field.data_type() {
-                let assigned_field = if is_variant_storage_field(&target_field)
-                    && is_variant_storage_field(field.as_ref())
-                {
-                    field.as_ref().clone().with_data_type(assigned)
-                } else if is_variant_storage_field(&target_field) {
-                    target_field
-                        .clone()
-                        .with_name(field.name())
-                        .with_data_type(assigned)
-                } else {
-                    Field::new(field.name(), assigned, field.is_nullable())
-                };
+            let assigned_field = if is_variant_storage_field(&target_field)
+                && is_variant_storage_field(field.as_ref())
+            {
+                field.as_ref().clone().with_data_type(assigned)
+            } else if is_variant_storage_field(&target_field) {
+                target_field
+                    .clone()
+                    .with_name(field.name())
+                    .with_data_type(assigned)
+            } else {
+                field_with_type_metadata(field.name(), &target_field, field.is_nullable())
+                    .with_data_type(assigned)
+            };
+            if !fields_have_same_logical_type(field.as_ref(), &assigned_field) {
                 // Legacy casts can introduce nulls even for non-null input children.
                 let assigned_field = if self.config.store_assignment_policy
                     == StoreAssignmentPolicy::Legacy
@@ -3052,30 +3062,37 @@ impl PlanResolver<'_> {
                 if let Some(converted) =
                     self.replace_matching_cast(value.clone(), field.as_ref(), &assigned_field)?
                 {
-                    current_type = assigned_field.data_type().clone();
+                    current_field = assigned_field;
                     value = converted;
                     col_changed = true;
                 } else if field.data_type().is_nested() && !is_variant_storage_field(field.as_ref())
                 {
-                    current_type = assigned_field.data_type().clone();
                     value = cast_struct_positionally(
                         value,
                         field.data_type(),
                         assigned_field.data_type(),
                         false,
                     );
+                    current_field = assigned_field;
                     col_changed = true;
                 }
             }
             // By-name replacement already enforced nested field arity rules above:
             // SQL BY NAME requires all target struct fields, while DataFrameWriter
             // save()/saveAsTable() allows omitting nullable nested struct fields.
-            // Align container-nested structs by name here without relaxing shared write casts.
+            // Align container-nested structs explicitly by name so `TypeCoercion`
+            // never lowers a reordered or subset struct cast into a positional `SparkCast`.
             if matches!(column_match, WriteColumnMatch::ByName)
                 && !merge_schema
-                && needs_delta_nested_cast(&current_type, &target_field)
+                && needs_delta_nested_cast(current_field.data_type(), &target_field)
             {
-                value = datafusion_expr::cast(value, target_field.data_type().clone());
+                value = align_row_level_value(
+                    value,
+                    &current_field,
+                    &target_field,
+                    false,
+                    StructFieldAlignment::Evolve,
+                )?;
                 col_changed = true;
             }
             if col_changed {
@@ -3314,7 +3331,9 @@ impl PlanResolver<'_> {
             let Ok((index, column)) = matches.one() else {
                 return false;
             };
-            if !supplied.insert(index) || field.data_type() != column.field().data_type() {
+            if !supplied.insert(index)
+                || !fields_have_same_logical_type(field.as_ref(), &column.field())
+            {
                 return false;
             }
         }
@@ -3563,24 +3582,31 @@ impl PlanResolver<'_> {
                 // Compare the incoming shapes before casting. A by-name cast
                 // can silently drop children or insert NULLs, making a supplied
                 // value appear equal to a different generated struct.
-                let generated = resolved.get_type(schema)?;
+                let (_, generated_field) = resolved.to_field(schema)?;
+                let generated = generated_field.data_type();
                 if let Some(check_id) = &gen_check_field_ids[idx] {
                     let supplied = schema.field_with_unqualified_name(check_id)?.data_type();
-                    if !nested_struct_fields_subset(&generated, supplied)
-                        || !nested_struct_fields_subset(supplied, &generated)
+                    if !nested_struct_fields_subset(generated, supplied)
+                        || !nested_struct_fields_subset(supplied, generated)
                     {
                         return Err(PlanError::analysis(format!(
                             "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot compare generated column `{}` of type {supplied} with expression `{gen_expr_str}` of type {generated}",
                             col.name
                         )));
                     }
-                } else if !nested_struct_fields_subset(&generated, &col.data_type) {
+                } else if !nested_struct_fields_subset(generated, &col.data_type) {
                     return Err(PlanError::analysis(format!(
                         "[DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH] Expression `{gen_expr_str}` adds fields outside generated column `{}`",
                         col.name
                     )));
-                } else if needs_delta_nested_cast(&generated, &col.field()) {
-                    resolved = datafusion_expr::cast(resolved, col.data_type.clone());
+                } else if needs_delta_nested_cast(generated, &col.field()) {
+                    resolved = align_row_level_value(
+                        resolved,
+                        generated_field.as_ref(),
+                        &col.field(),
+                        false,
+                        StructFieldAlignment::Evolve,
+                    )?;
                 }
             }
             gen_exprs.insert(col.name.clone(), resolved);

@@ -7,6 +7,8 @@ import sys
 import pytest
 from pyspark.sql import Row
 
+from pysail.testing.spark.utils.common import is_jvm_spark
+
 KEY = "spark.sql.session.timeZone"
 ZONE = "Asia/Tokyo"
 
@@ -226,3 +228,43 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.usefixtures("restore_time_zone")
+def test_explain_respects_session_timezone(spark):
+    explain_sql = (
+        "EXPLAIN SELECT current_timezone() AS tz, "
+        "unix_seconds(TIMESTAMP '2024-01-15 10:00:00') AS ep, "
+        "TIMESTAMP '2024-01-15 10:00:00' AS ts"
+    )
+    spark.conf.set(KEY, "America/Los_Angeles")
+    plan_la = spark.sql(explain_sql).first()[0]
+    assert "America/Los_Angeles" in plan_la
+    assert "1705341600" in plan_la
+    assert "Asia/Tokyo" not in plan_la
+    assert "1705280400" not in plan_la
+
+    if not is_jvm_spark():
+        assert "1705341600000000" in plan_la
+        analyze_la = spark.sql(
+            "EXPLAIN ANALYZE SELECT current_timezone() AS tz, TIMESTAMP '2024-01-15 10:00:00' AS ts"
+        ).first()[0]
+        assert "America/Los_Angeles" in analyze_la
+        assert "1705341600000000" in analyze_la
+        assert "output_rows=1" in analyze_la
+
+    spark.conf.set(KEY, "Asia/Tokyo")
+    plan_tokyo = spark.sql(explain_sql).first()[0]
+    assert "Asia/Tokyo" in plan_tokyo
+    assert "1705280400" in plan_tokyo
+    assert "America/Los_Angeles" not in plan_tokyo
+    assert "1705341600" not in plan_tokyo
+
+    if not is_jvm_spark():
+        assert "1705280400000000" in plan_tokyo
+        analyze_tokyo = spark.sql(
+            "EXPLAIN ANALYZE SELECT current_timezone() AS tz, TIMESTAMP '2024-01-15 10:00:00' AS ts"
+        ).first()[0]
+        assert "Asia/Tokyo" in analyze_tokyo
+        assert "1705280400000000" in analyze_tokyo
+        assert "output_rows=1" in analyze_tokyo

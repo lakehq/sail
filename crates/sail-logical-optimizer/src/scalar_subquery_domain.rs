@@ -11,6 +11,7 @@ use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
 use crate::scalar_subquery_keys::normalize_user_window_keys;
@@ -598,9 +599,10 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     }
 }
 
-/// The column that a key casts. Sail plans a strict FLOAT or DOUBLE to DECIMAL cast
-/// as a function that rounds like Spark, so key it like the cast it replaces; its
-/// null-on-overflow form, like TRY_CAST, is not a key.
+/// The column that a key casts. Sail plans a strict FLOAT or DOUBLE to DECIMAL cast as
+/// `FloatToDecimal` and lowers Spark-semantic casts to non-try `SparkCast`, so key both
+/// like the `Expr::Cast` they replace; `FloatToDecimal`'s null-on-overflow form and
+/// `TRY_CAST` (including try `SparkCast`) are not keys.
 pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     let input = match expression {
         Expr::Cast(cast) => cast.expr.as_ref(),
@@ -610,6 +612,15 @@ pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
                 .inner()
                 .downcast_ref::<FloatToDecimal>()
                 .is_some_and(|function| !function.null_on_overflow()) =>
+        {
+            function.args.first()?
+        }
+        Expr::ScalarFunction(function)
+            if function
+                .func
+                .inner()
+                .downcast_ref::<SparkCast>()
+                .is_some_and(|cast| !cast.is_try()) =>
         {
             function.args.first()?
         }

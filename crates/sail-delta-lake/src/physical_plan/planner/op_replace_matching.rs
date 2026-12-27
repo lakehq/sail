@@ -196,14 +196,9 @@ pub(crate) async fn build_replace_plan(
         metadata
             .extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
     }
-    let timezone = ctx
-        .session()
-        .config()
-        .options()
-        .execution
-        .time_zone
-        .as_ref()
-        .map(|tz| tz.as_str());
+    let timezone = sail_common_datafusion::session::time_zone::session_time_zone(
+        ctx.session().config().options(),
+    );
     let align = |schema: SchemaRef, source: bool| -> Result<_> {
         let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
         for field in target.fields().iter().chain(&metadata) {

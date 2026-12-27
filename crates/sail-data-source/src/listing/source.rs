@@ -14,12 +14,13 @@ use datafusion::physical_expr::{LexRequirement, Partitioning};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{Result, Statistics, not_impl_err, plan_err};
+use datafusion_common::{Result, Statistics, not_impl_err, plan_datafusion_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
@@ -39,7 +40,10 @@ use crate::listing::partition::{
 };
 use crate::listing::partition_write::append_partition_directory;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig, RegisteredReadOptions};
-use crate::listing::utils::{SchemaSampling, rewrite_unsupported_fields, sample_listing_files};
+use crate::listing::utils::{
+    NanosecondTimestamps, SchemaSampling, rewrite_unsupported_fields_with_timestamps,
+    sample_listing_files,
+};
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::url::{
     PathGlobFilter, resolve_catalog_read_urls_with_metas, resolve_catalog_writer_url,
@@ -136,6 +140,11 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     /// File-name glob restricting which listed files compose the dataset.
     fn path_glob_filter(&self) -> Option<&str> {
         None
+    }
+
+    /// Timestamp unit normalization policy applied to inferred schemas.
+    fn nanosecond_timestamps(&self) -> NanosecondTimestamps {
+        NanosecondTimestamps::Report
     }
 }
 
@@ -352,7 +361,13 @@ impl<T: FormatFactory> ListingDataSource<T> {
                 let schema = read_format
                     .infer_schema(ctx, &sampled_files, compression)
                     .await?;
-                (rewrite_unsupported_fields(schema), None)
+                (
+                    rewrite_unsupported_fields_with_timestamps(
+                        schema,
+                        read_format.nanosecond_timestamps(),
+                    ),
+                    None,
+                )
             }
         };
 
@@ -522,6 +537,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         })?;
         let (fields, file_schema) =
             get_partition_columns_and_file_schema(&schema, info.partition_by)?;
+        let partition_time_zone = read_option(&info.options, "timeZone").map(str::to_owned);
         let mut read_format = T::read(ctx, info.options)?;
         let sampling =
             read_format.configure_schema_inference(ctx, false, info.read_case_sensitive)?;
@@ -558,7 +574,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only: false,
-            partition_time_zone: None,
+            partition_time_zone,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?
         .with_registered_read(RegisteredReadOptions {
@@ -643,7 +659,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         if !partition_by.is_empty()
             && let Some(zone) = &partition_time_zone
         {
-            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
+            SparkTimeZone::parse(zone).map_err(|e| plan_datafusion_err!("{e}"))?;
         }
         let write_format = T::write(ctx, options)?;
         let overwrite = match mode {

@@ -224,9 +224,10 @@ Feature: Time-only strings as timestamps
       | NULL   |
 
     Examples:
-      | input        |
-      | ' T01:58:00' |
-      | '12'         |
+      | input         |
+      | ' T01:58:00'  |
+      | ' T12:34:56 ' |
+      | '12'          |
 
   Scenario Outline: Time-only timezone spelling <suffix>
     When query

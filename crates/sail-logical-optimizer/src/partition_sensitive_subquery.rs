@@ -13,6 +13,7 @@ use sail_logical_plan::seeded_random::SeededRandomNode;
 use sail_logical_plan::spark_partition_id::SparkPartitionIdNode;
 
 use crate::scalar_subquery_domain::correlated_equality_key;
+use crate::scalar_subquery_keys::is_spark_cast_key;
 
 /// Moves the correlated predicates of the filters below an operator that depends on the rows
 /// of each partition above the operator, so that the subquery can be decorrelated.
@@ -170,7 +171,7 @@ fn pull_up(plan: &LogicalPlan, aggregated: bool) -> Result<Option<LogicalPlan>> 
         if aggregated
             && !pulled
                 .iter()
-                .all(|e| correlated_equality_key(e, true).is_some())
+                .all(|e| correlated_equality_key(e, true).is_some() || is_spark_cast_key(e))
         {
             return Ok(None);
         }

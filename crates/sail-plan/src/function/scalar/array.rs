@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::functions::expr_fn::nvl;
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::ScalarValue;
@@ -13,9 +13,12 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    cast_expr_to_field, cast_with_type_metadata, field_has_type_metadata,
+    cast_expr_to_field, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
+    field_has_type_metadata, fields_have_same_logical_type,
 };
+use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::udf::{
     MetadataPreservingScalarUdf, MetadataShape, maybe_preserve_top_level_type_metadata,
 };
@@ -28,21 +31,16 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
+use sail_function::scalar::collection::concat::Concat;
+use sail_function::scalar::collection::element::array_element as spark_array_element;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::scalar::datetime::convert_tz::ConvertTz;
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_python_udf::udf::expr_contains_python_udf;
 
 use super::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, with_timestamp_ntz_coercion,
-};
-use crate::function::is_spark_compatible_arrow_fixed_offset;
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, normalize_pre_coercion_type};
 
 fn df_array_append(array: expr::Expr, element: expr::Expr) -> expr::Expr {
     MetadataPreservingScalarUdf::wrap(
@@ -58,14 +56,6 @@ fn df_array_prepend(element: expr::Expr, array: expr::Expr) -> expr::Expr {
         MetadataShape::ListPrependElem,
     )
     .call(vec![element, array])
-}
-
-pub(super) fn df_array_concat(args: Vec<expr::Expr>) -> expr::Expr {
-    MetadataPreservingScalarUdf::wrap(
-        datafusion::functions_nested::concat::array_concat_udf(),
-        MetadataShape::ListMergeAll,
-    )
-    .call(args)
 }
 
 fn df_array_repeat(element: expr::Expr, count: expr::Expr) -> expr::Expr {
@@ -132,12 +122,19 @@ fn df_flatten(array: expr::Expr) -> expr::Expr {
     .call(vec![array])
 }
 
-fn df_array_element(array: expr::Expr, idx: expr::Expr) -> expr::Expr {
-    MetadataPreservingScalarUdf::wrap(
-        datafusion::functions_nested::extract::array_element_udf(),
-        MetadataShape::ListElemExtract,
-    )
-    .call(vec![array, idx])
+fn concat_arrays(arrays: Vec<expr::Expr>, output_type: &DataType) -> expr::Expr {
+    if matches!(output_type, DataType::List(_)) {
+        ScalarUDF::from(Concat::new()).call(arrays)
+    } else {
+        cast(
+            MetadataPreservingScalarUdf::wrap(
+                datafusion::functions_nested::concat::array_concat_udf(),
+                MetadataShape::ListMergeAll,
+            )
+            .call(arrays),
+            output_type.clone(),
+        )
+    }
 }
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -251,40 +248,25 @@ fn sort_array(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let (array, element) = coerce_timestamp_ntz_array_element(
-        array,
-        element,
-        schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
     let element = coerce_null_element_to_array_field(&array, element, schema)?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
-    let appended = df_array_append(array_input, element);
-    let output_type = with_list_value_nullability(&appended.get_type(schema.as_ref())?, true);
-    let appended = cast(appended, output_type);
+    let output_type = array_update_output_type(&array_input, &element, schema)?;
+    let appended = cast(df_array_append(array_input, element), output_type);
     Ok(when(array.clone().is_not_null(), appended).end()?)
 }
 
 fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let (array, element) = coerce_timestamp_ntz_array_element(
-        array,
-        element,
-        schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
     let element = coerce_null_element_to_array_field(&array, element, schema)?;
-    let array = cast_list_value_nullability(array, schema, true)?;
-    Ok(when(
-        array.clone().is_not_null(),
-        df_array_prepend(element, array),
-    )
-    .end()?)
+    let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
+    let output_type = array_update_output_type(&array_input, &element, schema)?;
+    let prepended = cast(df_array_prepend(element, array_input), output_type);
+    Ok(when(array.clone().is_not_null(), prepended).end()?)
 }
 
 fn array_element(array: expr::Expr, element: expr::Expr) -> expr::Expr {
-    df_array_element(array, element + lit(1_i64))
+    spark_array_element(array, element + lit(1_i64))
 }
 
 fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Expr> {
@@ -301,12 +283,6 @@ fn array_contains_all(array: expr::Expr, element: expr::Expr) -> expr::Expr {
 fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, position, value) = input.arguments.three()?;
-    let (array, value) = coerce_timestamp_ntz_array_element(
-        array,
-        value,
-        schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
     let value = coerce_null_element_to_array_field(&array, value, schema)?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &value, schema)?;
@@ -331,51 +307,76 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     .when(pos_from_zero.clone().is_null(), zero_index_error)
     .when(
         pos_from_zero.clone().lt(lit(0)),
-        df_array_concat(vec![
-            array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone(), schema)?,
-            array_repeat_with_nullable_element(
-                lit(ScalarValue::Null),
-                -pos_from_zero.clone(),
-                output_type.clone(),
-                schema,
-            )?,
-            array_input.clone(),
-        ]),
+        concat_arrays(
+            vec![
+                array_repeat_with_nullable_element(
+                    value.clone(),
+                    lit(1),
+                    output_type.clone(),
+                    schema,
+                )?,
+                array_repeat_with_nullable_element(
+                    lit(ScalarValue::Null),
+                    -pos_from_zero.clone(),
+                    output_type.clone(),
+                    schema,
+                )?,
+                array_input.clone(),
+            ],
+            &output_type,
+        ),
     )
     .when(
         pos_from_zero.clone().eq(lit(0)),
-        df_array_prepend(value.clone(), array_input.clone()),
+        cast(
+            df_array_prepend(value.clone(), array_input.clone()),
+            output_type.clone(),
+        ),
     )
     .when(
         pos_from_zero
             .clone()
             .between(lit(1), array_len.clone() - lit(1)),
-        df_array_concat(vec![
-            df_array_slice(array_input.clone(), lit(1), pos_from_zero.clone()),
-            array_repeat_with_nullable_element(value.clone(), lit(1), output_type.clone(), schema)?,
-            df_array_slice(
-                array_input.clone(),
-                pos_from_zero.clone() + lit(1),
-                array_len.clone(),
-            ),
-        ]),
+        concat_arrays(
+            vec![
+                df_array_slice(array_input.clone(), lit(1), pos_from_zero.clone()),
+                array_repeat_with_nullable_element(
+                    value.clone(),
+                    lit(1),
+                    output_type.clone(),
+                    schema,
+                )?,
+                df_array_slice(
+                    array_input.clone(),
+                    pos_from_zero.clone() + lit(1),
+                    array_len.clone(),
+                ),
+            ],
+            &output_type,
+        ),
     )
     .when(
         pos_from_zero.clone().eq(array_len.clone()),
-        df_array_append(array_input.clone(), value.clone()),
+        cast(
+            df_array_append(array_input.clone(), value.clone()),
+            output_type.clone(),
+        ),
     )
     .when(
         pos_from_zero.clone().gt(array_len.clone()),
-        df_array_concat(vec![
-            array_input,
-            array_repeat_with_nullable_element(
-                lit(ScalarValue::Null),
-                pos_from_zero - array_len,
-                output_type.clone(),
-                schema,
-            )?,
-            array_repeat_with_nullable_element(value, lit(1), output_type, schema)?,
-        ]),
+        concat_arrays(
+            vec![
+                array_input,
+                array_repeat_with_nullable_element(
+                    lit(ScalarValue::Null),
+                    pos_from_zero - array_len,
+                    output_type.clone(),
+                    schema,
+                )?,
+                array_repeat_with_nullable_element(value, lit(1), output_type.clone(), schema)?,
+            ],
+            &output_type,
+        ),
     )
     .end()?)
 }
@@ -387,15 +388,12 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
 
     let (left, right) = arguments.two()?;
-    let (left, right) = coerce_timestamp_ntz_arrays(
-        left,
-        right,
-        function_context.schema,
-        &function_context.plan_config.session_timezone,
-    )?;
-
-    let nullable_array_type =
-        with_list_value_nullability(&left.get_type(function_context.schema.as_ref())?, true);
+    let left_type = left.get_type(function_context.schema.as_ref())?;
+    let right_type = right.get_type(function_context.schema.as_ref())?;
+    let norm_left = normalize_pre_coercion_type(&left_type);
+    let norm_right = normalize_pre_coercion_type(&right_type);
+    let common_type = comparison_coercion(&norm_left, &norm_right).unwrap_or(norm_left);
+    let nullable_array_type = with_list_value_nullability(&common_type, true);
     let left = cast(left, nullable_array_type.clone());
     let right = cast(right, nullable_array_type.clone());
     let same_type_null_only_array = cast(
@@ -452,18 +450,48 @@ fn flatten(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
-fn sequence_timestamp_ltz_cast(argument: expr::Expr, timezone: &Arc<str>) -> expr::Expr {
-    let timestamp_ntz = cast(argument, DataType::Timestamp(TimeUnit::Microsecond, None));
-    let timestamp_ltz = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(timezone)));
-    if is_spark_compatible_arrow_fixed_offset(timezone.as_ref()) {
-        return cast(timestamp_ntz, timestamp_ltz);
+fn array_join(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
+    let mut args = input.arguments;
+    if let Some(arr) = args.first_mut() {
+        let dt = arr.get_type(schema.as_ref())?;
+        let raw = unwrap_dictionary_and_ree(&dt);
+        let needs_cast = match raw {
+            DataType::LargeList(item) | DataType::LargeListView(item) => {
+                if dt != *raw || (!item.data_type().is_string() && !item.data_type().is_null()) {
+                    Some(DataType::LargeList(Arc::new(Field::new_list_field(
+                        DataType::Utf8,
+                        true,
+                    ))))
+                } else {
+                    None
+                }
+            }
+            DataType::List(item) | DataType::ListView(item) | DataType::FixedSizeList(item, _) => {
+                if dt != *raw || (!item.data_type().is_string() && !item.data_type().is_null()) {
+                    Some(DataType::List(Arc::new(Field::new_list_field(
+                        DataType::Utf8,
+                        true,
+                    ))))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(target) = needs_cast {
+            let prev = std::mem::replace(arr, lit(ScalarValue::Null));
+            *arr = cast(prev, target);
+        }
     }
-    let instant = ScalarUDF::from(ConvertTz::new(false)).call(vec![
-        lit(timezone.to_string()),
-        lit("UTC"),
-        timestamp_ntz,
-    ]);
-    cast(cast(instant, DataType::Int64), timestamp_ltz)
+    for arg in args.iter_mut().skip(1) {
+        let dt = arg.get_type(schema.as_ref())?;
+        if !unwrap_dictionary_and_ree(&dt).is_string() && !dt.is_null() {
+            let prev = std::mem::replace(arg, lit(ScalarValue::Null));
+            *arg = cast(prev, DataType::Utf8);
+        }
+    }
+    Ok(ScalarUDF::from(ArrayToString::new()).call(args))
 }
 
 fn sequence_trim_string(argument: expr::Expr) -> expr::Expr {
@@ -477,13 +505,13 @@ fn sequence_cast(
     argument: expr::Expr,
     source_type: &DataType,
     target_type: &DataType,
-    ansi_mode: bool,
-) -> PlanResult<expr::Expr> {
+) -> expr::Expr {
     if source_type == target_type {
-        return Ok(argument);
+        return argument;
     }
 
-    Ok(match (source_type, target_type) {
+    let source_raw = unwrap_dictionary_and_ree(source_type);
+    match (source_raw, target_type) {
         (
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             DataType::Int8
@@ -496,19 +524,10 @@ fn sequence_cast(
             | DataType::UInt64,
         ) => cast(sequence_trim_string(argument), DataType::Int64),
         (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Date32) => {
-            ScalarUDF::from(Date::new(false)).call(vec![sequence_trim_string(argument)])
+            cast(sequence_trim_string(argument), DataType::Date32)
         }
-        (
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            DataType::Timestamp(TimeUnit::Microsecond, timezone),
-        ) => ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
-            .call(vec![argument]),
-        (
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
-        ) => sequence_timestamp_ltz_cast(argument, timezone),
         _ => cast(argument, target_type.clone()),
-    })
+    }
 }
 
 fn sequence(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -538,9 +557,9 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .zip(argument_types)
         .zip(target_types)
         .map(|((argument, source_type), target_type)| {
-            sequence_cast(argument, &source_type, &target_type, config.ansi_mode)
+            sequence_cast(argument, &source_type, &target_type)
         })
-        .collect::<PlanResult<Vec<_>>>()?;
+        .collect::<Vec<_>>();
 
     let has_pyspark_udf = arguments.iter().try_fold(false, |found, argument| {
         if found {
@@ -575,11 +594,37 @@ fn array_update_output_type(
     element: &expr::Expr,
     schema: &datafusion_common::DFSchemaRef,
 ) -> PlanResult<DataType> {
-    let updated = df_array_append(array.clone(), element.clone());
-    Ok(with_list_value_nullability(
-        &updated.get_type(schema.as_ref())?,
-        true,
-    ))
+    let (_, array_field) = array.to_field(schema.as_ref())?;
+    let (_, element_field) = element.to_field(schema.as_ref())?;
+    let element_type = normalize_pre_coercion_type(element_field.data_type());
+    let coerce_item = |field: &Field| -> PlanResult<Arc<Field>> {
+        let field_type = normalize_pre_coercion_type(field.data_type());
+        let common =
+            comparison_coercion(&field_type, &element_type).unwrap_or_else(|| field_type.clone());
+        let common = coerce_nested_type(common, &[&field_type, &element_type])?;
+        let target = Field::new(field.name(), common, true);
+        Ok(Arc::new(coerced_type_field(
+            &target,
+            &[field, element_field.as_ref()],
+        )?))
+    };
+    let coerced = match unwrap_dictionary_and_ree(array_field.data_type()) {
+        DataType::Null => {
+            let item = coerced_type_field(
+                &Field::new_list_field(element_type, true),
+                &[element_field.as_ref()],
+            )?;
+            DataType::List(Arc::new(item))
+        }
+        DataType::List(field) | DataType::ListView(field) | DataType::FixedSizeList(field, _) => {
+            DataType::List(coerce_item(field.as_ref())?)
+        }
+        DataType::LargeList(field) | DataType::LargeListView(field) => {
+            DataType::LargeList(coerce_item(field.as_ref())?)
+        }
+        other => other.clone(),
+    };
+    Ok(coerced)
 }
 
 fn cast_list_value_nullability(
@@ -603,6 +648,12 @@ fn with_list_value_nullability(data_type: &DataType, nullable: bool) -> DataType
         }
         DataType::LargeList(field) => {
             DataType::LargeList(Arc::new(field.as_ref().clone().with_nullable(nullable)))
+        }
+        DataType::ListView(field) => {
+            DataType::ListView(Arc::new(field.as_ref().clone().with_nullable(nullable)))
+        }
+        DataType::LargeListView(field) => {
+            DataType::LargeListView(Arc::new(field.as_ref().clone().with_nullable(nullable)))
         }
         DataType::FixedSizeList(field, size) => DataType::FixedSizeList(
             Arc::new(field.as_ref().clone().with_nullable(nullable)),
@@ -629,6 +680,26 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
         DataType::LargeList(field) => {
             let inner_type = make_nullable_array_type(field.data_type());
             DataType::LargeList(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(inner_type)
+                    .with_nullable(true),
+            ))
+        }
+        DataType::ListView(field) => {
+            let inner_type = make_nullable_array_type(field.data_type());
+            DataType::ListView(Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(inner_type)
+                    .with_nullable(true),
+            ))
+        }
+        DataType::LargeListView(field) => {
+            let inner_type = make_nullable_array_type(field.data_type());
+            DataType::LargeListView(Arc::new(
                 field
                     .as_ref()
                     .clone()
@@ -676,9 +747,75 @@ fn coerce_null_element_to_array_field(
     Ok(cast_with_type_metadata(element, &target))
 }
 
-/// A function of an array and an element, which are cast to their common type when they mix
-/// TIMESTAMP_NTZ and TIMESTAMP values.
-fn with_array_element_timestamp_ntz_coercion<F>(
+pub(super) fn coerce_array_and_element(
+    array: expr::Expr,
+    element: expr::Expr,
+    schema: &datafusion_common::DFSchema,
+) -> PlanResult<(expr::Expr, expr::Expr)> {
+    let element = coerce_null_element_to_array_field(&array, element, schema)?;
+    let (Ok((_, array_field)), Ok((_, elem_field))) =
+        (array.to_field(schema), element.to_field(schema))
+    else {
+        return Ok((array, element));
+    };
+    let is_time = |dt: &DataType| {
+        matches!(
+            unwrap_dictionary_and_ree(dt),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+    };
+    let raw_arr = unwrap_dictionary_and_ree(array_field.data_type());
+    let (DataType::List(item)
+    | DataType::LargeList(item)
+    | DataType::FixedSizeList(item, _)
+    | DataType::ListView(item)
+    | DataType::LargeListView(item)) = raw_arr
+    else {
+        return Ok((array, element));
+    };
+    if !is_time(item.data_type()) || !is_time(elem_field.data_type()) {
+        return Ok((array, element));
+    }
+    let Some(common_dt) = comparison_coercion(
+        unwrap_dictionary_and_ree(item.data_type()),
+        unwrap_dictionary_and_ree(elem_field.data_type()),
+    ) else {
+        return Ok((array, element));
+    };
+    let unified_item = coerced_type_field(
+        &Field::new(item.name(), common_dt, true),
+        &[item.as_ref(), elem_field.as_ref()],
+    )?;
+    let array = if fields_have_same_logical_type(item.as_ref(), &unified_item) {
+        array
+    } else {
+        let new_item = Arc::new(
+            unified_item
+                .clone()
+                .with_name(item.name())
+                .with_nullable(item.is_nullable()),
+        );
+        let new_list_dt = match raw_arr {
+            DataType::LargeList(_) | DataType::LargeListView(_) => DataType::LargeList(new_item),
+            DataType::FixedSizeList(_, n) => DataType::FixedSizeList(new_item, *n),
+            _ => DataType::List(new_item),
+        };
+        let target_arr_field =
+            Field::new(array_field.name(), new_list_dt, array_field.is_nullable());
+        cast_expr_to_field(array, array_field.as_ref(), &target_arr_field)
+    };
+    let element = if fields_have_same_logical_type(elem_field.as_ref(), &unified_item) {
+        element
+    } else {
+        let target_elem = unified_item
+            .with_name(elem_field.name())
+            .with_nullable(elem_field.is_nullable());
+        cast_expr_to_field(element, elem_field.as_ref(), &target_elem)
+    };
+    Ok((array, element))
+}
+
+fn with_array_element_null_metadata_coercion<F>(
     f: F,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
 where
@@ -687,34 +824,8 @@ where
     move |input| {
         let schema = input.function_context.schema;
         let (array, element) = input.arguments.two()?;
-        let (array, element) = coerce_timestamp_ntz_array_element(
-            array,
-            element,
-            schema,
-            &input.function_context.plan_config.session_timezone,
-        )?;
-        let element = coerce_null_element_to_array_field(&array, element, schema)?;
+        let (array, element) = coerce_array_and_element(array, element, schema)?;
         f(array, element)
-    }
-}
-
-/// A function of two arrays, which are cast to their common type when their elements mix
-/// TIMESTAMP_NTZ and TIMESTAMP values.
-fn with_arrays_timestamp_ntz_coercion<F>(
-    f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
-where
-    F: Fn(expr::Expr, expr::Expr) -> PlanResult<expr::Expr> + Send + Sync + 'static,
-{
-    move |input| {
-        let (left, right) = input.arguments.two()?;
-        let (left, right) = coerce_timestamp_ntz_arrays(
-            left,
-            right,
-            input.function_context.schema,
-            &input.function_context.plan_config.session_timezone,
-        )?;
-        f(left, right)
     }
 }
 
@@ -722,39 +833,24 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        (
-            "array",
-            F::custom(with_timestamp_ntz_coercion(|arguments| {
-                ScalarUDF::from(ArrayFromValues::new()).call(arguments)
-            })),
-        ),
+        ("array", F::udf(ArrayFromValues::new())),
         ("array_append", F::custom(array_append)),
         ("array_compact", F::unary(array_compact)),
         (
             "array_contains",
-            F::custom(with_array_element_timestamp_ntz_coercion(array_contains)),
+            F::custom(with_array_element_null_metadata_coercion(array_contains)),
         ),
         ("array_contains_all", F::binary(array_contains_all)),
         ("array_distinct", F::unary(df_array_distinct)),
-        (
-            "array_except",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(df_array_except(left, right))
-            })),
-        ),
+        ("array_except", F::binary(df_array_except)),
         ("array_insert", F::custom(array_insert)),
-        (
-            "array_intersect",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(ScalarUDF::from(ArrayIntersect::new()).call(vec![left, right]))
-            })),
-        ),
-        ("array_join", F::udf(ArrayToString::new())),
+        ("array_intersect", F::udf(ArrayIntersect::new())),
+        ("array_join", F::custom(array_join)),
         ("array_max", F::udf(ArrayMax::new())),
         ("array_min", F::udf(ArrayMin::new())),
         (
             "array_position",
-            F::custom(with_array_element_timestamp_ntz_coercion(
+            F::custom(with_array_element_null_metadata_coercion(
                 |array, element| {
                     Ok(ScalarUDF::from(ArrayPosition::new()).call(vec![array, element]))
                 },
@@ -763,7 +859,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ("array_prepend", F::custom(array_prepend)),
         (
             "array_remove",
-            F::custom(with_array_element_timestamp_ntz_coercion(
+            F::custom(with_array_element_null_metadata_coercion(
                 |array, element| Ok(df_array_remove_all(array, element)),
             )),
         ),
@@ -772,12 +868,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
             "array_size",
             F::unary(|array| cast(expr_fn::array_length(array), DataType::Int32)),
         ),
-        (
-            "array_union",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(df_array_union(left, right))
-            })),
-        ),
+        ("array_union", F::binary(df_array_union)),
         ("arrays_overlap", F::custom(arrays_overlap)),
         ("arrays_zip", F::custom(arrays_zip)),
         ("flatten", F::custom(flatten)),

@@ -11,11 +11,13 @@ use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Proj
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
     cast_expr_to_field, coerce_nested_type, coerced_type_field, field_has_type_metadata,
+    fields_have_same_logical_type,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::contains_temporal_or_interval_type;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::{NamedExpr, spark_interval_metadata_for_expression};
 use crate::resolver::state::PlanResolverState;
@@ -57,7 +59,7 @@ impl PlanResolver<'_> {
                     .map(|row| {
                         row.into_iter()
                             .zip(schema.fields())
-                            .map(|(value, field)| cast_nested_value(value, field.data_type()))
+                            .map(|(value, field)| cast_nested_value(value, field.as_ref()))
                             .collect()
                     })
                     .collect();
@@ -211,7 +213,6 @@ impl PlanResolver<'_> {
         if values.len() < 2 || values.iter().any(|row| row.len() != num_cols) {
             return Ok(());
         }
-        let session_timezone = self.config.session_timezone_label();
         for col_idx in 0..num_cols {
             let mut col_fields: Vec<Arc<Field>> = Vec::with_capacity(values.len());
             let mut has_map = false;
@@ -256,12 +257,7 @@ impl PlanResolver<'_> {
                 rest_fields
                     .iter()
                     .try_fold(first_field.data_type().clone(), |acc, next| {
-                        set_operation_coercion(
-                            &acc,
-                            next.data_type(),
-                            self.config.ansi_mode,
-                            &session_timezone,
-                        )
+                        set_operation_coercion(&acc, next.data_type(), self.config.ansi_mode)
                     })
             }) else {
                 continue;
@@ -276,35 +272,6 @@ impl PlanResolver<'_> {
             apply_values_column_coercion(values, col_idx, &col_fields, &unified_field);
         }
         Ok(())
-    }
-}
-
-fn contains_temporal_or_interval_type(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Date32
-        | DataType::Date64
-        | DataType::Time32(_)
-        | DataType::Time64(_)
-        | DataType::Timestamp(_, _)
-        | DataType::Duration(_)
-        | DataType::Interval(_) => true,
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::Map(field, _)
-        | DataType::RunEndEncoded(_, field) => {
-            contains_temporal_or_interval_type(field.data_type())
-        }
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| contains_temporal_or_interval_type(field.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| contains_temporal_or_interval_type(field.data_type())),
-        DataType::Dictionary(_, value_type) => contains_temporal_or_interval_type(value_type),
-        _ => false,
     }
 }
 
@@ -339,7 +306,7 @@ fn apply_values_column_coercion(
         let Some(cell) = row.get_mut(col_idx) else {
             continue;
         };
-        if src_field.data_type() == target_dt && src_field.metadata() == target_meta {
+        if fields_have_same_logical_type(src_field.as_ref(), unified_field) {
             continue;
         }
         let prev = std::mem::take(cell);

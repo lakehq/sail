@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use chrono::{SecondsFormat, TimeZone, Utc};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::{EmptyRelation, Expr, Limit, LogicalPlan, Projection};
@@ -56,25 +55,13 @@ impl PlanResolver<'_> {
             spec::TableTemporal::Timestamp { value } => {
                 // Use Spark's LTZ cast for DST gaps and overlaps even when the default is NTZ.
                 // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaTimeTravelSpec.scala#L52-L74
-                let timestamp = spec::Expr::Cast {
-                    expr: Box::new(value),
-                    cast_to_type: spec::DataType::Timestamp {
-                        time_unit: spec::TimeUnit::Microsecond,
-                        timestamp_type: spec::TimestampType::WithLocalTimeZone,
-                    },
-                    naming: spec::CastNaming::Cast,
-                    is_try: true,
-                };
-                let resolved = self
-                    .resolve_time_travel_expression(timestamp, "timestamp", state)
-                    .await?;
-                let scalar = self.execute_time_travel_scalar(resolved).await?;
-                if scalar.is_null() {
-                    return Err(PlanError::invalid(
+                let timestamp = self
+                    .evaluate_time_travel_timestamp_with_null_error(
+                        value,
                         "[DELTA_TIMESTAMP_INVALID] The provided timestamp cannot be converted to a valid timestamp.",
-                    ));
-                }
-                let timestamp = Self::normalize_time_travel_timestamp_scalar(scalar)?;
+                        state,
+                    )
+                    .await?;
                 Ok((None, Some(timestamp)))
             }
         }
@@ -130,17 +117,36 @@ impl PlanResolver<'_> {
         expr: spec::Expr,
         state: &mut PlanResolverState,
     ) -> PlanResult<String> {
+        self.evaluate_time_travel_timestamp_with_null_error(
+            expr,
+            "Invalid time travel spec: timestamp expression cannot be converted to a valid timestamp",
+            state,
+        )
+        .await
+    }
+
+    async fn evaluate_time_travel_timestamp_with_null_error(
+        &self,
+        expr: spec::Expr,
+        null_error: &str,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<String> {
+        let timestamp = spec::Expr::Cast {
+            expr: Box::new(expr),
+            cast_to_type: spec::DataType::Timestamp {
+                time_unit: spec::TimeUnit::Microsecond,
+                timestamp_type: spec::TimestampType::WithLocalTimeZone,
+            },
+            naming: spec::CastNaming::Cast,
+            is_try: true,
+        };
         let resolved = self
-            .resolve_time_travel_expression(expr, "timestamp", state)
+            .resolve_time_travel_expression(timestamp, "timestamp", state)
             .await?;
-        let timestamp = Expr::Cast(datafusion_expr::expr::Cast::new(
-            Box::new(resolved),
-            DataType::Timestamp(
-                TimeUnit::Microsecond,
-                self.resolve_timezone(&spec::TimestampType::Configured)?,
-            ),
-        ));
-        let scalar = self.execute_time_travel_scalar(timestamp).await?;
+        let scalar = self.execute_time_travel_scalar(resolved).await?;
+        if scalar.is_null() {
+            return Err(PlanError::invalid(null_error));
+        }
         Self::normalize_time_travel_timestamp_scalar(scalar)
     }
 
@@ -334,18 +340,6 @@ impl PlanResolver<'_> {
                 })?;
                 Ok(datetime.to_rfc3339_opts(SecondsFormat::Micros, true))
             }
-            ScalarValue::TimestampMicrosecond(Some(value), None) => {
-                let datetime = Utc.timestamp_micros(value).single().ok_or_else(|| {
-                    PlanError::invalid("Invalid time travel spec: timestamp is out of range")
-                })?;
-                Ok(datetime
-                    .naive_utc()
-                    .format("%Y-%m-%d %H:%M:%S%.6f")
-                    .to_string())
-            }
-            ScalarValue::TimestampMicrosecond(None, _) => Err(PlanError::invalid(
-                "Invalid time travel spec: timestamp expression evaluated to NULL",
-            )),
             other => Err(PlanError::invalid(format!(
                 "Invalid time travel spec: timestamp expression must evaluate to a timestamp, got {other:?}",
             ))),

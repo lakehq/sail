@@ -217,14 +217,9 @@ async fn build_overwrite_if_plan(
         single_stream_cdf,
     )?;
     let target_schema = write_context.final_schema_ref()?;
-    let session_timezone = ctx
-        .session()
-        .config()
-        .options()
-        .execution
-        .time_zone
-        .as_ref()
-        .map(|tz| tz.as_str());
+    let session_timezone = sail_common_datafusion::session::time_zone::session_time_zone(
+        ctx.session().config().options(),
+    );
 
     writer_options.materialized_row_tracking_columns = tracking.clone();
     let (aligned_new, aligned_old) = align_schemas_for_union(

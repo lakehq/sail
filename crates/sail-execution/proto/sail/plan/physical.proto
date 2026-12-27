@@ -275,7 +275,6 @@ message CoalesceLazyUdf {
 
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
-  string session_timezone = 2;
 }
 
 message SparkArrayZipWithUdf {}
@@ -343,19 +342,16 @@ message ExtendedScalarUdf {
     SparkUnixTimestampUdf spark_unix_timestamp = 6;
     StructFunctionUdf struct_function = 7;
     UpdateStructFieldUdf update_struct_field = 8;
-    TimestampNowUdf timestamp_now = 9;
-    SparkTimestampUdf spark_timestamp = 10;
-    SparkDateUdf spark_date = 11;
+    SparkClockUdf spark_clock = 9;
+    SparkFormattedParseUdf spark_formatted_parse = 10;
     SparkFromCsvUdf spark_from_csv = 12;
     XpathTypedUdf xpath_typed = 13;
     SparkVariantGetUdf spark_variant_get = 14;
     SparkNextDayUdf spark_next_day = 15;
-    SparkTimeUdf spark_time = 16;
     SparkFromJsonUdf spark_from_json = 17;
     ArraysZipUdf arrays_zip = 18;
     SparkToNumberUdf spark_to_number = 19;
     SparkAbsUdf spark_abs = 20;
-    SparkMakeTimestampNtzUdf spark_make_timestamp_ntz = 21;
     ConvertTzUdf convert_tz = 22;
     SparkToCsvUdf spark_to_csv = 23;
     SparkPmodUdf spark_pmod = 24;
@@ -369,14 +365,11 @@ message ExtendedScalarUdf {
     SparkFromXmlUdf spark_from_xml = 32;
     SparkCeilUdf spark_ceil = 33;
     SparkFloorUdf spark_floor = 34;
-    SparkDateFormatUdf spark_date_format = 35;
     SparkMapFromArraysUdf spark_map_from_arrays = 36;
     SparkMapFromEntriesUdf spark_map_from_entries = 37;
     StrToMapUdf str_to_map = 38;
     SparkSequenceUdf spark_sequence = 39;
-    SparkToStringUdf spark_to_string = 40;
     UuidCastUdf uuid_cast = 41;
-    SparkIntervalUdf spark_interval = 42;
     SparkSchemaOfXmlUdf spark_schema_of_xml = 43;
     SparkSchemaOfTemporalUdf spark_schema_of_temporal = 60;
     SparkToJsonUdf spark_to_json = 44;
@@ -386,6 +379,7 @@ message ExtendedScalarUdf {
     PreserveTypeMetadataUdf preserve_type_metadata = 48;
     SparkContextUdf spark_context = 49;
     SparkTimeAddIntervalUdf spark_time_add_interval = 50;
+    SparkCastUdf spark_cast = 51;
   }
 }
 
@@ -508,19 +502,10 @@ message SparkSequenceUdf {
   bool ansi_mode = 2;
 }
 
-message SparkToStringUdf {
-  optional string timezone = 1;
-}
-
 message SparkFloatToDecimalUdf {
   uint32 precision = 1;
   int32 scale = 2;
   bool null_on_overflow = 3;
-}
-
-message SparkDateFormatUdf {
-  string session_timezone = 1;
-  bool nullable = 2;
 }
 
 message SparkMapFromArraysUdf {
@@ -547,19 +532,48 @@ message UpdateStructFieldUdf {
   repeated string field_names = 1;
 }
 
-message TimestampNowUdf {
-  string session_timezone = 1;
-  string time_unit = 2;
-}
-
-message SparkTimestampUdf {
-  optional string timezone = 1;
-  bool is_try = 2;
+message SparkCastUdf {
+  bytes target_field = 1;
+  optional string timezone = 2;
   bool ansi_mode = 3;
+  bool is_try = 4;
+  bool uses_query_start = 5;
+  bool strict = 6;
 }
 
-message SparkDateUdf {
-  bool is_try = 1;
+enum ClockKind {
+  CLOCK_KIND_CURRENT_TIME_ZONE = 0;
+  CLOCK_KIND_CURRENT_TIMESTAMP = 1;
+  CLOCK_KIND_CURRENT_DATE = 2;
+  CLOCK_KIND_CURRENT_TIME = 3;
+  CLOCK_KIND_LOCAL_TIMESTAMP = 4;
+  CLOCK_KIND_LOCAL_DATE_MIDNIGHT = 5;
+  CLOCK_KIND_LOCAL_TIME_TODAY = 6;
+}
+
+message SparkClockUdf {
+  ClockKind kind = 1;
+  optional string timezone = 2;
+  optional int32 time_unit = 3;
+  uint32 precision = 4;
+  sint32 day_offset = 5;
+  bool is_ltz = 6;
+  sint64 tod_micros = 7;
+  optional string embedded_tz = 8;
+}
+
+enum FormattedParseKind {
+  FORMATTED_PARSE_KIND_DATE = 0;
+  FORMATTED_PARSE_KIND_TIMESTAMP_LTZ = 1;
+  FORMATTED_PARSE_KIND_TIMESTAMP_NTZ = 2;
+  FORMATTED_PARSE_KIND_TIME = 3;
+}
+
+message SparkFormattedParseUdf {
+  FormattedParseKind kind = 1;
+  optional string timezone = 2;
+  bool ansi_mode = 3;
+  bool is_try = 4;
 }
 
 message SparkVariantGetUdf {
@@ -611,12 +625,6 @@ message SparkFromCsvUdf {
   bool default_timestamp_ntz = 2;
 }
 
-message SparkIntervalUdf {
-  // SparkIntervalMetadata JSON, decoded once when reconstructing the UDF.
-  optional string qualifier = 1;
-  bool safe = 2;
-}
-
 message UuidCastUdf {
   bytes target = 1;
   bool safe = 2;
@@ -630,10 +638,6 @@ message SparkStructRenameUdf {
 
 message SparkToCsvUdf {
   string session_timezone = 1;
-}
-
-message SparkTimeUdf {
-  bool is_try = 1;
 }
 
 message SparkTimeAddIntervalUdf {
@@ -661,21 +665,8 @@ message SparkToCharUdf {
   bool ansi_mode = 1;
 }
 
-message SparkMakeTimestampNtzUdf {
-  bool is_try = 1;
-}
-
-enum ConvertTzMode {
-  CONVERT_TZ_MODE_FUNCTION = 0;
-  CONVERT_TZ_MODE_CAST = 1;
-  CONVERT_TZ_MODE_TRY_CAST = 2;
-}
-
 message ConvertTzUdf {
-  bool classic = 1;
-  bool null_short_circuit = 2;
-  ConvertTzMode mode = 3;
-  optional string output_timezone = 4;
+  bool output_ltz = 1;
 }
 
 message StandardUdaf {}

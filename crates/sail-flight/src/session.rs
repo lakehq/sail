@@ -40,9 +40,10 @@ pub struct FlightSessionMutator {
 impl ServerSessionMutator for FlightSessionMutator {
     fn mutate_config(
         &self,
-        config: SessionConfig,
+        mut config: SessionConfig,
         info: &ServerSessionInfo,
     ) -> Result<SessionConfig> {
+        config.options_mut().execution.enable_ansi_mode = true;
         let plan_service = PlanService::new(
             Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
             Box::new(SparkPlanFormatter),

@@ -1233,6 +1233,9 @@ pub(crate) async fn commit_empty_replacement(
     let table_url =
         crate::lake_source::IcebergLakeSource::parse_table_url(vec![catalog.location.clone()])
             .await?;
+    let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
+        context.session_config().options(),
+    );
     let fields = catalog
         .columns
         .iter()
@@ -1254,7 +1257,7 @@ pub(crate) async fn commit_empty_replacement(
                             "Failed to resolve Iceberg type for column '{name}'"
                         ))
                     })?;
-                let literal = Literal::try_from_str(default, field_type)
+                let literal = Literal::try_from_str_with_tz(default, field_type, &session_tz)
                     .map_err(|error| {
                         DataFusionError::Plan(format!(
                             "Failed to convert default value to Iceberg literal for column '{name}': {error}"

@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
-use datafusion::functions::expr_fn;
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{self, Cast, Expr};
 use datafusion_expr::{
-    BinaryExpr, ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, cast, lit, try_cast, when,
+    BinaryExpr, ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, Volatility, cast, lit, try_cast,
 };
 use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_spark::function::datetime::make_dt_interval::SparkMakeDtInterval;
@@ -16,11 +16,12 @@ use datafusion_spark::function::datetime::make_interval::SparkMakeInterval;
 use sail_common::datetime::calendar::MICROS_PER_DAY;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
 use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
-use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
+use sail_common_datafusion::literal::LiteralValue;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::date_format::{DateFormat, FromUnixTime};
@@ -28,7 +29,7 @@ use sail_function::scalar::datetime::date_part::DatePart;
 use sail_function::scalar::datetime::date_trunc::DateTrunc;
 use sail_function::scalar::datetime::last_day::LastDay;
 use sail_function::scalar::datetime::make_time::MakeTime;
-use sail_function::scalar::datetime::make_timestamp_ntz::MakeTimestampNtz;
+use sail_function::scalar::datetime::make_timestamp::{MakeDate, MakeTimestamp};
 use sail_function::scalar::datetime::make_ym_interval::MakeYmInterval;
 use sail_function::scalar::datetime::next_day::NextDay;
 use sail_function::scalar::datetime::time::Time;
@@ -39,10 +40,7 @@ use sail_function::scalar::datetime::timestamp::numeric::{EpochConvert, EpochCon
 use sail_function::scalar::datetime::timestamp_add_interval::{
     DateAddInterval, MonthsBetween, TimestampAddInterval, TimestampDiff,
 };
-use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz, session_wall_clock,
-};
-use sail_function::scalar::datetime::timestamp_now::TimestampNow;
+use sail_function::scalar::datetime::timestamp_now::SparkClock;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::utils::common::is_valid_timestamp_unit;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
@@ -55,7 +53,6 @@ use sail_sql_analyzer::literal::interval::IntervalValue;
 use sail_sql_analyzer::parser::parse_interval;
 
 use super::lambda::lambda_with_fresh_parameter;
-use crate::config::DefaultTimestampType;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
     FunctionContextInput, ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput,
@@ -65,11 +62,8 @@ use crate::function::common::{
 const TIMESTAMP_SEC_PRECISION: u8 = 16;
 const MAX_OVERLAPPING_WINDOWS: i64 = 1_000_000;
 
-fn session_ts_ltz(ctx: &FunctionContextInput) -> DataType {
-    DataType::Timestamp(
-        TimeUnit::Microsecond,
-        Some(ctx.plan_config.session_timezone_label()),
-    )
+fn canonical_ts_ltz() -> DataType {
+    DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
 }
 
 fn unpack_if_wrapped(expr: Expr, dt: &DataType, raw: &DataType) -> Expr {
@@ -128,14 +122,14 @@ fn coerce_atomic_to_utf8(expr: Expr, field: &Field, schema: &DFSchemaRef) -> Pla
             .call(vec![unpack_if_wrapped(expr, dt, raw)]));
     }
     let expr = annotate_interval_expr(expr, field, schema)?;
-    Ok(cast(unpack_if_wrapped(expr, dt, raw), DataType::Utf8))
+    Ok(cast(expr, DataType::Utf8))
 }
 
 /// Coerces strings, dates, and wall-clock timestamps to `TIMESTAMP` (LTZ) using the session
-/// time zone. When `preserve_unit` is true, existing LTZ units (`s`/`ms`/`us`/`ns`) and zone
-/// labels are kept so wide `Timestamp(s|ms)` values outside `±294,247` years do not overflow
-/// `Microsecond`, `Timestamp(Nanosecond, tz)` preserves nanosecond precision, and column inputs
-/// remain bare columns for `DateTrunc::preimage` scan pruning.
+/// time zone. When `preserve_unit` is true, existing LTZ units (`s`/`ms`/`us`/`ns`) are kept so
+/// wide `Timestamp(s|ms)` values outside `±294,247` years do not overflow `Microsecond`,
+/// `Timestamp(Nanosecond, tz)` preserves nanosecond precision, and column inputs remain bare
+/// columns for `DateTrunc::preimage` scan pruning.
 fn coerce_timestamp_ltz(
     value: Expr,
     ctx: &FunctionContextInput,
@@ -145,45 +139,34 @@ fn coerce_timestamp_ltz(
     allow_time: bool,
 ) -> PlanResult<Expr> {
     let zone = &ctx.plan_config.session_timezone;
-    let tz_label = ctx.plan_config.session_timezone_label();
     let (_, field) = value.to_field(ctx.schema)?;
     if allow_variant && is_variant_storage_field(field.as_ref()) {
-        return Ok(variant_extract(value, "timestamp", &tz_label, false));
+        return Ok(variant_extract(value, "timestamp", zone, false));
     }
     let dt = field.data_type();
     let raw = unwrap_dictionary_and_ree(dt);
     match raw {
         DataType::Timestamp(unit, Some(tz)) => {
-            if preserve_unit || (*unit == TimeUnit::Microsecond && dt == raw && tz == &tz_label) {
+            if preserve_unit
+                || (*unit == TimeUnit::Microsecond && dt == raw && tz.as_ref() == "UTC")
+            {
                 Ok(value)
             } else {
-                Ok(cast(unpack_if_wrapped(value, dt, raw), session_ts_ltz(ctx)))
+                Ok(cast(unpack_if_wrapped(value, dt, raw), canonical_ts_ltz()))
             }
         }
         DataType::Timestamp(unit, None) => {
-            let unpacked = unpack_if_wrapped(value, dt, raw);
-            if preserve_unit && ctx.plan_config.spark_timezone.is_fixed_zero_offset() {
-                Ok(cast(
-                    cast(unpacked, DataType::Int64),
-                    DataType::Timestamp(*unit, Some(tz_label)),
-                ))
+            let target = if preserve_unit {
+                DataType::Timestamp(*unit, Some(Arc::from("UTC")))
             } else {
-                Ok(cast_timestamp_ntz_to_ltz(unpacked, zone, false))
-            }
+                canonical_ts_ltz()
+            };
+            Ok(cast(unpack_if_wrapped(value, dt, raw), target))
         }
-        DataType::Date32 | DataType::Date64 => Ok(cast_timestamp_ntz_to_ltz(
-            unpack_if_wrapped(value, dt, raw),
-            zone,
-            false,
-        )),
+        DataType::Date32 | DataType::Date64 => Ok(cast(value, canonical_ts_ltz())),
         DataType::Time32(_) | DataType::Time64(_) if allow_time => Ok(value),
-        DataType::Null => Ok(cast(value, session_ts_ltz(ctx))),
-        ty if ty.is_string() => Ok(ScalarUDF::from(Timestamp::try_new(
-            Some(Arc::clone(zone)),
-            ctx.plan_config.ansi_mode,
-            false,
-        )?)
-        .call(vec![unpack_if_wrapped(value, dt, raw)])),
+        DataType::Null => Ok(cast(value, canonical_ts_ltz())),
+        ty if ty.is_string() => Ok(cast(value, canonical_ts_ltz())),
         _ => Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` requires TIMESTAMP, DATE, or STRING input, got {dt}"
         ))),
@@ -197,13 +180,11 @@ fn coerce_to_session_date(
 ) -> PlanResult<Expr> {
     let dt = value.get_type(ctx.schema)?;
     let raw = unwrap_dictionary_and_ree(&dt);
-    if raw.is_string() {
-        Ok(ScalarUDF::from(Date::new(!ctx.plan_config.ansi_mode))
-            .call(vec![unpack_if_wrapped(value, &dt, raw)]))
-    } else if matches!(raw, DataType::Timestamp(_, _))
+    if raw.is_string()
+        || matches!(raw, DataType::Timestamp(_, _))
         || (matches!(raw, DataType::Date64) && !preserve_date64)
     {
-        Ok(cast(unpack_if_wrapped(value, &dt, raw), DataType::Date32))
+        Ok(cast(value, DataType::Date32))
     } else {
         Ok(value)
     }
@@ -233,24 +214,10 @@ fn coerce_time_param(value: Expr, fn_name: &str, ctx: &FunctionContextInput) -> 
     let raw = unwrap_dictionary_and_ree(&dt);
     match raw {
         DataType::Time32(_) | DataType::Time64(_) => Ok(value),
-        DataType::Null => Ok(cast(value, DataType::Time64(TimeUnit::Microsecond))),
-        DataType::Timestamp(_, Some(_)) => Ok(session_wall_clock(
-            unpack_if_wrapped(value, &dt, raw),
-            &DataType::Time64(TimeUnit::Microsecond),
-            &ctx.plan_config.session_timezone,
-        )),
-        DataType::Timestamp(_, None) => Ok(cast(
-            unpack_if_wrapped(value, &dt, raw),
-            DataType::Time64(TimeUnit::Microsecond),
-        )),
-        ty if ty.is_string() => {
-            let unpacked = unpack_if_wrapped(value, &dt, raw);
-            Ok(if ctx.plan_config.ansi_mode {
-                cast(unpacked, DataType::Time64(TimeUnit::Microsecond))
-            } else {
-                try_cast(unpacked, DataType::Time64(TimeUnit::Microsecond))
-            })
+        DataType::Null | DataType::Timestamp(_, _) => {
+            Ok(cast(value, DataType::Time64(TimeUnit::Microsecond)))
         }
+        ty if ty.is_string() => Ok(cast(value, DataType::Time64(TimeUnit::Microsecond))),
         _ => Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` requires TIME type, got {dt}"
         ))),
@@ -263,10 +230,10 @@ fn coerce_datetime_format_with_ctx(
     ctx: &FunctionContextInput,
     allow_atomic_cast: bool,
 ) -> PlanResult<Expr> {
-    let tz_label = ctx.plan_config.session_timezone_label();
+    let tz = &ctx.plan_config.session_timezone;
     let (_, field) = format.to_field(ctx.schema)?;
     if is_variant_storage_field(field.as_ref()) {
-        return Ok(variant_extract(format, "string", &tz_label, false));
+        return Ok(variant_extract(format, "string", tz, false));
     }
     let dt = field.data_type();
     let raw = unwrap_dictionary_and_ree(dt);
@@ -277,6 +244,30 @@ fn coerce_datetime_format_with_ctx(
     } else {
         Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` format argument must be a string, got {dt}"
+        )))
+    }
+}
+
+fn coerce_timezone_arg(
+    expr: Expr,
+    fn_name: &str,
+    ctx: &FunctionContextInput,
+    allow_cast: bool,
+) -> PlanResult<Expr> {
+    let tz = &ctx.plan_config.session_timezone;
+    let (_, field) = expr.to_field(ctx.schema)?;
+    if is_variant_storage_field(field.as_ref()) {
+        return Ok(variant_extract(expr, "string", tz, false));
+    }
+    let dt = field.data_type();
+    let raw = unwrap_dictionary_and_ree(dt);
+    if raw.is_string() || raw.is_null() {
+        Ok(expr)
+    } else if allow_cast && !raw.is_nested() && can_cast_types(raw, &DataType::Utf8) {
+        Ok(cast(unpack_if_wrapped(expr, dt, raw), DataType::Utf8))
+    } else {
+        Err(PlanError::AnalysisError(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` requires STRING time zone type, got {dt}"
         )))
     }
 }
@@ -787,11 +778,7 @@ fn timestampadd(input: ScalarFunctionInput, fn_name: &str) -> PlanResult<Expr> {
         }
         ty if ty.is_string() => coerce_timestamp_ltz(timestamp, ctx, fn_name, false, false, false)?,
         DataType::Null => {
-            let tz = (!matches!(
-                ctx.plan_config.default_timestamp_type,
-                DefaultTimestampType::TimestampNtz
-            ))
-            .then(|| ctx.plan_config.session_timezone_label());
+            let tz = (!ctx.plan_config.is_timestamp_ntz()).then(|| Arc::from("UTC"));
             cast(timestamp, DataType::Timestamp(TimeUnit::Microsecond, tz))
         }
         _ => {
@@ -1002,14 +989,16 @@ fn extract_window_struct_end_minus_one_micro(arg: Expr, dt: &DataType) -> Option
         return None;
     }
     let end_expr = unpack_if_wrapped(arg, dt, raw).field("end");
+    let end_is_ltz = end_tz.is_some();
     let end_micros = if *end_unit == TimeUnit::Microsecond
+        && (!end_is_ltz || end_tz.as_deref() == Some("UTC"))
         && end_field.data_type() == unwrap_dictionary_and_ree(end_field.data_type())
     {
         end_expr
     } else {
         cast(
             end_expr,
-            DataType::Timestamp(TimeUnit::Microsecond, end_tz.clone()),
+            DataType::Timestamp(TimeUnit::Microsecond, end_is_ltz.then(|| Arc::from("UTC"))),
         )
     };
     Some(Expr::BinaryExpr(BinaryExpr {
@@ -1038,14 +1027,13 @@ fn window_time_argument(time: Expr, ctx: &FunctionContextInput) -> PlanResult<Ex
             coerce_timestamp_ltz(time, ctx, "window", false, false, false)
         }
         ty if ty.is_string() => coerce_timestamp_ltz(time, ctx, "window", false, false, false),
-        DataType::Null => {
-            let tz = (!matches!(
-                ctx.plan_config.default_timestamp_type,
-                DefaultTimestampType::TimestampNtz
-            ))
-            .then(|| ctx.plan_config.session_timezone_label());
-            Ok(cast(time, DataType::Timestamp(TimeUnit::Microsecond, tz)))
-        }
+        DataType::Null => Ok(cast(
+            time,
+            DataType::Timestamp(
+                TimeUnit::Microsecond,
+                (!ctx.plan_config.is_timestamp_ntz()).then(|| Arc::from("UTC")),
+            ),
+        )),
         _ => Err(PlanError::AnalysisError(format!(
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `window` due to data type mismatch: The first parameter requires the (\"TIMESTAMP\" or \"TIMESTAMP_NTZ\" or \"STRUCT<start: TIMESTAMP, end: TIMESTAMP>\" or \"STRUCT<start: TIMESTAMP_NTZ, end: TIMESTAMP_NTZ>\") type, however got \"{dt}\"."
         ))),
@@ -1138,126 +1126,256 @@ fn window_time(input: ScalarFunctionInput) -> PlanResult<Expr> {
 }
 
 // ---------------------------------------------------------------------------
-// Remaining pre-PR 6 functions
+// Timezone, parsing, clock, and constructor functions
 // ---------------------------------------------------------------------------
 
-fn make_date(year: Expr, month: Expr, day: Expr) -> Expr {
-    match (&year, &month, &day) {
-        (Expr::Literal(ScalarValue::Null, metadata), _, _)
-        | (_, Expr::Literal(ScalarValue::Null, metadata), _)
-        | (_, _, Expr::Literal(ScalarValue::Null, metadata)) => {
-            Expr::Literal(ScalarValue::Null, metadata.clone())
-        }
-        _ => expr_fn::make_date(year, month, day),
-    }
-}
-
-fn timestamp_micros(expr: Expr) -> Expr {
-    cast(
-        cast(expr, DataType::Timestamp(TimeUnit::Microsecond, None)),
-        DataType::Int64,
-    )
-}
-
-fn session_timezone(input: &ScalarFunctionInput) -> Expr {
-    lit(input
-        .function_context
-        .plan_config
-        .session_timezone_id
-        .to_string())
-}
-
 fn current_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let session_tz = session_timezone(&input);
     input.arguments.zero()?;
-    Ok(session_tz)
+    Ok(ScalarUDF::from(SparkClock::current_timezone()).call(vec![]))
 }
 
-fn coerce_datetime_format(
-    function_name: &str,
-    format: Expr,
-    schema: &DFSchemaRef,
-) -> PlanResult<Expr> {
-    let data_type = format.get_type(schema)?;
-    if data_type.is_nested() {
-        Err(PlanError::invalid(format!(
-            "{function_name} format argument must be a string, got {data_type}"
-        )))
-    } else if data_type.is_string() {
-        Ok(format)
-    } else {
-        Ok(cast(format, DataType::Utf8))
-    }
+fn expr_can_be_null(expr: &Expr, schema: &DFSchemaRef) -> PlanResult<bool> {
+    let (_, field) = expr.to_field(schema)?;
+    Ok(field.is_nullable()
+        || unwrap_dictionary_and_ree(field.data_type()).is_null()
+        || unpacked_values_nullable(field.data_type()))
 }
 
-fn declare_nullable_result(expr: Expr, nullable: bool, schema: &DFSchemaRef) -> PlanResult<Expr> {
-    if nullable && !expr.nullable(schema)? {
-        let null = lit(ScalarValue::try_from(&expr.get_type(schema)?)?);
-        Ok(when(lit(true), expr).otherwise(null)?)
-    } else {
-        Ok(expr)
-    }
-}
-
-fn to_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let null_on_error = !input.function_context.plan_config.ansi_mode;
-    if input.arguments.len() == 1 {
-        let Some(expr) = input.arguments.first().cloned() else {
-            return Err(PlanError::invalid("to_date requires 1 or 2 arguments"));
-        };
-        let data_type = expr.get_type(input.function_context.schema)?;
-        if data_type.is_string() {
-            Ok(ScalarUDF::from(Date::new(null_on_error)).call(vec![expr]))
-        } else {
-            Ok(cast(expr, DataType::Date32))
-        }
-    } else if input.arguments.len() == 2 {
-        let (expr, raw_format) = input.arguments.two()?;
-        let format = coerce_datetime_format("to_date", raw_format, input.function_context.schema)?;
-        let expr_type = expr.get_type(input.function_context.schema);
-        if matches!(
-            expr_type,
-            Ok(DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _))
-        ) {
-            let nullable = !input.function_context.plan_config.ansi_mode
-                || expr.nullable(input.function_context.schema)?
-                || format.nullable(input.function_context.schema)?;
-            let expr = if matches!(expr_type, Ok(DataType::Timestamp(_, None))) {
-                cast(
-                    timestamp_micros(expr),
-                    DataType::Timestamp(
-                        TimeUnit::Microsecond,
-                        Some(input.function_context.plan_config.session_timezone_label()),
-                    ),
-                )
+fn expr_can_fail_or_is_volatile(expr: &Expr, ansi_mode: bool) -> PlanResult<bool> {
+    Ok(expr.exists(|node| match node {
+        Expr::Cast(_) => Ok(true),
+        Expr::ScalarFunction(f) => {
+            if let Some(sc) = f.func.inner().downcast_ref::<SparkCast>() {
+                Ok(!sc.is_try())
             } else {
-                expr
-            };
-            return declare_nullable_result(
-                cast(expr, DataType::Date32),
-                nullable,
-                input.function_context.schema,
-            );
+                Ok(f.func.signature().volatility != Volatility::Immutable || ansi_mode)
+            }
         }
-        let expr = match expr_type {
-            Ok(data_type) if data_type.is_string() || data_type.is_nested() => expr,
-            _ => cast(expr, DataType::Utf8),
-        };
-        Ok(ScalarUDF::from(Date::new(null_on_error)).call(vec![expr, format]))
+        Expr::HigherOrderFunction(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::InSubquery(_)
+        | Expr::Exists(_) => Ok(true),
+        Expr::BinaryExpr(b) => Ok(matches!(
+            b.op,
+            Operator::Divide
+                | Operator::Modulo
+                | Operator::Plus
+                | Operator::Minus
+                | Operator::Multiply
+        )),
+        _ => Ok(false),
+    })?)
+}
+
+fn convert_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let ctx = &input.function_context;
+    let session_tz = Arc::clone(&ctx.plan_config.session_timezone);
+    let args = input.arguments;
+    let (from_tz, to_tz, ts) = match args.len() {
+        3 => {
+            let (from_tz, to_tz, ts) = args.three()?;
+            (
+                coerce_timezone_arg(from_tz, "convert_timezone", ctx, true)?,
+                coerce_timezone_arg(to_tz, "convert_timezone", ctx, true)?,
+                ts,
+            )
+        }
+        2 => {
+            let (to_tz, ts) = args.two()?;
+            (
+                ScalarUDF::from(SparkClock::current_timezone()).call(vec![]),
+                coerce_timezone_arg(to_tz, "convert_timezone", ctx, true)?,
+                ts,
+            )
+        }
+        _ => {
+            return Err(PlanError::invalid(format!(
+                "convert_timezone takes 2 or 3 arguments, got {args:?}"
+            )));
+        }
+    };
+    let (_, field) = ts.to_field(ctx.schema)?;
+    let ts = if is_variant_storage_field(field.as_ref()) {
+        variant_extract(ts, "timestamp_ntz", &session_tz, false)
     } else {
-        Err(PlanError::invalid("to_date requires 1 or 2 arguments"))
+        let dt = field.data_type();
+        let raw = unwrap_dictionary_and_ree(dt);
+        match raw {
+            DataType::Timestamp(unit, Some(_)) => cast(
+                unpack_if_wrapped(ts, dt, raw),
+                DataType::Timestamp(*unit, None),
+            ),
+            DataType::Timestamp(_, None) => ts,
+            DataType::Date32 | DataType::Date64 | DataType::Null => {
+                cast(ts, DataType::Timestamp(TimeUnit::Microsecond, None))
+            }
+            ty if ty.is_string() => cast(ts, DataType::Timestamp(TimeUnit::Microsecond, None)),
+            x => {
+                return Err(PlanError::AnalysisError(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] invalid NTZ timestamp type: {x:?}"
+                )));
+            }
+        }
+    };
+    let requires_scalar_evaluation =
+        [&from_tz, &to_tz, &ts]
+            .into_iter()
+            .try_fold(false, |found, argument| {
+                if found {
+                    PlanResult::Ok(true)
+                } else {
+                    Ok(expr_contains_python_udf(argument)?
+                        || expr_contains_spark_cast_to_variant(argument)?)
+                }
+            })?;
+    let ansi_mode = ctx.plan_config.ansi_mode;
+    let from_nullable = expr_can_be_null(&from_tz, ctx.schema)?;
+    let to_nullable = expr_can_be_null(&to_tz, ctx.schema)?;
+    let needs_lazy = !requires_scalar_evaluation
+        && ((from_nullable && expr_can_fail_or_is_volatile(&to_tz, ansi_mode)?)
+            || ((from_nullable || to_nullable) && expr_can_fail_or_is_volatile(&ts, ansi_mode)?));
+    if !needs_lazy {
+        Ok(ScalarUDF::from(ConvertTz::new()).call(vec![from_tz, to_tz, ts]))
+    } else {
+        let arguments = [from_tz, to_tz, ts]
+            .into_iter()
+            .map(|argument| lambda_with_fresh_parameter(argument, "_convert_tz"))
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(Expr::HigherOrderFunction(expr::HigherOrderFunction::new(
+            Arc::new(HigherOrderUDF::new_from_impl(ConvertTzLazy::new(
+                ConvertTz::new(),
+            ))),
+            arguments,
+        )))
+    }
+}
+
+fn utc_timestamp_convert(input: ScalarFunctionInput, from_utc: bool) -> PlanResult<Expr> {
+    let fn_name = if from_utc {
+        "from_utc_timestamp"
+    } else {
+        "to_utc_timestamp"
+    };
+    let ctx = &input.function_context;
+    let (ts, tz_arg) = input.arguments.two()?;
+    let tz_arg = coerce_timezone_arg(tz_arg, fn_name, ctx, true)?;
+    let ts = coerce_timestamp_ltz(ts, ctx, fn_name, true, true, false)?;
+    let args = if from_utc {
+        vec![lit("UTC"), tz_arg, ts]
+    } else {
+        vec![tz_arg, lit("UTC"), ts]
+    };
+    Ok(ScalarUDF::from(ConvertTz::new_with_ltz_output()).call(args))
+}
+
+#[derive(Clone, Copy)]
+enum ParseTemporalKind {
+    Date,
+    Timestamp { is_ltz: bool },
+}
+
+fn parse_temporal_with_try(
+    input: ScalarFunctionInput,
+    kind: ParseTemporalKind,
+    is_try: bool,
+) -> PlanResult<Expr> {
+    let fn_name = match (kind, is_try) {
+        (ParseTemporalKind::Date, false) => "to_date",
+        (ParseTemporalKind::Date, true) => "try_to_date",
+        (ParseTemporalKind::Timestamp { is_ltz: true }, false) => "to_timestamp",
+        (ParseTemporalKind::Timestamp { is_ltz: false }, false) => "to_timestamp_ntz",
+        (ParseTemporalKind::Timestamp { .. }, true) => "try_to_timestamp",
+    };
+    let ctx = &input.function_context;
+    let tz = Arc::clone(&ctx.plan_config.session_timezone);
+    let num_args = input.arguments.len();
+    let allow_numeric_1arg =
+        matches!(kind, ParseTemporalKind::Timestamp { is_ltz: true }) && num_args == 1;
+    let coerce_arg1 = |arg1: Expr| -> PlanResult<Expr> {
+        let (_, field1) = arg1.to_field(ctx.schema)?;
+        if is_variant_storage_field(field1.as_ref()) {
+            return Ok(variant_extract(arg1, "string", &tz, false));
+        }
+        let raw1 = unwrap_dictionary_and_ree(field1.data_type());
+        if raw1.is_nested() {
+            return Err(PlanError::AnalysisError(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` does not support {}",
+                field1.data_type()
+            )));
+        }
+        if matches!(
+            raw1,
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Null
+        ) || raw1.is_string()
+            || (allow_numeric_1arg && raw1.is_numeric())
+        {
+            Ok(arg1)
+        } else {
+            coerce_atomic_to_utf8(arg1, field1.as_ref(), ctx.schema)
+        }
+    };
+    match num_args {
+        1 => {
+            let arg1 = coerce_arg1(input.arguments.one()?)?;
+            let target_dt = match kind {
+                ParseTemporalKind::Date => DataType::Date32,
+                ParseTemporalKind::Timestamp { is_ltz } => {
+                    DataType::Timestamp(TimeUnit::Microsecond, is_ltz.then(|| Arc::from("UTC")))
+                }
+            };
+            if is_try {
+                // Spark `TryToDate`/`TryToTimestamp` -> `Cast(left, target, tz, EvalMode.LEGACY)`.
+                let (_, field1) = arg1.to_field(ctx.schema)?;
+                let target_field = Arc::new(Field::new(fn_name, target_dt, true));
+                Ok(ScalarUDF::from(SparkCast::for_cast(
+                    field1.as_ref(),
+                    target_field,
+                    Some(&arg1),
+                    Some(tz),
+                    false,
+                    false,
+                ))
+                .call(vec![arg1]))
+            } else {
+                Ok(cast(arg1, target_dt))
+            }
+        }
+        2 => {
+            let (arg1, format) = input.arguments.two()?;
+            let arg1 = coerce_arg1(arg1)?;
+            let format = coerce_datetime_format_with_ctx(fn_name, format, ctx, true)?;
+            let format = match ignored_format_nullability(&arg1, &format, ctx.schema)? {
+                Some(true) => lit(ScalarValue::Utf8(None)),
+                Some(false) => lit(""),
+                None => format,
+            };
+            let udf = match kind {
+                ParseTemporalKind::Date => ScalarUDF::from(Date::from_parts(
+                    is_try,
+                    Some(Arc::clone(&tz)),
+                    ctx.plan_config.ansi_mode,
+                )),
+                ParseTemporalKind::Timestamp { is_ltz } => ScalarUDF::from(
+                    Timestamp::try_new(Some(Arc::clone(&tz)), ctx.plan_config.ansi_mode, is_try)?
+                        .with_is_ltz(is_ltz),
+                ),
+            };
+            Ok(udf.call(vec![arg1, format]))
+        }
+        _ => Err(PlanError::invalid(format!(
+            "{fn_name} requires 1 or 2 arguments"
+        ))),
     }
 }
 
 fn unix_timestamp_with_name(input: ScalarFunctionInput, fn_name: &str) -> PlanResult<Expr> {
     let ctx = &input.function_context;
     let tz = Arc::clone(&ctx.plan_config.session_timezone);
-    let tz_label = ctx.plan_config.session_timezone_label();
     let ansi_mode = ctx.plan_config.ansi_mode;
     let coerce_arg1 = |expr: Expr| -> PlanResult<Expr> {
         let (_, field) = expr.to_field(ctx.schema)?;
         if is_variant_storage_field(field.as_ref()) {
-            return Ok(variant_extract(expr, "string", &tz_label, false));
+            return Ok(variant_extract(expr, "string", &tz, false));
         }
         let dt = field.data_type();
         let raw = unwrap_dictionary_and_ree(dt);
@@ -1275,10 +1393,11 @@ fn unix_timestamp_with_name(input: ScalarFunctionInput, fn_name: &str) -> PlanRe
         }
     };
     match input.arguments.len() {
-        0 => {
-            let expr = ScalarUDF::from(TimestampNow::new(tz, TimeUnit::Second)).call(vec![]);
-            Ok(cast(expr, DataType::Int64))
-        }
+        0 => Ok(
+            ScalarUDF::from(EpochConvert::new(EpochConvertKind::UnixSeconds)).call(vec![
+                ScalarUDF::from(SparkClock::current_timestamp(TimeUnit::Second)).call(vec![]),
+            ]),
+        ),
         1 => {
             let arg1 = coerce_arg1(input.arguments.one()?)?;
             Ok(ScalarUDF::from(UnixTimestamp::new(tz, ansi_mode)).call(vec![arg1]))
@@ -1297,16 +1416,6 @@ fn unix_timestamp_with_name(input: ScalarFunctionInput, fn_name: &str) -> PlanRe
         _ => Err(PlanError::invalid(format!(
             "{fn_name} requires 0, 1, or 2 arguments"
         ))),
-    }
-}
-
-fn to_unix_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    if !(1..=2).contains(&input.arguments.len()) {
-        Err(PlanError::invalid(
-            "to_unix_timestamp requires 1 or 2 arguments",
-        ))
-    } else {
-        unix_timestamp_with_name(input, "to_unix_timestamp")
     }
 }
 
@@ -1331,48 +1440,14 @@ pub(super) fn date_format(
     .call(vec![value, format]))
 }
 
-fn timestamp_data_type(input: &ScalarFunctionInput, timestamp_ntz: bool) -> DataType {
-    let timezone = if timestamp_ntz {
-        None
-    } else {
-        Some(input.function_context.plan_config.session_timezone_label())
-    };
-    DataType::Timestamp(TimeUnit::Microsecond, timezone)
-}
-
-fn timestamp_null(input: &ScalarFunctionInput, timestamp_ntz: bool) -> Expr {
-    let timezone = if timestamp_ntz {
-        None
-    } else {
-        Some(input.function_context.plan_config.session_timezone_label())
-    };
-    lit(ScalarValue::TimestampMicrosecond(None, timezone))
-}
-
-fn is_null_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Literal(value, _) if value.is_null())
-}
-
-pub(super) fn to_timestamp(input: ScalarFunctionInput, timestamp_ntz: bool) -> PlanResult<Expr> {
-    timestamp_with_try(input, timestamp_ntz, false)
-}
-
-fn to_time(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    time_with_try(input, false)
-}
-
-fn try_to_time(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    time_with_try(input, true)
-}
-
 fn time_with_try(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
     let fn_name = if is_try { "try_to_time" } else { "to_time" };
     let ctx = &input.function_context;
-    let tz_label = ctx.plan_config.session_timezone_label();
+    let tz = Arc::clone(&ctx.plan_config.session_timezone);
     let coerce_str = |expr: Expr, ordinal: &str| -> PlanResult<Expr> {
         let (_, field) = expr.to_field(ctx.schema)?;
         if is_variant_storage_field(field.as_ref()) {
-            return Ok(variant_extract(expr, "string", &tz_label, false));
+            return Ok(variant_extract(expr, "string", &tz, false));
         }
         let dt = field.data_type();
         let raw = unwrap_dictionary_and_ree(dt);
@@ -1440,100 +1515,9 @@ fn build_make_time(input: ScalarFunctionInput) -> PlanResult<Expr> {
     Ok(ScalarUDF::from(MakeTime::new()).call(vec![h, m, s]))
 }
 
-fn try_to_timestamp(input: ScalarFunctionInput, timestamp_ntz: bool) -> PlanResult<Expr> {
-    timestamp_with_try(input, timestamp_ntz, true)
-}
-
-fn timestamp_with_try(
-    input: ScalarFunctionInput,
-    timestamp_ntz: bool,
-    is_try: bool,
-) -> PlanResult<Expr> {
-    let data_type = timestamp_data_type(&input, timestamp_ntz);
-    let ansi_mode = input.function_context.plan_config.ansi_mode;
-    let timezone = if timestamp_ntz {
-        None
-    } else {
-        Some(input.function_context.plan_config.session_timezone.clone())
-    };
-    if input.arguments.len() == 1 {
-        let expr = input.arguments.one()?;
-        let expr_type = expr.get_type(input.function_context.schema)?;
-        if expr_type.is_string() || (!timestamp_ntz && expr_type.is_numeric()) {
-            let udf = ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, is_try)?);
-            Ok(udf.call(vec![expr]))
-        } else {
-            match (&expr_type, &data_type) {
-                (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                    return Ok(cast_timestamp_ltz_to_ntz(
-                        expr,
-                        &input.function_context.plan_config.session_timezone,
-                        is_try,
-                    ));
-                }
-                (
-                    DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
-                    DataType::Timestamp(_, Some(_)),
-                ) => {
-                    return Ok(cast_timestamp_ntz_to_ltz(
-                        expr,
-                        &input.function_context.plan_config.session_timezone,
-                        is_try,
-                    ));
-                }
-                _ => {}
-            }
-            if is_try {
-                Ok(try_cast(expr, data_type))
-            } else {
-                Ok(cast(expr, data_type))
-            }
-        }
-    } else if input.arguments.len() == 2 {
-        let null = timestamp_null(&input, timestamp_ntz);
-        let schema = input.function_context.schema;
-        let session_tz = &input.function_context.plan_config.session_timezone;
-        let (value, raw_format) = input.arguments.two()?;
-        let value_type = value.get_type(schema)?;
-        if matches!(
-            value_type,
-            DataType::Timestamp(_, _) | DataType::Date32 | DataType::Date64
-        ) {
-            let format = coerce_datetime_format("to_timestamp", raw_format, schema)?;
-            let nullable =
-                is_try || !ansi_mode || value.nullable(schema)? || format.nullable(schema)?;
-            let value = match value_type {
-                DataType::Timestamp(_, _) => value,
-                _ => cast_timestamp_ntz_to_ltz(value, session_tz, is_try),
-            };
-            let micros = timestamp_micros(value);
-            return declare_nullable_result(cast(micros, data_type), nullable, schema);
-        }
-        let arguments = vec![value, raw_format];
-        if arguments.iter().any(is_null_literal) {
-            return Ok(null);
-        }
-        Ok(cast(
-            ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, is_try)?).call(arguments),
-            data_type,
-        ))
-    } else {
-        let name = match (is_try, timestamp_ntz) {
-            (false, false) => "to_timestamp",
-            (true, false) => "try_to_timestamp",
-            (false, true) => "to_timestamp_ntz",
-            (true, true) => "try_to_timestamp_ntz",
-        };
-        Err(PlanError::invalid(format!(
-            "{name} requires 1 or 2 arguments"
-        )))
-    }
-}
-
 fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let ctx = &input.function_context;
     let tz = Arc::clone(&ctx.plan_config.session_timezone);
-    let tz_label = ctx.plan_config.session_timezone_label();
     let ansi_mode = ctx.plan_config.ansi_mode;
     let (sec, format) = match input.arguments.len() {
         1 => (input.arguments.one()?, lit("yyyy-MM-dd HH:mm:ss")),
@@ -1550,7 +1534,7 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
     };
     let (_, sec_field) = sec.to_field(ctx.schema)?;
     let sec_i64 = if is_variant_storage_field(sec_field.as_ref()) {
-        variant_extract(sec, "bigint", &tz_label, !ansi_mode)
+        variant_extract(sec, "bigint", &tz, !ansi_mode)
     } else {
         let dt = sec_field.data_type();
         let raw = unwrap_dictionary_and_ree(dt);
@@ -1587,7 +1571,7 @@ fn date_from_unix_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
         variant_extract(
             arg,
             "int",
-            &ctx.plan_config.session_timezone_label(),
+            &ctx.plan_config.session_timezone,
             !ctx.plan_config.ansi_mode,
         )
     } else {
@@ -1638,6 +1622,313 @@ fn unary_checked_udf(
     }
 }
 
+fn validate_timestamp_precision(input: &ScalarFunctionInput) -> PlanResult<()> {
+    match input.arguments.as_slice() {
+        [] => Ok(()),
+        [precision] => {
+            let invalid =
+                || PlanError::invalid("timestamp precision must be a constant integer from 6 to 9");
+            if precision.is_volatile() || !precision.column_refs().is_empty() {
+                return Err(invalid());
+            }
+            let value = input
+                .function_context
+                .evaluate_constant(precision.clone())
+                .map_err(|_| invalid())?;
+            match LiteralValue(&value).try_to_i32().map_err(|_| invalid())? {
+                6 => Ok(()),
+                7..=9 => Err(PlanError::todo("nanosecond timestamp precision")),
+                _ => Err(invalid()),
+            }
+        }
+        _ => Err(PlanError::invalid(
+            "expected zero arguments or a timestamp precision",
+        )),
+    }
+}
+
+fn validate_time_precision(fn_name: &str, input: &ScalarFunctionInput) -> PlanResult<u8> {
+    match input.arguments.as_slice() {
+        [] => Ok(6),
+        [precision] => {
+            if precision.is_volatile() || !precision.column_refs().is_empty() {
+                return Err(PlanError::invalid(format!(
+                    "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] `{fn_name}` precision must be a foldable integer expression"
+                )));
+            }
+            let dt = precision.get_type(input.function_context.schema)?;
+            let raw = unwrap_dictionary_and_ree(&dt);
+            let value = input
+                .function_context
+                .evaluate_constant(precision.clone())
+                .map_err(|_| {
+                    PlanError::invalid(format!(
+                        "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] `{fn_name}` precision must be a constant integer expression"
+                    ))
+                })?;
+            if value.is_null() {
+                return Err(PlanError::invalid(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_NULL] The `precision` must not be null.",
+                ));
+            }
+            if !raw.is_integer() {
+                return Err(PlanError::invalid(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{fn_name}` due to data type mismatch: The first parameter requires the \"INT\" type, however got \"{dt}\"."
+                )));
+            }
+            let p = LiteralValue(&value).try_to_i64().map_err(|_| {
+                PlanError::invalid(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `{fn_name}` precision must be an integer"
+                ))
+            })?;
+            if !(0..=9).contains(&p) {
+                return Err(PlanError::invalid(format!(
+                    "[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] The `precision` must be between [0, 9], but got {p}."
+                )));
+            }
+            Ok(p as u8)
+        }
+        other => Err(PlanError::invalid(format!(
+            "`{fn_name}` expects 0 or 1 arguments, got {}",
+            other.len()
+        ))),
+    }
+}
+
+fn current_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    input.arguments.zero()?;
+    Ok(ScalarUDF::from(SparkClock::current_date(
+        Arc::clone(&input.function_context.plan_config.session_timezone),
+        0,
+    ))
+    .call(vec![]))
+}
+
+fn current_time_with_name(input: ScalarFunctionInput, fn_name: &str) -> PlanResult<Expr> {
+    let precision = validate_time_precision(fn_name, &input)?;
+    let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
+    Ok(ScalarUDF::from(SparkClock::current_time(timezone, precision)).call(vec![]))
+}
+
+fn current_timestamp(input: ScalarFunctionInput, is_local: bool) -> PlanResult<Expr> {
+    validate_timestamp_precision(&input)?;
+    let tz = Arc::clone(&input.function_context.plan_config.session_timezone);
+    let udf = if is_local {
+        ScalarUDF::from(SparkClock::local_timestamp(tz, 6))
+    } else {
+        ScalarUDF::from(SparkClock::current_timestamp(TimeUnit::Microsecond))
+    };
+    Ok(udf.call(vec![]))
+}
+
+fn validate_make_tz_arg(
+    expr: Expr,
+    ctx: &FunctionContextInput,
+    fn_name: &str,
+    param_idx: usize,
+    allow_atomic_cast: bool,
+) -> PlanResult<Expr> {
+    let dt = expr.get_type(ctx.schema)?;
+    match unwrap_dictionary_and_ree(&dt) {
+        DataType::Null => Ok(cast(expr, DataType::Utf8)),
+        leaf if leaf.is_string() => Ok(expr),
+        DataType::Boolean
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+            if allow_atomic_cast =>
+        {
+            Ok(cast(expr, DataType::Utf8))
+        }
+        leaf if allow_atomic_cast && leaf.is_numeric() => Ok(cast(expr, DataType::Utf8)),
+        _ => Err(PlanError::AnalysisError(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{fn_name}` due to data type mismatch: parameter {param_idx} requires the \"STRING\" type, however got \"{dt}\"."
+        ))),
+    }
+}
+
+fn coerce_timestamp_components(
+    args: Vec<Expr>,
+    ctx: &FunctionContextInput,
+    fn_name: &str,
+) -> PlanResult<Vec<Expr>> {
+    args.into_iter()
+        .enumerate()
+        .map(|(idx, expr)| match idx {
+            0..=4 => coerce_spark_int(expr, ctx, fn_name, idx + 1, IntCoercion::ImplicitInt32),
+            5 => {
+                coerce_ansi_store_assign_decimal_sec(expr, TIMESTAMP_SEC_PRECISION, ctx, fn_name, 6)
+            }
+            6 => validate_make_tz_arg(expr, ctx, fn_name, 7, true),
+            _ => Err(PlanError::invalid(format!(
+                "`{fn_name}` got unexpected argument count"
+            ))),
+        })
+        .collect()
+}
+
+fn coerce_date_time_args(
+    args: Vec<Expr>,
+    ctx: &FunctionContextInput,
+    fn_name: &str,
+) -> PlanResult<Vec<Expr>> {
+    let mut iter = args.into_iter();
+    let Some(date_arg) = iter.next() else {
+        return Err(PlanError::invalid(format!(
+            "`{fn_name}` requires at least 1 argument"
+        )));
+    };
+    let date_dt = date_arg.get_type(ctx.schema)?;
+    let date_coerced = match unwrap_dictionary_and_ree(&date_dt) {
+        DataType::Null => cast(date_arg, DataType::Date32),
+        DataType::Date32 | DataType::Date64 => date_arg,
+        _ => {
+            return Err(PlanError::AnalysisError(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{fn_name}` due to data type mismatch: parameter 1 requires the \"DATE\" type, however got \"{date_dt}\"."
+            )));
+        }
+    };
+    let mut out = vec![date_coerced];
+    if let Some(time_arg) = iter.next() {
+        let time_dt = time_arg.get_type(ctx.schema)?;
+        let time_coerced = match unwrap_dictionary_and_ree(&time_dt) {
+            DataType::Null => cast(time_arg, DataType::Time64(TimeUnit::Microsecond)),
+            DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => time_arg,
+            _ => {
+                return Err(PlanError::AnalysisError(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve `{fn_name}` due to data type mismatch: parameter 2 requires the \"TIME\" type, however got \"{time_dt}\"."
+                )));
+            }
+        };
+        out.push(time_coerced);
+    }
+    if let Some(tz_arg) = iter.next() {
+        out.push(validate_make_tz_arg(tz_arg, ctx, fn_name, 3, false)?);
+    }
+    Ok(out)
+}
+
+fn build_make_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let ctx = &input.function_context;
+    if input.arguments.len() != 3 {
+        return Err(PlanError::invalid(format!(
+            "`make_date` requires 3 arguments, got {}",
+            input.arguments.len()
+        )));
+    }
+    let coerced = input
+        .arguments
+        .into_iter()
+        .enumerate()
+        .map(|(i, arg)| coerce_spark_int(arg, ctx, "make_date", i + 1, IntCoercion::ImplicitInt32))
+        .collect::<PlanResult<Vec<_>>>()?;
+    Ok(ScalarUDF::from(MakeDate::new(ctx.plan_config.ansi_mode)).call(coerced))
+}
+
+enum MakeTimestampVariant {
+    Default,
+    Ltz,
+    Ntz,
+}
+
+fn build_make_timestamp_variant(
+    input: ScalarFunctionInput,
+    variant: MakeTimestampVariant,
+    is_try: bool,
+) -> PlanResult<Expr> {
+    let ctx = &input.function_context;
+    let fn_name = match (&variant, is_try) {
+        (MakeTimestampVariant::Default, false) => "make_timestamp",
+        (MakeTimestampVariant::Default, true) => "try_make_timestamp",
+        (MakeTimestampVariant::Ltz, false) => "make_timestamp_ltz",
+        (MakeTimestampVariant::Ltz, true) => "try_make_timestamp_ltz",
+        (MakeTimestampVariant::Ntz, false) => "make_timestamp_ntz",
+        (MakeTimestampVariant::Ntz, true) => "try_make_timestamp_ntz",
+    };
+    let ansi_mode = ctx.plan_config.ansi_mode;
+    let session_tz = &ctx.plan_config.session_timezone;
+    let n = input.arguments.len();
+
+    let (coerced, is_ltz, default_tz) = match variant {
+        MakeTimestampVariant::Default => match n {
+            // 1/2/3-arg `MakeTimestampFromDateTime` ALWAYS returns `TIMESTAMP_LTZ`, even when
+            // `spark.sql.timestampType = TIMESTAMP_NTZ` (`datetimeExpressions.scala:4388`).
+            1 | 2 => (
+                coerce_date_time_args(input.arguments, ctx, fn_name)?,
+                true,
+                Some(Arc::clone(session_tz)),
+            ),
+            3 => (
+                coerce_date_time_args(input.arguments, ctx, fn_name)?,
+                true,
+                None,
+            ),
+            6 | 7 => {
+                let is_ltz = !ctx.plan_config.is_timestamp_ntz();
+                let tz = (is_ltz && n == 6).then(|| Arc::clone(session_tz));
+                (
+                    coerce_timestamp_components(input.arguments, ctx, fn_name)?,
+                    is_ltz,
+                    tz,
+                )
+            }
+            _ => {
+                return Err(PlanError::invalid(format!(
+                    "`{fn_name}` expects 1, 2, 3, 6, or 7 arguments, got {n}"
+                )));
+            }
+        },
+        MakeTimestampVariant::Ltz => match n {
+            2 => (
+                coerce_date_time_args(input.arguments, ctx, fn_name)?,
+                true,
+                Some(Arc::clone(session_tz)),
+            ),
+            3 => (
+                coerce_date_time_args(input.arguments, ctx, fn_name)?,
+                true,
+                None,
+            ),
+            6 => (
+                coerce_timestamp_components(input.arguments, ctx, fn_name)?,
+                true,
+                Some(Arc::clone(session_tz)),
+            ),
+            7 => (
+                coerce_timestamp_components(input.arguments, ctx, fn_name)?,
+                true,
+                None,
+            ),
+            _ => {
+                return Err(PlanError::invalid(format!(
+                    "`{fn_name}` expects 2, 3, 6, or 7 arguments, got {n}"
+                )));
+            }
+        },
+        MakeTimestampVariant::Ntz => match n {
+            2 => (
+                coerce_date_time_args(input.arguments, ctx, fn_name)?,
+                false,
+                None,
+            ),
+            6 => (
+                coerce_timestamp_components(input.arguments, ctx, fn_name)?,
+                false,
+                None,
+            ),
+            _ => {
+                return Err(PlanError::invalid(format!(
+                    "`{fn_name}` requires 2 or 6 arguments, got {n}"
+                )));
+            }
+        },
+    };
+    Ok(ScalarUDF::from(MakeTimestamp::new(default_tz, is_ltz, ansi_mode, is_try)).call(coerced))
+}
+
 fn epoch_convert_entry(
     name: &'static str,
     expected_label: &'static str,
@@ -1666,273 +1957,6 @@ fn is_timestamp_type(dt: &DataType) -> bool {
     matches!(dt, DataType::Timestamp(_, _))
 }
 
-fn current_timestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    match input.arguments.as_slice() {
-        [] => {}
-        [precision] => {
-            let invalid =
-                || PlanError::invalid("timestamp precision must be a constant integer from 6 to 9");
-            if precision.is_volatile() || !precision.column_refs().is_empty() {
-                return Err(invalid());
-            }
-            let value = LiteralEvaluator::new()
-                .evaluate(precision)
-                .map_err(|_| invalid())?;
-            match LiteralValue(&value).try_to_i32().map_err(|_| invalid())? {
-                6 => {}
-                7..=9 => return Err(PlanError::todo("nanosecond timestamp precision")),
-                _ => return Err(invalid()),
-            }
-        }
-        _ => {
-            return Err(PlanError::invalid(
-                "expected zero arguments or a timestamp precision",
-            ));
-        }
-    }
-    let timezone = input.function_context.plan_config.session_timezone.clone();
-    Ok(ScalarUDF::from(TimestampNow::new(timezone, TimeUnit::Microsecond)).call(vec![]))
-}
-
-fn current_localtimestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let expr = current_timestamp_microseconds(input)?;
-    Ok(expr_fn::to_local_time(vec![expr]))
-}
-
-fn convert_tz(
-    from_tz: Expr,
-    to_tz: Expr,
-    ts: Expr,
-    classic: bool,
-    with_null_short_circuit: bool,
-) -> PlanResult<Expr> {
-    let func = ConvertTz::new(classic);
-    if with_null_short_circuit {
-        let arguments = [from_tz, to_tz, ts]
-            .into_iter()
-            .map(|argument| lambda_with_fresh_parameter(argument, "_convert_tz"))
-            .collect::<PlanResult<Vec<_>>>()?;
-        Ok(Expr::HigherOrderFunction(expr::HigherOrderFunction::new(
-            Arc::new(HigherOrderUDF::new_from_impl(ConvertTzLazy::new(
-                func.with_null_short_circuit(),
-            ))),
-            arguments,
-        )))
-    } else {
-        Ok(ScalarUDF::from(func).call(vec![from_tz, to_tz, ts]))
-    }
-}
-
-fn validate_convert_timezone_zone(expr: &Expr, schema: &DFSchemaRef) -> PlanResult<()> {
-    let field = expr.to_field(schema)?.1;
-    if !can_cast_types(field.data_type(), &DataType::Utf8)
-        && !is_variant_storage_field(field.as_ref())
-    {
-        return Err(PlanError::invalid(format!(
-            "convert_timezone time zone arguments must be castable to string, got {}",
-            field.data_type()
-        )));
-    }
-    Ok(())
-}
-
-fn ntz_timestamp_and_unit(
-    ts: Expr,
-    timezone: &str,
-    schema: &DFSchemaRef,
-    ansi_mode: bool,
-) -> PlanResult<(Expr, TimeUnit)> {
-    match ts.get_type(schema)? {
-        DataType::Timestamp(_, Some(_)) => Ok((
-            cast_timestamp_ltz_to_ntz(ts, timezone, false),
-            TimeUnit::Microsecond,
-        )),
-        DataType::Timestamp(unit, None) => Ok((ts, unit)),
-        DataType::Null => {
-            let unit = TimeUnit::Microsecond;
-            Ok((cast(ts, DataType::Timestamp(unit, None)), unit))
-        }
-        DataType::Date32 | DataType::Date64 => {
-            let unit = TimeUnit::Microsecond;
-            Ok((cast(ts, DataType::Timestamp(unit, None)), unit))
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            let unit = TimeUnit::Microsecond;
-            let ts = ScalarUDF::from(Timestamp::try_new(None, ansi_mode, false)?).call(vec![ts]);
-            Ok((ts, unit))
-        }
-        x => Err(PlanError::invalid(format!(
-            "invalid NTZ timestamp type: {x:?}"
-        ))),
-    }
-}
-
-fn convert_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let session_tz = input.function_context.plan_config.session_timezone.clone();
-    let args = input.arguments;
-    let (from_tz, to_tz, ts) = match args.len() {
-        3 => Ok(args.three()?),
-        2 => {
-            let (to_tz, ts) = args.two()?;
-            Ok((lit(session_tz.to_string()), to_tz, ts))
-        }
-        _ => Err(PlanError::invalid(format!(
-            "convert_timezone takes 2 or 3 arguments, got {args:?}"
-        ))),
-    }?;
-    validate_convert_timezone_zone(&from_tz, input.function_context.schema)?;
-    validate_convert_timezone_zone(&to_tz, input.function_context.schema)?;
-    let (ts, _unit) = ntz_timestamp_and_unit(
-        ts,
-        &session_tz,
-        input.function_context.schema,
-        input.function_context.plan_config.ansi_mode,
-    )?;
-    let requires_scalar_evaluation =
-        [&from_tz, &to_tz, &ts]
-            .into_iter()
-            .try_fold(false, |found, argument| {
-                if found {
-                    PlanResult::Ok(true)
-                } else {
-                    Ok(expr_contains_python_udf(argument)?
-                        || expr_contains_spark_cast_to_variant(argument)?)
-                }
-            })?;
-
-    if requires_scalar_evaluation {
-        Ok(
-            ScalarUDF::from(ConvertTz::new(true).with_null_short_circuit())
-                .call(vec![from_tz, to_tz, ts]),
-        )
-    } else {
-        convert_tz(from_tz, to_tz, ts, true, true)
-    }
-}
-
-fn utc_ntz_timestamp_and_unit(
-    ts: Expr,
-    schema: &DFSchemaRef,
-    session_tz: &Arc<str>,
-    ansi_mode: bool,
-) -> PlanResult<(Expr, TimeUnit)> {
-    let (ts, unit) = match ts.get_type(schema)? {
-        DataType::Timestamp(unit, Some(_)) => (ts, unit),
-        DataType::Timestamp(unit, None) => {
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
-            (ts, unit)
-        }
-        DataType::Date32 | DataType::Date64 => {
-            let unit = TimeUnit::Microsecond;
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
-            (ts, unit)
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            let unit = TimeUnit::Microsecond;
-            let ts = ScalarUDF::from(Timestamp::try_new(
-                Some(session_tz.clone()),
-                ansi_mode,
-                false,
-            )?)
-            .call(vec![ts]);
-            (ts, unit)
-        }
-        x => {
-            return Err(PlanError::invalid(format!(
-                "invalid UTC NTZ timestamp type: {x:?}"
-            )));
-        }
-    };
-    let ts = cast(ts, DataType::Timestamp(unit, None));
-    Ok((ts, unit))
-}
-
-fn from_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let session_tz = input.function_context.plan_config.session_timezone.clone();
-    let (ts, to_tz) = input.arguments.two()?;
-    let (ts, unit) = utc_ntz_timestamp_and_unit(
-        ts,
-        input.function_context.schema,
-        &session_tz,
-        input.function_context.plan_config.ansi_mode,
-    )?;
-    let ts = convert_tz(lit("UTC"), to_tz, ts, false, false)?;
-    let ts = cast(
-        cast(ts, DataType::Int64),
-        DataType::Timestamp(unit, Some(Arc::from("UTC"))),
-    );
-    Ok(cast(ts, DataType::Timestamp(unit, Some(session_tz))))
-}
-
-fn to_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
-    let session_tz = input.function_context.plan_config.session_timezone.clone();
-    let (ts, from_tz) = input.arguments.two()?;
-    let (ts, unit) = utc_ntz_timestamp_and_unit(
-        ts,
-        input.function_context.schema,
-        &session_tz,
-        input.function_context.plan_config.ansi_mode,
-    )?;
-    let ts = convert_tz(from_tz, lit("UTC"), ts, false, false)?;
-    let ts = cast(
-        cast(ts, DataType::Int64),
-        DataType::Timestamp(unit, Some(Arc::from("UTC"))),
-    );
-    Ok(cast(ts, DataType::Timestamp(unit, Some(session_tz))))
-}
-
-fn make_timestamp_ltz(args: Vec<Expr>, session_tz: &Arc<str>, is_try: bool) -> PlanResult<Expr> {
-    let ntz_ts = if args.len() == 2 || args.len() == 6 {
-        ScalarUDF::from(MakeTimestampNtz::new(is_try)).call(args)
-    } else if args.len() == 3 || args.len() == 7 {
-        let mut args = args;
-        let from_tz = args
-            .pop()
-            .ok_or_else(|| PlanError::internal("missing timezone argument"))?;
-        let ntz_ts = ScalarUDF::from(MakeTimestampNtz::new(is_try)).call(args);
-        convert_tz(from_tz, lit(session_tz.to_string()), ntz_ts, true, false)?
-    } else {
-        return Err(PlanError::invalid(format!(
-            "{}make_timestamp_ltz requires 2, 3, 6 or 7 arguments, got {:?}",
-            if is_try { "try_" } else { "" },
-            args
-        )));
-    };
-    Ok(cast(
-        ntz_ts,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(session_tz.clone())),
-    ))
-}
-
-fn make_timestamp_ntz(args: Vec<Expr>, is_try: bool) -> PlanResult<Expr> {
-    if args.len() == 2 || args.len() == 6 {
-        Ok(ScalarUDF::from(MakeTimestampNtz::new(is_try)).call(args))
-    } else {
-        Err(PlanError::invalid(format!(
-            "{}make_timestamp_ntz requires 2 or 6 arguments, got {:?}",
-            if is_try { "try_" } else { "" },
-            args
-        )))
-    }
-}
-
-fn make_timestamp(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
-    let session_tz = &input.function_context.plan_config.session_timezone;
-    let mut args = input.arguments;
-    if args.len() == 1 {
-        args.push(lit(ScalarValue::Time64Microsecond(Some(0))));
-    }
-    match input.function_context.plan_config.default_timestamp_type {
-        DefaultTimestampType::TimestampLtz => make_timestamp_ltz(args, session_tz, is_try),
-        DefaultTimestampType::TimestampNtz => {
-            if args.len() == 3 || args.len() == 7 {
-                args.pop();
-            }
-            make_timestamp_ntz(args, is_try)
-        }
-    }
-}
-
 pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFunction)> {
     vec![
         (
@@ -1942,12 +1966,15 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ("add_months", F::custom(add_months)),
         ("add_years", F::custom(add_years)),
         ("convert_timezone", F::custom(convert_timezone)),
-        ("curdate", F::nullary(expr_fn::current_date)),
-        ("current_date", F::nullary(expr_fn::current_date)),
-        ("current_time", F::nullary(expr_fn::current_time)),
+        ("curdate", F::custom(current_date)),
+        ("current_date", F::custom(current_date)),
+        (
+            "current_time",
+            F::custom(|i| current_time_with_name(i, "current_time")),
+        ),
         (
             "current_timestamp",
-            F::custom(current_timestamp_microseconds),
+            F::custom(|i| current_timestamp(i, false)),
         ),
         ("current_timezone", F::custom(current_timezone)),
         ("date_add", F::custom(|i| dateadd(i, "date_add"))),
@@ -1988,38 +2015,35 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ),
         ("extract", F::custom(date_part)),
         ("from_unixtime", F::custom(from_unixtime)),
-        ("from_utc_timestamp", F::custom(from_utc_timestamp)),
+        (
+            "from_utc_timestamp",
+            F::custom(|i| utc_timestamp_convert(i, true)),
+        ),
         ("hour", F::custom(|i| session_date_part(i, "hour", "HOUR"))),
         (
             "last_day",
             F::custom(|i| date_udf(i, ScalarUDF::from(LastDay::new()), false)),
         ),
-        ("localtime", F::unknown("localtime")),
         (
-            "localtimestamp",
-            F::custom(current_localtimestamp_microseconds),
+            "localtime",
+            F::custom(|i| current_time_with_name(i, "localtime")),
         ),
-        ("make_date", F::ternary(make_date)),
+        ("localtimestamp", F::custom(|i| current_timestamp(i, true))),
+        ("make_date", F::custom(build_make_date)),
         ("make_dt_interval", F::udf(SparkMakeDtInterval::new())),
         ("make_interval", F::udf(SparkMakeInterval::new())),
         ("make_time", F::custom(build_make_time)),
         (
             "make_timestamp",
-            F::custom(|input| make_timestamp(input, false)),
+            F::custom(|i| build_make_timestamp_variant(i, MakeTimestampVariant::Default, false)),
         ),
         (
             "make_timestamp_ltz",
-            F::custom(|input| {
-                make_timestamp_ltz(
-                    input.arguments,
-                    &input.function_context.plan_config.session_timezone,
-                    false,
-                )
-            }),
+            F::custom(|i| build_make_timestamp_variant(i, MakeTimestampVariant::Ltz, false)),
         ),
         (
             "make_timestamp_ntz",
-            F::custom(|input| make_timestamp_ntz(input.arguments, false)),
+            F::custom(|i| build_make_timestamp_variant(i, MakeTimestampVariant::Ntz, false)),
         ),
         ("make_ym_interval", F::custom(build_make_ym_interval)),
         (
@@ -2036,7 +2060,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ),
         ("months_between", F::custom(months_between)),
         ("next_day", F::custom(next_day)),
-        ("now", F::custom(current_timestamp_microseconds)),
+        ("now", F::custom(|i| current_timestamp(i, false))),
         (
             "quarter",
             F::custom(|i| session_date_part(i, "quarter", "QUARTER")),
@@ -2120,58 +2144,70 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "timestampdiff",
             F::custom(|i| timestampdiff(i, "timestampdiff")),
         ),
-        ("to_date", F::custom(to_date)),
-        ("to_time", F::custom(to_time)),
-        ("try_to_date", F::unknown("try_to_date")),
-        ("try_to_time", F::custom(try_to_time)),
+        (
+            "to_date",
+            F::custom(|i| parse_temporal_with_try(i, ParseTemporalKind::Date, false)),
+        ),
+        ("to_time", F::custom(|i| time_with_try(i, false))),
         (
             "to_timestamp",
-            F::custom(|input| {
-                let timestamp_ntz = matches!(
-                    input.function_context.plan_config.default_timestamp_type,
-                    DefaultTimestampType::TimestampNtz
-                );
-                to_timestamp(input, timestamp_ntz)
+            F::custom(|i| {
+                let is_ltz = !i.function_context.plan_config.is_timestamp_ntz();
+                parse_temporal_with_try(i, ParseTemporalKind::Timestamp { is_ltz }, false)
             }),
         ),
         (
             "to_timestamp_ltz",
-            F::custom(|input| to_timestamp(input, false)),
+            F::custom(|i| {
+                parse_temporal_with_try(i, ParseTemporalKind::Timestamp { is_ltz: true }, false)
+            }),
         ),
         (
             "to_timestamp_ntz",
-            F::custom(|input| to_timestamp(input, true)),
+            F::custom(|i| {
+                parse_temporal_with_try(i, ParseTemporalKind::Timestamp { is_ltz: false }, false)
+            }),
         ),
-        ("to_unix_timestamp", F::custom(to_unix_timestamp)),
-        ("to_utc_timestamp", F::custom(to_utc_timestamp)),
+        (
+            "to_unix_timestamp",
+            F::custom(|i| {
+                if !(1..=2).contains(&i.arguments.len()) {
+                    Err(PlanError::invalid(
+                        "to_unix_timestamp requires 1 or 2 arguments",
+                    ))
+                } else {
+                    unix_timestamp_with_name(i, "to_unix_timestamp")
+                }
+            }),
+        ),
+        (
+            "to_utc_timestamp",
+            F::custom(|i| utc_timestamp_convert(i, false)),
+        ),
         ("trunc", F::custom(trunc)),
         ("try_make_interval", F::udf(SparkMakeInterval::new())),
         (
             "try_make_timestamp",
-            F::custom(|input| make_timestamp(input, true)),
+            F::custom(|i| build_make_timestamp_variant(i, MakeTimestampVariant::Default, true)),
         ),
         (
             "try_make_timestamp_ltz",
-            F::custom(|input| {
-                make_timestamp_ltz(
-                    input.arguments,
-                    &input.function_context.plan_config.session_timezone,
-                    true,
-                )
-            }),
+            F::custom(|i| build_make_timestamp_variant(i, MakeTimestampVariant::Ltz, true)),
         ),
         (
             "try_make_timestamp_ntz",
-            F::custom(|input| make_timestamp_ntz(input.arguments, true)),
+            F::custom(|i| build_make_timestamp_variant(i, MakeTimestampVariant::Ntz, true)),
         ),
         (
+            "try_to_date",
+            F::custom(|i| parse_temporal_with_try(i, ParseTemporalKind::Date, true)),
+        ),
+        ("try_to_time", F::custom(|i| time_with_try(i, true))),
+        (
             "try_to_timestamp",
-            F::custom(|input| {
-                let timestamp_ntz = matches!(
-                    input.function_context.plan_config.default_timestamp_type,
-                    DefaultTimestampType::TimestampNtz
-                );
-                try_to_timestamp(input, timestamp_ntz)
+            F::custom(|i| {
+                let is_ltz = !i.function_context.plan_config.is_timestamp_ntz();
+                parse_temporal_with_try(i, ParseTemporalKind::Timestamp { is_ltz }, true)
             }),
         ),
         ("unix_date", F::custom(unix_date)),
@@ -2196,7 +2232,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ),
         (
             "unix_timestamp",
-            F::custom(|input| unix_timestamp_with_name(input, "unix_timestamp")),
+            F::custom(|i| unix_timestamp_with_name(i, "unix_timestamp")),
         ),
         (
             "weekday",

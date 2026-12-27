@@ -14,14 +14,18 @@ use datafusion_common::utils::list_ndims;
 use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    TypeSignature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
 use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::metadata::{coerced_type_field, fields_have_same_logical_type};
-use sail_common_datafusion::type_coercion::binary_type_coercion::time_coercion;
+use sail_common_datafusion::metadata::{
+    coerce_nested_type, coerced_type_field, fields_have_same_logical_type,
+};
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    cast_forces_nullable, try_type_union_resolution,
+};
 use sail_common_datafusion::udf::relabel_columnar_to_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -39,12 +43,22 @@ impl Default for Concat {
 impl Concat {
     pub fn new() -> Self {
         Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![]), TypeSignature::VariadicAny],
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
+}
+
+fn is_atomic_temporal_or_interval(dt: &DataType) -> bool {
+    matches!(
+        unwrap_dictionary_and_ree(dt),
+        DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Duration(_)
+            | DataType::Interval(_)
+    )
 }
 
 impl ScalarUDFImpl for Concat {
@@ -73,7 +87,49 @@ impl ScalarUDFImpl for Concat {
             .collect::<Vec<_>>();
         let return_type = concat_return_type(&data_types)?;
         let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
-        Ok(Arc::new(Field::new(self.name(), return_type, nullable)))
+        let target = Field::new(self.name(), return_type, nullable);
+        if matches!(target.data_type(), DataType::List(_)) {
+            let sources: Vec<&Field> = args.arg_fields.iter().map(AsRef::as_ref).collect();
+            return Ok(Arc::new(coerced_type_field(&target, &sources)?));
+        }
+        Ok(Arc::new(target))
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if arg_types.is_empty() {
+            return Ok(vec![]);
+        }
+        let return_type = concat_return_type(arg_types)?;
+        if matches!(return_type, DataType::List(_)) {
+            let target_dims = list_ndims(&return_type);
+            return Ok(arg_types
+                .iter()
+                .map(|dt| match dt {
+                    DataType::List(field)
+                        if !field.data_type().equals_datatype(&DataType::Null)
+                            && list_ndims(dt) == target_dims =>
+                    {
+                        return_type.clone()
+                    }
+                    _ => dt.clone(),
+                })
+                .collect());
+        }
+        if matches!(return_type, DataType::Binary | DataType::LargeBinary) {
+            return Ok(arg_types.to_vec());
+        }
+        // Coerce temporal/interval arguments to the output string type so
+        // SparkCast formats them using session-timezone-aware Spark formatting.
+        Ok(arg_types
+            .iter()
+            .map(|dt| {
+                if is_atomic_temporal_or_interval(dt) {
+                    return_type.clone()
+                } else {
+                    dt.clone()
+                }
+            })
+            .collect())
     }
 
     /// Plan-time simplifications that mirror Spark's `concat` semantics.
@@ -267,30 +323,11 @@ fn cast_columnar_values(
 ) -> Result<Vec<ColumnarValue>> {
     values
         .into_iter()
-        .map(|value| {
-            let is_timestamp = matches!(value.data_type(), DataType::Timestamp(_, _));
-            match spark_format_float(value) {
-                ColumnarValue::Scalar(scalar) => {
-                    let casted = scalar.cast_to(target_type)?;
-                    if is_timestamp {
-                        Ok(ColumnarValue::Scalar(spark_format_timestamp_scalar(
-                            casted,
-                        )?))
-                    } else {
-                        Ok(ColumnarValue::Scalar(casted))
-                    }
-                }
-                ColumnarValue::Array(array) => {
-                    let cast_array = cast(&array, target_type)?;
-                    if is_timestamp {
-                        Ok(ColumnarValue::Array(spark_format_timestamp_array(
-                            cast_array,
-                        )?))
-                    } else {
-                        Ok(ColumnarValue::Array(cast_array))
-                    }
-                }
+        .map(|value| match spark_format_float(value) {
+            ColumnarValue::Scalar(scalar) => {
+                Ok(ColumnarValue::Scalar(scalar.cast_to(target_type)?))
             }
+            ColumnarValue::Array(array) => Ok(ColumnarValue::Array(cast(&array, target_type)?)),
         })
         .collect()
 }
@@ -328,52 +365,6 @@ fn spark_format_float(value: ColumnarValue) -> ColumnarValue {
         },
         other => other,
     }
-}
-
-/// Arrow formats timestamps as ISO 8601 (e.g. "2024-01-15T12:00:00Z" or
-/// "2024-01-15 12:00:00+08:00"). Spark uses a space separator and no timezone
-/// suffix (e.g. "2024-01-15 12:00:00").
-fn spark_format_timestamp_str(s: &str) -> String {
-    // Strip the timezone suffix (Z, +HH:MM, -HH:MM) that starts after the seconds
-    // part. "YYYY-MM-DD HH:MM:SS" is 19 chars, so search from position 19 to avoid
-    // matching the '-' in the date portion. The cutoff is the same on `s` as on the
-    // 'T'-replaced string (the 'T' is at index 10, before 19), so we slice first and
-    // replace once — a single allocation instead of replace-then-slice.
-    let end = s
-        .char_indices()
-        .skip_while(|(i, _)| *i < 19)
-        .find(|(_, c)| matches!(c, 'Z' | '+' | '-'))
-        .map_or(s.len(), |(i, _)| i);
-    s[..end].replace('T', " ")
-}
-
-fn spark_format_timestamp_scalar(scalar: ScalarValue) -> Result<ScalarValue> {
-    match scalar {
-        ScalarValue::Utf8(Some(s)) => Ok(ScalarValue::Utf8(Some(spark_format_timestamp_str(&s)))),
-        ScalarValue::LargeUtf8(Some(s)) => {
-            Ok(ScalarValue::LargeUtf8(Some(spark_format_timestamp_str(&s))))
-        }
-        other => Ok(other),
-    }
-}
-
-fn spark_format_timestamp_array(
-    array: Arc<dyn datafusion::arrow::array::Array>,
-) -> Result<Arc<dyn datafusion::arrow::array::Array>> {
-    use datafusion::arrow::array::Array;
-    let string_array = array
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
-                "expected StringArray after timestamp cast".to_string(),
-            )
-        })?;
-    let result: StringArray = string_array
-        .iter()
-        .map(|opt| opt.map(spark_format_timestamp_str))
-        .collect();
-    Ok(Arc::new(result))
 }
 
 /// Cast list arrays to the target list type.
@@ -452,10 +443,13 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
     {
         let mut expr_type: Option<DataType> = None;
         let mut max_dims = 0;
+        let mut has_null_list = false;
         for arg_type in arg_types {
             match arg_type {
                 DataType::List(field) => {
-                    if !field.data_type().equals_datatype(&DataType::Null) {
+                    if field.data_type().equals_datatype(&DataType::Null) {
+                        has_null_list |= field.is_nullable();
+                    } else {
                         let dims = list_ndims(arg_type);
                         expr_type = Some(match max_dims.cmp(&dims) {
                             Ordering::Greater => expr_type.unwrap_or_else(|| arg_type.clone()),
@@ -486,9 +480,17 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
         }
         // All arrays had Null element type (e.g. array() + array()) — keep as List(Null)
         match expr_type {
+            Some(DataType::List(field)) if has_null_list && !field.is_nullable() => Ok(
+                DataType::List(Arc::new(field.as_ref().clone().with_nullable(true))),
+            ),
             Some(expr_type) => Ok(expr_type),
             None => match arg_types.first() {
-                Some(first) => normalize_list_type(first),
+                Some(first) => match normalize_list_type(first)? {
+                    DataType::List(field) if has_null_list && !field.is_nullable() => Ok(
+                        DataType::List(Arc::new(field.as_ref().clone().with_nullable(true))),
+                    ),
+                    other => Ok(other),
+                },
                 None => Ok(DataType::Utf8),
             },
         }
@@ -525,26 +527,27 @@ fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
 fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
     match (left, right) {
         (DataType::List(left), DataType::List(right)) => {
-            let Some(data_type) = merge_list_types(left.data_type(), right.data_type())?
-                .or_else(|| {
-                    // Leaf list item types may only differ by field/nullability metadata.
-                    left.data_type()
-                        .equals_datatype(right.data_type())
-                        .then(|| left.data_type().clone())
-                })
-                .or_else(|| time_coercion(left.data_type(), right.data_type()))
-            else {
+            let Some(data_type) = merge_list_types(left.data_type(), right.data_type())? else {
                 return Ok(None);
             };
-            let target = Field::new(
-                left.name(),
-                data_type,
-                left.is_nullable() || right.is_nullable(),
-            );
+            let nullable = left.is_nullable()
+                || right.is_nullable()
+                || cast_forces_nullable(left.data_type(), &data_type)
+                || cast_forces_nullable(right.data_type(), &data_type);
+            let target = Field::new(left.name(), data_type, nullable);
             let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
             Ok(Some(DataType::List(Arc::new(merged))))
         }
-        _ if left.equals_datatype(right) => Ok(Some(left.clone())),
-        _ => Ok(time_coercion(left, right)),
+        (DataType::Null, other) | (other, DataType::Null) => Ok(Some(other.clone())),
+        _ if left.equals_datatype(right) => {
+            Ok(Some(coerce_nested_type(left.clone(), &[left, right])?))
+        }
+        _ => match try_type_union_resolution(&[left.clone(), right.clone()]) {
+            Ok(coerced) => match coerced.first() {
+                Some(common) => Ok(Some(coerce_nested_type(common.clone(), &[left, right])?)),
+                None => Ok(None),
+            },
+            Err(_) => Ok(None),
+        },
     }
 }

@@ -248,6 +248,35 @@ Feature: TIME data type support
         | t       |
         | time(6) |
         | time(6) |
+
+  Rule: TIME interval addition and subtraction
+
+    @spark-4.1
+    Scenario: TIME +/- DayTimeInterval widens precision, returns NULL in try_add/try_subtract on overflow, and subtracts in nanoseconds
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          TIME '10:00:00' + INTERVAL '02:30' HOUR TO MINUTE AS t_add,
+          TIME '10:00:00.123456789' - INTERVAL '1' SECOND AS t9_sub,
+          try_add(TIME '23:00:00', INTERVAL '2' HOUR) AS try_ovf,
+          try_subtract(TIME '01:00:00', INTERVAL '2' HOUR) AS try_und,
+          TIME '00:00:01.000000400' - TIME '00:00:00.000000900' AS sub_ns_trunc,
+          '14:30:00.123456789' - TIME '14:30:00.000000000' AS str_sub_t6
+        """
+      Then query result
+        | t_add    | t9_sub             | try_ovf | try_und | sub_ns_trunc                              | str_sub_t6                                |
+        | 12:30:00 | 09:59:59.123456789 | NULL    | NULL    | INTERVAL '00:00:00.999999' HOUR TO SECOND | INTERVAL '00:00:00.123456' HOUR TO SECOND |
+
+    @spark-4.1
+    Scenario: TIME + DayTimeInterval outside [00:00:00, 24:00:00) raises DATETIME_OVERFLOW even when ANSI is false
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT TIME '23:00:00' + INTERVAL '2' HOUR
+        """
+      Then query error (?i)DATETIME_OVERFLOW
       When query
         """
         SELECT typeof(c) AS t FROM VALUES (CAST(TIME '01:02:03' AS TIME(3))), (TIME '01:02:03.1234567') AS v(c)
@@ -268,3 +297,32 @@ Feature: TIME data type support
         | t       |
         | time(6) |
         | time(6) |
+
+  Rule: TIME interval addition and subtraction
+
+    @spark-4.1
+    Scenario: TIME +/- DayTimeInterval widens precision, returns NULL in try_add/try_subtract on overflow, and subtracts in nanoseconds
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          TIME '10:00:00' + INTERVAL '02:30' HOUR TO MINUTE AS t_add,
+          TIME '10:00:00.123456789' - INTERVAL '1' SECOND AS t9_sub,
+          try_add(TIME '23:00:00', INTERVAL '2' HOUR) AS try_ovf,
+          try_subtract(TIME '01:00:00', INTERVAL '2' HOUR) AS try_und,
+          TIME '00:00:01.000000400' - TIME '00:00:00.000000900' AS sub_ns_trunc,
+          '14:30:00.123456789' - TIME '14:30:00.000000000' AS str_sub_t6
+        """
+      Then query result
+        | t_add    | t9_sub             | try_ovf | try_und | sub_ns_trunc                              | str_sub_t6                                |
+        | 12:30:00 | 09:59:59.123456789 | NULL    | NULL    | INTERVAL '00:00:00.999999' HOUR TO SECOND | INTERVAL '00:00:00.123456' HOUR TO SECOND |
+
+    @spark-4.1
+    Scenario: TIME + DayTimeInterval outside [00:00:00, 24:00:00) raises DATETIME_OVERFLOW even when ANSI is false
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT TIME '23:00:00' + INTERVAL '2' HOUR
+        """
+      Then query error (?i)DATETIME_OVERFLOW

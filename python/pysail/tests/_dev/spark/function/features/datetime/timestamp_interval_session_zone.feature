@@ -407,11 +407,12 @@ Feature: TIMESTAMP interval arithmetic uses the session time zone
       """
       SELECT
         unix_seconds(timestamp_seconds(8500000000000) + INTERVAL '1' MONTH) AS wide_utc_add_month,
-        TIME '10:00:00.123456789' - '10:00:00.000000999' AS ns_time_sub_str
+        TIME '10:00:00.123456789' - '10:00:00.000000999' AS ns_time_sub_str,
+        TIME '14:30:00' - '14:00:00' AS s_time_sub_str
       """
     Then query result
-      | wide_utc_add_month | ns_time_sub_str                            |
-      | 8500002592000      | INTERVAL '00:00:00.123455' HOUR TO SECOND  |
+      | wide_utc_add_month | ns_time_sub_str                            | s_time_sub_str                      |
+      | 8500002592000      | INTERVAL '00:00:00.123455' HOUR TO SECOND  | INTERVAL '00:30:00' HOUR TO SECOND  |
 
   Scenario Outline: DATE overflow raises DATETIME_OVERFLOW regardless of ANSI mode: <case>
     Given config spark.sql.ansi.enabled = false

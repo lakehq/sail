@@ -21,7 +21,7 @@ use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
 use sail_plan::config::PlanConfig;
-use sail_plan::resolve_and_execute_plan;
+use sail_plan::resolve_and_execute_plan_with_config;
 use sail_session::session_manager::SessionManager;
 use sail_session::shutdown;
 use sail_session::unified_planner::Planner;
@@ -85,36 +85,37 @@ impl SailFlightSqlService {
             )
             .await
             .map_err(|e| Status::internal(format!("session error: {e}")))?;
-        // Flight has no Spark session time zone: it is the DataFusion time zone, which
-        // `SET timezone` sets, so that the resolver and the optimizer cannot disagree on it.
-        let time_zone = ctx
-            .state_ref()
-            .read()
-            .config()
-            .options()
-            .execution
-            .time_zone
-            .clone();
-        let config = match time_zone {
-            Some(time_zone) => Arc::new(
-                (*config)
-                    .clone()
-                    .with_session_timezone(time_zone.as_str())
-                    .map_err(|e| Status::internal(format!("plan config error: {e}")))?,
-            ),
-            None => config,
+        // Flight has no Spark session config store: propagate both the DataFusion time zone
+        // (set via `SET timezone`) and ANSI mode so resolver, optimizer, and execution agree.
+        let (time_zone, enable_ansi_mode) = {
+            let state_ref = ctx.state_ref();
+            let state = state_ref.read();
+            let execution = &state.config().options().execution;
+            (execution.time_zone.clone(), execution.enable_ansi_mode)
         };
-        let plan = match Planner::from_context(&ctx).as_ref() {
+        let mut plan_config = (*config).clone();
+        plan_config.ansi_mode = enable_ansi_mode;
+        if let Some(time_zone) = time_zone {
+            plan_config = plan_config
+                .with_session_timezone(time_zone.as_str())
+                .map_err(|e| Status::invalid_argument(format!("time zone error: {e}")))?;
+        }
+        let config = Arc::new(plan_config);
+        let (plan, session_config) = match Planner::from_context(&ctx).as_ref() {
             Planner::Legacy => {
-                resolve_and_execute_plan(&ctx, config, plan)
-                    .await
-                    .map_err(|e| Status::internal(format!("plan error: {e}")))?
-                    .0
+                let (plan, _, session_config) =
+                    resolve_and_execute_plan_with_config(&ctx, config, plan)
+                        .await
+                        .map_err(|e| Status::internal(format!("plan error: {e}")))?;
+                (plan, Some(session_config))
             }
-            Planner::Unified(unified) => unified
-                .build_physical_plan(&ctx, &plan)
-                .await
-                .map_err(|e| Status::internal(format!("plan error: {e}")))?,
+            Planner::Unified(unified) => (
+                unified
+                    .build_physical_plan(&ctx, &plan)
+                    .await
+                    .map_err(|e| Status::internal(format!("plan error: {e}")))?,
+                None,
+            ),
         };
         let schema = plan.schema();
         let service = ctx
@@ -125,7 +126,7 @@ impl SailFlightSqlService {
             .map_err(|e| Status::internal(format!("session not found: {e}")))?;
         let stream = service
             .runner()
-            .execute(&ctx, plan)
+            .execute_with_config(&ctx, plan, session_config)
             .await
             .map_err(|e| Status::internal(format!("execution error: {e}")))?;
 

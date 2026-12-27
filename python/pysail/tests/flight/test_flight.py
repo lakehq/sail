@@ -207,3 +207,29 @@ def test_flight_multiple_cursors(flight_connection):
 
     cur1.close()
     cur2.close()
+
+
+def test_flight_timezone_ansi_and_similar_to(flight_connection):
+    """Test timezone, ANSI mode, and SIMILAR TO coercion via Flight SQL."""
+    cur = flight_connection.cursor()
+    try:
+        # 1. Timezone propagation.
+        cur.execute("SET TIME ZONE 'Asia/Tokyo'")
+        cur.execute("SELECT current_timezone(), CAST(timestamp_micros(0) AS STRING)")
+        assert cur.fetchall() == [("Asia/Tokyo", "1970-01-01 09:00:00")]
+
+        # 2. SIMILAR TO coercion (string matches, incompatible Int32/Utf8 raises planning error).
+        cur.execute("SELECT '1' SIMILAR TO '1'")
+        assert cur.fetchall() == [(True,)]
+        with pytest.raises(
+            (adbc_driver_manager.ProgrammingError, adbc_driver_manager.InternalError),
+            match="SIMILAR TO",
+        ):
+            cur.execute("SELECT 1 SIMILAR TO '1'")
+
+        # 3. Flight SQL propagates datafusion.execution.enable_ansi_mode = false to PlanConfig.
+        cur.execute("SET datafusion.execution.enable_ansi_mode = false")
+        cur.execute("SELECT CAST('bad' AS INT)")
+        assert cur.fetchall() == [(None,)]
+    finally:
+        cur.close()

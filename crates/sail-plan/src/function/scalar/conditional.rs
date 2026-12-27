@@ -1,26 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
-use arrow::datatypes::{DataType, TimeUnit};
+use arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
-use sail_common_datafusion::metadata::{type_metadata, widen_mixed_time_arguments};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{
+    cast_with_type_metadata, type_metadata, widen_mixed_time_arguments,
+};
 use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
-use sail_function::scalar::conversion::to_string::ToUtf8;
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
-};
 
 fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
@@ -42,8 +37,7 @@ fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             }
         }
     }
-    let branch_values = coerce_date_timestamp_values(branch_values, &function_context)?;
-    let branch_values = coerce_string_temporal_values(branch_values, &function_context)?;
+    let branch_values = coerce_non_ansi_string_temporal_values(branch_values, &function_context)?;
     let mut values = branch_values.into_iter();
     let when_then_expr = conditions
         .into_iter()
@@ -63,8 +57,9 @@ fn if_expr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let (when_expr, then_expr, else_expr) = arguments.three()?;
-    let values = coerce_date_timestamp_values(vec![then_expr, else_expr], &function_context)?;
-    let (then_expr, else_expr) = coerce_string_temporal_values(values, &function_context)?.two()?;
+    let (then_expr, else_expr) =
+        coerce_non_ansi_string_temporal_values(vec![then_expr, else_expr], &function_context)?
+            .two()?;
     Ok(expr::Expr::Case(expr::Case {
         expr: None,
         when_then_expr: vec![(Box::new(when_expr), Box::new(then_expr))],
@@ -86,8 +81,7 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         arguments.into_iter().filter(|x| !is_null(x)).collect()
     };
-    let arguments = coerce_date_timestamp_values(arguments, &function_context)?;
-    let arguments = coerce_string_temporal_values(arguments, &function_context)?;
+    let arguments = coerce_non_ansi_string_temporal_values(arguments, &function_context)?;
     let arguments = widen_mixed_time_arguments(arguments, function_context.schema);
     Ok(ScalarUDF::from(CoalesceFunc::new()).call(arguments))
 }
@@ -121,41 +115,23 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
     let (left, right) = arguments.two()?;
     let schema = function_context.schema;
-    let (_, left_field) = left.to_field(schema)?;
-    let left_type = left_field.data_type().clone();
-    // The first argument is evaluated twice, so a volatile one keeps the native function.
-    // TODO: The native function returns the common type rather than the first argument's type.
     if left.is_volatile() {
         let (left, right) = widen_mixed_time_arguments(vec![left, right], schema).two()?;
         return Ok(nullif_preserving_metadata(left, right));
     }
-    let timezone = &function_context.plan_config.session_timezone;
-    // The native function returns the common type of the arguments, which is the type of the
-    // first argument here. Unlike a CASE expression, it is always nullable, as in Spark.
+    let (_, left_field) = left.to_field(schema)?;
+    let left_type = left_field.data_type().clone();
     let right_type = right.get_type(schema)?;
     if right_type == left_type || right_type.is_null() {
         return Ok(nullif_preserving_metadata(left, right));
     }
-    // Like Spark's comparison, a DATE compares to a TIMESTAMP at the start of its day in the
-    // session time zone, and a TIMESTAMP_NTZ compares to a TIMESTAMP in the session time zone.
-    // Other values compare as they are, without a time zone.
-    let (left_value, right_value) =
-        coerce_date_timestamp_values(vec![left.clone(), right], &function_context)?.two()?;
-    let left_value_type = left_value.get_type(schema)?;
-    let right_value_type = right_value.get_type(schema)?;
-    let condition = if is_timestamp_ntz_mix(&[left_value_type.clone(), right_value_type.clone()]) {
-        cast_to_session_timestamp(left_value, &left_value_type, timezone).eq(
-            cast_to_session_timestamp(right_value, &right_value_type, timezone),
-        )
-    } else {
-        left_value.eq(right_value)
+    let left_type_meta = type_metadata(&FieldMetadata::new_from_field(&left_field));
+    let null_metadata = (!left_type_meta.is_empty()).then_some(left_type_meta);
+    let null_expr = match ScalarValue::try_from(&left_type) {
+        Ok(null_scalar) => expr::Expr::Literal(null_scalar, null_metadata),
+        Err(_) => cast_with_type_metadata(lit(ScalarValue::Null), left_field.as_ref()),
     };
-    let left_meta = type_metadata(&FieldMetadata::new_from_field(&left_field));
-    let null_lit = expr::Expr::Literal(
-        ScalarValue::try_from(&left_type)?,
-        (!left_meta.is_empty()).then_some(left_meta),
-    );
-    Ok(when(condition, null_lit).otherwise(left)?)
+    Ok(when(left.clone().eq(right), null_expr).otherwise(left)?)
 }
 
 /// Spark defines `nvl` (and its alias `ifnull`) as `coalesce` with two arguments.
@@ -171,167 +147,48 @@ fn nvl(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     })
 }
 
-/// Casts DATE values to TIMESTAMP if other values are timestamps without string values.
-///
-/// Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever
-/// zone labels the other values, but the common type of DATE and TIMESTAMP in type coercion
-/// does not keep the time zone. The other values are cast to TIMESTAMP in the session time zone
-/// as well, so that the common type is TIMESTAMP in the session time zone.
-// TODO: Cast DATE values nested in arrays, maps, and structs as well.
-fn coerce_date_timestamp_values(
-    values: Vec<expr::Expr>,
+/// In non-ANSI mode, Spark coerces mixed string and date/timestamp branches to `STRING`
+/// (whereas `type_union_resolution` always widens string to temporal).
+fn coerce_non_ansi_string_temporal_values(
+    arguments: Vec<expr::Expr>,
     function_context: &FunctionContextInput<'_>,
 ) -> PlanResult<Vec<expr::Expr>> {
-    let data_types = values
-        .iter()
-        .map(|value| value.get_type(function_context.schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    if data_types.iter().any(is_string_type) || !data_types.iter().any(is_date_type) {
-        return Ok(values);
+    if function_context.plan_config.ansi_mode {
+        return Ok(arguments);
     }
-    let local = if data_types
+    let data_types = arguments
         .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
-        true
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
-        false
-    } else {
-        return Ok(values);
-    };
-    let timezone = &function_context.plan_config.session_timezone;
-    Ok(values
+        .map(|arg| arg.get_type(function_context.schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !data_types.iter().any(is_string_type) || !data_types.iter().any(is_temporal_type) {
+        return Ok(arguments);
+    }
+    Ok(arguments
         .into_iter()
         .zip(data_types)
-        .map(|(value, data_type)| {
-            let (value, data_type) = if is_date_type(&data_type) {
-                let data_type = DataType::Timestamp(TimeUnit::Microsecond, None);
-                (cast(value, data_type.clone()), data_type)
+        .map(|(arg, data_type)| {
+            if is_temporal_type(&data_type) {
+                cast(arg, DataType::Utf8)
             } else {
-                (value, data_type)
-            };
-            if local {
-                cast_to_session_timestamp(value, &data_type, timezone)
-            } else {
-                value
+                arg
             }
         })
         .collect())
 }
 
-fn coerce_string_temporal_values(
-    arguments: Vec<expr::Expr>,
-    function_context: &FunctionContextInput<'_>,
-) -> PlanResult<Vec<expr::Expr>> {
-    let data_types = arguments
-        .iter()
-        .map(|arg| arg.get_type(function_context.schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    let has_string = data_types.iter().any(is_string_type);
-    let temporal_type =
-        common_temporal_type(&data_types, &function_context.plan_config.session_timezone);
-    let arguments = if has_string {
-        if let Some(temporal_type) = temporal_type {
-            if function_context.plan_config.ansi_mode {
-                arguments
-                    .into_iter()
-                    .zip(data_types.iter())
-                    .map(|(arg, data_type)| coerce_to_temporal(arg, data_type, &temporal_type))
-                    .collect::<PlanResult<Vec<_>>>()?
-            } else {
-                arguments
-                    .into_iter()
-                    .zip(data_types)
-                    .map(|(arg, data_type)| {
-                        if is_temporal_type(&data_type) {
-                            ScalarUDF::from(ToUtf8::new().with_timezone(Some(
-                                function_context.plan_config.session_timezone.clone(),
-                            )))
-                            .call(vec![arg])
-                        } else {
-                            arg
-                        }
-                    })
-                    .collect()
-            }
-        } else {
-            arguments
-        }
-    } else {
-        coerce_timestamp_ntz_values(
-            arguments,
-            function_context.schema,
-            &function_context.plan_config.session_timezone,
-        )?
-    };
-    Ok(arguments)
-}
-
-fn coerce_to_temporal(
-    arg: expr::Expr,
-    data_type: &DataType,
-    target_type: &DataType,
-) -> PlanResult<expr::Expr> {
-    if data_type == target_type {
-        return Ok(arg);
-    }
-    if is_string_type(data_type) {
-        match target_type {
-            DataType::Date32 => Ok(ScalarUDF::from(Date::new(false)).call(vec![arg])),
-            // This is only reached when ANSI mode requires a temporal common type.
-            DataType::Timestamp(_, timezone) => {
-                Ok(
-                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), true, false)?)
-                        .call(vec![arg]),
-                )
-            }
-            _ => Ok(cast(arg, target_type.clone())),
-        }
-    } else if is_temporal_type(data_type) {
-        Ok(cast(arg, target_type.clone()))
-    } else {
-        Ok(arg)
-    }
-}
-
-fn common_temporal_type(data_types: &[DataType], session_timezone: &Arc<str>) -> Option<DataType> {
-    if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
-        Some(DataType::Timestamp(
-            TimeUnit::Microsecond,
-            Some(Arc::clone(session_timezone)),
-        ))
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
-        Some(DataType::Timestamp(TimeUnit::Microsecond, None))
-    } else {
-        data_types
-            .iter()
-            .any(is_date_type)
-            .then_some(DataType::Date32)
-    }
-}
-
 fn is_string_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
+    unwrap_dictionary_and_ree(data_type).is_string()
 }
 
 fn is_temporal_type(data_type: &DataType) -> bool {
-    is_date_type(data_type) || matches!(data_type, DataType::Timestamp(_, _))
-}
-
-fn is_date_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Date32 | DataType::Date64)
+    matches!(
+        unwrap_dictionary_and_ree(data_type),
+        DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
+    )
 }
 
 pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, ScalarFunction)> {

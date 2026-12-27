@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use datafusion::common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{DFSchema, Result, ScalarValue};
-use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Volatility};
+use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator};
 use sail_common::spec;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_python_udf::udf::expr_contains_python_udf;
 
 use crate::error::PlanResult;
+use crate::function::common::expr_contains_cast;
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::PlanRewriter;
@@ -34,7 +34,13 @@ impl PlanResolver<'_> {
             .resolve_expressions_with_missing_inputs(vec![condition], input, state)
             .await?;
         let (input, predicate) = self.rewrite_partition_expressions(input, predicate, state)?;
-        let predicate = simplify_in_predicate(predicate.one()?, input.schema())?;
+        let predicate = predicate.one()?;
+        let predicate = if contains_in_subquery(&predicate)? {
+            let options = self.query_config_options()?;
+            simplify_in_predicate(predicate, input.schema(), &options)?
+        } else {
+            predicate
+        };
         let mut rewriter = ExistsRewriter::new_from_plan(input, state);
         let predicate = rewrite_filter_in(predicate, true, &mut rewriter)?;
         let filter =
@@ -43,50 +49,39 @@ impl PlanResolver<'_> {
     }
 }
 
-fn fold_constant(expr: &Expr, schema: &DFSchema) -> Result<Option<ScalarValue>> {
+fn fold_constant(
+    expr: &Expr,
+    schema: &DFSchema,
+    options: &Arc<ConfigOptions>,
+) -> Result<Option<ScalarValue>> {
     if let Expr::Literal(value, _) = expr {
         return Ok(Some(value.clone()));
     }
-    // Spark also folds null checks when the input schema proves the result.
+    // Spark also folds null checks when the input schema proves the result,
+    // except when the child contains a raw `Expr::Cast` whose Spark-semantic
+    // nullability is only established once `TypeCoercion` lowers casts to `SparkCast`.
     if let Expr::IsNotNull(child) | Expr::IsNull(child) = expr
         && !child.nullable(schema)?
+        && !expr_contains_cast(child)?
     {
         return Ok(Some(ScalarValue::Boolean(Some(matches!(
             expr,
             Expr::IsNotNull(_)
         )))));
     }
-    // Only evaluate constants that are independent of the input and session.
-    if expr.exists(|node| {
-        Ok(match node {
-            Expr::ScalarFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            Expr::HigherOrderFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            Expr::Column(_)
-            | Expr::OuterReferenceColumn(..)
-            | Expr::ScalarVariable(..)
-            | Expr::InSubquery(_)
-            | Expr::ScalarSubquery(_)
-            | Expr::Exists(_)
-            | Expr::SetComparison(_)
-            | Expr::Placeholder(_) => true,
-            _ => false,
-        })
-    })? || expr_contains_python_udf(expr)?
-    {
-        return Ok(None);
-    }
-    Ok(LiteralEvaluator::new().evaluate(expr).ok())
+    PlanResolver::try_fold_constant_expr(expr, schema, options, false)
 }
 
 /// Spark simplifies Boolean identities before lowering predicate subqueries.
-fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+fn simplify_in_predicate(
+    expr: Expr,
+    schema: &DFSchema,
+    options: &Arc<ConfigOptions>,
+) -> Result<Expr> {
     let is_boolean = |expr: &Expr| {
         expr.get_type(schema)
             .is_ok_and(|ty| ty == DataType::Boolean)
     };
-    if !contains_in_subquery(&expr)? {
-        return Ok(expr);
-    }
     Ok(expr
         .transform_up(|expr| {
             // Predicate aliases only name the result. Remove them before comparing
@@ -108,7 +103,7 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                     for (constant, child) in [(right, left), (left, right)] {
                         if is_boolean(child)
                             && let Some(ScalarValue::Boolean(Some(value))) =
-                                fold_constant(constant, schema)?
+                                fold_constant(constant, schema, options)?
                         {
                             let child = *child.clone();
                             let negated = value == (*op == Operator::NotEq);
@@ -126,7 +121,7 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                     let mut branches = Vec::new();
                     let mut fallback = case.else_expr.as_deref();
                     for (condition, value) in &case.when_then_expr {
-                        match fold_constant(condition, schema)? {
+                        match fold_constant(condition, schema, options)? {
                             Some(ScalarValue::Boolean(Some(true))) => {
                                 if branches.is_empty() {
                                     fallback = Some(value);
@@ -178,7 +173,8 @@ fn simplify_in_predicate(expr: Expr, schema: &DFSchema) -> Result<Expr> {
                 Expr::ScalarFunction(f) if f.func.inner().is::<CoalesceFunc>() => {
                     let mut remaining = None;
                     for arg in &f.args {
-                        if fold_constant(arg, schema)?.is_some_and(|value| value.is_null()) {
+                        if fold_constant(arg, schema, options)?.is_some_and(|value| value.is_null())
+                        {
                             continue;
                         }
                         if remaining.replace(arg).is_some() {

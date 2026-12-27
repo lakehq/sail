@@ -129,7 +129,7 @@ impl PlanResolver<'_> {
         use datafusion::functions_aggregate::expr_fn::count;
         use datafusion_common::Column;
         use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, lit};
-        use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
+        use sail_common_datafusion::literal::LiteralValue;
         use sail_function::aggregate::first_last::first_value;
         use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
         use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
@@ -163,37 +163,31 @@ impl PlanResolver<'_> {
         }
         let mut limited = false;
         if let LogicalPlan::Limit(limit) = &query {
-            let evaluator = LiteralEvaluator::new();
-            let skip = limit
-                .skip
-                .as_ref()
-                .map(|expr| {
-                    evaluator
-                        .evaluate(expr)
-                        .and_then(|value| LiteralValue(&value).try_to_i64())
-                })
-                .transpose()?
-                .unwrap_or(0);
-            let fetch = limit
-                .fetch
-                .as_ref()
-                .map(|expr| {
-                    evaluator
-                        .evaluate(expr)
-                        .and_then(|value| LiteralValue(&value).try_to_i64())
-                })
-                .transpose()?;
-            if skip == 0 && fetch == Some(0) {
-                return Ok(expr_fn::scalar_subquery(Arc::new(
-                    LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
-                        produce_one_row: false,
-                        schema: Arc::clone(query.schema()),
-                    }),
-                )));
-            }
-            if skip == 0 && fetch == Some(1) {
-                limited = true;
-                query = Arc::unwrap_or_clone(limit.input.clone());
+            let skip = match limit.skip.as_deref() {
+                None => Some(0_i64),
+                Some(Expr::Literal(value, _)) => Some(LiteralValue(value).try_to_i64()?),
+                Some(_) => None,
+            };
+            let fetch = match limit.fetch.as_deref() {
+                None => Some(None),
+                Some(Expr::Literal(value, _)) => Some(Some(LiteralValue(value).try_to_i64()?)),
+                Some(_) => None,
+            };
+            if let (Some(skip), Some(fetch)) = (skip, fetch) {
+                if skip == 0 && fetch == Some(0) {
+                    return Ok(expr_fn::scalar_subquery(Arc::new(
+                        LogicalPlan::EmptyRelation(datafusion_expr::EmptyRelation {
+                            produce_one_row: false,
+                            schema: Arc::clone(query.schema()),
+                        }),
+                    )));
+                }
+                if skip == 0 && fetch == Some(1) {
+                    limited = true;
+                    query = Arc::unwrap_or_clone(limit.input.clone());
+                } else {
+                    return Ok(expr_fn::scalar_subquery(Arc::new(query)));
+                }
             } else {
                 return Ok(expr_fn::scalar_subquery(Arc::new(query)));
             }

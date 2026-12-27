@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{
-    DataType, Field as ArrowField, Fields, Schema as ArrowSchema, SchemaRef,
-};
+use datafusion::arrow::datatypes::{Field as ArrowField, Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
@@ -406,16 +404,22 @@ impl LakeSource for IcebergLakeSource {
 
     /// A branch read follows the branch. A ref can name a tag, which is a version.
     fn selects_table_version(&self, options: &[(String, String)]) -> bool {
-        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
-            items: options.to_vec(),
-        }])
+        IcebergReadOptions::resolve_option_layers(normalize_timestamp_as_of_layers(
+            vec![OptionLayer::OptionList {
+                items: options.to_vec(),
+            }],
+            &sail_common::datetime::SparkTimeZone::UTC,
+        ))
         .is_ok_and(|resolved| iceberg_options_select_table_version(&resolved))
     }
 
     fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
-        IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
-            items: options.to_vec(),
-        }])
+        IcebergReadOptions::resolve_option_layers(normalize_timestamp_as_of_layers(
+            vec![OptionLayer::OptionList {
+                items: options.to_vec(),
+            }],
+            &sail_common::datetime::SparkTimeZone::UTC,
+        ))
         .is_ok_and(|resolved| !iceberg_options_select_table_version(&resolved))
     }
 
@@ -975,155 +979,109 @@ fn describe_sort_order(order: &SortOrder, schema: &Schema) -> Result<String> {
         .map(|fields| fields.join(", "))
 }
 
-/// Iceberg accepts only UTC timestamp labels, while Sail labels TIMESTAMP values with the session
-/// time zone. Relabeling keeps the stored instants. The fields of an existing TIMESTAMP_NTZ column
-/// of `table` keep a non-UTC zone, so that the write fails as before instead of storing the UTC
-/// wall-clock time.
-fn relabel_timestamps_as_utc(
-    input: Arc<dyn ExecutionPlan>,
-    table: Option<&ArrowSchema>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_expr::PhysicalExpr;
-    use datafusion::physical_expr::expressions::{CastExpr, Column};
-    use datafusion::physical_plan::projection::ProjectionExec;
-
-    let schema = input.schema();
-    let relabeled = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            let target = table.and_then(|table| table.field_with_name(field.name()).ok());
-            relabel_timestamp_field(field.as_ref(), target.map(|target| target.data_type()))
-        })
-        .collect::<Vec<_>>();
-    if schema
-        .fields()
-        .iter()
-        .zip(&relabeled)
-        .all(|(field, relabeled)| field.data_type() == relabeled.data_type())
-    {
-        return Ok(input);
-    }
-    let expressions = schema
-        .fields()
-        .iter()
-        .zip(relabeled)
-        .enumerate()
-        .map(|(index, (field, relabeled))| {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-            let expression: Arc<dyn PhysicalExpr> = if field.data_type() == relabeled.data_type() {
-                column
-            } else {
-                Arc::new(CastExpr::new(column, relabeled.data_type().clone(), None))
-            };
-            (expression, field.name().clone())
-        })
-        .collect::<Vec<_>>();
-    Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
-}
-
-/// Validate and convert UUID leaves before schema validation, distribution and partition transforms.
-fn convert_uuid_write_input(
+/// Adapts write input columns in a single `ProjectionExec` pass:
+/// 1. Applies equal-or-widening Spark store-assignment `TIMESTAMP <-> TIMESTAMP_NTZ` coercion
+///    (`Cast.canANSIStoreAssign`, SPARK-57303) against `table` and relabels remaining
+///    timezone-aware `Timestamp(_, Some(_))` columns (including nested containers/encodings) to
+///    canonical `"UTC"` via unified `SparkCast`.
+/// 2. Validates and converts UUID leaves before schema validation, distribution, and partition
+///    transforms.
+fn adapt_write_input(
+    ctx: &dyn Session,
     input: Arc<dyn ExecutionPlan>,
     table: Option<&ArrowSchema>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_expr::expressions::Column;
-    use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion_common::ToDFSchema;
+    use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
+    use sail_common_datafusion::session::config::SessionConfigService;
     use sail_common_datafusion::uuid::{UuidCast, contains_uuid};
-
-    let Some(table) = table else {
-        return Ok(input);
+    use sail_function::scalar::conversion::spark_cast::{
+        build_store_assignment_timestamp_physical_expr, store_assignment_timestamp_target_type,
     };
+
+    let case_sensitive = ctx
+        .config()
+        .get_extension::<SessionConfigService>()
+        .map(|service| service.get_option("spark.sql.caseSensitive"))
+        .transpose()?
+        .flatten()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+
     let schema = input.schema();
-    if !table.fields().iter().any(|field| contains_uuid(field)) {
+    let mut needs_projection = false;
+    let mut column_plans = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let target = table.and_then(|table| table.field_with_name(field.name()).ok());
+        let ts_coerced = target
+            .map(|target| {
+                store_assignment_timestamp_target_type(
+                    field.data_type(),
+                    target.data_type(),
+                    false,
+                    case_sensitive,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let ts_target_dt = match ts_coerced {
+            Some(coerced_dt) => {
+                let utc_field = normalize_field_timestamps_to_utc(&Arc::new(
+                    field.as_ref().clone().with_data_type(coerced_dt),
+                ));
+                Some(utc_field.data_type().clone())
+            }
+            None => {
+                let relabeled = normalize_field_timestamps_to_utc(field);
+                (relabeled.data_type() != field.data_type()).then(|| relabeled.data_type().clone())
+            }
+        };
+        let uuid_target = target.filter(|target| contains_uuid(target));
+        if ts_target_dt.is_some() || uuid_target.is_some() {
+            needs_projection = true;
+        }
+        column_plans.push((ts_target_dt, uuid_target));
+    }
+
+    if !needs_projection {
         return Ok(input);
     }
+
     let df_schema = schema.as_ref().clone().to_dfschema()?;
     let expressions = schema
         .fields()
         .iter()
+        .zip(column_plans)
         .enumerate()
-        .map(|(index, field)| {
-            let target = table
-                .field_with_name(field.name())
-                .ok()
-                .filter(|field| contains_uuid(field));
-            let expression: Arc<dyn PhysicalExpr> = if let Some(target) = target {
-                let expr = datafusion_expr::ScalarUDF::from(UuidCast::new(
-                    Arc::new(target.clone()),
-                    false,
-                ))
-                .call(vec![datafusion_expr::Expr::Column(
-                    datafusion_common::Column::from_name(field.name()),
-                )]);
-                create_physical_expr(&expr, &df_schema, &Default::default(), &Default::default())?
+        .map(|(index, (field, (ts_target_dt, uuid_target)))| {
+            let mut expression: Arc<dyn PhysicalExpr> = if let Some(target_dt) = ts_target_dt {
+                build_store_assignment_timestamp_physical_expr(
+                    ctx,
+                    &df_schema,
+                    field.name(),
+                    field,
+                    &target_dt,
+                )?
             } else {
                 Arc::new(Column::new(field.name(), index))
             };
+            if let Some(target) = uuid_target {
+                expression = Arc::new(ScalarFunctionExpr::try_new(
+                    Arc::new(datafusion_expr::ScalarUDF::from(UuidCast::new(
+                        Arc::new(target.clone()),
+                        false,
+                    ))),
+                    vec![expression],
+                    schema.as_ref(),
+                    Arc::clone(ctx.config().options()),
+                )?);
+            }
             Ok((expression, field.name().clone()))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(ProjectionExec::try_new(expressions, input)?))
-}
-
-/// Relabels TIMESTAMP values with UTC, including in nested fields, like Delta's schema
-/// normalization, except where `target`, the type of the existing column, is TIMESTAMP_NTZ.
-fn relabel_timestamp_field(field: &ArrowField, target: Option<&DataType>) -> ArrowField {
-    let data_type = match (field.data_type(), target) {
-        (DataType::Timestamp(_, Some(_)), Some(DataType::Timestamp(_, None))) => {
-            field.data_type().clone()
-        }
-        (DataType::Timestamp(unit, Some(tz)), _) if !matches!(tz.as_ref(), "UTC" | "+00:00") => {
-            DataType::Timestamp(*unit, Some("UTC".into()))
-        }
-        (data_type, target) => relabel_nested_timestamp_fields(data_type, target),
-    };
-    field.clone().with_data_type(data_type)
-}
-
-// Adapted from the Delta Lake schema normalization, where it is private.
-fn relabel_nested_timestamp_fields(data_type: &DataType, target: Option<&DataType>) -> DataType {
-    let element = match target {
-        Some(
-            DataType::List(field)
-            | DataType::ListView(field)
-            | DataType::FixedSizeList(field, _)
-            | DataType::LargeList(field)
-            | DataType::LargeListView(field)
-            | DataType::Map(field, _),
-        ) => Some(field.data_type()),
-        _ => None,
-    };
-    let transform_element = |field: &ArrowField| Arc::new(relabel_timestamp_field(field, element));
-    match data_type {
-        DataType::Struct(fields) => {
-            let targets = match target {
-                Some(DataType::Struct(targets)) => Some(targets),
-                _ => None,
-            };
-            let transformed_fields = fields
-                .iter()
-                .map(|field| {
-                    let target = targets
-                        .and_then(|targets| targets.find(field.name()))
-                        .map(|(_, target)| target.data_type());
-                    Arc::new(relabel_timestamp_field(field.as_ref(), target))
-                })
-                .collect::<Fields>();
-            DataType::Struct(transformed_fields)
-        }
-        DataType::List(field) => DataType::List(transform_element(field)),
-        DataType::ListView(field) => DataType::ListView(transform_element(field)),
-        DataType::FixedSizeList(field, size) => {
-            DataType::FixedSizeList(transform_element(field), *size)
-        }
-        DataType::LargeList(field) => DataType::LargeList(transform_element(field)),
-        DataType::LargeListView(field) => DataType::LargeListView(transform_element(field)),
-        DataType::Map(field, sorted) => DataType::Map(transform_element(field), *sorted),
-        _ => data_type.clone(),
-    }
 }
 
 fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) -> Result<()> {
@@ -1540,8 +1498,7 @@ pub(crate) async fn plan_iceberg_write(
         .and_then(|table| table.metadata().current_schema())
         .map(iceberg_schema_to_arrow)
         .transpose()?;
-    let physical_input = relabel_timestamps_as_utc(physical_input, table_schema.as_ref())?;
-    let physical_input = convert_uuid_write_input(physical_input, table_schema.as_ref())?;
+    let physical_input = adapt_write_input(ctx, physical_input, table_schema.as_ref())?;
     let logical_input_schema = Arc::new(logical_input.schema().as_arrow().clone());
     let writer_input_schema =
         input_schema_with_logical_metadata(physical_input.schema(), Some(&logical_input_schema));
@@ -2191,6 +2148,61 @@ struct IcebergResolvedRead {
     catalog_table: Option<(String, Vec<String>)>,
 }
 
+fn normalize_timestamp_as_of_layers(
+    options: Vec<OptionLayer>,
+    tz: &sail_common::datetime::SparkTimeZone,
+) -> Vec<OptionLayer> {
+    use datafusion::arrow::datatypes::TimeUnit;
+    use sail_common::datetime::calendar::write_iso_timestamp_utc;
+    use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
+
+    options
+        .into_iter()
+        .map(|layer| match layer {
+            OptionLayer::OptionList { items } => OptionLayer::OptionList {
+                items: items
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let trimmed = value.trim();
+                        if !trimmed.is_empty()
+                            && matches!(
+                                key.to_ascii_lowercase().as_str(),
+                                "timestampasof" | "timestamp_as_of"
+                            )
+                            && let Ok(millis) = parse_iso_timestamp_ticks(
+                                trimmed,
+                                TimeUnit::Millisecond,
+                                true,
+                                tz,
+                                TimestampParseOptions {
+                                    allow_tz_for_ntz: true,
+                                    allow_just_time: false,
+                                    ..TimestampParseOptions::default()
+                                },
+                            )
+                        {
+                            let mut rfc3339 = String::with_capacity(30);
+                            if write_iso_timestamp_utc(
+                                &mut rfc3339,
+                                millis,
+                                TimeUnit::Millisecond,
+                                'T',
+                            )
+                            .is_ok()
+                            {
+                                rfc3339.push('Z');
+                                return (key, rfc3339);
+                            }
+                        }
+                        (key, value)
+                    })
+                    .collect(),
+            },
+            other => other,
+        })
+        .collect()
+}
+
 async fn resolve_iceberg_read(
     ctx: &dyn Session,
     info: SourceInfo,
@@ -2221,6 +2233,9 @@ async fn resolve_iceberg_read(
     let explicit_metadata_location = explicit_metadata_location_from_options(&options);
     let metadata_location = metadata_location_from_options(&options);
     let catalog_managed_table = catalog_managed_iceberg_from_options(&options);
+    let session_tz =
+        sail_common_datafusion::session::time_zone::session_spark_time_zone(ctx.config().options());
+    let options = normalize_timestamp_as_of_layers(options, &session_tz);
     let iceberg_options = IcebergReadOptions::resolve(ctx, options)?;
     let metadata_location = resolve_iceberg_metadata_location(
         lakehouse_table.as_ref(),
