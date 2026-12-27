@@ -10,12 +10,12 @@ use arrow::array::{
     Time64MicrosecondBuilder, Time64NanosecondBuilder, new_empty_array, new_null_array,
 };
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type,
-    DecimalType, Field, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, IntervalUnit, RunEndIndexType, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal32Type,
+    Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, Field, FieldRef, Float16Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalUnit,
+    RunEndIndexType, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
@@ -25,7 +25,7 @@ use datafusion_common::{
 use datafusion_expr::ColumnarValue;
 use sail_common::datetime::calendar::{
     MILLIS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND, civil_from_days,
-    write_iso_date, write_iso_time,
+    truncate_nanos, write_iso_date, write_iso_time,
 };
 use sail_common::datetime::parse::{
     TimestampParseCache, TimestampParseError, TimestampParseOptions, parse_date_string,
@@ -44,7 +44,6 @@ use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros
 use sail_sql_analyzer::literal::interval::{IntervalValue, parse_interval_with_qualifier};
 use sail_sql_analyzer::parser::parse_interval;
 
-use crate::scalar::datetime::time::truncate_nanos;
 pub(crate) use crate::scalar::datetime::utils::common::PinnedTimeZone;
 use crate::scalar::datetime::utils::common::{
     StringArgAccessor, make_timestamp_scalar, unpack_array_if_encoded,
@@ -73,10 +72,12 @@ fn read_prim<T: ArrowPrimitiveType>(array: &dyn Array, index: usize) -> Result<T
         .ok_or_else(|| exec_datafusion_err!("{} index {index} out of bounds", T::DATA_TYPE))
 }
 
-/// Writes a non-null primitive, `Decimal128`, string (`Utf8` / `LargeUtf8` / `Utf8View`), or
-/// binary (`Binary` / `LargeBinary` / `BinaryView` / `FixedSizeBinary`) cell directly from `array`
-/// at `index` into `out` in Spark's plain display form (shared by `to_csv` and `to_xml`) with zero
-/// intermediate `ScalarValue` or heap clones. Returns `Ok(false)` for unhandled types.
+/// Writes a non-null primitive (`Boolean`, `Int*`, `UInt*`, `Float16`, `Float32`, `Float64`),
+/// decimal (`Decimal32` / `Decimal64` / `Decimal128` / `Decimal256`), string (`Utf8` /
+/// `LargeUtf8` / `Utf8View`), or binary (`Binary` / `LargeBinary` / `BinaryView` /
+/// `FixedSizeBinary`) cell directly from `array` at `index` into `out` in Spark's plain display
+/// form (shared by `to_csv` and `to_xml`) with zero intermediate `ScalarValue` or heap clones.
+/// Returns `Ok(false)` for unhandled types.
 pub(crate) fn write_primitive_cell_display(
     array: &dyn Array,
     index: usize,
@@ -116,15 +117,30 @@ pub(crate) fn write_primitive_cell_display(
         DataType::UInt64 => {
             let _ = write!(out, "{}", read_prim::<UInt64Type>(array, index)?);
         }
+        DataType::Float16 => {
+            let _ = write!(out, "{}", read_prim::<Float16Type>(array, index)?);
+        }
         DataType::Float32 => {
             let _ = write_spark_f32(read_prim::<Float32Type>(array, index)?, out);
         }
         DataType::Float64 => {
             let _ = write_spark_f64(read_prim::<Float64Type>(array, index)?, out);
         }
+        DataType::Decimal32(p, scale) => {
+            let raw = read_prim::<Decimal32Type>(array, index)?;
+            out.push_str(&Decimal32Type::format_decimal(raw, *p, *scale));
+        }
+        DataType::Decimal64(p, scale) => {
+            let raw = read_prim::<Decimal64Type>(array, index)?;
+            out.push_str(&Decimal64Type::format_decimal(raw, *p, *scale));
+        }
         DataType::Decimal128(p, scale) => {
             let raw = read_prim::<Decimal128Type>(array, index)?;
             out.push_str(&Decimal128Type::format_decimal(raw, *p, *scale));
+        }
+        DataType::Decimal256(p, scale) => {
+            let raw = read_prim::<Decimal256Type>(array, index)?;
+            out.push_str(&Decimal256Type::format_decimal(raw, *p, *scale));
         }
         DataType::Utf8 => {
             let arr = array

@@ -72,6 +72,18 @@ pub const fn offset_ticks_i64(offset_secs: i32, unit: TimeUnit) -> i64 {
     (offset_secs as i64) * ticks_per_second(unit)
 }
 
+/// Truncates `nanos` toward zero to `precision` fractional digits (`0..=9`) with zero overflow
+/// risk across the full `i64` domain (including `i64::MIN`).
+#[inline]
+pub const fn truncate_nanos(nanos: i64, precision: u8) -> i64 {
+    if precision >= 9 {
+        nanos
+    } else {
+        let factor = 10_i64.pow(9 - (precision as u32));
+        nanos - (nanos % factor)
+    }
+}
+
 /// Decomposed wide proleptic Gregorian wall-clock date-time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WideCivilDateTime {

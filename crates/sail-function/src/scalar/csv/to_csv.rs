@@ -363,6 +363,18 @@ fn write_leaf_to_csv(
                 .ok_or_else(|| exec_datafusion_err!("Expected FixedSizeListArray"))?;
             write_list_to_csv(&arr.value(row_idx), Some(elem_field.as_ref()), options, out)
         }
+        DataType::ListView(elem_field) => {
+            let arr = array
+                .as_list_view_opt::<i32>()
+                .ok_or_else(|| exec_datafusion_err!("Expected ListViewArray"))?;
+            write_list_to_csv(&arr.value(row_idx), Some(elem_field.as_ref()), options, out)
+        }
+        DataType::LargeListView(elem_field) => {
+            let arr = array
+                .as_list_view_opt::<i64>()
+                .ok_or_else(|| exec_datafusion_err!("Expected LargeListViewArray"))?;
+            write_list_to_csv(&arr.value(row_idx), Some(elem_field.as_ref()), options, out)
+        }
         DataType::Map(_, _) => {
             let arr = array
                 .as_map_opt()
@@ -375,7 +387,7 @@ fn write_leaf_to_csv(
                 .ok_or_else(|| exec_datafusion_err!("Expected StructArray"))?;
             write_struct_to_csv(arr, row_idx, options, out)
         }
-        _ => Ok(()),
+        other => exec_err!("to_csv does not support data type: {other}"),
     }
 }
 
