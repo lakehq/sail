@@ -8,6 +8,7 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::formats::temporal::FileTemporalOptions;
 use crate::options::r#gen::{
     CsvReadOptions, CsvReadPartialOptions, CsvWriteOptions, CsvWritePartialOptions,
 };
@@ -32,6 +33,11 @@ impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
             allow_truncated_rows: self.truncated_rows,
             mode: None,
             path_glob_filter: None,
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_format: None,
+            time_zone: None,
         })
     }
 }
@@ -46,11 +52,26 @@ impl BuildPartialOptions<CsvWritePartialOptions> for CsvOptions {
             null_value: self.null_value,
             escape_quotes: self.double_quote,
             compression: Some(self.compression.to_string()),
+            date_format: None,
+            timestamp_format: None,
+            timestamp_ntz_format: None,
+            time_format: None,
+            time_zone: None,
         })
     }
 }
 
 impl CsvReadOptions {
+    pub fn temporal_options(&self) -> FileTemporalOptions {
+        FileTemporalOptions {
+            time_zone: self.time_zone.clone(),
+            date_format: self.date_format.clone(),
+            timestamp_format: self.timestamp_format.clone(),
+            timestamp_ntz_format: self.timestamp_ntz_format.clone(),
+            time_format: self.time_format.clone(),
+        }
+    }
+
     pub fn into_table_options(self) -> DataSourceResult<CsvOptions> {
         let CsvReadOptions {
             delimiter,
@@ -68,6 +89,11 @@ impl CsvReadOptions {
             allow_truncated_rows,
             mode,
             path_glob_filter: _,
+            date_format: _,
+            timestamp_format: _,
+            timestamp_ntz_format: _,
+            time_format: _,
+            time_zone: _,
         } = self;
         let null_regex = match (null_value.as_str(), null_regex.as_str()) {
             (nv, nr) if !nv.is_empty() && !nr.is_empty() => {
@@ -154,6 +180,16 @@ impl CsvReadOptions {
 }
 
 impl CsvWriteOptions {
+    pub fn temporal_options(&self) -> FileTemporalOptions {
+        FileTemporalOptions {
+            time_zone: self.time_zone.clone(),
+            date_format: self.date_format.clone(),
+            timestamp_format: self.timestamp_format.clone(),
+            timestamp_ntz_format: self.timestamp_ntz_format.clone(),
+            time_format: self.time_format.clone(),
+        }
+    }
+
     pub fn into_table_options(self) -> DataSourceResult<CsvOptions> {
         let CsvWriteOptions {
             delimiter,
@@ -163,6 +199,11 @@ impl CsvWriteOptions {
             null_value,
             escape_quotes,
             compression,
+            date_format: _,
+            timestamp_format: _,
+            timestamp_ntz_format: _,
+            time_format: _,
+            time_zone: _,
         } = self;
         let delimiter =
             char_to_u8(delimiter, "delimiter").map_err(|e| DataSourceError::InvalidOption {
