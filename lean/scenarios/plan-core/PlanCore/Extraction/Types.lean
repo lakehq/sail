@@ -1915,7 +1915,7 @@ inductive graph.expression.BinaryOperatorKind where
 | Regex : graph.expression.BinaryOperatorKind
 
 /-- [sail_plan_core::properties::Distribution]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 18:0-24:1
+    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 20:0-26:1
     Visibility: public -/
 @[discriminant isize]
 inductive properties.Distribution where
@@ -1926,14 +1926,14 @@ inductive properties.Distribution where
 | RoundRobin : properties.Distribution
 
 /-- [sail_plan_core::properties::Ordering]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 29:0-31:1
+    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 31:0-33:1
     Visibility: public -/
 @[discriminant isize]
 inductive properties.Ordering where
 | Unspecified : properties.Ordering
 
 /-- [sail_plan_core::properties::Domain]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 10:0-13:1
+    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 12:0-15:1
     Visibility: public -/
 @[discriminant isize]
 inductive properties.Domain where
@@ -1941,7 +1941,7 @@ inductive properties.Domain where
 | Flow : properties.Domain
 
 /-- [sail_plan_core::properties::PhysicalRequirement]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 46:0-50:1
+    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 48:0-52:1
     Visibility: public -/
 structure properties.PhysicalRequirement where
   domain : core.option.Option properties.Domain
@@ -1949,7 +1949,7 @@ structure properties.PhysicalRequirement where
   ordering : properties.Ordering
 
 /-- [sail_plan_core::properties::PhysicalProperties]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 36:0-41:1
+    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 38:0-43:1
     Visibility: public -/
 structure properties.PhysicalProperties where
   domain : properties.Domain
@@ -1958,7 +1958,7 @@ structure properties.PhysicalProperties where
   ordering : properties.Ordering
 
 /-- [sail_plan_core::properties::StepProperties]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 125:0-129:1 -/
+    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 131:0-135:1 -/
 @[discriminant isize]
 inductive properties.StepProperties where
 | Done : properties.PhysicalProperties → properties.StepProperties

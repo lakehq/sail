@@ -31,13 +31,8 @@ noncomputable section
 
 namespace sail_plan_analyzer
 
-/-- [sail_plan_analyzer::analysis::bind_scopes::MAX_BIND_STEPS]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 26:0-26:36 -/
-@[global_simps, irreducible]
-def analysis.bind_scopes.MAX_BIND_STEPS : Std.Usize := 65536#usize
-
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 30:0-35:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 28:0-33:2
     Visibility: public -/
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
@@ -47,7 +42,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.preserves
   ok true
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 30:0-35:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 28:0-33:2
     Visibility: public -/
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.ensures
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -55,7 +50,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.ensures
     graph
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 30:0-35:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 28:0-33:2
     Visibility: public -/
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.requires
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -63,7 +58,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.requires
     graph
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::clone_relation_with_fresh_sites]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1850:0-1859:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1876:0-1885:1 -/
 def analysis.bind_scopes.clone_relation_with_fresh_sites
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId)
@@ -98,7 +93,7 @@ def analysis.bind_scopes.clone_relation_with_fresh_sites
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::wrap_unnamed_args]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1839:4-1844:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1865:4-1870:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.wrap_unnamed_args_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -120,7 +115,7 @@ def analysis.bind_scopes.wrap_unnamed_args_loop.body
     ok (cont (iter1, args1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::wrap_unnamed_args]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1839:4-1844:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1865:4-1870:5 -/
 @[rust_loop]
 def analysis.bind_scopes.wrap_unnamed_args_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -133,7 +128,7 @@ def analysis.bind_scopes.wrap_unnamed_args_loop
     (iter, args)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::wrap_unnamed_args]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1837:0-1846:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1863:0-1872:1 -/
 def analysis.bind_scopes.wrap_unnamed_args
   (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
   RustM (alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -147,7 +142,7 @@ def analysis.bind_scopes.wrap_unnamed_args
   analysis.bind_scopes.wrap_unnamed_args_loop iter args
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_map]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 756:4-762:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 782:4-788:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.lookup_rel_map_loop.body
   (target : sail_plan_core.graph.id.RelationId)
@@ -170,7 +165,7 @@ def analysis.bind_scopes.lookup_rel_map_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_map]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 756:4-762:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 782:4-788:1 -/
 @[rust_loop]
 def analysis.bind_scopes.lookup_rel_map_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.RelationId ×
@@ -183,7 +178,7 @@ def analysis.bind_scopes.lookup_rel_map_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_map]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 755:0-762:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 781:0-788:1 -/
 def analysis.bind_scopes.lookup_rel_map
   (map : Slice (sail_plan_core.graph.id.RelationId ×
   sail_plan_core.graph.id.RelationId))
@@ -196,7 +191,7 @@ def analysis.bind_scopes.lookup_rel_map
   analysis.bind_scopes.lookup_rel_map_loop iter target
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 505:47-505:71 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 531:47-531:71 -/
 def
   analysis.bind_scopes.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize.call_once
   (c : analysis.bind_scopes.parse_positive_index_bytes.closure)
@@ -206,7 +201,7 @@ def
   core.num.Usize.checked_add tupled_args c
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{impl core::ops::function::FnOnce<(usize,), core::option::Option<usize>> for sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 505:47-505:71 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 531:47-531:71 -/
 @[reducible]
 def
   analysis.bind_scopes.parse_positive_index_bytes.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeOptionUsize
@@ -218,7 +213,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 499:4-511:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 525:4-537:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.parse_positive_index_bytes_loop.body
   (bytes : Slice Std.U8) (acc : Std.Usize) (valid : Bool) (i : Std.Usize) :
@@ -254,7 +249,7 @@ def analysis.bind_scopes.parse_positive_index_bytes_loop.body
   else ok (done (acc, valid))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 499:4-511:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 525:4-537:5 -/
 @[rust_loop]
 def analysis.bind_scopes.parse_positive_index_bytes_loop
   (bytes : Slice Std.U8) (acc : Std.Usize) (valid : Bool) (i : Std.Usize) :
@@ -267,7 +262,7 @@ def analysis.bind_scopes.parse_positive_index_bytes_loop
     (acc, valid, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 492:0-513:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 518:0-539:1 -/
 def analysis.bind_scopes.parse_positive_index_bytes
   (bytes : Slice Std.U8) : RustM (core.option.Option Std.Usize) := do
   let b ← core.slice.Slice.is_empty bytes
@@ -285,7 +280,7 @@ def analysis.bind_scopes.parse_positive_index_bytes
     else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::strip_param_prefix_bytes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 480:0-489:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 506:0-515:1 -/
 def analysis.bind_scopes.strip_param_prefix_bytes
   (bytes : Slice Std.U8) : RustM (Slice Std.U8) := do
   let b ← core.slice.Slice.is_empty bytes
@@ -307,7 +302,7 @@ def analysis.bind_scopes.strip_param_prefix_bytes
       else ok bytes
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::ascii_lower_byte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 516:0-518:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 542:0-544:1 -/
 def analysis.bind_scopes.ascii_lower_byte (b : Std.U8) : RustM Std.U8 := do
   if b >= 65#u8
   then if b <= 90#u8
@@ -316,7 +311,7 @@ def analysis.bind_scopes.ascii_lower_byte (b : Std.U8) : RustM Std.U8 := do
   else ok b
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bytes_match]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 525:4-536:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 551:4-562:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bytes_match_loop.body
   (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) (i : Std.Usize)
@@ -346,7 +341,7 @@ def analysis.bind_scopes.bytes_match_loop.body
   else ok (done true)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bytes_match]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 525:4-536:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 551:4-562:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bytes_match_loop
   (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) (i : Std.Usize)
@@ -359,7 +354,7 @@ def analysis.bind_scopes.bytes_match_loop
     i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bytes_match]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 520:0-536:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 546:0-562:1 -/
 def analysis.bind_scopes.bytes_match
   (a : Slice Std.U8) (b : Slice Std.U8) (case_sensitive : Bool) :
   RustM Bool
@@ -371,7 +366,7 @@ def analysis.bind_scopes.bytes_match
   else analysis.bind_scopes.bytes_match_loop a b case_sensitive 0#usize
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_param_by_bytes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 214:8-225:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 212:8-223:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop.body
   (b : Bool)
@@ -404,7 +399,7 @@ def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_param_by_bytes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 214:8-225:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 212:8-223:5 -/
 @[rust_loop]
 def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop
   (b : Bool)
@@ -421,7 +416,7 @@ def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes_loop
     i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_param_by_bytes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 212:4-225:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 210:4-223:5 -/
 def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes
   (self : analysis.bind_scopes.LexicalScope)
   (graph : sail_plan_core.graph.PlanGraph) (target : Slice Std.U8) :
@@ -432,7 +427,7 @@ def analysis.bind_scopes.LexicalScope.find_named_param_by_bytes
     self.case_sensitive self.named_params graph target i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::resolve_placeholder_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 576:0-603:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 602:0-629:1 -/
 def analysis.bind_scopes.resolve_placeholder_param
   (graph : sail_plan_core.graph.PlanGraph)
   (scope : analysis.bind_scopes.LexicalScope) (next_positional : Std.Usize)
@@ -527,7 +522,7 @@ def analysis.bind_scopes.resolve_placeholder_param
     ok (r1, next_positional)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_window]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 229:8-237:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 227:8-235:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.LexicalScope.find_named_window_loop.body
   (b : Bool)
@@ -559,7 +554,7 @@ def analysis.bind_scopes.LexicalScope.find_named_window_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_window]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 229:8-237:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 227:8-235:5 -/
 @[rust_loop]
 def analysis.bind_scopes.LexicalScope.find_named_window_loop
   (b : Bool)
@@ -575,7 +570,7 @@ def analysis.bind_scopes.LexicalScope.find_named_window_loop
     i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_named_window]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 227:4-237:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 225:4-235:5 -/
 def analysis.bind_scopes.LexicalScope.find_named_window
   (self : analysis.bind_scopes.LexicalScope)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -587,7 +582,7 @@ def analysis.bind_scopes.LexicalScope.find_named_window
     self.named_windows graph «name» i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_plan_relation]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 202:8-210:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 200:8-208:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.LexicalScope.find_plan_relation_loop.body
   (v : alloc.vec.Vec (Std.I64 × sail_plan_core.graph.id.RelationId))
@@ -608,7 +603,7 @@ def analysis.bind_scopes.LexicalScope.find_plan_relation_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_plan_relation]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 202:8-210:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 200:8-208:5 -/
 @[rust_loop]
 def analysis.bind_scopes.LexicalScope.find_plan_relation_loop
   (v : alloc.vec.Vec (Std.I64 × sail_plan_core.graph.id.RelationId))
@@ -621,7 +616,7 @@ def analysis.bind_scopes.LexicalScope.find_plan_relation_loop
     i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_plan_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 200:4-210:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 198:4-208:5 -/
 def analysis.bind_scopes.LexicalScope.find_plan_relation
   (self : analysis.bind_scopes.LexicalScope) (plan_id : Std.I64) :
   RustM (core.option.Option sail_plan_core.graph.id.RelationId)
@@ -631,7 +626,7 @@ def analysis.bind_scopes.LexicalScope.find_plan_relation
     plan_id i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::bind_scopes::BindScopesExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1700:4-1834:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1726:4-1860:5
     Visibility: public -/
 def
   analysis.bind_scopes.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -1052,7 +1047,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::bind_scopes::BindScopesExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1699:0-1835:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1725:0-1861:1 -/
 @[reducible]
 def
   analysis.bind_scopes.BindScopesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -1063,7 +1058,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1679:0-1691:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1705:0-1717:1 -/
 def analysis.bind_scopes.bind_expression
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -1080,7 +1075,7 @@ def analysis.bind_scopes.bind_expression
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_boundary]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1429:0-1447:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1455:0-1473:1 -/
 def analysis.bind_scopes.bind_window_boundary
   (graph : sail_plan_core.graph.PlanGraph)
   (boundary : sail_plan_core.graph.expression.WindowFrameBoundary)
@@ -1150,7 +1145,7 @@ def analysis.bind_scopes.bind_window_boundary
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1373:4-1377:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1399:4-1403:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_expr_list_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -1185,7 +1180,7 @@ def analysis.bind_scopes.bind_expr_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1373:4-1377:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1399:4-1403:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -1204,7 +1199,7 @@ def analysis.bind_scopes.bind_expr_list_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1366:0-1377:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1392:0-1403:1 -/
 def analysis.bind_scopes.bind_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -1224,7 +1219,7 @@ def analysis.bind_scopes.bind_expr_list
   analysis.bind_scopes.bind_expr_list_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1325:4-1335:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1351:4-1361:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_sort_orders_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -1260,7 +1255,7 @@ def analysis.bind_scopes.bind_sort_orders_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1325:4-1335:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1351:4-1361:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_sort_orders_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -1280,7 +1275,7 @@ def analysis.bind_scopes.bind_sort_orders_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1318:0-1335:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1344:0-1361:1 -/
 def analysis.bind_scopes.bind_sort_orders
   (graph : sail_plan_core.graph.PlanGraph)
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
@@ -1300,7 +1295,7 @@ def analysis.bind_scopes.bind_sort_orders
   analysis.bind_scopes.bind_sort_orders_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_spec]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1391:0-1427:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1417:0-1453:1 -/
 def analysis.bind_scopes.bind_window_spec
   (graph : sail_plan_core.graph.PlanGraph)
   (spec : sail_plan_core.graph.expression.WindowSpec)
@@ -1397,7 +1392,7 @@ def analysis.bind_scopes.bind_window_spec
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1581:29-1581:64 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1607:29-1607:64 -/
 def
   analysis.bind_scopes.bind_surface_op.closure.Insts.CoreOpsFunctionFnOnceTupleRelationIdRelationId.call_once
   (c : analysis.bind_scopes.bind_surface_op.closure)
@@ -1407,7 +1402,7 @@ def
   analysis.bind_scopes.lookup_rel_map c tupled_args
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::RelationId,), sail_plan_core::graph::id::RelationId> for sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1581:29-1581:64 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1607:29-1607:64 -/
 @[reducible]
 def
   analysis.bind_scopes.bind_surface_op.closure.Insts.CoreOpsFunctionFnOnceTupleRelationIdRelationId
@@ -1418,7 +1413,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_unpivot_values]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1472:4-1479:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1498:4-1505:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_unpivot_values_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -1459,7 +1454,7 @@ def analysis.bind_scopes.bind_unpivot_values_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_unpivot_values]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1472:4-1479:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1498:4-1505:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_unpivot_values_loop
   (iter : core.slice.iter.Iter
@@ -1481,7 +1476,7 @@ def analysis.bind_scopes.bind_unpivot_values_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_unpivot_values]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1465:0-1479:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1491:0-1505:1 -/
 def analysis.bind_scopes.bind_unpivot_values
   (graph : sail_plan_core.graph.PlanGraph)
   (values : Slice sail_plan_core.graph.relation.surface.UnpivotValueSyntax)
@@ -1502,7 +1497,7 @@ def analysis.bind_scopes.bind_unpivot_values
   analysis.bind_scopes.bind_unpivot_values_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_pivot_values]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1456:4-1463:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1482:4-1489:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_pivot_values_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -1543,7 +1538,7 @@ def analysis.bind_scopes.bind_pivot_values_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_pivot_values]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1456:4-1463:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1482:4-1489:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_pivot_values_loop
   (iter : core.slice.iter.Iter
@@ -1565,7 +1560,7 @@ def analysis.bind_scopes.bind_pivot_values_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_pivot_values]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1449:0-1463:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1475:0-1489:1 -/
 def analysis.bind_scopes.bind_pivot_values
   (graph : sail_plan_core.graph.PlanGraph)
   (values : Slice sail_plan_core.graph.relation.surface.PivotValueSyntax)
@@ -1586,7 +1581,7 @@ def analysis.bind_scopes.bind_pivot_values
   analysis.bind_scopes.bind_pivot_values_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1357:4-1364:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1383:4-1390:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_call_arguments_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -1622,7 +1617,7 @@ def analysis.bind_scopes.bind_call_arguments_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1357:4-1364:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1383:4-1390:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_call_arguments_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -1642,7 +1637,7 @@ def analysis.bind_scopes.bind_call_arguments_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_call_arguments]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1350:0-1364:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1376:0-1390:1 -/
 def analysis.bind_scopes.bind_call_arguments
   (graph : sail_plan_core.graph.PlanGraph)
   (args : Slice sail_plan_core.graph.expression.CallArgument)
@@ -1662,7 +1657,7 @@ def analysis.bind_scopes.bind_call_arguments
   analysis.bind_scopes.bind_call_arguments_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1481:0-1677:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1507:0-1703:1 -/
 def analysis.bind_scopes.bind_surface_op
   (graph : sail_plan_core.graph.PlanGraph)
   (op : sail_plan_core.graph.relation.surface.SurfaceRelationOp)
@@ -2061,7 +2056,7 @@ def analysis.bind_scopes.bind_surface_op
       column_names all_columns_as_keys within_watermark), graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_opt_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1379:0-1389:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1405:0-1415:1 -/
 def analysis.bind_scopes.bind_opt_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -2090,7 +2085,7 @@ def analysis.bind_scopes.bind_opt_expr
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1344:4-1348:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1370:4-1374:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_value_rows_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -2128,7 +2123,7 @@ def analysis.bind_scopes.bind_value_rows_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1344:4-1348:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1370:4-1374:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_value_rows_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -2149,7 +2144,7 @@ def analysis.bind_scopes.bind_value_rows_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1337:0-1348:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1363:0-1374:1 -/
 def analysis.bind_scopes.bind_value_rows
   (graph : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -2170,7 +2165,7 @@ def analysis.bind_scopes.bind_value_rows
   analysis.bind_scopes.bind_value_rows_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1309:4-1316:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1335:4-1342:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_window_items_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -2206,7 +2201,7 @@ def analysis.bind_scopes.bind_window_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1309:4-1316:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1335:4-1342:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_window_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
@@ -2226,7 +2221,7 @@ def analysis.bind_scopes.bind_window_items_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1302:0-1316:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1328:0-1342:1 -/
 def analysis.bind_scopes.bind_window_items
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.relation.window.WindowItem)
@@ -2247,7 +2242,7 @@ def analysis.bind_scopes.bind_window_items
   analysis.bind_scopes.bind_window_items_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1292:4-1300:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1318:4-1326:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_join_keys_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -2295,7 +2290,7 @@ def analysis.bind_scopes.bind_join_keys_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_join_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1292:4-1300:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1318:4-1326:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_join_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -2314,7 +2309,7 @@ def analysis.bind_scopes.bind_join_keys_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_join_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1285:0-1300:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1311:0-1326:1 -/
 def analysis.bind_scopes.bind_join_keys
   (graph : sail_plan_core.graph.PlanGraph)
   (keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -2335,7 +2330,7 @@ def analysis.bind_scopes.bind_join_keys
   analysis.bind_scopes.bind_join_keys_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_wildcard_replaces]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1275:4-1283:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1301:4-1309:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_wildcard_replaces_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -2373,7 +2368,7 @@ def analysis.bind_scopes.bind_wildcard_replaces_loop.body
       ok (done (r2, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_wildcard_replaces]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1275:4-1283:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1301:4-1309:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_wildcard_replaces_loop
   (iter : core.slice.iter.Iter
@@ -2394,7 +2389,7 @@ def analysis.bind_scopes.bind_wildcard_replaces_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_wildcard_replaces]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1268:0-1283:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1294:0-1309:1 -/
 def analysis.bind_scopes.bind_wildcard_replaces
   (graph : sail_plan_core.graph.PlanGraph)
   (replaces : Slice sail_plan_core.graph.expression.WildcardReplaceColumn)
@@ -2415,7 +2410,7 @@ def analysis.bind_scopes.bind_wildcard_replaces
   analysis.bind_scopes.bind_wildcard_replaces_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1219:0-1266:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1245:0-1292:1 -/
 def analysis.bind_scopes.bind_select_item
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -2519,7 +2514,7 @@ def analysis.bind_scopes.bind_select_item
     ok (core.result.Result.Ok item, graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1213:4-1217:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1239:4-1243:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_select_items_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -2555,7 +2550,7 @@ def analysis.bind_scopes.bind_select_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1213:4-1217:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1239:4-1243:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_select_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
@@ -2575,7 +2570,7 @@ def analysis.bind_scopes.bind_select_items_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_select_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1206:0-1217:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1232:0-1243:1 -/
 def analysis.bind_scopes.bind_select_items
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -2595,7 +2590,7 @@ def analysis.bind_scopes.bind_select_items
   analysis.bind_scopes.bind_select_items_loop iter graph scope sub_map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_snapshot_selector]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1189:0-1204:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1215:0-1230:1 -/
 def analysis.bind_scopes.bind_snapshot_selector
   (graph : sail_plan_core.graph.PlanGraph)
   (selector : sail_plan_core.graph.relation.scan.SnapshotSelector)
@@ -2651,7 +2646,7 @@ def analysis.bind_scopes.bind_snapshot_selector
     ok (core.result.Result.Ok selector, graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_source_syntax]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1143:0-1187:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1169:0-1213:1 -/
 def analysis.bind_scopes.bind_source_syntax
   (graph : sail_plan_core.graph.PlanGraph)
   («syntax» : sail_plan_core.graph.relation.scan.SourceSyntax)
@@ -2716,7 +2711,7 @@ def analysis.bind_scopes.bind_source_syntax
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 766:4-768:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 792:4-794:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.lookup_rel_list_loop.body
   (map : Slice (sail_plan_core.graph.id.RelationId ×
@@ -2737,7 +2732,7 @@ def analysis.bind_scopes.lookup_rel_list_loop.body
     ok (cont (iter1, out1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 766:4-768:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 792:4-794:5 -/
 @[rust_loop]
 def analysis.bind_scopes.lookup_rel_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -2752,7 +2747,7 @@ def analysis.bind_scopes.lookup_rel_list_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::lookup_rel_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 764:0-770:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 790:0-796:1 -/
 def analysis.bind_scopes.lookup_rel_list
   (map : Slice (sail_plan_core.graph.id.RelationId ×
   sail_plan_core.graph.id.RelationId))
@@ -2767,7 +2762,7 @@ def analysis.bind_scopes.lookup_rel_list
   analysis.bind_scopes.lookup_rel_list_loop iter map out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::rebuild_relation_with_bound_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 772:0-1141:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 798:0-1167:1 -/
 def analysis.bind_scopes.rebuild_relation_with_bound_scope
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
@@ -3501,7 +3496,7 @@ def analysis.bind_scopes.rebuild_relation_with_bound_scope
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 737:4-739:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 763:4-765:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.finish_relation_item_loop0.body
   (direct_children : Slice sail_plan_core.graph.id.RelationId)
@@ -3530,7 +3525,7 @@ def analysis.bind_scopes.finish_relation_item_loop0.body
     ok (cont (iter1, direct_map1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 737:4-739:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 763:4-765:5 -/
 @[rust_loop]
 def analysis.bind_scopes.finish_relation_item_loop0
   (iter : core.ops.range.Range Std.Usize)
@@ -3548,7 +3543,7 @@ def analysis.bind_scopes.finish_relation_item_loop0
     (iter, direct_map)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 741:4-743:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 767:4-769:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.finish_relation_item_loop1.body
   (direct_children : Slice sail_plan_core.graph.id.RelationId)
@@ -3580,7 +3575,7 @@ def analysis.bind_scopes.finish_relation_item_loop1.body
     ok (cont (iter1, sub_map1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 741:4-743:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 767:4-769:5 -/
 @[rust_loop]
 def analysis.bind_scopes.finish_relation_item_loop1
   (iter : core.ops.range.Range Std.Usize)
@@ -3599,7 +3594,7 @@ def analysis.bind_scopes.finish_relation_item_loop1
     (iter, sub_map)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::finish_relation_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 720:0-753:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 746:0-779:1 -/
 def analysis.bind_scopes.finish_relation_item
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
@@ -3655,7 +3650,7 @@ def analysis.bind_scopes.finish_relation_item
       ok (r1, graph1, value_stack1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::extract_relation_alias_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 452:0-465:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 478:0-491:1 -/
 def analysis.bind_scopes.extract_relation_alias_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId) :
@@ -3819,7 +3814,7 @@ def analysis.bind_scopes.extract_relation_alias_symbol
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_unique_rel]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 712:4-718:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 738:4-744:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.push_unique_rel_loop.body
   (list : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -3843,7 +3838,7 @@ def analysis.bind_scopes.push_unique_rel_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_unique_rel]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 712:4-718:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 738:4-744:1 -/
 @[rust_loop]
 def analysis.bind_scopes.push_unique_rel_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -3856,7 +3851,7 @@ def analysis.bind_scopes.push_unique_rel_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_unique_rel]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 711:0-718:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 737:0-744:1 -/
 def analysis.bind_scopes.push_unique_rel
   (list : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (id : sail_plan_core.graph.id.RelationId) :
@@ -3867,7 +3862,7 @@ def analysis.bind_scopes.push_unique_rel
   analysis.bind_scopes.push_unique_rel_loop iter list id
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::bind_scopes::CollectSubqueryRelationsVisitor}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 677:4-695:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 703:4-721:5
     Visibility: public -/
 def
   analysis.bind_scopes.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -3989,7 +3984,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::bind_scopes::CollectSubqueryRelationsVisitor}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 676:0-696:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 702:0-722:1 -/
 @[reducible]
 def
   analysis.bind_scopes.CollectSubqueryRelationsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -4000,7 +3995,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::collect_subquery_relations_for_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 698:0-709:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 724:0-735:1 -/
 def analysis.bind_scopes.collect_subquery_relations_for_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (relation : sail_plan_core.graph.relation.Relation) :
@@ -4019,7 +4014,7 @@ def analysis.bind_scopes.collect_subquery_relations_for_relation
   ok visitor.subqueries
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 661:4-664:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 687:4-690:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.schedule_general_relation_loop0.body
   (subquery_children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -4041,7 +4036,7 @@ def analysis.bind_scopes.schedule_general_relation_loop0.body
   else ok (done work_stack)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 661:4-664:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 687:4-690:5 -/
 @[rust_loop]
 def analysis.bind_scopes.schedule_general_relation_loop0
   (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
@@ -4056,7 +4051,7 @@ def analysis.bind_scopes.schedule_general_relation_loop0
     (work_stack, j)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 666:4-669:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 692:4-695:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.schedule_general_relation_loop1.body
   (direct_children : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
@@ -4078,7 +4073,7 @@ def analysis.bind_scopes.schedule_general_relation_loop1.body
   else ok (done work_stack)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 666:4-669:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 692:4-695:5 -/
 @[rust_loop]
 def analysis.bind_scopes.schedule_general_relation_loop1
   (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
@@ -4093,7 +4088,7 @@ def analysis.bind_scopes.schedule_general_relation_loop1
     (work_stack, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::schedule_general_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 644:0-670:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 670:0-696:1 -/
 def analysis.bind_scopes.schedule_general_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
@@ -4125,7 +4120,7 @@ def analysis.bind_scopes.schedule_general_relation
     direct_children1 i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_cte]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 190:8-198:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 188:8-196:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.LexicalScope.find_cte_loop.body
   (b : Bool)
@@ -4152,7 +4147,7 @@ def analysis.bind_scopes.LexicalScope.find_cte_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_cte]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 190:8-198:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 188:8-196:5 -/
 @[rust_loop]
 def analysis.bind_scopes.LexicalScope.find_cte_loop
   (b : Bool)
@@ -4167,7 +4162,7 @@ def analysis.bind_scopes.LexicalScope.find_cte_loop
     i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::find_cte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 188:4-198:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 186:4-196:5 -/
 def analysis.bind_scopes.LexicalScope.find_cte
   (self : analysis.bind_scopes.LexicalScope)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4179,7 +4174,7 @@ def analysis.bind_scopes.LexicalScope.find_cte
     self.ctes graph «name» i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::lookup_scan_cte]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 628:0-642:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 654:0-668:1 -/
 def analysis.bind_scopes.lookup_scan_cte
   (graph : sail_plan_core.graph.PlanGraph)
   (scan : sail_plan_core.graph.relation.scan.Scan)
@@ -4223,7 +4218,7 @@ def analysis.bind_scopes.lookup_scan_cte
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_cte_work_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 620:4-625:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 646:4-651:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.push_cte_work_items_loop.body
   (ctes : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -4248,7 +4243,7 @@ def analysis.bind_scopes.push_cte_work_items_loop.body
   else ok (done work_stack)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_cte_work_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 620:4-625:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 646:4-651:5 -/
 @[rust_loop]
 def analysis.bind_scopes.push_cte_work_items_loop
   (ctes : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -4262,7 +4257,7 @@ def analysis.bind_scopes.push_cte_work_items_loop
     (work_stack, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_cte_work_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 618:0-626:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 644:0-652:1 -/
 def analysis.bind_scopes.push_cte_work_items
   (ctes : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.RelationId))
@@ -4273,7 +4268,7 @@ def analysis.bind_scopes.push_cte_work_items
   analysis.bind_scopes.push_cte_work_items_loop ctes work_stack i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_named_window_work_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 611:4-615:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 637:4-641:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.push_named_window_work_items_loop.body
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -4297,7 +4292,7 @@ def analysis.bind_scopes.push_named_window_work_items_loop.body
   else ok (done work_stack)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_named_window_work_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 611:4-615:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 637:4-641:5 -/
 @[rust_loop]
 def analysis.bind_scopes.push_named_window_work_items_loop
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -4313,7 +4308,7 @@ def analysis.bind_scopes.push_named_window_work_items_loop
     (work_stack, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_named_window_work_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 605:0-616:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 631:0-642:1 -/
 def analysis.bind_scopes.push_named_window_work_items
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.expression.WindowSpec))
@@ -4326,7 +4321,7 @@ def analysis.bind_scopes.push_named_window_work_items
     work_stack i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::window_name_repeats_after]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 563:4-571:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 589:4-597:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.window_name_repeats_after_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4354,7 +4349,7 @@ def analysis.bind_scopes.window_name_repeats_after_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::window_name_repeats_after]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 563:4-571:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 589:4-597:5 -/
 @[rust_loop]
 def analysis.bind_scopes.window_name_repeats_after_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4370,7 +4365,7 @@ def analysis.bind_scopes.window_name_repeats_after_loop
     (found, j)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::window_name_repeats_after]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 554:0-573:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 580:0-599:1 -/
 def analysis.bind_scopes.window_name_repeats_after
   (graph : sail_plan_core.graph.PlanGraph)
   (windows : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -4384,7 +4379,7 @@ def analysis.bind_scopes.window_name_repeats_after
     case_sensitive target false j
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_duplicate_window_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 545:4-550:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 571:4-576:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.has_duplicate_window_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4410,7 +4405,7 @@ def analysis.bind_scopes.has_duplicate_window_name_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_duplicate_window_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 545:4-550:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 571:4-576:5 -/
 @[rust_loop]
 def analysis.bind_scopes.has_duplicate_window_name_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4426,7 +4421,7 @@ def analysis.bind_scopes.has_duplicate_window_name_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_duplicate_window_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 538:0-552:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 564:0-578:1 -/
 @[reducible]
 def analysis.bind_scopes.has_duplicate_window_name
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4438,7 +4433,7 @@ def analysis.bind_scopes.has_duplicate_window_name
     case_sensitive false 0#usize
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_plan_relation_work_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 472:4-477:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 498:4-503:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.push_plan_relation_work_items_loop.body
   (references : Slice ((core.option.Option Std.I64) ×
@@ -4463,7 +4458,7 @@ def analysis.bind_scopes.push_plan_relation_work_items_loop.body
   else ok (done work_stack)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_plan_relation_work_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 472:4-477:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 498:4-503:5 -/
 @[rust_loop]
 def analysis.bind_scopes.push_plan_relation_work_items_loop
   (references : Slice ((core.option.Option Std.I64) ×
@@ -4478,7 +4473,7 @@ def analysis.bind_scopes.push_plan_relation_work_items_loop
     (work_stack, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::push_plan_relation_work_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 467:0-478:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 493:0-504:1 -/
 def analysis.bind_scopes.push_plan_relation_work_items
   (references : Slice ((core.option.Option Std.I64) ×
   sail_plan_core.graph.id.RelationId))
@@ -4490,7 +4485,7 @@ def analysis.bind_scopes.push_plan_relation_work_items
     i
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl core::clone::Clone for sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 166:9-166:14
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 164:9-164:14
     Visibility: public -/
 def analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone
   (self : analysis.bind_scopes.LexicalScope) :
@@ -4527,7 +4522,7 @@ def analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone.clone
     }
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::eval_relation_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 378:0-450:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 404:0-476:1 -/
 def analysis.bind_scopes.eval_relation_item
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.RelationId)
@@ -4825,7 +4820,7 @@ def analysis.bind_scopes.eval_relation_item
     ok (r1, graph, work_stack, value_stack)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl core::clone::Clone for sail_plan_analyzer::analysis::bind_scopes::LexicalScope}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 166:9-166:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 164:9-164:14 -/
 @[reducible]
 impl_def analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone :
   core.clone.Clone analysis.bind_scopes.LexicalScope := {
@@ -4834,19 +4829,46 @@ impl_def analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone :
     analysis.bind_scopes.LexicalScope.Insts.CoreCloneClone
 }
 
+/-- [sail_plan_analyzer::analysis::bind_scopes::step_bind_work_item]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 370:12-372:13 -/
+@[rust_loop_body]
+def analysis.bind_scopes.step_bind_work_item_loop.body
+  (idx : Std.Usize) (active_relations : alloc.vec.Vec Bool) :
+  RustM (ControlFlow (alloc.vec.Vec Bool) (alloc.vec.Vec Bool))
+  := do
+  let i ← alloc.vec.Vec.len active_relations
+  if i <= idx
+  then
+    let active_relations1 ← alloc.vec.Vec.push active_relations false
+    ok (cont active_relations1)
+  else ok (done active_relations)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::step_bind_work_item]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 370:12-372:13 -/
+@[rust_loop]
+def analysis.bind_scopes.step_bind_work_item_loop
+  (active_relations : alloc.vec.Vec Bool) (idx : Std.Usize) :
+  RustM (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun active_relations1 =>
+      analysis.bind_scopes.step_bind_work_item_loop.body idx active_relations1)
+    active_relations
+
 /-- [sail_plan_analyzer::analysis::bind_scopes::step_bind_work_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 291:0-376:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 298:0-402:1 -/
 def analysis.bind_scopes.step_bind_work_item
   (graph : sail_plan_core.graph.PlanGraph)
   (item : analysis.bind_scopes.WorkItem)
   (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
   (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
+  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (active_relations : alloc.vec.Vec Bool) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
     analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId))
+    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
   := do
   match item with
   | analysis.bind_scopes.WorkItem.EvalRelation id =>
@@ -4859,31 +4881,71 @@ def analysis.bind_scopes.step_bind_work_item
     | core.option.Option.None =>
       let o2 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o2), graph, scope_stack, work_stack, value_stack)
+        o2), graph, scope_stack, work_stack, value_stack, active_relations)
     | core.option.Option.Some scope =>
-      let (r, graph1, work_stack1, value_stack1) ←
-        analysis.bind_scopes.eval_relation_item graph id scope work_stack
-          value_stack
-      ok (r, graph1, scope_stack, work_stack1, value_stack1)
+      let idx ← lift (UScalar.cast .Usize id)
+      let active_relations1 ←
+        analysis.bind_scopes.step_bind_work_item_loop active_relations idx
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool)
+          active_relations1 idx
+      if b
+      then
+        let o2 ← sail_plan_core.graph.origin.Origin.none
+        ok (core.result.Result.Err
+          (sail_plan_core.error.PlanError.CycleDetected o2), graph,
+          scope_stack, work_stack, value_stack, active_relations1)
+      else
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool)
+            active_relations1 idx
+        let work_stack1 ←
+          alloc.vec.Vec.push work_stack
+            (analysis.bind_scopes.WorkItem.ExitRelation id)
+        let (r, graph1, work_stack2, value_stack1) ←
+          analysis.bind_scopes.eval_relation_item graph id scope work_stack1
+            value_stack
+        let active_relations2 := index_mut_back true
+        ok (r, graph1, scope_stack, work_stack2, value_stack1,
+          active_relations2)
+  | analysis.bind_scopes.WorkItem.ExitRelation id =>
+    let idx ← lift (UScalar.cast .Usize id)
+    let i ← alloc.vec.Vec.len active_relations
+    if idx < i
+    then
+      let (_, index_mut_back) ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool)
+          active_relations idx
+      let active_relations1 := index_mut_back false
+      ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
+        value_stack, active_relations1)
+    else
+      ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
+        value_stack, active_relations)
   | analysis.bind_scopes.WorkItem.PushScope scope =>
     let scope_stack1 ← alloc.vec.Vec.push scope_stack scope
-    ok (core.result.Result.Ok (), graph, scope_stack1, work_stack, value_stack)
+    ok (core.result.Result.Ok (), graph, scope_stack1, work_stack, value_stack,
+      active_relations)
   | analysis.bind_scopes.WorkItem.PopScope =>
     let (_, scope_stack1) ← alloc.vec.Vec.pop scope_stack
-    ok (core.result.Result.Ok (), graph, scope_stack1, work_stack, value_stack)
+    ok (core.result.Result.Ok (), graph, scope_stack1, work_stack, value_stack,
+      active_relations)
   | analysis.bind_scopes.WorkItem.BindCteResult «name» =>
     let (o, value_stack1) ← alloc.vec.Vec.pop value_stack
     match o with
     | core.option.Option.None =>
       let o1 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o1), graph, scope_stack, work_stack, value_stack1)
+        o1), graph, scope_stack, work_stack, value_stack1, active_relations)
     | core.option.Option.Some rel =>
       let b ← alloc.vec.Vec.is_empty scope_stack
       if b
       then
         ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
-          value_stack1)
+          value_stack1, active_relations)
       else
         let i ← alloc.vec.Vec.len scope_stack
         let top_idx ← i - 1#usize
@@ -4894,14 +4956,14 @@ def analysis.bind_scopes.step_bind_work_item
         let v ← alloc.vec.Vec.push ls.ctes («name», rel)
         let scope_stack1 := index_mut_back { ls with ctes := v }
         ok (core.result.Result.Ok (), graph, scope_stack1, work_stack,
-          value_stack1)
+          value_stack1, active_relations)
   | analysis.bind_scopes.WorkItem.BindPlanRelationResult plan_id =>
     let (o, value_stack1) ← alloc.vec.Vec.pop value_stack
     match o with
     | core.option.Option.None =>
       let o1 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o1), graph, scope_stack, work_stack, value_stack1)
+        o1), graph, scope_stack, work_stack, value_stack1, active_relations)
     | core.option.Option.Some rel =>
       let alias_sym ←
         analysis.bind_scopes.extract_relation_alias_symbol graph rel
@@ -4909,7 +4971,7 @@ def analysis.bind_scopes.step_bind_work_item
       if b
       then
         ok (core.result.Result.Ok (), graph, scope_stack, work_stack,
-          value_stack1)
+          value_stack1, active_relations)
       else
         let i ← alloc.vec.Vec.len scope_stack
         let top_idx ← i - 1#usize
@@ -4927,7 +4989,7 @@ def analysis.bind_scopes.step_bind_work_item
         match alias_sym with
         | core.option.Option.None =>
           ok (core.result.Result.Ok (), graph, scope_stack1, work_stack,
-            value_stack1)
+            value_stack1, active_relations)
         | core.option.Option.Some «alias» =>
           let (ls, index_mut_back) ←
             alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
@@ -4936,7 +4998,7 @@ def analysis.bind_scopes.step_bind_work_item
           let v ← alloc.vec.Vec.push ls.ctes («alias», rel)
           let scope_stack2 := index_mut_back { ls with ctes := v }
           ok (core.result.Result.Ok (), graph, scope_stack2, work_stack,
-            value_stack1)
+            value_stack1, active_relations)
   | analysis.bind_scopes.WorkItem.BindNamedWindow «name» spec origin =>
     let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref scope_stack
     let o ← core.slice.Slice.last s
@@ -4946,7 +5008,7 @@ def analysis.bind_scopes.step_bind_work_item
     match o1 with
     | core.option.Option.None =>
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        origin), graph, scope_stack, work_stack, value_stack)
+        origin), graph, scope_stack, work_stack, value_stack, active_relations)
     | core.option.Option.Some scope =>
       let s1 ←
         core.array.Array.as_slice
@@ -4963,7 +5025,7 @@ def analysis.bind_scopes.step_bind_work_item
         if b
         then
           ok (core.result.Result.Ok (), graph1, scope_stack, work_stack,
-            value_stack)
+            value_stack, active_relations)
         else
           let i ← alloc.vec.Vec.len scope_stack
           let top_idx ← i - 1#usize
@@ -4974,13 +5036,13 @@ def analysis.bind_scopes.step_bind_work_item
           let v ← alloc.vec.Vec.push ls.named_windows («name», val)
           let scope_stack1 := index_mut_back { ls with named_windows := v }
           ok (core.result.Result.Ok (), graph1, scope_stack1, work_stack,
-            value_stack)
+            value_stack, active_relations)
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
             Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
             residual
-        ok (r1, graph1, scope_stack, work_stack, value_stack)
+        ok (r1, graph1, scope_stack, work_stack, value_stack, active_relations)
   | analysis.bind_scopes.WorkItem.FinishRelation id direct_children
     subquery_children =>
     let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref scope_stack
@@ -4992,101 +5054,98 @@ def analysis.bind_scopes.step_bind_work_item
     | core.option.Option.None =>
       let o2 ← sail_plan_core.graph.origin.Origin.none
       ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidGraph
-        o2), graph, scope_stack, work_stack, value_stack)
+        o2), graph, scope_stack, work_stack, value_stack, active_relations)
     | core.option.Option.Some scope =>
       let s1 ← alloc.vec.Vec.as_slice direct_children
       let s2 ← alloc.vec.Vec.as_slice subquery_children
       let (r, graph1, value_stack1) ←
         analysis.bind_scopes.finish_relation_item graph id s1 s2 scope
           value_stack
-      ok (r, graph1, scope_stack, work_stack, value_stack1)
+      ok (r, graph1, scope_stack, work_stack, value_stack1, active_relations)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::run_bind_work_loop]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 279:4-289:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 285:4-296:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.run_bind_work_loop_loop.body
   (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
   (graph : sail_plan_core.graph.PlanGraph)
   (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
   (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (steps : Std.Usize) :
+  (active_relations : alloc.vec.Vec Bool) :
   RustM (ControlFlow ((alloc.vec.Vec analysis.bind_scopes.WorkItem) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × Std.Usize) ((core.result.Result Unit
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph ×
-    (alloc.vec.Vec analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
+    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
+    ((core.result.Result Unit sail_plan_core.error.PlanError) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
     analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId)))
+    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool)))
   := do
   let (o, work_stack1) ← alloc.vec.Vec.pop work_stack
   match o with
   | core.option.Option.None =>
     ok (done (core.result.Result.Ok (), graph, scope_stack, work_stack1,
-      value_stack))
+      value_stack, active_relations))
   | core.option.Option.Some item =>
-    if steps >= analysis.bind_scopes.MAX_BIND_STEPS
-    then
-      let o1 ← sail_plan_core.graph.origin.Origin.none
-      ok (done (core.result.Result.Err
-        (sail_plan_core.error.PlanError.CycleDetected o1), graph, scope_stack,
-        work_stack1, value_stack))
-    else
-      let steps1 ← steps + 1#usize
-      let (r, graph1, scope_stack1, work_stack2, value_stack1) ←
-        analysis.bind_scopes.step_bind_work_item graph item scope_stack
-          work_stack1 value_stack
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue _ =>
-        ok (cont (work_stack2, graph1, scope_stack1, value_stack1, steps1))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-            residual
-        ok (done (r1, graph1, scope_stack1, work_stack2, value_stack1))
+    let (r, graph1, scope_stack1, work_stack2, value_stack1, active_relations1)
+      ←
+      analysis.bind_scopes.step_bind_work_item graph item scope_stack
+        work_stack1 value_stack active_relations
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (cont (work_stack2, graph1, scope_stack1, value_stack1,
+        active_relations1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
+          residual
+      ok (done (r1, graph1, scope_stack1, work_stack2, value_stack1,
+        active_relations1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::run_bind_work_loop]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 279:4-289:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 285:4-296:1 -/
 @[rust_loop]
 def analysis.bind_scopes.run_bind_work_loop_loop
   (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
   (graph : sail_plan_core.graph.PlanGraph)
   (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
   (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (steps : Std.Usize) :
+  (active_relations : alloc.vec.Vec Bool) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
     analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId))
+    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
   := do
   loop
-    (fun (work_stack1, graph1, scope_stack1, value_stack1, steps1) =>
-      analysis.bind_scopes.run_bind_work_loop_loop.body work_stack1 graph1
-      scope_stack1 value_stack1 steps1)
-    (work_stack, graph, scope_stack, value_stack, steps)
+    (fun (work_stack1, graph1, scope_stack1, value_stack1, active_relations1)
+      => analysis.bind_scopes.run_bind_work_loop_loop.body work_stack1 graph1
+      scope_stack1 value_stack1 active_relations1)
+    (work_stack, graph, scope_stack, value_stack, active_relations)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::run_bind_work_loop]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 272:0-289:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 278:0-296:1 -/
 @[reducible]
 def analysis.bind_scopes.run_bind_work_loop
   (graph : sail_plan_core.graph.PlanGraph)
   (scope_stack : alloc.vec.Vec analysis.bind_scopes.LexicalScope)
   (work_stack : alloc.vec.Vec analysis.bind_scopes.WorkItem)
-  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId) :
+  (value_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (active_relations : alloc.vec.Vec Bool) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     analysis.bind_scopes.LexicalScope) × (alloc.vec.Vec
     analysis.bind_scopes.WorkItem) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId))
+    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool))
   := do
   analysis.bind_scopes.run_bind_work_loop_loop work_stack graph scope_stack
-    value_stack 0#usize
+    value_stack active_relations
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_relation_iterative]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 258:0-270:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 257:0-276:1 -/
 def analysis.bind_scopes.bind_relation_iterative
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId)
@@ -5104,8 +5163,13 @@ def analysis.bind_scopes.bind_relation_iterative
       Array analysis.bind_scopes.WorkItem 1#usize))
   let ret1 ← alloc.slice.Slice.into_vec y1
   let value_stack ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
-  let (r, graph1, _, _, value_stack1) ←
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph
+  let i ← core.slice.Slice.len s
+  let active_relations ←
+    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let (r, graph1, _, _, value_stack1, _) ←
     analysis.bind_scopes.run_bind_work_loop graph ret ret1 value_stack
+      active_relations
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -5123,7 +5187,7 @@ def analysis.bind_scopes.bind_relation_iterative
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::LexicalScope}::empty]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 177:4-186:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 175:4-184:5 -/
 def analysis.bind_scopes.LexicalScope.empty
   (case_sensitive : Bool) : RustM analysis.bind_scopes.LexicalScope := do
   let v ←
@@ -5148,7 +5212,7 @@ def analysis.bind_scopes.LexicalScope.empty
     }
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::apply_bound_command_inputs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 110:0-164:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 108:0-162:1 -/
 def analysis.bind_scopes.apply_bound_command_inputs
   (graph : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId)
@@ -5398,7 +5462,7 @@ def analysis.bind_scopes.apply_bound_command_inputs
           ok (core.result.Result.Ok (), graph1)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::is_scope_relation_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 78:0-86:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 76:0-84:1 -/
 def analysis.bind_scopes.is_scope_relation_kind
   (kind : sail_plan_core.graph.relation.RelationKind) : RustM Bool := do
   match kind with
@@ -5439,7 +5503,7 @@ def analysis.bind_scopes.is_scope_relation_kind
   | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok false
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::is_reachable_scope_node]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 88:0-94:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 86:0-92:1 -/
 def analysis.bind_scopes.is_reachable_scope_node
   (relations : Slice sail_plan_core.graph.relation.Relation)
   (reachable : Slice Bool) (i : Std.Usize) :
@@ -5457,7 +5521,7 @@ def analysis.bind_scopes.is_reachable_scope_node
   else ok false
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_any_scope_node]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 101:4-106:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 99:4-104:5 -/
 @[rust_loop_body]
 def analysis.bind_scopes.has_any_scope_node_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -5478,7 +5542,7 @@ def analysis.bind_scopes.has_any_scope_node_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_any_scope_node]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 101:4-106:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 99:4-104:5 -/
 @[rust_loop]
 def analysis.bind_scopes.has_any_scope_node_loop
   (reachable : alloc.vec.Vec Bool)
@@ -5492,7 +5556,7 @@ def analysis.bind_scopes.has_any_scope_node_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::has_any_scope_node]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 96:0-108:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 94:0-106:1 -/
 def analysis.bind_scopes.has_any_scope_node
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable ←
@@ -5502,7 +5566,7 @@ def analysis.bind_scopes.has_any_scope_node
     0#usize
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_command_inputs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 72:4-76:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 70:4-74:1 -/
 @[rust_loop_body]
 def analysis.bind_scopes.bind_command_inputs_loop.body
   (scope : analysis.bind_scopes.LexicalScope)
@@ -5537,7 +5601,7 @@ def analysis.bind_scopes.bind_command_inputs_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_command_inputs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 72:4-76:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 70:4-74:1 -/
 @[rust_loop]
 def analysis.bind_scopes.bind_command_inputs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -5554,7 +5618,7 @@ def analysis.bind_scopes.bind_command_inputs_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_command_inputs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 66:0-76:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 64:0-74:1 -/
 def analysis.bind_scopes.bind_command_inputs
   (graph : sail_plan_core.graph.PlanGraph)
   (inputs : Slice sail_plan_core.graph.id.RelationId)
@@ -5570,7 +5634,7 @@ def analysis.bind_scopes.bind_command_inputs
   analysis.bind_scopes.bind_command_inputs_loop iter graph scope out
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{sail_plan_analyzer::analysis::bind_scopes::BindScopes}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 39:4-63:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 37:4-61:5 -/
 def analysis.bind_scopes.BindScopes.run
   (self : analysis.bind_scopes.BindScopes)
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -5645,7 +5709,7 @@ def analysis.bind_scopes.BindScopes.run
   else ok (core.result.Result.Ok graph)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 30:0-35:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 28:0-33:2
     Visibility: public -/
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.bind_scopes.BindScopes)
@@ -5656,7 +5720,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule.apply
   analysis.bind_scopes.BindScopes.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::bind_scopes::BindScopes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 30:0-35:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 28:0-33:2 -/
 @[reducible]
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.bind_scopes.BindScopes := {
@@ -5670,7 +5734,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::bind_scopes::BindScopes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 30:0-35:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 28:0-33:2 -/
 @[reducible]
 def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleApplicable {M :
   Type _} (sail_plan_coreruleSatisfiesMInputSyntaxValidInst :
@@ -5681,7 +5745,7 @@ def analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleApplicable {M :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::bind_scopes::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::InputSyntaxValid> for sail_plan_analyzer::analysis::bind_scopes::BindScopes}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 30:0-35:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 28:0-33:2 -/
 @[reducible]
 def
   analysis.bind_scopes.BindScopes.Insts.Sail_plan_coreRuleProvidesMInputSyntaxValid

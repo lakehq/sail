@@ -31,29 +31,48 @@ pub fn exprs_equal(
     if left == right {
         return true;
     }
-    let mut stack = vec![(left, right)];
-    let doubled = graph.expressions().len().saturating_mul(2);
-    let max_steps = if doubled > 256 { doubled } else { 256 };
-    let mut steps = 0usize;
-    while let Some((a_id, b_id)) = stack.pop() {
+    let mut stack: Vec<(ExpressionId, ExpressionId, bool)> = vec![(left, right, false)];
+    let mut active_left = vec![false; graph.expressions().len()];
+    while let Some((a_id, b_id, is_exit)) = stack.pop() {
+        let idx = a_id.0 as usize;
+        if is_exit {
+            if idx < active_left.len() {
+                active_left[idx] = false;
+            }
+            continue;
+        }
         if a_id == b_id {
             continue;
         }
-        if steps >= max_steps {
+        if idx >= active_left.len() || active_left[idx] {
             return false;
         }
-        steps += 1;
         let Some(a) = graph.expression(a_id) else {
             return false;
         };
         let Some(b) = graph.expression(b_id) else {
             return false;
         };
-        if !compare_expression_kinds(graph, &a.kind, &b.kind, policy, &mut stack) {
+        active_left[idx] = true;
+        stack.push((a_id, b_id, true));
+        let mut child_pairs = Vec::new();
+        if !compare_expression_kinds(graph, &a.kind, &b.kind, policy, &mut child_pairs) {
             return false;
         }
+        push_compare_pairs(child_pairs.as_slice(), &mut stack);
     }
     true
+}
+
+fn push_compare_pairs(
+    pairs: &[(ExpressionId, ExpressionId)],
+    stack: &mut Vec<(ExpressionId, ExpressionId, bool)>,
+) {
+    let mut i = 0usize;
+    while i < pairs.len() {
+        stack.push((pairs[i].0, pairs[i].1, false));
+        i += 1;
+    }
 }
 
 /// Compares two unresolved expressions using surface syntax rules.

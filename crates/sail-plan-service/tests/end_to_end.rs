@@ -2098,7 +2098,7 @@ async fn lease_provenance_and_primitive_version_checks_reject_tampering()
     assert!(compiled1.lease().bound_function_count() > 0);
     assert!(compiled2.lease().bound_function_count() > 0);
 
-    // 1. Pairing compiled1's PhysicalPlan with compiled2's ExecutionLease must fail provenance.
+    // 1. Pairing the PhysicalPlan from compiled1 with the ExecutionLease from compiled2 must fail provenance.
     let err = compute_plan_output_schema(&compiled1.plan, compiled2.lease());
     assert!(
         err.is_err(),
@@ -3286,6 +3286,58 @@ async fn volatile_case_and_in_list_propagate_properties_and_window_kind_version_
     assert!(
         ver_err.is_err(),
         "tampered window primitive version must be rejected"
+    );
+
+    // 3. Tampering with generator function kind or primitive version must be rejected before dispatch.
+    let gen_sql = parse_sql("SELECT explode(array(1, 2)) AS x")?;
+    let compiled_gen = compile_spec(&session, &config, Arc::clone(&kernels), &gen_sql).await?;
+
+    let mut wrong_gen_kind_graph = compiled_gen.plan.graph().clone();
+    wrong_gen_kind_graph
+        .resources_mut()
+        .functions
+        .iter_mut()
+        .for_each(|f| {
+            if f.kind == sail_plan_core::graph::FunctionKind::Generator {
+                f.kind = sail_plan_core::graph::FunctionKind::Scalar;
+            }
+        });
+    let wrong_gen_kind_plan = PhysicalPlan::try_from_imported_graph(wrong_gen_kind_graph)
+        .map_err(|e| format!("{e:?}"))?;
+    let gen_kind_err = build_execution_plan(
+        &wrong_gen_kind_plan,
+        compiled_gen.lease(),
+        compiled_gen.kernels(),
+        &session.state(),
+    )
+    .await;
+    assert!(
+        gen_kind_err.is_err(),
+        "tampered generator function kind must be rejected"
+    );
+
+    let mut wrong_gen_ver_graph = compiled_gen.plan.graph().clone();
+    wrong_gen_ver_graph
+        .resources_mut()
+        .functions
+        .iter_mut()
+        .for_each(|f| {
+            if f.kind == sail_plan_core::graph::FunctionKind::Generator {
+                f.primitive.version = 999;
+            }
+        });
+    let wrong_gen_ver_plan =
+        PhysicalPlan::try_from_imported_graph(wrong_gen_ver_graph).map_err(|e| format!("{e:?}"))?;
+    let gen_ver_err = build_execution_plan(
+        &wrong_gen_ver_plan,
+        compiled_gen.lease(),
+        compiled_gen.kernels(),
+        &session.state(),
+    )
+    .await;
+    assert!(
+        gen_ver_err.is_err(),
+        "tampered generator primitive version must be rejected"
     );
 
     Ok(())

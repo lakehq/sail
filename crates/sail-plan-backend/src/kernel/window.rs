@@ -456,20 +456,32 @@ fn extract_raw_scalar(
             let Deferred::Ready(function_id) = call.function else {
                 unreachable!()
             };
-            let is_interval_metadata_wrapper = graph
-                .resources()
-                .function(function_id)
-                .and_then(|def| graph.symbols().get(def.primitive.name))
-                .is_some_and(|name| {
-                    let short = name.strip_prefix("spark.scalar.").unwrap_or(name);
-                    matches!(
-                        short,
-                        "spark_cast_to_day_time_interval"
-                            | "spark_try_cast_to_day_time_interval"
-                            | "spark_cast_to_year_month_interval"
-                            | "spark_try_cast_to_year_month_interval"
-                    )
+            let def = graph.resources().function(function_id).ok_or_else(|| {
+                PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
+            })?;
+            if def.kind != sail_plan_core::graph::FunctionKind::Scalar {
+                return Err(PlanBackendError::Admission(format!(
+                    "expected scalar function kind in window frame boundary, got {:?}",
+                    def.kind
+                )));
+            }
+            let primitive_name = require_symbol(graph.symbols(), def.primitive.name)?;
+            if def.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+                return Err(PlanBackendError::MissingKernel {
+                    name: primitive_name,
+                    version: def.primitive.version,
                 });
+            }
+            let short = primitive_name
+                .strip_prefix("spark.scalar.")
+                .unwrap_or(primitive_name.as_str());
+            let is_interval_metadata_wrapper = matches!(
+                short,
+                "spark_cast_to_day_time_interval"
+                    | "spark_try_cast_to_day_time_interval"
+                    | "spark_cast_to_year_month_interval"
+                    | "spark_try_cast_to_year_month_interval"
+            );
             if is_interval_metadata_wrapper {
                 extract_raw_scalar(graph, call.arguments[0].expression)
             } else {

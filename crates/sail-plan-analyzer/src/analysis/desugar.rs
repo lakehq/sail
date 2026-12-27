@@ -7320,8 +7320,20 @@ fn unwrap_top_alias(
     let mut current = start;
     let mut alias = None;
     let mut metadata = None;
-    let max_steps = graph.expressions().len() + 1;
-    for _ in 0..max_steps {
+    let mut visited = vec![false; graph.expressions().len()];
+    loop {
+        let idx = current.0 as usize;
+        if idx >= visited.len() {
+            return Err(PlanError::InvalidIndex {
+                origin: Origin::none(),
+            });
+        }
+        if visited[idx] {
+            return Err(PlanError::CycleDetected {
+                origin: Origin::none(),
+            });
+        }
+        visited[idx] = true;
         match step_top_alias(graph, current)? {
             Some((next, name, next_metadata)) => {
                 if alias.is_none() {
@@ -7335,9 +7347,6 @@ fn unwrap_top_alias(
             None => return Ok((current, alias, metadata)),
         }
     }
-    Err(PlanError::CycleDetected {
-        origin: Origin::none(),
-    })
 }
 
 fn step_top_alias(
@@ -10432,13 +10441,13 @@ fn inspect_immediate_subquery_expr(
 fn collect_immediate_subquery_exprs(graph: &PlanGraph, subquery: RelationId) -> Vec<ExpressionId> {
     let mut rel_stack = vec![subquery];
     let mut expr_stack = Vec::new();
-    let max_rels = graph.relations().len() + 1;
-    let mut visits = 0usize;
-    while visits < max_rels {
-        let Some(rel_id) = rel_stack.pop() else {
-            break;
-        };
-        visits += 1;
+    let mut visited = vec![false; graph.relations().len()];
+    while let Some(rel_id) = rel_stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
         if let Some(rel) = graph.relation(rel_id) {
             rel.kind.push_inputs(&mut rel_stack);
             rel.kind.push_root_expressions(&mut expr_stack);
@@ -10491,13 +10500,13 @@ fn tag_immediate_outer_columns_in_subquery(
         return;
     }
     let mut expr_stack = collect_immediate_subquery_exprs(graph, subquery);
-    let max_exprs = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while visits < max_exprs {
-        let Some(expr_id) = expr_stack.pop() else {
-            break;
-        };
-        visits += 1;
+    let mut visited = vec![false; graph.expressions().len()];
+    while let Some(expr_id) = expr_stack.pop() {
+        let idx = expr_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
         tag_single_immediate_outer_column(
             graph,
             expr_id,

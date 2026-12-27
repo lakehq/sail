@@ -67,7 +67,7 @@ def
     graph
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::verify_no_unresolved_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4042:4-4056:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4051:4-4065:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.verify_no_unresolved_columns_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -185,7 +185,7 @@ def analysis.resolve_columns.verify_no_unresolved_columns_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::verify_no_unresolved_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4042:4-4056:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4051:4-4065:1 -/
 @[rust_loop]
 def analysis.resolve_columns.verify_no_unresolved_columns_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -200,7 +200,7 @@ def analysis.resolve_columns.verify_no_unresolved_columns_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::verify_no_unresolved_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4040:0-4056:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4049:0-4065:1 -/
 def analysis.resolve_columns.verify_no_unresolved_columns
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result Unit sail_plan_core.error.PlanError)
@@ -216,7 +216,7 @@ def analysis.resolve_columns.verify_no_unresolved_columns
   analysis.resolve_columns.verify_no_unresolved_columns_loop iter reachable
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::has_reachable_subquery_expression]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3945:4-3958:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3954:4-3967:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.has_reachable_subquery_expression_loop.body
   (reachable_exprs : alloc.vec.Vec Bool)
@@ -337,7 +337,7 @@ def analysis.resolve_columns.has_reachable_subquery_expression_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::has_reachable_subquery_expression]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3945:4-3958:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3954:4-3967:5 -/
 @[rust_loop]
 def analysis.resolve_columns.has_reachable_subquery_expression_loop
   (reachable_exprs : alloc.vec.Vec Bool)
@@ -352,7 +352,7 @@ def analysis.resolve_columns.has_reachable_subquery_expression_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::has_reachable_subquery_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3940:0-3960:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3949:0-3969:1 -/
 def analysis.resolve_columns.has_reachable_subquery_expression
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable_exprs ←
@@ -362,7 +362,7 @@ def analysis.resolve_columns.has_reachable_subquery_expression
     reachable_exprs exprs false 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::has_reachable_lateral_join]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3928:4-3936:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3937:4-3945:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.has_reachable_lateral_join_loop.body
   (reachable_rels : alloc.vec.Vec Bool)
@@ -459,7 +459,7 @@ def analysis.resolve_columns.has_reachable_lateral_join_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::has_reachable_lateral_join]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3928:4-3936:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3937:4-3945:5 -/
 @[rust_loop]
 def analysis.resolve_columns.has_reachable_lateral_join_loop
   (reachable_rels : alloc.vec.Vec Bool)
@@ -474,7 +474,7 @@ def analysis.resolve_columns.has_reachable_lateral_join_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::has_reachable_lateral_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3923:0-3938:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3932:0-3947:1 -/
 def analysis.resolve_columns.has_reachable_lateral_join
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let reachable_rels ←
@@ -484,7 +484,7 @@ def analysis.resolve_columns.has_reachable_lateral_join
     false 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::graph_contains_subqueries]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3916:0-3921:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3925:0-3930:1 -/
 def analysis.resolve_columns.graph_contains_subqueries
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let b ← analysis.resolve_columns.has_reachable_lateral_join graph
@@ -493,7 +493,7 @@ def analysis.resolve_columns.graph_contains_subqueries
   else analysis.resolve_columns.has_reachable_subquery_expression graph
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::allocate_fresh_attributes_like]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3180:4-3188:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3176:4-3184:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.allocate_fresh_attributes_like_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -531,7 +531,7 @@ def analysis.resolve_columns.allocate_fresh_attributes_like_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::allocate_fresh_attributes_like]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3180:4-3188:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3176:4-3184:1 -/
 @[rust_loop]
 def analysis.resolve_columns.allocate_fresh_attributes_like_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -548,7 +548,7 @@ def analysis.resolve_columns.allocate_fresh_attributes_like_loop
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::allocate_fresh_attributes_like]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3175:0-3188:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3171:0-3184:1 -/
 def analysis.resolve_columns.allocate_fresh_attributes_like
   (graph : sail_plan_core.graph.PlanGraph)
   (attrs : Slice sail_plan_core.graph.data_type.Attribute) :
@@ -565,7 +565,7 @@ def analysis.resolve_columns.allocate_fresh_attributes_like
   analysis.resolve_columns.allocate_fresh_attributes_like_loop iter graph out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::contains_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3167:4-3173:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3163:4-3169:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.contains_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -588,7 +588,7 @@ def analysis.resolve_columns.contains_name_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::contains_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3167:4-3173:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3163:4-3169:1 -/
 @[rust_loop]
 def analysis.resolve_columns.contains_name_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -602,7 +602,7 @@ def analysis.resolve_columns.contains_name_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::contains_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3161:0-3173:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3157:0-3169:1 -/
 def analysis.resolve_columns.contains_name
   (graph : sail_plan_core.graph.PlanGraph)
   (names : Slice sail_plan_core.graph.id.SymbolId)
@@ -615,7 +615,7 @@ def analysis.resolve_columns.contains_name
   analysis.resolve_columns.contains_name_loop iter graph target case_sensitive
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_missing_target_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2725:4-2734:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2721:4-2730:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.append_missing_target_names_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (case_sensitive : Bool)
@@ -642,7 +642,7 @@ def analysis.resolve_columns.append_missing_target_names_loop.body
       ok (cont (iter1, target_names1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_missing_target_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2725:4-2734:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2721:4-2730:5 -/
 @[rust_loop]
 def analysis.resolve_columns.append_missing_target_names_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -657,7 +657,7 @@ def analysis.resolve_columns.append_missing_target_names_loop
     (iter, target_names)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_missing_target_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2719:0-2735:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2715:0-2731:1 -/
 def analysis.resolve_columns.append_missing_target_names
   (graph : sail_plan_core.graph.PlanGraph)
   (right_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -672,7 +672,7 @@ def analysis.resolve_columns.append_missing_target_names
     case_sensitive target_names
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::collect_set_op_target_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2703:4-2705:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2699:4-2701:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.collect_set_op_target_names_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -691,7 +691,7 @@ def analysis.resolve_columns.collect_set_op_target_names_loop.body
     ok (cont (iter1, target_names1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::collect_set_op_target_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2703:4-2705:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2699:4-2701:5 -/
 @[rust_loop]
 def analysis.resolve_columns.collect_set_op_target_names_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -705,7 +705,7 @@ def analysis.resolve_columns.collect_set_op_target_names_loop
     (iter, target_names)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::collect_set_op_target_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2694:0-2717:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2690:0-2713:1 -/
 def analysis.resolve_columns.collect_set_op_target_names
   (graph : sail_plan_core.graph.PlanGraph)
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -740,7 +740,7 @@ def analysis.resolve_columns.collect_set_op_target_names
     else ok (core.result.Result.Ok target_names1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_merge_evolved_target_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3313:0-3318:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3309:0-3314:1 -/
 def analysis.resolve_columns.is_merge_evolved_target_key
   (graph : sail_plan_core.graph.PlanGraph)
   (key : sail_plan_core.graph.id.SymbolId) :
@@ -755,7 +755,7 @@ def analysis.resolve_columns.is_merge_evolved_target_key
       "__sail_merge_evolved_target")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_merge_evolved_target_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3322:4-3330:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3318:4-3326:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.is_merge_evolved_target_field_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -777,7 +777,7 @@ def analysis.resolve_columns.is_merge_evolved_target_field_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_merge_evolved_target_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3322:4-3330:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3318:4-3326:1 -/
 @[rust_loop]
 def analysis.resolve_columns.is_merge_evolved_target_field_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -790,7 +790,7 @@ def analysis.resolve_columns.is_merge_evolved_target_field_loop
     i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_merge_evolved_target_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3320:0-3330:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3316:0-3326:1 -/
 @[reducible]
 def analysis.resolve_columns.is_merge_evolved_target_field
   (graph : sail_plan_core.graph.PlanGraph)
@@ -801,7 +801,7 @@ def analysis.resolve_columns.is_merge_evolved_target_field
     0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_column_optional]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3385:4-3402:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3381:4-3398:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.find_column_optional_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -852,7 +852,7 @@ def analysis.resolve_columns.find_column_optional_loop.body
       ok (cont (iter1, primary, primary_ambiguous, evolved, evolved_ambiguous))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_column_optional]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3385:4-3402:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3381:4-3398:5 -/
 @[rust_loop]
 def analysis.resolve_columns.find_column_optional_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -873,7 +873,7 @@ def analysis.resolve_columns.find_column_optional_loop
     (iter, primary, primary_ambiguous, evolved, evolved_ambiguous)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_column_optional]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3374:0-3413:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3370:0-3409:1 -/
 def analysis.resolve_columns.find_column_optional
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -905,7 +905,7 @@ def analysis.resolve_columns.find_column_optional
       else ok (core.result.Result.Ok evolved)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::align_set_op_side]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1504:8-1558:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1500:8-1554:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.align_set_op_side_loop.body
@@ -1058,7 +1058,7 @@ def
       ok (done (r1, graph))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::align_set_op_side]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1504:8-1558:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1500:8-1554:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.align_set_op_side_loop
@@ -1080,7 +1080,7 @@ def
     (iter, graph, items, attrs)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::align_set_op_side]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1493:4-1558:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1489:4-1554:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.align_set_op_side
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -1103,7 +1103,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.align_set_op_side
     iter self graph input schema allow_missing origin items attrs
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_set_op]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1418:4-1491:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1414:4-1487:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_set_op
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -1306,7 +1306,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_set_op
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::flatten_resolved_grouping]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4760:0-4769:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4762:0-4771:1 -/
 def analysis.resolve_columns.flatten_resolved_grouping
   (graph : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -1316,7 +1316,7 @@ def analysis.resolve_columns.flatten_resolved_grouping
     grouping sail_plan_core.graph.compare.ExprComparePolicy.BoundStructure
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::relation::Relation,), sail_plan_core::graph::relation::RelationKind> for sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4563:52-4563:70 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4572:52-4572:70 -/
 def
   analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared0RelationRelationKind.call_once
   (c : analysis.resolve_columns.rewrite_outer_struct_in_relation.closure)
@@ -1327,7 +1327,7 @@ def
     tupled_args.kind
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::relation::Relation,), sail_plan_core::graph::relation::RelationKind> for sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4563:52-4563:70 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4572:52-4572:70 -/
 @[reducible]
 def
   analysis.resolve_columns.rewrite_outer_struct_in_relation.closure.Insts.CoreOpsFunctionFnOnceTupleShared0RelationRelationKind
@@ -1340,7 +1340,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_outer_attribute_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4729:0-4740:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4731:0-4742:1 -/
 def analysis.resolve_columns.find_outer_attribute_field
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
   (attr_id : sail_plan_core.graph.id.AttributeId)
@@ -1368,7 +1368,7 @@ def analysis.resolve_columns.find_outer_attribute_field
       sail_plan_core.graph.data_type.Field residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_extract_value_step]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2607:0-2629:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2603:0-2625:1 -/
 def analysis.resolve_columns.append_extract_value_step
   (graph : sail_plan_core.graph.PlanGraph)
   (current_expr : sail_plan_core.graph.id.ExpressionId)
@@ -1413,7 +1413,7 @@ def analysis.resolve_columns.append_extract_value_step
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_extract_value_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2638:4-2643:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2634:4-2639:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.build_extract_value_chain_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -1447,7 +1447,7 @@ def analysis.resolve_columns.build_extract_value_chain_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_extract_value_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2638:4-2643:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2634:4-2639:1 -/
 @[rust_loop]
 def analysis.resolve_columns.build_extract_value_chain_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -1465,7 +1465,7 @@ def analysis.resolve_columns.build_extract_value_chain_loop
     (iter, graph, current_expr)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_extract_value_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2631:0-2643:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2627:0-2639:1 -/
 def analysis.resolve_columns.build_extract_value_chain
   (graph : sail_plan_core.graph.PlanGraph)
   (current_expr : sail_plan_core.graph.id.ExpressionId)
@@ -1493,7 +1493,7 @@ def analysis.resolve_columns.build_extract_value_chain
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_outer_struct_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4317:12-4333:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4326:12-4342:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.build_outer_struct_chain_loop0.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -1530,7 +1530,7 @@ def analysis.resolve_columns.build_outer_struct_chain_loop0.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_outer_struct_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4317:12-4333:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4326:12-4342:1 -/
 @[rust_loop]
 def analysis.resolve_columns.build_outer_struct_chain_loop0
   (iter : alloc.vec.into_iter.IntoIter (Std.U32 ×
@@ -1547,7 +1547,7 @@ def analysis.resolve_columns.build_outer_struct_chain_loop0
     (iter, graph, current)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_outer_struct_chain]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4317:12-4333:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4326:12-4342:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.build_outer_struct_chain_loop1.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -1584,7 +1584,7 @@ def analysis.resolve_columns.build_outer_struct_chain_loop1.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_outer_struct_chain]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4317:12-4333:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4326:12-4342:1 -/
 @[rust_loop]
 def analysis.resolve_columns.build_outer_struct_chain_loop1
   (iter : alloc.vec.into_iter.IntoIter (Std.U32 ×
@@ -1601,7 +1601,7 @@ def analysis.resolve_columns.build_outer_struct_chain_loop1
     (iter, graph, current)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_outer_struct_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4295:0-4333:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4304:0-4342:1 -/
 def analysis.resolve_columns.build_outer_struct_chain
   (graph : sail_plan_core.graph.PlanGraph)
   (root_attr_id : sail_plan_core.graph.id.AttributeId)
@@ -1687,7 +1687,7 @@ def analysis.resolve_columns.build_outer_struct_chain
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_hidden_metadata_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3276:0-3281:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3272:0-3277:1 -/
 def analysis.resolve_columns.is_hidden_metadata_key
   (graph : sail_plan_core.graph.PlanGraph)
   (key : sail_plan_core.graph.id.SymbolId) :
@@ -1701,7 +1701,7 @@ def analysis.resolve_columns.is_hidden_metadata_key
     core.Str.Insts.CoreCmpPartialEqStr.eq s (toStr "__sail_hidden_metadata")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_hidden_metadata_field]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3285:4-3293:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3281:4-3289:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.is_hidden_metadata_field_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -1723,7 +1723,7 @@ def analysis.resolve_columns.is_hidden_metadata_field_loop.body
   else ok (done false)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_hidden_metadata_field]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3285:4-3293:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3281:4-3289:1 -/
 @[rust_loop]
 def analysis.resolve_columns.is_hidden_metadata_field_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -1736,7 +1736,7 @@ def analysis.resolve_columns.is_hidden_metadata_field_loop
     i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_hidden_metadata_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3283:0-3293:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3279:0-3289:1 -/
 @[reducible]
 def analysis.resolve_columns.is_hidden_metadata_field
   (graph : sail_plan_core.graph.PlanGraph)
@@ -1746,7 +1746,7 @@ def analysis.resolve_columns.is_hidden_metadata_field
   analysis.resolve_columns.is_hidden_metadata_field_loop graph field 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_visible_column_optional]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3343:4-3361:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3339:4-3357:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.find_visible_column_optional_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -1805,7 +1805,7 @@ def analysis.resolve_columns.find_visible_column_optional_loop.body
           evolved_ambiguous))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_visible_column_optional]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3343:4-3361:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3339:4-3357:5 -/
 @[rust_loop]
 def analysis.resolve_columns.find_visible_column_optional_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1826,7 +1826,7 @@ def analysis.resolve_columns.find_visible_column_optional_loop
     (iter, primary, primary_ambiguous, evolved, evolved_ambiguous)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_visible_column_optional]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3332:0-3372:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3328:0-3368:1 -/
 def analysis.resolve_columns.find_visible_column_optional
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -1858,7 +1858,7 @@ def analysis.resolve_columns.find_visible_column_optional
       else ok (core.result.Result.Ok evolved)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_outer_column_preferring_visible]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4177:0-4190:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4186:0-4199:1 -/
 def analysis.resolve_columns.find_outer_column_preferring_visible
   (graph : sail_plan_core.graph.PlanGraph)
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -1884,7 +1884,7 @@ def analysis.resolve_columns.find_outer_column_preferring_visible
       (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::copy_symbol_suffix]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4162:4-4165:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4171:4-4174:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.copy_symbol_suffix_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -1902,7 +1902,7 @@ def analysis.resolve_columns.copy_symbol_suffix_loop.body
   else ok (done path)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::copy_symbol_suffix]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4162:4-4165:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4171:4-4174:5 -/
 @[rust_loop]
 def analysis.resolve_columns.copy_symbol_suffix_loop
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -1915,7 +1915,7 @@ def analysis.resolve_columns.copy_symbol_suffix_loop
     (path, j)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::copy_symbol_suffix]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4159:0-4168:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4168:0-4177:1 -/
 def analysis.resolve_columns.copy_symbol_suffix
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) (start_next : Std.Usize)
   (leaf : sail_plan_core.graph.id.SymbolId) :
@@ -1930,7 +1930,7 @@ def analysis.resolve_columns.copy_symbol_suffix
   alloc.vec.Vec.push path1 leaf
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_struct_field_in_slice]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2756:4-2762:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2752:4-2758:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.find_struct_field_in_slice_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -1959,7 +1959,7 @@ def analysis.resolve_columns.find_struct_field_in_slice_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_struct_field_in_slice]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2756:4-2762:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2752:4-2758:1 -/
 @[rust_loop]
 def analysis.resolve_columns.find_struct_field_in_slice_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -1974,7 +1974,7 @@ def analysis.resolve_columns.find_struct_field_in_slice_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_struct_field_in_slice]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2750:0-2762:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2746:0-2758:1 -/
 def analysis.resolve_columns.find_struct_field_in_slice
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -1990,7 +1990,7 @@ def analysis.resolve_columns.find_struct_field_in_slice
     «name» case_sensitive
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_struct_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2737:0-2748:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2733:0-2744:1 -/
 def analysis.resolve_columns.find_struct_field
   (graph : sail_plan_core.graph.PlanGraph)
   (data_type_id : sail_plan_core.graph.id.DataTypeId)
@@ -2082,7 +2082,7 @@ def analysis.resolve_columns.find_struct_field
       ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_struct_field_steps]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2652:4-2659:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2648:4-2655:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.resolve_struct_field_steps_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (case_sensitive : Bool)
@@ -2116,7 +2116,7 @@ def analysis.resolve_columns.resolve_struct_field_steps_loop.body
       ok (done o2)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_struct_field_steps]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2652:4-2659:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2648:4-2655:1 -/
 @[rust_loop]
 def analysis.resolve_columns.resolve_struct_field_steps_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -2133,7 +2133,7 @@ def analysis.resolve_columns.resolve_struct_field_steps_loop
     (iter, current_type, steps)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_struct_field_steps]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2645:0-2659:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2641:0-2655:1 -/
 def analysis.resolve_columns.resolve_struct_field_steps
   (graph : sail_plan_core.graph.PlanGraph)
   (current_type : sail_plan_core.graph.id.DataTypeId)
@@ -2151,7 +2151,7 @@ def analysis.resolve_columns.resolve_struct_field_steps
     current_type case_sensitive steps
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_null_or_map_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2564:0-2573:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2560:0-2569:1 -/
 def analysis.resolve_columns.is_null_or_map_data_type
   (graph : sail_plan_core.graph.PlanGraph)
   (dt : sail_plan_core.graph.id.DataTypeId) :
@@ -2200,7 +2200,7 @@ def analysis.resolve_columns.is_null_or_map_data_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_outer_struct_path_at]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4192:0-4226:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4201:0-4235:1 -/
 def analysis.resolve_columns.try_outer_struct_path_at
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) (start : Std.Usize)
@@ -2261,7 +2261,7 @@ def analysis.resolve_columns.try_outer_struct_path_at
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_outer_struct_path_steps]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4241:4-4254:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4250:4-4263:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.find_outer_struct_path_steps_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -2303,7 +2303,7 @@ def analysis.resolve_columns.find_outer_struct_path_steps_loop.body
   else ok (done (core.result.Result.Ok found, graph))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_outer_struct_path_steps]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4241:4-4254:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4250:4-4263:1 -/
 @[rust_loop]
 def analysis.resolve_columns.find_outer_struct_path_steps_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2326,7 +2326,7 @@ def analysis.resolve_columns.find_outer_struct_path_steps_loop
     (graph, start, found)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_outer_struct_path_steps]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4228:0-4254:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4237:0-4263:1 -/
 def analysis.resolve_columns.find_outer_struct_path_steps
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -2346,7 +2346,7 @@ def analysis.resolve_columns.find_outer_struct_path_steps
       leaf outer_schema case_sensitive origin 0#usize core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::OuterStructRefRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4263:4-4292:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4272:4-4301:5
     Visibility: public -/
 def
   analysis.resolve_columns.OuterStructRefRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -2571,7 +2571,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::OuterStructRefRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4262:0-4293:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4271:0-4302:1 -/
 @[reducible]
 def
   analysis.resolve_columns.OuterStructRefRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -2582,7 +2582,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4335:0-4348:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4344:0-4357:1 -/
 def analysis.resolve_columns.rewrite_outer_struct_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -2600,7 +2600,7 @@ def analysis.resolve_columns.rewrite_outer_struct_expr
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4460:4-4471:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4469:4-4480:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.rewrite_outer_struct_window_items_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2638,7 +2638,7 @@ def analysis.resolve_columns.rewrite_outer_struct_window_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, items))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4460:4-4471:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4469:4-4480:1 -/
 @[rust_loop]
 def analysis.resolve_columns.rewrite_outer_struct_window_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2658,7 +2658,7 @@ def analysis.resolve_columns.rewrite_outer_struct_window_items_loop
     (graph, items, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4452:0-4471:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4461:0-4480:1 -/
 @[reducible]
 def analysis.resolve_columns.rewrite_outer_struct_window_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2674,7 +2674,7 @@ def analysis.resolve_columns.rewrite_outer_struct_window_items
     outer_schema case_sensitive placeholder_null_type 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4439:4-4450:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4448:4-4459:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.rewrite_outer_struct_sort_orders_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2712,7 +2712,7 @@ def analysis.resolve_columns.rewrite_outer_struct_sort_orders_loop.body
   else ok (done (core.result.Result.Ok (), graph, orders))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4439:4-4450:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4448:4-4459:1 -/
 @[rust_loop]
 def analysis.resolve_columns.rewrite_outer_struct_sort_orders_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2732,7 +2732,7 @@ def analysis.resolve_columns.rewrite_outer_struct_sort_orders_loop
     (graph, orders, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4431:0-4450:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4440:0-4459:1 -/
 @[reducible]
 def analysis.resolve_columns.rewrite_outer_struct_sort_orders
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2748,7 +2748,7 @@ def analysis.resolve_columns.rewrite_outer_struct_sort_orders
     outer_schema case_sensitive placeholder_null_type 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_join_condition]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4402:4-4429:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4411:4-4438:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.rewrite_outer_struct_join_condition_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2832,7 +2832,7 @@ def analysis.resolve_columns.rewrite_outer_struct_join_condition_loop.body
         ok (done (r1, graph1, cond.equi_keys, cond.filter, cond.null_aware))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_join_condition]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4402:4-4429:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4411:4-4438:1 -/
 @[rust_loop]
 def analysis.resolve_columns.rewrite_outer_struct_join_condition_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2853,7 +2853,7 @@ def analysis.resolve_columns.rewrite_outer_struct_join_condition_loop
     (graph, cond, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_join_condition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4394:0-4429:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4403:0-4438:1 -/
 def analysis.resolve_columns.rewrite_outer_struct_join_condition
   (graph : sail_plan_core.graph.PlanGraph)
   (cond : sail_plan_core.graph.relation.join.JoinCondition)
@@ -2870,7 +2870,7 @@ def analysis.resolve_columns.rewrite_outer_struct_join_condition
   ok (r, graph1, { equi_keys := v, filter := o, null_aware := b })
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_select_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4379:4-4392:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4388:4-4401:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.rewrite_outer_struct_select_items_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2919,7 +2919,7 @@ def analysis.resolve_columns.rewrite_outer_struct_select_items_loop.body
   else ok (done (core.result.Result.Ok (), graph, items))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_select_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4379:4-4392:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4388:4-4401:1 -/
 @[rust_loop]
 def analysis.resolve_columns.rewrite_outer_struct_select_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2939,7 +2939,7 @@ def analysis.resolve_columns.rewrite_outer_struct_select_items_loop
     (graph, items, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_select_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4371:0-4392:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4380:0-4401:1 -/
 @[reducible]
 def analysis.resolve_columns.rewrite_outer_struct_select_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -2955,7 +2955,7 @@ def analysis.resolve_columns.rewrite_outer_struct_select_items
     outer_schema case_sensitive placeholder_null_type 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4358:4-4369:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4367:4-4378:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.rewrite_outer_struct_expr_list_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2990,7 +2990,7 @@ def analysis.resolve_columns.rewrite_outer_struct_expr_list_loop.body
   else ok (done (core.result.Result.Ok (), graph, exprs))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4358:4-4369:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4367:4-4378:1 -/
 @[rust_loop]
 def analysis.resolve_columns.rewrite_outer_struct_expr_list_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3010,7 +3010,7 @@ def analysis.resolve_columns.rewrite_outer_struct_expr_list_loop
     (graph, exprs, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4350:0-4369:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4359:0-4378:1 -/
 @[reducible]
 def analysis.resolve_columns.rewrite_outer_struct_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3026,7 +3026,7 @@ def analysis.resolve_columns.rewrite_outer_struct_expr_list
     outer_schema case_sensitive placeholder_null_type 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_kind]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4473:0-4554:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4482:0-4563:1 -/
 def analysis.resolve_columns.rewrite_outer_struct_kind
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.RelationKind)
@@ -3240,7 +3240,7 @@ def analysis.resolve_columns.rewrite_outer_struct_kind
     ok (core.result.Result.Ok false, graph, kind)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4556:0-4577:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4565:0-4586:1 -/
 def analysis.resolve_columns.rewrite_outer_struct_in_relation
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_id : sail_plan_core.graph.id.RelationId)
@@ -3286,7 +3286,7 @@ def analysis.resolve_columns.rewrite_outer_struct_in_relation
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relations]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4666:4-4677:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4674:4-4685:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.rewrite_outer_struct_in_relations_loop.body
   (visited_rels : Slice sail_plan_core.graph.id.RelationId)
@@ -3319,7 +3319,7 @@ def analysis.resolve_columns.rewrite_outer_struct_in_relations_loop.body
   else ok (done (core.result.Result.Ok (), graph))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relations]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4666:4-4677:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4674:4-4685:1 -/
 @[rust_loop]
 def analysis.resolve_columns.rewrite_outer_struct_in_relations_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3338,7 +3338,7 @@ def analysis.resolve_columns.rewrite_outer_struct_in_relations_loop
     (graph, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relations]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4658:0-4677:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4666:0-4685:1 -/
 @[reducible]
 def analysis.resolve_columns.rewrite_outer_struct_in_relations
   (graph : sail_plan_core.graph.PlanGraph)
@@ -3353,7 +3353,7 @@ def analysis.resolve_columns.rewrite_outer_struct_in_relations
     visited_rels outer_schema case_sensitive placeholder_null_type 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::inspect_subquery_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4134:0-4157:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4143:0-4166:1 -/
 def analysis.resolve_columns.inspect_subquery_expression
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -3528,7 +3528,7 @@ def analysis.resolve_columns.inspect_subquery_expression
     ok (o1, rel_stack, expr_stack)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_outer_index_sentinel]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4124:0-4132:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4133:0-4141:1 -/
 def analysis.resolve_columns.is_outer_index_sentinel
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId) :
@@ -3547,51 +3547,750 @@ def analysis.resolve_columns.is_outer_index_sentinel
       core.Str.Insts.CoreCmpPartialEqStr.eq s (toStr "__sail_outer_index")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::drain_subquery_expressions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4591:4-4656:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4598:4-4664:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.drain_subquery_expressions_loop.body
-  (max_exprs : Std.Usize)
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
   (case_sensitive : Bool)
   (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
+  (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (expr_visits : Std.Usize) (has_outer_struct : Bool) :
-  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × Std.Usize × Bool)
+  (expr_visited : Slice Bool) (has_outer_struct : Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+    sail_plan_core.graph.id.RelationId) × (Slice Bool) × Bool)
     ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × Std.Usize × Bool))
+    sail_plan_core.graph.id.ExpressionId) × (Slice Bool) × Bool))
   := do
-  if expr_visits < max_exprs
-  then
-    let (o, expr_stack1) ← alloc.vec.Vec.pop expr_stack
-    match o with
-    | core.option.Option.None =>
-      ok (done (core.result.Result.Ok (), graph, rel_stack, expr_stack1,
-        expr_visits, has_outer_struct))
-    | core.option.Option.Some expr_id =>
-      let expr_visits1 ← expr_visits + 1#usize
-      let (unresolved_opt, rel_stack1, expr_stack2) ←
-        analysis.resolve_columns.inspect_subquery_expression graph expr_id
-          rel_stack expr_stack1
-      match unresolved_opt with
-      | core.option.Option.None =>
-        ok (cont (graph, rel_stack1, expr_stack2, expr_visits1,
+  let (o, expr_stack1) ← alloc.vec.Vec.pop expr_stack
+  match o with
+  | core.option.Option.None =>
+    ok (done (core.result.Result.Ok (), graph, rel_stack, expr_stack1,
+      expr_visited, has_outer_struct))
+  | core.option.Option.Some expr_id =>
+    let idx ← lift (UScalar.cast .Usize expr_id)
+    let i ← core.slice.Slice.len expr_visited
+    if idx >= i
+    then
+      ok (cont (expr_stack1, graph, rel_stack, expr_visited, has_outer_struct))
+    else
+      let b ← Slice.index_usize expr_visited idx
+      if b
+      then
+        ok (cont (expr_stack1, graph, rel_stack, expr_visited,
           has_outer_struct))
-      | core.option.Option.Some t =>
-        let (qualifier, col_name, plan_id, origin) := t
-        let s ← alloc.vec.Vec.as_slice qualifier
-        let b ← analysis.resolve_columns.is_outer_index_sentinel graph s
-        if b
-        then
-          match plan_id with
-          | core.option.Option.None =>
-            let b1 ← alloc.vec.Vec.is_empty qualifier
-            if b1
+      else
+        let (_, index_mut_back) ← Slice.index_mut_usize expr_visited idx
+        let (unresolved_opt, rel_stack1, expr_stack2) ←
+          analysis.resolve_columns.inspect_subquery_expression graph expr_id
+            rel_stack expr_stack1
+        match unresolved_opt with
+        | core.option.Option.None =>
+          let s := index_mut_back true
+          ok (cont (expr_stack2, graph, rel_stack1, s, has_outer_struct))
+        | core.option.Option.Some t =>
+          let (qualifier, col_name, plan_id, origin) := t
+          let s ← alloc.vec.Vec.as_slice qualifier
+          let b1 ← analysis.resolve_columns.is_outer_index_sentinel graph s
+          if b1
+          then
+            match plan_id with
+            | core.option.Option.None =>
+              let b2 ← alloc.vec.Vec.is_empty qualifier
+              if b2
+              then
+                let r ←
+                  analysis.resolve_columns.find_outer_column_preferring_visible
+                    graph outer_schema col_name case_sensitive origin
+                let cf ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  match val with
+                  | core.option.Option.None =>
+                    let s1 := index_mut_back true
+                    ok (cont (expr_stack2, graph, rel_stack1, s1,
+                      has_outer_struct))
+                  | core.option.Option.Some attr_id =>
+                    let field_opt ←
+                      analysis.resolve_columns.find_outer_attribute_field
+                        outer_schema attr_id placeholder_null_type
+                    let (o1, expression_mut_back) ←
+                      sail_plan_core.graph.access.PlanGraph.expression_mut
+                        graph expr_id
+                    match o1 with
+                    | core.option.Option.None =>
+                      let graph1 := expression_mut_back core.option.Option.None
+                      let s1 := index_mut_back true
+                      ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                        has_outer_struct))
+                    | core.option.Option.Some slot =>
+                      match field_opt with
+                      | core.option.Option.None =>
+                        let graph1 :=
+                          expression_mut_back (core.option.Option.Some
+                            {
+                              slot
+                                with
+                                kind :=
+                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                    attr_id)
+                            })
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                          has_outer_struct))
+                      | core.option.Option.Some field =>
+                        let graph1 :=
+                          expression_mut_back (core.option.Option.Some
+                            {
+                              slot
+                                with
+                                kind :=
+                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                    attr_id),
+                                field :=
+                                  (sail_plan_core.graph.deferred.Deferred.Ready
+                                    field)
+                            })
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                          has_outer_struct))
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r1 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      Unit (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  let expr_visited1 := index_mut_back true
+                  ok (done (r1, graph, rel_stack1, expr_stack2, expr_visited1,
+                    has_outer_struct))
+              else
+                let (r, graph1) ←
+                  analysis.resolve_columns.find_outer_struct_path_steps graph s
+                    col_name outer_schema case_sensitive origin
+                let cf ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue val =>
+                  let is_struct_path ← core.option.Option.is_some val
+                  if is_struct_path
+                  then
+                    let s1 := index_mut_back true
+                    ok (cont (expr_stack2, graph1, rel_stack1, s1, true))
+                  else
+                    let r1 ←
+                      analysis.resolve_columns.find_outer_column_preferring_visible
+                        graph1 outer_schema col_name case_sensitive origin
+                    let cf1 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                    match cf1 with
+                    | core.ops.control_flow.ControlFlow.Continue val1 =>
+                      match val1 with
+                      | core.option.Option.None =>
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                          has_outer_struct))
+                      | core.option.Option.Some attr_id =>
+                        let field_opt ←
+                          analysis.resolve_columns.find_outer_attribute_field
+                            outer_schema attr_id placeholder_null_type
+                        let (o1, expression_mut_back) ←
+                          sail_plan_core.graph.access.PlanGraph.expression_mut
+                            graph1 expr_id
+                        match o1 with
+                        | core.option.Option.None =>
+                          let graph2 :=
+                            expression_mut_back core.option.Option.None
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                            has_outer_struct))
+                        | core.option.Option.Some slot =>
+                          match field_opt with
+                          | core.option.Option.None =>
+                            let graph2 :=
+                              expression_mut_back (core.option.Option.Some
+                                {
+                                  slot
+                                    with
+                                    kind :=
+                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                        attr_id)
+                                })
+                            let s1 := index_mut_back true
+                            ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                              has_outer_struct))
+                          | core.option.Option.Some field =>
+                            let graph2 :=
+                              expression_mut_back (core.option.Option.Some
+                                {
+                                  slot
+                                    with
+                                    kind :=
+                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                        attr_id),
+                                    field :=
+                                      (sail_plan_core.graph.deferred.Deferred.Ready
+                                        field)
+                                })
+                            let s1 := index_mut_back true
+                            ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                              has_outer_struct))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r2 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          Unit (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      let expr_visited1 := index_mut_back true
+                      ok (done (r2, graph1, rel_stack1, expr_stack2,
+                        expr_visited1, has_outer_struct))
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r1 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      Unit (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  let expr_visited1 := index_mut_back true
+                  ok (done (r1, graph1, rel_stack1, expr_stack2, expr_visited1,
+                    has_outer_struct))
+            | core.option.Option.Some idx_i64 =>
+              if idx_i64 >= 0#i64
+              then
+                let idx1 ← lift (IScalar.hcast .Usize idx_i64)
+                let i1 ← alloc.vec.Vec.len outer_schema.attributes
+                if idx1 < i1
+                then
+                  let st ←
+                    sail_plan_core.graph.access.PlanGraph.symbols graph
+                  let a ←
+                    alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+                      (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+                      sail_plan_core.graph.data_type.Attribute)
+                      outer_schema.attributes idx1
+                  let b2 ←
+                    sail_plan_core.graph.symbol.SymbolTable.matches st
+                      a.field.name col_name case_sensitive
+                  if b2
+                  then
+                    let field_opt ←
+                      analysis.resolve_columns.find_outer_attribute_field
+                        outer_schema a.id placeholder_null_type
+                    let (o1, expression_mut_back) ←
+                      sail_plan_core.graph.access.PlanGraph.expression_mut
+                        graph expr_id
+                    match o1 with
+                    | core.option.Option.None =>
+                      let graph1 := expression_mut_back core.option.Option.None
+                      let s1 := index_mut_back true
+                      ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                        has_outer_struct))
+                    | core.option.Option.Some slot =>
+                      match field_opt with
+                      | core.option.Option.None =>
+                        let graph1 :=
+                          expression_mut_back (core.option.Option.Some
+                            {
+                              slot
+                                with
+                                kind :=
+                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                    a.id)
+                            })
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                          has_outer_struct))
+                      | core.option.Option.Some field =>
+                        let graph1 :=
+                          expression_mut_back (core.option.Option.Some
+                            {
+                              slot
+                                with
+                                kind :=
+                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                    a.id),
+                                field :=
+                                  (sail_plan_core.graph.deferred.Deferred.Ready
+                                    field)
+                            })
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                          has_outer_struct))
+                  else
+                    let b3 ← alloc.vec.Vec.is_empty qualifier
+                    if b3
+                    then
+                      let r ←
+                        analysis.resolve_columns.find_outer_column_preferring_visible
+                          graph outer_schema col_name case_sensitive origin
+                      let cf ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                      match cf with
+                      | core.ops.control_flow.ControlFlow.Continue val =>
+                        match val with
+                        | core.option.Option.None =>
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph, rel_stack1, s1,
+                            has_outer_struct))
+                        | core.option.Option.Some attr_id =>
+                          let field_opt ←
+                            analysis.resolve_columns.find_outer_attribute_field
+                              outer_schema attr_id placeholder_null_type
+                          let (o1, expression_mut_back) ←
+                            sail_plan_core.graph.access.PlanGraph.expression_mut
+                              graph expr_id
+                          match o1 with
+                          | core.option.Option.None =>
+                            let graph1 :=
+                              expression_mut_back core.option.Option.None
+                            let s1 := index_mut_back true
+                            ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                              has_outer_struct))
+                          | core.option.Option.Some slot =>
+                            match field_opt with
+                            | core.option.Option.None =>
+                              let graph1 :=
+                                expression_mut_back (core.option.Option.Some
+                                  {
+                                    slot
+                                      with
+                                      kind :=
+                                        (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                          attr_id)
+                                  })
+                              let s1 := index_mut_back true
+                              ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                                has_outer_struct))
+                            | core.option.Option.Some field =>
+                              let graph1 :=
+                                expression_mut_back (core.option.Option.Some
+                                  {
+                                    slot
+                                      with
+                                      kind :=
+                                        (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                          attr_id),
+                                      field :=
+                                        (sail_plan_core.graph.deferred.Deferred.Ready
+                                          field)
+                                  })
+                              let s1 := index_mut_back true
+                              ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                                has_outer_struct))
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r1 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            Unit (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        let expr_visited1 := index_mut_back true
+                        ok (done (r1, graph, rel_stack1, expr_stack2,
+                          expr_visited1, has_outer_struct))
+                    else
+                      let (r, graph1) ←
+                        analysis.resolve_columns.find_outer_struct_path_steps
+                          graph s col_name outer_schema case_sensitive origin
+                      let cf ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                      match cf with
+                      | core.ops.control_flow.ControlFlow.Continue val =>
+                        let is_struct_path ← core.option.Option.is_some val
+                        if is_struct_path
+                        then
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph1, rel_stack1, s1, true))
+                        else
+                          let r1 ←
+                            analysis.resolve_columns.find_outer_column_preferring_visible
+                              graph1 outer_schema col_name case_sensitive
+                              origin
+                          let cf1 ←
+                            core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                              r1
+                          match cf1 with
+                          | core.ops.control_flow.ControlFlow.Continue val1 =>
+                            match val1 with
+                            | core.option.Option.None =>
+                              let s1 := index_mut_back true
+                              ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                                has_outer_struct))
+                            | core.option.Option.Some attr_id =>
+                              let field_opt ←
+                                analysis.resolve_columns.find_outer_attribute_field
+                                  outer_schema attr_id placeholder_null_type
+                              let (o1, expression_mut_back) ←
+                                sail_plan_core.graph.access.PlanGraph.expression_mut
+                                  graph1 expr_id
+                              match o1 with
+                              | core.option.Option.None =>
+                                let graph2 :=
+                                  expression_mut_back core.option.Option.None
+                                let s1 := index_mut_back true
+                                ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                                  has_outer_struct))
+                              | core.option.Option.Some slot =>
+                                match field_opt with
+                                | core.option.Option.None =>
+                                  let graph2 :=
+                                    expression_mut_back
+                                      (core.option.Option.Some
+                                      {
+                                        slot
+                                          with
+                                          kind :=
+                                            (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                              attr_id)
+                                      })
+                                  let s1 := index_mut_back true
+                                  ok (cont (expr_stack2, graph2, rel_stack1,
+                                    s1, has_outer_struct))
+                                | core.option.Option.Some field =>
+                                  let graph2 :=
+                                    expression_mut_back
+                                      (core.option.Option.Some
+                                      {
+                                        slot
+                                          with
+                                          kind :=
+                                            (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                              attr_id),
+                                          field :=
+                                            (sail_plan_core.graph.deferred.Deferred.Ready
+                                              field)
+                                      })
+                                  let s1 := index_mut_back true
+                                  ok (cont (expr_stack2, graph2, rel_stack1,
+                                    s1, has_outer_struct))
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            let r2 ←
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                                Unit (core.convert.From.Blanket
+                                sail_plan_core.error.PlanError) residual
+                            let expr_visited1 := index_mut_back true
+                            ok (done (r2, graph1, rel_stack1, expr_stack2,
+                              expr_visited1, has_outer_struct))
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r1 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            Unit (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        let expr_visited1 := index_mut_back true
+                        ok (done (r1, graph1, rel_stack1, expr_stack2,
+                          expr_visited1, has_outer_struct))
+                else
+                  let b2 ← alloc.vec.Vec.is_empty qualifier
+                  if b2
+                  then
+                    let r ←
+                      analysis.resolve_columns.find_outer_column_preferring_visible
+                        graph outer_schema col_name case_sensitive origin
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      match val with
+                      | core.option.Option.None =>
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph, rel_stack1, s1,
+                          has_outer_struct))
+                      | core.option.Option.Some attr_id =>
+                        let field_opt ←
+                          analysis.resolve_columns.find_outer_attribute_field
+                            outer_schema attr_id placeholder_null_type
+                        let (o1, expression_mut_back) ←
+                          sail_plan_core.graph.access.PlanGraph.expression_mut
+                            graph expr_id
+                        match o1 with
+                        | core.option.Option.None =>
+                          let graph1 :=
+                            expression_mut_back core.option.Option.None
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                            has_outer_struct))
+                        | core.option.Option.Some slot =>
+                          match field_opt with
+                          | core.option.Option.None =>
+                            let graph1 :=
+                              expression_mut_back (core.option.Option.Some
+                                {
+                                  slot
+                                    with
+                                    kind :=
+                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                        attr_id)
+                                })
+                            let s1 := index_mut_back true
+                            ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                              has_outer_struct))
+                          | core.option.Option.Some field =>
+                            let graph1 :=
+                              expression_mut_back (core.option.Option.Some
+                                {
+                                  slot
+                                    with
+                                    kind :=
+                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                        attr_id),
+                                    field :=
+                                      (sail_plan_core.graph.deferred.Deferred.Ready
+                                        field)
+                                })
+                            let s1 := index_mut_back true
+                            ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                              has_outer_struct))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          Unit (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      let expr_visited1 := index_mut_back true
+                      ok (done (r1, graph, rel_stack1, expr_stack2,
+                        expr_visited1, has_outer_struct))
+                  else
+                    let (r, graph1) ←
+                      analysis.resolve_columns.find_outer_struct_path_steps
+                        graph s col_name outer_schema case_sensitive origin
+                    let cf ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                    match cf with
+                    | core.ops.control_flow.ControlFlow.Continue val =>
+                      let is_struct_path ← core.option.Option.is_some val
+                      if is_struct_path
+                      then
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph1, rel_stack1, s1, true))
+                      else
+                        let r1 ←
+                          analysis.resolve_columns.find_outer_column_preferring_visible
+                            graph1 outer_schema col_name case_sensitive origin
+                        let cf1 ←
+                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
+                            r1
+                        match cf1 with
+                        | core.ops.control_flow.ControlFlow.Continue val1 =>
+                          match val1 with
+                          | core.option.Option.None =>
+                            let s1 := index_mut_back true
+                            ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                              has_outer_struct))
+                          | core.option.Option.Some attr_id =>
+                            let field_opt ←
+                              analysis.resolve_columns.find_outer_attribute_field
+                                outer_schema attr_id placeholder_null_type
+                            let (o1, expression_mut_back) ←
+                              sail_plan_core.graph.access.PlanGraph.expression_mut
+                                graph1 expr_id
+                            match o1 with
+                            | core.option.Option.None =>
+                              let graph2 :=
+                                expression_mut_back core.option.Option.None
+                              let s1 := index_mut_back true
+                              ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                                has_outer_struct))
+                            | core.option.Option.Some slot =>
+                              match field_opt with
+                              | core.option.Option.None =>
+                                let graph2 :=
+                                  expression_mut_back (core.option.Option.Some
+                                    {
+                                      slot
+                                        with
+                                        kind :=
+                                          (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                            attr_id)
+                                    })
+                                let s1 := index_mut_back true
+                                ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                                  has_outer_struct))
+                              | core.option.Option.Some field =>
+                                let graph2 :=
+                                  expression_mut_back (core.option.Option.Some
+                                    {
+                                      slot
+                                        with
+                                        kind :=
+                                          (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                            attr_id),
+                                        field :=
+                                          (sail_plan_core.graph.deferred.Deferred.Ready
+                                            field)
+                                    })
+                                let s1 := index_mut_back true
+                                ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                                  has_outer_struct))
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          let r2 ←
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                              Unit (core.convert.From.Blanket
+                              sail_plan_core.error.PlanError) residual
+                          let expr_visited1 := index_mut_back true
+                          ok (done (r2, graph1, rel_stack1, expr_stack2,
+                            expr_visited1, has_outer_struct))
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          Unit (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      let expr_visited1 := index_mut_back true
+                      ok (done (r1, graph1, rel_stack1, expr_stack2,
+                        expr_visited1, has_outer_struct))
+              else
+                let b2 ← alloc.vec.Vec.is_empty qualifier
+                if b2
+                then
+                  let r ←
+                    analysis.resolve_columns.find_outer_column_preferring_visible
+                      graph outer_schema col_name case_sensitive origin
+                  let cf ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                  match cf with
+                  | core.ops.control_flow.ControlFlow.Continue val =>
+                    match val with
+                    | core.option.Option.None =>
+                      let s1 := index_mut_back true
+                      ok (cont (expr_stack2, graph, rel_stack1, s1,
+                        has_outer_struct))
+                    | core.option.Option.Some attr_id =>
+                      let field_opt ←
+                        analysis.resolve_columns.find_outer_attribute_field
+                          outer_schema attr_id placeholder_null_type
+                      let (o1, expression_mut_back) ←
+                        sail_plan_core.graph.access.PlanGraph.expression_mut
+                          graph expr_id
+                      match o1 with
+                      | core.option.Option.None =>
+                        let graph1 :=
+                          expression_mut_back core.option.Option.None
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                          has_outer_struct))
+                      | core.option.Option.Some slot =>
+                        match field_opt with
+                        | core.option.Option.None =>
+                          let graph1 :=
+                            expression_mut_back (core.option.Option.Some
+                              {
+                                slot
+                                  with
+                                  kind :=
+                                    (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                      attr_id)
+                              })
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                            has_outer_struct))
+                        | core.option.Option.Some field =>
+                          let graph1 :=
+                            expression_mut_back (core.option.Option.Some
+                              {
+                                slot
+                                  with
+                                  kind :=
+                                    (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                      attr_id),
+                                  field :=
+                                    (sail_plan_core.graph.deferred.Deferred.Ready
+                                      field)
+                              })
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                            has_outer_struct))
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r1 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Unit (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    let expr_visited1 := index_mut_back true
+                    ok (done (r1, graph, rel_stack1, expr_stack2,
+                      expr_visited1, has_outer_struct))
+                else
+                  let (r, graph1) ←
+                    analysis.resolve_columns.find_outer_struct_path_steps graph
+                      s col_name outer_schema case_sensitive origin
+                  let cf ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+                  match cf with
+                  | core.ops.control_flow.ControlFlow.Continue val =>
+                    let is_struct_path ← core.option.Option.is_some val
+                    if is_struct_path
+                    then
+                      let s1 := index_mut_back true
+                      ok (cont (expr_stack2, graph1, rel_stack1, s1, true))
+                    else
+                      let r1 ←
+                        analysis.resolve_columns.find_outer_column_preferring_visible
+                          graph1 outer_schema col_name case_sensitive origin
+                      let cf1 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+                      match cf1 with
+                      | core.ops.control_flow.ControlFlow.Continue val1 =>
+                        match val1 with
+                        | core.option.Option.None =>
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph1, rel_stack1, s1,
+                            has_outer_struct))
+                        | core.option.Option.Some attr_id =>
+                          let field_opt ←
+                            analysis.resolve_columns.find_outer_attribute_field
+                              outer_schema attr_id placeholder_null_type
+                          let (o1, expression_mut_back) ←
+                            sail_plan_core.graph.access.PlanGraph.expression_mut
+                              graph1 expr_id
+                          match o1 with
+                          | core.option.Option.None =>
+                            let graph2 :=
+                              expression_mut_back core.option.Option.None
+                            let s1 := index_mut_back true
+                            ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                              has_outer_struct))
+                          | core.option.Option.Some slot =>
+                            match field_opt with
+                            | core.option.Option.None =>
+                              let graph2 :=
+                                expression_mut_back (core.option.Option.Some
+                                  {
+                                    slot
+                                      with
+                                      kind :=
+                                        (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                          attr_id)
+                                  })
+                              let s1 := index_mut_back true
+                              ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                                has_outer_struct))
+                            | core.option.Option.Some field =>
+                              let graph2 :=
+                                expression_mut_back (core.option.Option.Some
+                                  {
+                                    slot
+                                      with
+                                      kind :=
+                                        (sail_plan_core.graph.expression.ExpressionKind.OuterReference
+                                          attr_id),
+                                      field :=
+                                        (sail_plan_core.graph.deferred.Deferred.Ready
+                                          field)
+                                  })
+                              let s1 := index_mut_back true
+                              ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                                has_outer_struct))
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r2 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            Unit (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        let expr_visited1 := index_mut_back true
+                        ok (done (r2, graph1, rel_stack1, expr_stack2,
+                          expr_visited1, has_outer_struct))
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r1 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        Unit (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    let expr_visited1 := index_mut_back true
+                    ok (done (r1, graph1, rel_stack1, expr_stack2,
+                      expr_visited1, has_outer_struct))
+          else
+            let b2 ← alloc.vec.Vec.is_empty qualifier
+            if b2
             then
               let r ←
                 analysis.resolve_columns.find_outer_column_preferring_visible
@@ -3601,7 +4300,8 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
               | core.ops.control_flow.ControlFlow.Continue val =>
                 match val with
                 | core.option.Option.None =>
-                  ok (cont (graph, rel_stack1, expr_stack2, expr_visits1,
+                  let s1 := index_mut_back true
+                  ok (cont (expr_stack2, graph, rel_stack1, s1,
                     has_outer_struct))
                 | core.option.Option.Some attr_id =>
                   let field_opt ←
@@ -3613,7 +4313,8 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                   match o1 with
                   | core.option.Option.None =>
                     let graph1 := expression_mut_back core.option.Option.None
-                    ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
+                    let s1 := index_mut_back true
+                    ok (cont (expr_stack2, graph1, rel_stack1, s1,
                       has_outer_struct))
                   | core.option.Option.Some slot =>
                     match field_opt with
@@ -3627,7 +4328,8 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                                 (sail_plan_core.graph.expression.ExpressionKind.OuterReference
                                   attr_id)
                           })
-                      ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
+                      let s1 := index_mut_back true
+                      ok (cont (expr_stack2, graph1, rel_stack1, s1,
                         has_outer_struct))
                     | core.option.Option.Some field =>
                       let graph1 :=
@@ -3642,14 +4344,16 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                                 (sail_plan_core.graph.deferred.Deferred.Ready
                                   field)
                           })
-                      ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
+                      let s1 := index_mut_back true
+                      ok (cont (expr_stack2, graph1, rel_stack1, s1,
                         has_outer_struct))
               | core.ops.control_flow.ControlFlow.Break residual =>
                 let r1 ←
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                     Unit (core.convert.From.Blanket
                     sail_plan_core.error.PlanError) residual
-                ok (done (r1, graph, rel_stack1, expr_stack2, expr_visits1,
+                let expr_visited1 := index_mut_back true
+                ok (done (r1, graph, rel_stack1, expr_stack2, expr_visited1,
                   has_outer_struct))
             else
               let (r, graph1) ←
@@ -3661,8 +4365,8 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                 let is_struct_path ← core.option.Option.is_some val
                 if is_struct_path
                 then
-                  ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                    true))
+                  let s1 := index_mut_back true
+                  ok (cont (expr_stack2, graph1, rel_stack1, s1, true))
                 else
                   let r1 ←
                     analysis.resolve_columns.find_outer_column_preferring_visible
@@ -3673,7 +4377,8 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                   | core.ops.control_flow.ControlFlow.Continue val1 =>
                     match val1 with
                     | core.option.Option.None =>
-                      ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
+                      let s1 := index_mut_back true
+                      ok (cont (expr_stack2, graph1, rel_stack1, s1,
                         has_outer_struct))
                     | core.option.Option.Some attr_id =>
                       let field_opt ←
@@ -3686,8 +4391,9 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                       | core.option.Option.None =>
                         let graph2 :=
                           expression_mut_back core.option.Option.None
-                        ok (cont (graph2, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
+                        let s1 := index_mut_back true
+                        ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                          has_outer_struct))
                       | core.option.Option.Some slot =>
                         match field_opt with
                         | core.option.Option.None =>
@@ -3700,8 +4406,9 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                                     (sail_plan_core.graph.expression.ExpressionKind.OuterReference
                                       attr_id)
                               })
-                          ok (cont (graph2, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                            has_outer_struct))
                         | core.option.Option.Some field =>
                           let graph2 :=
                             expression_mut_back (core.option.Option.Some
@@ -3715,667 +4422,34 @@ def analysis.resolve_columns.drain_subquery_expressions_loop.body
                                     (sail_plan_core.graph.deferred.Deferred.Ready
                                       field)
                               })
-                          ok (cont (graph2, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
+                          let s1 := index_mut_back true
+                          ok (cont (expr_stack2, graph2, rel_stack1, s1,
+                            has_outer_struct))
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     let r2 ←
                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                         Unit (core.convert.From.Blanket
                         sail_plan_core.error.PlanError) residual
+                    let expr_visited1 := index_mut_back true
                     ok (done (r2, graph1, rel_stack1, expr_stack2,
-                      expr_visits1, has_outer_struct))
+                      expr_visited1, has_outer_struct))
               | core.ops.control_flow.ControlFlow.Break residual =>
                 let r1 ←
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
                     Unit (core.convert.From.Blanket
                     sail_plan_core.error.PlanError) residual
-                ok (done (r1, graph1, rel_stack1, expr_stack2, expr_visits1,
+                let expr_visited1 := index_mut_back true
+                ok (done (r1, graph1, rel_stack1, expr_stack2, expr_visited1,
                   has_outer_struct))
-          | core.option.Option.Some idx_i64 =>
-            if idx_i64 >= 0#i64
-            then
-              let idx ← lift (IScalar.hcast .Usize idx_i64)
-              let i ← alloc.vec.Vec.len outer_schema.attributes
-              if idx < i
-              then
-                let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-                let a ←
-                  alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-                    (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-                    sail_plan_core.graph.data_type.Attribute)
-                    outer_schema.attributes idx
-                let b1 ←
-                  sail_plan_core.graph.symbol.SymbolTable.matches st
-                    a.field.name col_name case_sensitive
-                if b1
-                then
-                  let field_opt ←
-                    analysis.resolve_columns.find_outer_attribute_field
-                      outer_schema a.id placeholder_null_type
-                  let (o1, expression_mut_back) ←
-                    sail_plan_core.graph.access.PlanGraph.expression_mut graph
-                      expr_id
-                  match o1 with
-                  | core.option.Option.None =>
-                    let graph1 := expression_mut_back core.option.Option.None
-                    ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                      has_outer_struct))
-                  | core.option.Option.Some slot =>
-                    match field_opt with
-                    | core.option.Option.None =>
-                      let graph1 :=
-                        expression_mut_back (core.option.Option.Some
-                          {
-                            slot
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                  a.id)
-                          })
-                      ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                        has_outer_struct))
-                    | core.option.Option.Some field =>
-                      let graph1 :=
-                        expression_mut_back (core.option.Option.Some
-                          {
-                            slot
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                  a.id),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  field)
-                          })
-                      ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                        has_outer_struct))
-                else
-                  let b2 ← alloc.vec.Vec.is_empty qualifier
-                  if b2
-                  then
-                    let r ←
-                      analysis.resolve_columns.find_outer_column_preferring_visible
-                        graph outer_schema col_name case_sensitive origin
-                    let cf ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-                    match cf with
-                    | core.ops.control_flow.ControlFlow.Continue val =>
-                      match val with
-                      | core.option.Option.None =>
-                        ok (cont (graph, rel_stack1, expr_stack2, expr_visits1,
-                          has_outer_struct))
-                      | core.option.Option.Some attr_id =>
-                        let field_opt ←
-                          analysis.resolve_columns.find_outer_attribute_field
-                            outer_schema attr_id placeholder_null_type
-                        let (o1, expression_mut_back) ←
-                          sail_plan_core.graph.access.PlanGraph.expression_mut
-                            graph expr_id
-                        match o1 with
-                        | core.option.Option.None =>
-                          let graph1 :=
-                            expression_mut_back core.option.Option.None
-                          ok (cont (graph1, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
-                        | core.option.Option.Some slot =>
-                          match field_opt with
-                          | core.option.Option.None =>
-                            let graph1 :=
-                              expression_mut_back (core.option.Option.Some
-                                {
-                                  slot
-                                    with
-                                    kind :=
-                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                        attr_id)
-                                })
-                            ok (cont (graph1, rel_stack1, expr_stack2,
-                              expr_visits1, has_outer_struct))
-                          | core.option.Option.Some field =>
-                            let graph1 :=
-                              expression_mut_back (core.option.Option.Some
-                                {
-                                  slot
-                                    with
-                                    kind :=
-                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                        attr_id),
-                                    field :=
-                                      (sail_plan_core.graph.deferred.Deferred.Ready
-                                        field)
-                                })
-                            ok (cont (graph1, rel_stack1, expr_stack2,
-                              expr_visits1, has_outer_struct))
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r1 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          Unit (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (done (r1, graph, rel_stack1, expr_stack2,
-                        expr_visits1, has_outer_struct))
-                  else
-                    let (r, graph1) ←
-                      analysis.resolve_columns.find_outer_struct_path_steps
-                        graph s col_name outer_schema case_sensitive origin
-                    let cf ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-                    match cf with
-                    | core.ops.control_flow.ControlFlow.Continue val =>
-                      let is_struct_path ← core.option.Option.is_some val
-                      if is_struct_path
-                      then
-                        ok (cont (graph1, rel_stack1, expr_stack2,
-                          expr_visits1, true))
-                      else
-                        let r1 ←
-                          analysis.resolve_columns.find_outer_column_preferring_visible
-                            graph1 outer_schema col_name case_sensitive origin
-                        let cf1 ←
-                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                            r1
-                        match cf1 with
-                        | core.ops.control_flow.ControlFlow.Continue val1 =>
-                          match val1 with
-                          | core.option.Option.None =>
-                            ok (cont (graph1, rel_stack1, expr_stack2,
-                              expr_visits1, has_outer_struct))
-                          | core.option.Option.Some attr_id =>
-                            let field_opt ←
-                              analysis.resolve_columns.find_outer_attribute_field
-                                outer_schema attr_id placeholder_null_type
-                            let (o1, expression_mut_back) ←
-                              sail_plan_core.graph.access.PlanGraph.expression_mut
-                                graph1 expr_id
-                            match o1 with
-                            | core.option.Option.None =>
-                              let graph2 :=
-                                expression_mut_back core.option.Option.None
-                              ok (cont (graph2, rel_stack1, expr_stack2,
-                                expr_visits1, has_outer_struct))
-                            | core.option.Option.Some slot =>
-                              match field_opt with
-                              | core.option.Option.None =>
-                                let graph2 :=
-                                  expression_mut_back (core.option.Option.Some
-                                    {
-                                      slot
-                                        with
-                                        kind :=
-                                          (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                            attr_id)
-                                    })
-                                ok (cont (graph2, rel_stack1, expr_stack2,
-                                  expr_visits1, has_outer_struct))
-                              | core.option.Option.Some field =>
-                                let graph2 :=
-                                  expression_mut_back (core.option.Option.Some
-                                    {
-                                      slot
-                                        with
-                                        kind :=
-                                          (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                            attr_id),
-                                        field :=
-                                          (sail_plan_core.graph.deferred.Deferred.Ready
-                                            field)
-                                    })
-                                ok (cont (graph2, rel_stack1, expr_stack2,
-                                  expr_visits1, has_outer_struct))
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          let r2 ←
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                              Unit (core.convert.From.Blanket
-                              sail_plan_core.error.PlanError) residual
-                          ok (done (r2, graph1, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r1 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          Unit (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (done (r1, graph1, rel_stack1, expr_stack2,
-                        expr_visits1, has_outer_struct))
-              else
-                let b1 ← alloc.vec.Vec.is_empty qualifier
-                if b1
-                then
-                  let r ←
-                    analysis.resolve_columns.find_outer_column_preferring_visible
-                      graph outer_schema col_name case_sensitive origin
-                  let cf ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-                  match cf with
-                  | core.ops.control_flow.ControlFlow.Continue val =>
-                    match val with
-                    | core.option.Option.None =>
-                      ok (cont (graph, rel_stack1, expr_stack2, expr_visits1,
-                        has_outer_struct))
-                    | core.option.Option.Some attr_id =>
-                      let field_opt ←
-                        analysis.resolve_columns.find_outer_attribute_field
-                          outer_schema attr_id placeholder_null_type
-                      let (o1, expression_mut_back) ←
-                        sail_plan_core.graph.access.PlanGraph.expression_mut
-                          graph expr_id
-                      match o1 with
-                      | core.option.Option.None =>
-                        let graph1 :=
-                          expression_mut_back core.option.Option.None
-                        ok (cont (graph1, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
-                      | core.option.Option.Some slot =>
-                        match field_opt with
-                        | core.option.Option.None =>
-                          let graph1 :=
-                            expression_mut_back (core.option.Option.Some
-                              {
-                                slot
-                                  with
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                      attr_id)
-                              })
-                          ok (cont (graph1, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
-                        | core.option.Option.Some field =>
-                          let graph1 :=
-                            expression_mut_back (core.option.Option.Some
-                              {
-                                slot
-                                  with
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                      attr_id),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      field)
-                              })
-                          ok (cont (graph1, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r1 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        Unit (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (done (r1, graph, rel_stack1, expr_stack2, expr_visits1,
-                      has_outer_struct))
-                else
-                  let (r, graph1) ←
-                    analysis.resolve_columns.find_outer_struct_path_steps graph
-                      s col_name outer_schema case_sensitive origin
-                  let cf ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-                  match cf with
-                  | core.ops.control_flow.ControlFlow.Continue val =>
-                    let is_struct_path ← core.option.Option.is_some val
-                    if is_struct_path
-                    then
-                      ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                        true))
-                    else
-                      let r1 ←
-                        analysis.resolve_columns.find_outer_column_preferring_visible
-                          graph1 outer_schema col_name case_sensitive origin
-                      let cf1 ←
-                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-                      match cf1 with
-                      | core.ops.control_flow.ControlFlow.Continue val1 =>
-                        match val1 with
-                        | core.option.Option.None =>
-                          ok (cont (graph1, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
-                        | core.option.Option.Some attr_id =>
-                          let field_opt ←
-                            analysis.resolve_columns.find_outer_attribute_field
-                              outer_schema attr_id placeholder_null_type
-                          let (o1, expression_mut_back) ←
-                            sail_plan_core.graph.access.PlanGraph.expression_mut
-                              graph1 expr_id
-                          match o1 with
-                          | core.option.Option.None =>
-                            let graph2 :=
-                              expression_mut_back core.option.Option.None
-                            ok (cont (graph2, rel_stack1, expr_stack2,
-                              expr_visits1, has_outer_struct))
-                          | core.option.Option.Some slot =>
-                            match field_opt with
-                            | core.option.Option.None =>
-                              let graph2 :=
-                                expression_mut_back (core.option.Option.Some
-                                  {
-                                    slot
-                                      with
-                                      kind :=
-                                        (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                          attr_id)
-                                  })
-                              ok (cont (graph2, rel_stack1, expr_stack2,
-                                expr_visits1, has_outer_struct))
-                            | core.option.Option.Some field =>
-                              let graph2 :=
-                                expression_mut_back (core.option.Option.Some
-                                  {
-                                    slot
-                                      with
-                                      kind :=
-                                        (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                          attr_id),
-                                      field :=
-                                        (sail_plan_core.graph.deferred.Deferred.Ready
-                                          field)
-                                  })
-                              ok (cont (graph2, rel_stack1, expr_stack2,
-                                expr_visits1, has_outer_struct))
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        let r2 ←
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                            Unit (core.convert.From.Blanket
-                            sail_plan_core.error.PlanError) residual
-                        ok (done (r2, graph1, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r1 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        Unit (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (done (r1, graph1, rel_stack1, expr_stack2,
-                      expr_visits1, has_outer_struct))
-            else
-              let b1 ← alloc.vec.Vec.is_empty qualifier
-              if b1
-              then
-                let r ←
-                  analysis.resolve_columns.find_outer_column_preferring_visible
-                    graph outer_schema col_name case_sensitive origin
-                let cf ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-                match cf with
-                | core.ops.control_flow.ControlFlow.Continue val =>
-                  match val with
-                  | core.option.Option.None =>
-                    ok (cont (graph, rel_stack1, expr_stack2, expr_visits1,
-                      has_outer_struct))
-                  | core.option.Option.Some attr_id =>
-                    let field_opt ←
-                      analysis.resolve_columns.find_outer_attribute_field
-                        outer_schema attr_id placeholder_null_type
-                    let (o1, expression_mut_back) ←
-                      sail_plan_core.graph.access.PlanGraph.expression_mut
-                        graph expr_id
-                    match o1 with
-                    | core.option.Option.None =>
-                      let graph1 := expression_mut_back core.option.Option.None
-                      ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                        has_outer_struct))
-                    | core.option.Option.Some slot =>
-                      match field_opt with
-                      | core.option.Option.None =>
-                        let graph1 :=
-                          expression_mut_back (core.option.Option.Some
-                            {
-                              slot
-                                with
-                                kind :=
-                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                    attr_id)
-                            })
-                        ok (cont (graph1, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
-                      | core.option.Option.Some field =>
-                        let graph1 :=
-                          expression_mut_back (core.option.Option.Some
-                            {
-                              slot
-                                with
-                                kind :=
-                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                    attr_id),
-                                field :=
-                                  (sail_plan_core.graph.deferred.Deferred.Ready
-                                    field)
-                            })
-                        ok (cont (graph1, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r1 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      Unit (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  ok (done (r1, graph, rel_stack1, expr_stack2, expr_visits1,
-                    has_outer_struct))
-              else
-                let (r, graph1) ←
-                  analysis.resolve_columns.find_outer_struct_path_steps graph s
-                    col_name outer_schema case_sensitive origin
-                let cf ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-                match cf with
-                | core.ops.control_flow.ControlFlow.Continue val =>
-                  let is_struct_path ← core.option.Option.is_some val
-                  if is_struct_path
-                  then
-                    ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                      true))
-                  else
-                    let r1 ←
-                      analysis.resolve_columns.find_outer_column_preferring_visible
-                        graph1 outer_schema col_name case_sensitive origin
-                    let cf1 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-                    match cf1 with
-                    | core.ops.control_flow.ControlFlow.Continue val1 =>
-                      match val1 with
-                      | core.option.Option.None =>
-                        ok (cont (graph1, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
-                      | core.option.Option.Some attr_id =>
-                        let field_opt ←
-                          analysis.resolve_columns.find_outer_attribute_field
-                            outer_schema attr_id placeholder_null_type
-                        let (o1, expression_mut_back) ←
-                          sail_plan_core.graph.access.PlanGraph.expression_mut
-                            graph1 expr_id
-                        match o1 with
-                        | core.option.Option.None =>
-                          let graph2 :=
-                            expression_mut_back core.option.Option.None
-                          ok (cont (graph2, rel_stack1, expr_stack2,
-                            expr_visits1, has_outer_struct))
-                        | core.option.Option.Some slot =>
-                          match field_opt with
-                          | core.option.Option.None =>
-                            let graph2 :=
-                              expression_mut_back (core.option.Option.Some
-                                {
-                                  slot
-                                    with
-                                    kind :=
-                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                        attr_id)
-                                })
-                            ok (cont (graph2, rel_stack1, expr_stack2,
-                              expr_visits1, has_outer_struct))
-                          | core.option.Option.Some field =>
-                            let graph2 :=
-                              expression_mut_back (core.option.Option.Some
-                                {
-                                  slot
-                                    with
-                                    kind :=
-                                      (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                        attr_id),
-                                    field :=
-                                      (sail_plan_core.graph.deferred.Deferred.Ready
-                                        field)
-                                })
-                            ok (cont (graph2, rel_stack1, expr_stack2,
-                              expr_visits1, has_outer_struct))
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r2 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          Unit (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (done (r2, graph1, rel_stack1, expr_stack2,
-                        expr_visits1, has_outer_struct))
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r1 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      Unit (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  ok (done (r1, graph1, rel_stack1, expr_stack2, expr_visits1,
-                    has_outer_struct))
-        else
-          let b1 ← alloc.vec.Vec.is_empty qualifier
-          if b1
-          then
-            let r ←
-              analysis.resolve_columns.find_outer_column_preferring_visible
-                graph outer_schema col_name case_sensitive origin
-            let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-            match cf with
-            | core.ops.control_flow.ControlFlow.Continue val =>
-              match val with
-              | core.option.Option.None =>
-                ok (cont (graph, rel_stack1, expr_stack2, expr_visits1,
-                  has_outer_struct))
-              | core.option.Option.Some attr_id =>
-                let field_opt ←
-                  analysis.resolve_columns.find_outer_attribute_field
-                    outer_schema attr_id placeholder_null_type
-                let (o1, expression_mut_back) ←
-                  sail_plan_core.graph.access.PlanGraph.expression_mut graph
-                    expr_id
-                match o1 with
-                | core.option.Option.None =>
-                  let graph1 := expression_mut_back core.option.Option.None
-                  ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                    has_outer_struct))
-                | core.option.Option.Some slot =>
-                  match field_opt with
-                  | core.option.Option.None =>
-                    let graph1 :=
-                      expression_mut_back (core.option.Option.Some
-                        {
-                          slot
-                            with
-                            kind :=
-                              (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                attr_id)
-                        })
-                    ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                      has_outer_struct))
-                  | core.option.Option.Some field =>
-                    let graph1 :=
-                      expression_mut_back (core.option.Option.Some
-                        {
-                          slot
-                            with
-                            kind :=
-                              (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                attr_id),
-                            field :=
-                              (sail_plan_core.graph.deferred.Deferred.Ready
-                                field)
-                        })
-                    ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                      has_outer_struct))
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r1 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  Unit (core.convert.From.Blanket
-                  sail_plan_core.error.PlanError) residual
-              ok (done (r1, graph, rel_stack1, expr_stack2, expr_visits1,
-                has_outer_struct))
-          else
-            let (r, graph1) ←
-              analysis.resolve_columns.find_outer_struct_path_steps graph s
-                col_name outer_schema case_sensitive origin
-            let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-            match cf with
-            | core.ops.control_flow.ControlFlow.Continue val =>
-              let is_struct_path ← core.option.Option.is_some val
-              if is_struct_path
-              then
-                ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1, true))
-              else
-                let r1 ←
-                  analysis.resolve_columns.find_outer_column_preferring_visible
-                    graph1 outer_schema col_name case_sensitive origin
-                let cf1 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-                match cf1 with
-                | core.ops.control_flow.ControlFlow.Continue val1 =>
-                  match val1 with
-                  | core.option.Option.None =>
-                    ok (cont (graph1, rel_stack1, expr_stack2, expr_visits1,
-                      has_outer_struct))
-                  | core.option.Option.Some attr_id =>
-                    let field_opt ←
-                      analysis.resolve_columns.find_outer_attribute_field
-                        outer_schema attr_id placeholder_null_type
-                    let (o1, expression_mut_back) ←
-                      sail_plan_core.graph.access.PlanGraph.expression_mut
-                        graph1 expr_id
-                    match o1 with
-                    | core.option.Option.None =>
-                      let graph2 := expression_mut_back core.option.Option.None
-                      ok (cont (graph2, rel_stack1, expr_stack2, expr_visits1,
-                        has_outer_struct))
-                    | core.option.Option.Some slot =>
-                      match field_opt with
-                      | core.option.Option.None =>
-                        let graph2 :=
-                          expression_mut_back (core.option.Option.Some
-                            {
-                              slot
-                                with
-                                kind :=
-                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                    attr_id)
-                            })
-                        ok (cont (graph2, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
-                      | core.option.Option.Some field =>
-                        let graph2 :=
-                          expression_mut_back (core.option.Option.Some
-                            {
-                              slot
-                                with
-                                kind :=
-                                  (sail_plan_core.graph.expression.ExpressionKind.OuterReference
-                                    attr_id),
-                                field :=
-                                  (sail_plan_core.graph.deferred.Deferred.Ready
-                                    field)
-                            })
-                        ok (cont (graph2, rel_stack1, expr_stack2,
-                          expr_visits1, has_outer_struct))
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r2 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      Unit (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  ok (done (r2, graph1, rel_stack1, expr_stack2, expr_visits1,
-                    has_outer_struct))
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r1 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  Unit (core.convert.From.Blanket
-                  sail_plan_core.error.PlanError) residual
-              ok (done (r1, graph1, rel_stack1, expr_stack2, expr_visits1,
-                has_outer_struct))
-  else
-    ok (done (core.result.Result.Ok (), graph, rel_stack, expr_stack,
-      expr_visits, has_outer_struct))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::drain_subquery_expressions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4591:4-4656:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4598:4-4664:1 -/
 @[rust_loop]
 def analysis.resolve_columns.drain_subquery_expressions_loop
+  (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (expr_visits : Std.Usize) (max_exprs : Std.Usize)
+  (expr_visited : Slice Bool)
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
   (case_sensitive : Bool)
   (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
@@ -4383,23 +4457,23 @@ def analysis.resolve_columns.drain_subquery_expressions_loop
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × Std.Usize × Bool)
+    sail_plan_core.graph.id.ExpressionId) × (Slice Bool) × Bool)
   := do
   loop
-    (fun (graph1, rel_stack1, expr_stack1, expr_visits1, has_outer_struct1) =>
-      analysis.resolve_columns.drain_subquery_expressions_loop.body max_exprs
-      outer_schema case_sensitive placeholder_null_type graph1 rel_stack1
-      expr_stack1 expr_visits1 has_outer_struct1)
-    (graph, rel_stack, expr_stack, expr_visits, has_outer_struct)
+    (fun (expr_stack1, graph1, rel_stack1, expr_visited1, has_outer_struct1) =>
+      analysis.resolve_columns.drain_subquery_expressions_loop.body
+      outer_schema case_sensitive placeholder_null_type expr_stack1 graph1
+      rel_stack1 expr_visited1 has_outer_struct1)
+    (expr_stack, graph, rel_stack, expr_visited, has_outer_struct)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::drain_subquery_expressions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4580:0-4656:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4588:0-4664:1 -/
 @[reducible]
 def analysis.resolve_columns.drain_subquery_expressions
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (expr_visits : Std.Usize) (max_exprs : Std.Usize)
+  (expr_visited : Slice Bool)
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
   (case_sensitive : Bool)
   (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
@@ -4407,106 +4481,113 @@ def analysis.resolve_columns.drain_subquery_expressions
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × Std.Usize × Bool)
+    sail_plan_core.graph.id.ExpressionId) × (Slice Bool) × Bool)
   := do
-  analysis.resolve_columns.drain_subquery_expressions_loop graph rel_stack
-    expr_stack expr_visits max_exprs outer_schema case_sensitive
-    placeholder_null_type has_outer_struct
+  analysis.resolve_columns.drain_subquery_expressions_loop expr_stack graph
+    rel_stack expr_visited outer_schema case_sensitive placeholder_null_type
+    has_outer_struct
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::drain_subquery_relations]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4111:4-4122:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4119:4-4130:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.drain_subquery_relations_loop.body
-  (graph : sail_plan_core.graph.PlanGraph) (max_rels : Std.Usize)
-  (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (visited_rels : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (rel_visits : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
-    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × Std.Usize) ((alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × Std.Usize))
-  := do
-  if rel_visits < max_rels
-  then
-    let (o, rel_stack1) ← alloc.vec.Vec.pop rel_stack
-    match o with
-    | core.option.Option.None =>
-      ok (done (rel_stack1, expr_stack, visited_rels, rel_visits))
-    | core.option.Option.Some rel_id =>
-      let rel_visits1 ← rel_visits + 1#usize
-      let visited_rels1 ← alloc.vec.Vec.push visited_rels rel_id
-      let o1 ← sail_plan_core.graph.access.PlanGraph.relation graph rel_id
-      match o1 with
-      | core.option.Option.None =>
-        ok (cont (rel_stack1, expr_stack, visited_rels1, rel_visits1))
-      | core.option.Option.Some rel =>
-        let rel_stack2 ←
-          sail_plan_core.graph.relation.RelationKind.push_inputs rel.kind
-            rel_stack1
-        let expr_stack1 ←
-          sail_plan_core.graph.relation.RelationKind.push_root_expressions
-            rel.kind expr_stack
-        ok (cont (rel_stack2, expr_stack1, visited_rels1, rel_visits1))
-  else ok (done (rel_stack, expr_stack, visited_rels, rel_visits))
-
-/-- [sail_plan_analyzer::analysis::resolve_columns::drain_subquery_relations]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4111:4-4122:1 -/
-@[rust_loop]
-def analysis.resolve_columns.drain_subquery_relations_loop
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (visited_rels : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (rel_visits : Std.Usize) (max_rels : Std.Usize) :
+  (rel_visited : Slice Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
+    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
+    sail_plan_core.graph.id.RelationId) × (Slice Bool)) ((alloc.vec.Vec
+    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
+    sail_plan_core.graph.id.RelationId) × (Slice Bool)))
+  := do
+  let (o, rel_stack1) ← alloc.vec.Vec.pop rel_stack
+  match o with
+  | core.option.Option.None =>
+    ok (done (rel_stack1, expr_stack, visited_rels, rel_visited))
+  | core.option.Option.Some rel_id =>
+    let idx ← lift (UScalar.cast .Usize rel_id)
+    let i ← core.slice.Slice.len rel_visited
+    if idx >= i
+    then ok (cont (rel_stack1, expr_stack, visited_rels, rel_visited))
+    else
+      let b ← Slice.index_usize rel_visited idx
+      if b
+      then ok (cont (rel_stack1, expr_stack, visited_rels, rel_visited))
+      else
+        let (_, index_mut_back) ← Slice.index_mut_usize rel_visited idx
+        let visited_rels1 ← alloc.vec.Vec.push visited_rels rel_id
+        let o1 ← sail_plan_core.graph.access.PlanGraph.relation graph rel_id
+        match o1 with
+        | core.option.Option.None =>
+          let s := index_mut_back true
+          ok (cont (rel_stack1, expr_stack, visited_rels1, s))
+        | core.option.Option.Some rel =>
+          let rel_stack2 ←
+            sail_plan_core.graph.relation.RelationKind.push_inputs rel.kind
+              rel_stack1
+          let expr_stack1 ←
+            sail_plan_core.graph.relation.RelationKind.push_root_expressions
+              rel.kind expr_stack
+          let s := index_mut_back true
+          ok (cont (rel_stack2, expr_stack1, visited_rels1, s))
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::drain_subquery_relations]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4119:4-4130:5 -/
+@[rust_loop]
+def analysis.resolve_columns.drain_subquery_relations_loop
+  (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (visited_rels : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
+  (rel_visited : Slice Bool) :
   RustM ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × Std.Usize)
+    sail_plan_core.graph.id.RelationId) × (Slice Bool))
   := do
   loop
-    (fun (rel_stack1, expr_stack1, visited_rels1, rel_visits1) =>
+    (fun (rel_stack1, expr_stack1, visited_rels1, rel_visited1) =>
       analysis.resolve_columns.drain_subquery_relations_loop.body graph
-      max_rels rel_stack1 expr_stack1 visited_rels1 rel_visits1)
-    (rel_stack, expr_stack, visited_rels, rel_visits)
+      rel_stack1 expr_stack1 visited_rels1 rel_visited1)
+    (rel_stack, expr_stack, visited_rels, rel_visited)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::drain_subquery_relations]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4103:0-4122:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4112:0-4131:1 -/
 @[reducible]
 def analysis.resolve_columns.drain_subquery_relations
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (visited_rels : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (rel_visits : Std.Usize) (max_rels : Std.Usize) :
+  (rel_visited : Slice Bool) :
   RustM ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × Std.Usize)
+    sail_plan_core.graph.id.RelationId) × (Slice Bool))
   := do
-  analysis.resolve_columns.drain_subquery_relations_loop graph rel_stack
-    expr_stack visited_rels rel_visits max_rels
+  analysis.resolve_columns.drain_subquery_relations_loop rel_stack graph
+    expr_stack visited_rels rel_visited
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_relation_tree]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4694:4-4727:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4700:4-4729:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_outer_refs_in_relation_tree_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
   (case_sensitive : Bool)
   (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
-  (max_rels : Std.Usize) (max_exprs : Std.Usize)
   (graph : sail_plan_core.graph.PlanGraph)
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (visited_rels : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (rel_visits : Std.Usize) (expr_visits : Std.Usize) (has_outer_struct : Bool)
-  :
+  (rel_visited : alloc.vec.Vec Bool) (expr_visited : alloc.vec.Vec Bool)
+  (has_outer_struct : Bool) :
   RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) × (alloc.vec.Vec
-    sail_plan_core.graph.id.RelationId) × Std.Usize × Std.Usize × Bool)
-    ((core.result.Result Unit sail_plan_core.error.PlanError) ×
-    sail_plan_core.graph.PlanGraph))
+    sail_plan_core.graph.id.RelationId) × (alloc.vec.Vec Bool) ×
+    (alloc.vec.Vec Bool) × Bool) ((core.result.Result Unit
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph))
   := do
   let b ← alloc.vec.Vec.is_empty rel_stack
   if b
@@ -4532,131 +4613,54 @@ def analysis.resolve_columns.bind_outer_refs_in_relation_tree_loop.body
           ok (done (r1, graph1))
       else ok (done (core.result.Result.Ok (), graph))
     else
-      if expr_visits < max_exprs
-      then
-        let (rel_stack1, expr_stack1, visited_rels1, rel_visits1) ←
-          analysis.resolve_columns.drain_subquery_relations graph rel_stack
-            expr_stack visited_rels rel_visits max_rels
-        let (r, graph1, rel_stack2, expr_stack2, expr_visits1,
-          has_outer_struct1) ←
-          analysis.resolve_columns.drain_subquery_expressions graph rel_stack1
-            expr_stack1 expr_visits max_exprs outer_schema case_sensitive
-            placeholder_null_type has_outer_struct
-        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue _ =>
-          ok (cont (graph1, rel_stack2, expr_stack2, visited_rels1,
-            rel_visits1, expr_visits1, has_outer_struct1))
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-              residual
-          ok (done (r1, graph1))
-      else
-        if has_outer_struct
-        then
-          let s ← alloc.vec.Vec.as_slice visited_rels
-          let (r, graph1) ←
-            analysis.resolve_columns.rewrite_outer_struct_in_relations graph s
-              outer_schema case_sensitive placeholder_null_type
-          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            ok (done (core.result.Result.Ok (), graph1))
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r1 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (done (r1, graph1))
-        else ok (done (core.result.Result.Ok (), graph))
-  else
-    if rel_visits < max_rels
-    then
-      let (rel_stack1, expr_stack1, visited_rels1, rel_visits1) ←
+      let (s, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice rel_visited
+      let (rel_stack1, expr_stack1, visited_rels1, s1) ←
         analysis.resolve_columns.drain_subquery_relations graph rel_stack
-          expr_stack visited_rels rel_visits max_rels
-      let (r, graph1, rel_stack2, expr_stack2, expr_visits1, has_outer_struct1)
-        ←
+          expr_stack visited_rels s
+      let (s2, as_mut_slice_back1) ← alloc.vec.Vec.as_mut_slice expr_visited
+      let (r, graph1, rel_stack2, expr_stack2, s3, has_outer_struct1) ←
         analysis.resolve_columns.drain_subquery_expressions graph rel_stack1
-          expr_stack1 expr_visits max_exprs outer_schema case_sensitive
-          placeholder_null_type has_outer_struct
+          expr_stack1 s2 outer_schema case_sensitive placeholder_null_type
+          has_outer_struct
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue _ =>
-        ok (cont (graph1, rel_stack2, expr_stack2, visited_rels1, rel_visits1,
-          expr_visits1, has_outer_struct1))
+        let expr_visited1 := as_mut_slice_back1 s3
+        let rel_visited1 := as_mut_slice_back s1
+        ok (cont (graph1, rel_stack2, expr_stack2, visited_rels1, rel_visited1,
+          expr_visited1, has_outer_struct1))
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r1 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
             Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
             residual
         ok (done (r1, graph1))
-    else
-      let b1 ← alloc.vec.Vec.is_empty expr_stack
-      if b1
-      then
-        if has_outer_struct
-        then
-          let s ← alloc.vec.Vec.as_slice visited_rels
-          let (r, graph1) ←
-            analysis.resolve_columns.rewrite_outer_struct_in_relations graph s
-              outer_schema case_sensitive placeholder_null_type
-          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            ok (done (core.result.Result.Ok (), graph1))
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r1 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (done (r1, graph1))
-        else ok (done (core.result.Result.Ok (), graph))
-      else
-        if expr_visits < max_exprs
-        then
-          let (rel_stack1, expr_stack1, visited_rels1, rel_visits1) ←
-            analysis.resolve_columns.drain_subquery_relations graph rel_stack
-              expr_stack visited_rels rel_visits max_rels
-          let (r, graph1, rel_stack2, expr_stack2, expr_visits1,
-            has_outer_struct1) ←
-            analysis.resolve_columns.drain_subquery_expressions graph
-              rel_stack1 expr_stack1 expr_visits max_exprs outer_schema
-              case_sensitive placeholder_null_type has_outer_struct
-          let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            ok (cont (graph1, rel_stack2, expr_stack2, visited_rels1,
-              rel_visits1, expr_visits1, has_outer_struct1))
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r1 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                residual
-            ok (done (r1, graph1))
-        else
-          if has_outer_struct
-          then
-            let s ← alloc.vec.Vec.as_slice visited_rels
-            let (r, graph1) ←
-              analysis.resolve_columns.rewrite_outer_struct_in_relations graph
-                s outer_schema case_sensitive placeholder_null_type
-            let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-            match cf with
-            | core.ops.control_flow.ControlFlow.Continue _ =>
-              ok (done (core.result.Result.Ok (), graph1))
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r1 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  Unit (core.convert.From.Blanket
-                  sail_plan_core.error.PlanError) residual
-              ok (done (r1, graph1))
-          else ok (done (core.result.Result.Ok (), graph))
+  else
+    let (s, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice rel_visited
+    let (rel_stack1, expr_stack1, visited_rels1, s1) ←
+      analysis.resolve_columns.drain_subquery_relations graph rel_stack
+        expr_stack visited_rels s
+    let (s2, as_mut_slice_back1) ← alloc.vec.Vec.as_mut_slice expr_visited
+    let (r, graph1, rel_stack2, expr_stack2, s3, has_outer_struct1) ←
+      analysis.resolve_columns.drain_subquery_expressions graph rel_stack1
+        expr_stack1 s2 outer_schema case_sensitive placeholder_null_type
+        has_outer_struct
+    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let expr_visited1 := as_mut_slice_back1 s3
+      let rel_visited1 := as_mut_slice_back s1
+      ok (cont (graph1, rel_stack2, expr_stack2, visited_rels1, rel_visited1,
+        expr_visited1, has_outer_struct1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          Unit (core.convert.From.Blanket sail_plan_core.error.PlanError)
+          residual
+      ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_relation_tree]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4694:4-4727:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4700:4-4729:1 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_outer_refs_in_relation_tree_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4666,23 +4670,22 @@ def analysis.resolve_columns.bind_outer_refs_in_relation_tree_loop
   (rel_stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
   (expr_stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
   (visited_rels : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (max_rels : Std.Usize) (max_exprs : Std.Usize) (rel_visits : Std.Usize)
-  (expr_visits : Std.Usize) (has_outer_struct : Bool) :
+  (rel_visited : alloc.vec.Vec Bool) (expr_visited : alloc.vec.Vec Bool)
+  (has_outer_struct : Bool) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
   loop
-    (fun (graph1, rel_stack1, expr_stack1, visited_rels1, rel_visits1,
-      expr_visits1, has_outer_struct1) =>
+    (fun (graph1, rel_stack1, expr_stack1, visited_rels1, rel_visited1,
+      expr_visited1, has_outer_struct1) =>
       analysis.resolve_columns.bind_outer_refs_in_relation_tree_loop.body
-      outer_schema case_sensitive placeholder_null_type max_rels max_exprs
-      graph1 rel_stack1 expr_stack1 visited_rels1 rel_visits1 expr_visits1
-      has_outer_struct1)
-    (graph, rel_stack, expr_stack, visited_rels, rel_visits, expr_visits,
+      outer_schema case_sensitive placeholder_null_type graph1 rel_stack1
+      expr_stack1 visited_rels1 rel_visited1 expr_visited1 has_outer_struct1)
+    (graph, rel_stack, expr_stack, visited_rels, rel_visited, expr_visited,
       has_outer_struct)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_relation_tree]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4679:0-4727:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4687:0-4729:1 -/
 def analysis.resolve_columns.bind_outer_refs_in_relation_tree
   (graph : sail_plan_core.graph.PlanGraph)
   (root_rel : sail_plan_core.graph.id.RelationId)
@@ -4700,16 +4703,18 @@ def analysis.resolve_columns.bind_outer_refs_in_relation_tree
   let visited_rels ← alloc.vec.Vec.new sail_plan_core.graph.id.RelationId
   let s ← sail_plan_core.graph.access.PlanGraph.relations graph
   let i ← core.slice.Slice.len s
-  let max_rels ← i + 1#usize
+  let rel_visited ←
+    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
   let s1 ← sail_plan_core.graph.access.PlanGraph.expressions graph
   let i1 ← core.slice.Slice.len s1
-  let max_exprs ← i1 + 1#usize
+  let expr_visited ←
+    alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i1
   analysis.resolve_columns.bind_outer_refs_in_relation_tree_loop graph
     outer_schema case_sensitive placeholder_null_type ret expr_stack
-    visited_rels max_rels max_exprs 0#usize 0#usize false
+    visited_rels rel_visited expr_visited false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries::OuterSubqueryCollector}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4069:8-4084:9
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4078:8-4093:9
     Visibility: public -/
 def
   analysis.resolve_columns.bind_outer_refs_in_expression_subqueries.OuterSubqueryCollector.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -4830,7 +4835,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries::OuterSubqueryCollector}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4068:4-4085:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4077:4-4094:5 -/
 @[reducible]
 def
   analysis.resolve_columns.bind_outer_refs_in_expression_subqueries.OuterSubqueryCollector.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -4842,7 +4847,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4091:4-4101:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4100:4-4110:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_outer_refs_in_expression_subqueries_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4874,7 +4879,7 @@ def analysis.resolve_columns.bind_outer_refs_in_expression_subqueries_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4091:4-4101:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4100:4-4110:1 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_outer_refs_in_expression_subqueries_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.RelationId)
@@ -4892,7 +4897,7 @@ def analysis.resolve_columns.bind_outer_refs_in_expression_subqueries_loop
     (iter, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4058:0-4101:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4067:0-4110:1 -/
 def analysis.resolve_columns.bind_outer_refs_in_expression_subqueries
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -4914,7 +4919,7 @@ def analysis.resolve_columns.bind_outer_refs_in_expression_subqueries
     graph outer_schema case_sensitive placeholder_null_type
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3969:4-3979:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3978:4-3988:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_outer_refs_in_expr_list_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4946,7 +4951,7 @@ def analysis.resolve_columns.bind_outer_refs_in_expr_list_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3969:4-3979:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3978:4-3988:1 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_outer_refs_in_expr_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -4964,7 +4969,7 @@ def analysis.resolve_columns.bind_outer_refs_in_expr_list_loop
     (iter, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3962:0-3979:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3971:0-3988:1 -/
 def analysis.resolve_columns.bind_outer_refs_in_expr_list
   (graph : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -4981,7 +4986,7 @@ def analysis.resolve_columns.bind_outer_refs_in_expr_list
     outer_schema case_sensitive placeholder_null_type
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::remap_resolve_subquery]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4742:0-4747:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4744:0-4749:1 -/
 def analysis.resolve_columns.remap_resolve_subquery
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (id : sail_plan_core.graph.id.RelationId) :
@@ -4999,7 +5004,7 @@ def analysis.resolve_columns.remap_resolve_subquery
     | core.option.Option.Some remapped => ok remapped
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_find_dotted_column]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3900:4-3914:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3909:4-3923:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.try_find_dotted_column_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5052,7 +5057,7 @@ def analysis.resolve_columns.try_find_dotted_column_loop.body
       ok (cont (iter1, joined2))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_find_dotted_column]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3900:4-3914:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3909:4-3923:1 -/
 @[rust_loop]
 def analysis.resolve_columns.try_find_dotted_column_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -5072,7 +5077,7 @@ def analysis.resolve_columns.try_find_dotted_column_loop
     (iter, joined)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_find_dotted_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3891:0-3914:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3900:0-3923:1 -/
 def analysis.resolve_columns.try_find_dotted_column
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5091,7 +5096,7 @@ def analysis.resolve_columns.try_find_dotted_column
     «name» case_sensitive origin joined
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_struct_field_chain]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2667:4-2678:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2663:4-2674:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.build_struct_field_chain_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -5129,7 +5134,7 @@ def analysis.resolve_columns.build_struct_field_chain_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_struct_field_chain]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2667:4-2678:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2663:4-2674:1 -/
 @[rust_loop]
 def analysis.resolve_columns.build_struct_field_chain_loop
   (iter : core.slice.iter.Iter (Std.U32 × sail_plan_core.graph.id.SymbolId))
@@ -5146,7 +5151,7 @@ def analysis.resolve_columns.build_struct_field_chain_loop
     (iter, graph, current_expr)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_struct_field_chain]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2661:0-2678:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2657:0-2674:1 -/
 def analysis.resolve_columns.build_struct_field_chain
   (graph : sail_plan_core.graph.PlanGraph)
   (current_expr : sail_plan_core.graph.id.ExpressionId)
@@ -5162,7 +5167,7 @@ def analysis.resolve_columns.build_struct_field_chain
     current_expr origin
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_resolve_struct_path]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2547:4-2549:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2543:4-2545:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.try_resolve_struct_path_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -5180,7 +5185,7 @@ def analysis.resolve_columns.try_resolve_struct_path_loop.body
     ok (cont (iter1, path1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_resolve_struct_path]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2547:4-2549:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2543:4-2545:5 -/
 @[rust_loop]
 def analysis.resolve_columns.try_resolve_struct_path_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -5193,7 +5198,7 @@ def analysis.resolve_columns.try_resolve_struct_path_loop
     (iter, path)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_resolve_struct_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2521:0-2562:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2517:0-2558:1 -/
 def analysis.resolve_columns.try_resolve_struct_path
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5311,7 +5316,7 @@ def analysis.resolve_columns.try_resolve_struct_path
       ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::schema_has_visible_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3301:4-3311:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3297:4-3307:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.schema_has_visible_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5340,7 +5345,7 @@ def analysis.resolve_columns.schema_has_visible_name_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::schema_has_visible_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3301:4-3311:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3297:4-3307:1 -/
 @[rust_loop]
 def analysis.resolve_columns.schema_has_visible_name_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -5354,7 +5359,7 @@ def analysis.resolve_columns.schema_has_visible_name_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::schema_has_visible_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3295:0-3311:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3291:0-3307:1 -/
 def analysis.resolve_columns.schema_has_visible_name
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5368,7 +5373,7 @@ def analysis.resolve_columns.schema_has_visible_name
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_lateral_alias]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2900:4-2906:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2896:4-2902:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.find_lateral_alias_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5394,7 +5399,7 @@ def analysis.resolve_columns.find_lateral_alias_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_lateral_alias]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2900:4-2906:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2896:4-2902:1 -/
 @[rust_loop]
 def analysis.resolve_columns.find_lateral_alias_loop
   (iter : core.slice.iter.Iter (sail_plan_core.graph.id.SymbolId ×
@@ -5409,7 +5414,7 @@ def analysis.resolve_columns.find_lateral_alias_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_lateral_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2894:0-2906:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2890:0-2902:1 -/
 def analysis.resolve_columns.find_lateral_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (laterals : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -5424,7 +5429,7 @@ def analysis.resolve_columns.find_lateral_alias
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_qualified_extract_path]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2106:4-2109:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2102:4-2105:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.build_qualified_extract_path_loop.body
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -5442,7 +5447,7 @@ def analysis.resolve_columns.build_qualified_extract_path_loop.body
   else ok (done path)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_qualified_extract_path]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2106:4-2109:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2102:4-2105:5 -/
 @[rust_loop]
 def analysis.resolve_columns.build_qualified_extract_path_loop
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
@@ -5456,7 +5461,7 @@ def analysis.resolve_columns.build_qualified_extract_path_loop
     (path, qi)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_qualified_extract_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2103:0-2112:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2099:0-2108:1 -/
 def analysis.resolve_columns.build_qualified_extract_path
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
   («name» : sail_plan_core.graph.id.SymbolId) :
@@ -5470,7 +5475,7 @@ def analysis.resolve_columns.build_qualified_extract_path
   alloc.vec.Vec.push path1 «name»
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_resolve_qualified_lateral]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2072:0-2101:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2068:0-2097:1 -/
 def analysis.resolve_columns.try_resolve_qualified_lateral
   (graph : sail_plan_core.graph.PlanGraph)
   (input_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5542,7 +5547,7 @@ def analysis.resolve_columns.try_resolve_qualified_lateral
             ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_resolve_literal_function]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2908:0-2941:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2904:0-2937:1 -/
 def analysis.resolve_columns.try_resolve_literal_function
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId)
@@ -5640,7 +5645,7 @@ def analysis.resolve_columns.try_resolve_literal_function
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{impl core::ops::function::FnOnce<(&'_0 str,), bool> for sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2059:25-2059:62 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2055:25-2055:62 -/
 def
   analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared0StrBool.call_once
   (c : analysis.resolve_columns.resolve_unqualified_column.closure)
@@ -5650,7 +5655,7 @@ def
   core.str.Str.eq_ignore_ascii_case tupled_args (toStr "DEFAULT")
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{impl core::ops::function::FnOnce<(&'_0 str,), bool> for sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column::{closure}<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2059:25-2059:62 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2055:25-2055:62 -/
 @[reducible]
 def
   analysis.resolve_columns.resolve_unqualified_column.closure.Insts.CoreOpsFunctionFnOnceTupleShared0StrBool
@@ -5661,7 +5666,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_unqualified_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2014:0-2070:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2010:0-2066:1 -/
 def analysis.resolve_columns.resolve_unqualified_column
   (graph : sail_plan_core.graph.PlanGraph)
   (input_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5984,7 +5989,7 @@ def analysis.resolve_columns.resolve_unqualified_column
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2115:4-2315:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2111:4-2311:5
     Visibility: public -/
 def
   analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -6875,7 +6880,7 @@ def
     ok (r, self, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2114:0-2316:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2110:0-2312:1 -/
 @[reducible]
 def
   analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -6886,7 +6891,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_expression_with_dml_options]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1982:4-2001:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1978:4-1997:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expression_with_dml_options
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -6916,7 +6921,7 @@ def
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1965:4-1980:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1961:4-1976:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expression
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -6931,7 +6936,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expression
     self graph root input_schema lateral_aliases false false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_expr_list]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1959:8-1963:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1955:8-1959:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expr_list_loop.body
@@ -6967,7 +6972,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_expr_list]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1959:8-1963:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1955:8-1959:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expr_list_loop
@@ -6987,7 +6992,7 @@ def
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_expr_list]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1952:4-1963:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1948:4-1959:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expr_list
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7007,7 +7012,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expr_list
     iter self graph schema out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_positive_ordinal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3202:0-3213:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3198:0-3209:1 -/
 def analysis.resolve_columns.extract_positive_ordinal
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -7166,7 +7171,7 @@ def analysis.resolve_columns.extract_positive_ordinal
       Std.Usize residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_grouping_exprs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1404:8-1416:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1400:8-1412:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_grouping_exprs_loop.body
@@ -7249,7 +7254,7 @@ def
         ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_grouping_exprs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1404:8-1416:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1400:8-1412:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_grouping_exprs_loop
@@ -7271,7 +7276,7 @@ def
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_grouping_exprs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1394:4-1416:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1390:4-1412:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_grouping_exprs
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -7295,7 +7300,7 @@ def
     iter self graph resolved_aggs child_schema pc.semantic.group_by_ordinal out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_metadata_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4818:0-4829:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4820:0-4831:1 -/
 def analysis.resolve_columns.is_uuid_metadata_entry
   (graph : sail_plan_core.graph.PlanGraph)
   (key : sail_plan_core.graph.id.SymbolId)
@@ -7320,7 +7325,7 @@ def analysis.resolve_columns.is_uuid_metadata_entry
         core.Str.Insts.CoreCmpPartialEqStr.eq vs (toStr "arrow.uuid")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_field_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4834:4-4841:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4836:4-4843:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.is_uuid_field_metadata_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7348,7 +7353,7 @@ def analysis.resolve_columns.is_uuid_field_metadata_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_field_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4834:4-4841:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4836:4-4843:5 -/
 @[rust_loop]
 def analysis.resolve_columns.is_uuid_field_metadata_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7363,7 +7368,7 @@ def analysis.resolve_columns.is_uuid_field_metadata_loop
     (found, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_uuid_field_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4831:0-4843:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4833:0-4845:1 -/
 @[reducible]
 def analysis.resolve_columns.is_uuid_field_metadata
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7374,7 +7379,7 @@ def analysis.resolve_columns.is_uuid_field_metadata
     0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::digit_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4795:0-4808:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4797:0-4810:1 -/
 def analysis.resolve_columns.digit_str (d : Std.Usize) : RustM Str := do
   match d.val with
   | 0 => ok (toStr "0")
@@ -7389,7 +7394,7 @@ def analysis.resolve_columns.digit_str (d : Std.Usize) : RustM Str := do
   | _ => ok (toStr "9")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_u8_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4771:0-4782:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4773:0-4784:1 -/
 def analysis.resolve_columns.push_u8_decimal
   (out : alloc.string.String) (n : Std.U8) : RustM alloc.string.String := do
   if n >= 100#u8
@@ -7424,7 +7429,7 @@ def analysis.resolve_columns.push_u8_decimal
       alloc.string.String.push_str out s
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_i8_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4785:0-4793:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4787:0-4795:1 -/
 def analysis.resolve_columns.push_i8_decimal
   (out : alloc.string.String) (n : Std.I8) : RustM alloc.string.String := do
   if n < 0#i8
@@ -7439,7 +7444,7 @@ def analysis.resolve_columns.push_i8_decimal
     analysis.resolve_columns.push_u8_decimal out i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4937:24-4946:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4939:24-4948:25 -/
 @[rust_loop_body]
 def analysis.resolve_columns.format_spark_sql_type_loop0_loop0.body
   (fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field)
@@ -7476,7 +7481,7 @@ def analysis.resolve_columns.format_spark_sql_type_loop0_loop0.body
   else ok (done work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4937:24-4946:25 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4939:24-4948:25 -/
 @[rust_loop]
 def analysis.resolve_columns.format_spark_sql_type_loop0_loop0
   (work : alloc.vec.Vec analysis.resolve_columns.TypeFormatWork)
@@ -7491,7 +7496,7 @@ def analysis.resolve_columns.format_spark_sql_type_loop0_loop0
     (work, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4850:4-4952:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4852:4-4954:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.format_spark_sql_type_loop0.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -7780,7 +7785,7 @@ def analysis.resolve_columns.format_spark_sql_type_loop0.body
         ok (cont (work1, out1, active))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4850:4-4952:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4852:4-4954:5 -/
 @[rust_loop]
 def analysis.resolve_columns.format_spark_sql_type_loop0
   (work : alloc.vec.Vec analysis.resolve_columns.TypeFormatWork)
@@ -7795,7 +7800,7 @@ def analysis.resolve_columns.format_spark_sql_type_loop0
     (work, out, active)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_sql_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4846:0-4953:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4848:0-4955:1 -/
 def analysis.resolve_columns.format_spark_sql_type
   (graph : sail_plan_core.graph.PlanGraph)
   (type_id : sail_plan_core.graph.id.DataTypeId) (out : alloc.string.String) :
@@ -7811,7 +7816,7 @@ def analysis.resolve_columns.format_spark_sql_type
   analysis.resolve_columns.format_spark_sql_type_loop0 work1 graph out active
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::binary_op_display]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3862:0-3888:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3871:0-3897:1 -/
 def analysis.resolve_columns.binary_op_display
   (op : sail_plan_core.graph.expression.BinaryOperator) : RustM Str := do
   match op with
@@ -7854,7 +7859,7 @@ def analysis.resolve_columns.binary_op_display
     ok (toStr " NOT RLIKE ")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::decimal_digit_str]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3230:0-3243:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3226:0-3239:1 -/
 def analysis.resolve_columns.decimal_digit_str
   (digit : Std.Usize) : RustM Str := do
   match digit.val with
@@ -7870,7 +7875,7 @@ def analysis.resolve_columns.decimal_digit_str
   | _ => ok (toStr "9")
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_u64_decimal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3851:4-3854:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3860:4-3863:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.push_u64_decimal_loop0.body
   (value : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -7887,7 +7892,7 @@ def analysis.resolve_columns.push_u64_decimal_loop0.body
   else ok (done digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_u64_decimal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3851:4-3854:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3860:4-3863:5 -/
 @[rust_loop]
 def analysis.resolve_columns.push_u64_decimal_loop0
   (value : Std.U64) (digits : alloc.vec.Vec Std.Usize) :
@@ -7899,7 +7904,7 @@ def analysis.resolve_columns.push_u64_decimal_loop0
     (value, digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_u64_decimal]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3856:4-3859:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3865:4-3868:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.push_u64_decimal_loop1.body
   (digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -7918,7 +7923,7 @@ def analysis.resolve_columns.push_u64_decimal_loop1.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_u64_decimal]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3856:4-3859:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3865:4-3868:5 -/
 @[rust_loop]
 def analysis.resolve_columns.push_u64_decimal_loop1
   (target : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -7931,7 +7936,7 @@ def analysis.resolve_columns.push_u64_decimal_loop1
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_u64_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3845:0-3860:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3854:0-3869:1 -/
 def analysis.resolve_columns.push_u64_decimal
   (target : alloc.string.String) (value : Std.U64) :
   RustM alloc.string.String
@@ -7946,7 +7951,7 @@ def analysis.resolve_columns.push_u64_decimal
     analysis.resolve_columns.push_u64_decimal_loop1 target digits1 i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_i64_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3834:0-3842:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3843:0-3851:1 -/
 def analysis.resolve_columns.push_i64_decimal
   (target : alloc.string.String) (value : Std.I64) :
   RustM alloc.string.String
@@ -7961,7 +7966,7 @@ def analysis.resolve_columns.push_i64_decimal
     analysis.resolve_columns.push_u64_decimal target i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_decimal]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3252:4-3255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3248:4-3251:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.push_decimal_loop0.body
   (value : Std.Usize) (digits : alloc.vec.Vec Std.Usize) :
@@ -7977,7 +7982,7 @@ def analysis.resolve_columns.push_decimal_loop0.body
   else ok (done digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_decimal]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3252:4-3255:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3248:4-3251:5 -/
 @[rust_loop]
 def analysis.resolve_columns.push_decimal_loop0
   (value : Std.Usize) (digits : alloc.vec.Vec Std.Usize) :
@@ -7989,7 +7994,7 @@ def analysis.resolve_columns.push_decimal_loop0
     (value, digits)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_decimal]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3257:4-3260:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3253:4-3256:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.push_decimal_loop1.body
   (digits : alloc.vec.Vec Std.Usize) (target : alloc.string.String)
@@ -8008,7 +8013,7 @@ def analysis.resolve_columns.push_decimal_loop1.body
   else ok (done target)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_decimal]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3257:4-3260:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3253:4-3256:5 -/
 @[rust_loop]
 def analysis.resolve_columns.push_decimal_loop1
   (target : alloc.string.String) (digits : alloc.vec.Vec Std.Usize)
@@ -8021,7 +8026,7 @@ def analysis.resolve_columns.push_decimal_loop1
     (target, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_decimal]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3246:0-3261:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3242:0-3257:1 -/
 def analysis.resolve_columns.push_decimal
   (target : alloc.string.String) (value : Std.Usize) :
   RustM alloc.string.String
@@ -8035,7 +8040,7 @@ def analysis.resolve_columns.push_decimal
     analysis.resolve_columns.push_decimal_loop1 target digits1 i
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_literal_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3802:0-3831:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3811:0-3840:1 -/
 def analysis.resolve_columns.format_literal_name
   (graph : sail_plan_core.graph.PlanGraph)
   (tv : sail_plan_core.graph.value.TypedValue) (out : alloc.string.String) :
@@ -8101,7 +8106,7 @@ def analysis.resolve_columns.format_literal_name
       | sail_plan_core.graph.value.Value.Map _ _ => ok out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_utf8_literal_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3790:0-3800:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3799:0-3809:1 -/
 def analysis.resolve_columns.extract_utf8_literal_symbol
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -8252,7 +8257,7 @@ def analysis.resolve_columns.extract_utf8_literal_symbol
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::infix_arithmetic_display]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4749:0-4758:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4751:0-4760:1 -/
 def analysis.resolve_columns.infix_arithmetic_display
   («name» : Str) : RustM (core.option.Option Str) := do
   let b ← core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "+")
@@ -8277,7 +8282,7 @@ def analysis.resolve_columns.infix_arithmetic_display
           else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_function_display_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3786:0-3788:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3795:0-3797:1 -/
 def analysis.resolve_columns.push_function_display_name
   («name» : Str) (out : alloc.string.String) :
   RustM alloc.string.String
@@ -8285,7 +8290,7 @@ def analysis.resolve_columns.push_function_display_name
   alloc.string.String.push_str out «name»
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::function_call_display_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3763:0-3784:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3772:0-3793:1 -/
 def analysis.resolve_columns.function_call_display_name
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -8322,7 +8327,7 @@ def analysis.resolve_columns.function_call_display_name
       | core.option.Option.Some s => ok s
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::uuid_cast_display_prefix]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3708:0-3720:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3717:0-3729:1 -/
 def analysis.resolve_columns.uuid_cast_display_prefix
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall) :
@@ -8348,7 +8353,7 @@ def analysis.resolve_columns.uuid_cast_display_prefix
       else ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_format_function_call_work]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3753:4-3759:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3762:4-3768:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.push_format_function_call_work_loop0.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -8376,7 +8381,7 @@ def analysis.resolve_columns.push_format_function_call_work_loop0.body
   else ok (done work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_format_function_call_work]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3753:4-3759:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3762:4-3768:5 -/
 @[rust_loop]
 def analysis.resolve_columns.push_format_function_call_work_loop0
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -8390,7 +8395,7 @@ def analysis.resolve_columns.push_format_function_call_work_loop0
     (work, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_format_function_call_work]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3753:4-3759:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3762:4-3768:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.push_format_function_call_work_loop1.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -8418,7 +8423,7 @@ def analysis.resolve_columns.push_format_function_call_work_loop1.body
   else ok (done work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_format_function_call_work]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3753:4-3759:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3762:4-3768:5 -/
 @[rust_loop]
 def analysis.resolve_columns.push_format_function_call_work_loop1
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -8432,7 +8437,7 @@ def analysis.resolve_columns.push_format_function_call_work_loop1
     (work, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_format_function_call_work]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3723:0-3760:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3732:0-3769:1 -/
 def analysis.resolve_columns.push_format_function_call_work
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -8536,7 +8541,7 @@ def analysis.resolve_columns.push_format_function_call_work
     ok (out, work3)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_format_expr_work]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3581:0-3706:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3590:0-3715:1 -/
 def analysis.resolve_columns.push_format_expr_work
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -8824,7 +8829,7 @@ def analysis.resolve_columns.push_format_expr_work
       ok (out, work)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::unwrap_single_cast_or_uuid_cast]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3529:0-3546:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3531:0-3548:1 -/
 def analysis.resolve_columns.unwrap_single_cast_or_uuid_cast
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -8935,7 +8940,7 @@ def analysis.resolve_columns.unwrap_single_cast_or_uuid_cast
       sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_column_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3480:0-3485:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3477:0-3482:1 -/
 def analysis.resolve_columns.is_column_expression
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -9003,53 +9008,68 @@ def analysis.resolve_columns.is_column_expression
     else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::unwrap_cast_projection_root]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3508:12-3523:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3505:12-3525:13 -/
 @[rust_loop_body]
 def analysis.resolve_columns.unwrap_cast_projection_root_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
   (cur : sail_plan_core.graph.id.ExpressionId)
-  (result : sail_plan_core.graph.id.ExpressionId) (done1 : Bool)
-  (steps : Std.Usize) :
+  (result : sail_plan_core.graph.id.ExpressionId)
+  (visited : alloc.vec.Vec Bool) (done1 : Bool) :
   RustM (ControlFlow (sail_plan_core.graph.id.ExpressionId ×
-    sail_plan_core.graph.id.ExpressionId × Bool × Std.Usize)
+    sail_plan_core.graph.id.ExpressionId × (alloc.vec.Vec Bool) × Bool)
     sail_plan_core.graph.id.ExpressionId)
   := do
-  if steps < 32#usize
-  then
-    if done1
-    then ok (done result)
+  if done1
+  then ok (done result)
+  else
+    let idx ← lift (UScalar.cast .Usize cur)
+    let i ← alloc.vec.Vec.len visited
+    if idx >= i
+    then ok (cont (cur, result, visited, true))
     else
-      let steps1 ← steps + 1#usize
-      let b ← analysis.resolve_columns.is_column_expression graph cur
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
       if b
-      then ok (cont (cur, cur, true, steps1))
+      then ok (cont (cur, result, visited, true))
       else
-        let o ←
-          analysis.resolve_columns.unwrap_single_cast_or_uuid_cast graph cur
-        match o with
-        | core.option.Option.None => ok (cont (cur, result, true, steps1))
-        | core.option.Option.Some next =>
-          ok (cont (next, result, done1, steps1))
-  else ok (done result)
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) visited idx
+        let b1 ← analysis.resolve_columns.is_column_expression graph cur
+        if b1
+        then
+          let visited1 := index_mut_back true
+          ok (cont (cur, cur, visited1, true))
+        else
+          let o ←
+            analysis.resolve_columns.unwrap_single_cast_or_uuid_cast graph cur
+          match o with
+          | core.option.Option.None =>
+            let visited1 := index_mut_back true
+            ok (cont (cur, result, visited1, true))
+          | core.option.Option.Some next =>
+            let visited1 := index_mut_back true
+            ok (cont (next, result, visited1, done1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::unwrap_cast_projection_root]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3508:12-3523:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3505:12-3525:13 -/
 @[rust_loop]
 def analysis.resolve_columns.unwrap_cast_projection_root_loop
   (graph : sail_plan_core.graph.PlanGraph)
   (cur : sail_plan_core.graph.id.ExpressionId)
-  (result : sail_plan_core.graph.id.ExpressionId) (done1 : Bool)
-  (steps : Std.Usize) :
+  (result : sail_plan_core.graph.id.ExpressionId)
+  (visited : alloc.vec.Vec Bool) (done1 : Bool) :
   RustM sail_plan_core.graph.id.ExpressionId
   := do
   loop
-    (fun (cur1, result1, done2, steps1) =>
+    (fun (cur1, result1, visited1, done2) =>
       analysis.resolve_columns.unwrap_cast_projection_root_loop.body graph cur1
-      result1 done2 steps1)
-    (cur, result, done1, steps)
+      result1 visited1 done2)
+    (cur, result, visited, done1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::unwrap_cast_projection_root]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3487:0-3527:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3484:0-3529:1 -/
 def analysis.resolve_columns.unwrap_cast_projection_root
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -9076,8 +9096,12 @@ def analysis.resolve_columns.unwrap_cast_projection_root
         then ok cast.expression
         else ok root
       | sail_plan_core.graph.expression.CastNaming.DataFrameProjectionItem =>
+        let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
+        let i ← core.slice.Slice.len s
+        let visited ←
+          alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
         analysis.resolve_columns.unwrap_cast_projection_root_loop graph
-          cast.expression root false 0#usize
+          cast.expression root visited false
     | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok root
     | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok root
     | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok root
@@ -9117,64 +9141,89 @@ def analysis.resolve_columns.unwrap_cast_projection_root
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok root
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_expression_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3558:4-3577:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3560:4-3586:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.format_spark_expression_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
   (work : alloc.vec.Vec analysis.resolve_columns.FormatWork)
-  (out : alloc.string.String) (steps : Std.Usize) :
+  (out : alloc.string.String) (active : alloc.vec.Vec Bool) :
   RustM (ControlFlow ((alloc.vec.Vec analysis.resolve_columns.FormatWork) ×
-    alloc.string.String × Std.Usize) alloc.string.String)
+    alloc.string.String × (alloc.vec.Vec Bool)) alloc.string.String)
   := do
   let (o, work1) ← alloc.vec.Vec.pop work
   match o with
   | core.option.Option.None => ok (done out)
   | core.option.Option.Some item =>
-    if steps >= 512#usize
-    then ok (done out)
-    else
-      let steps1 ← steps + 1#usize
-      match item with
-      | analysis.resolve_columns.FormatWork.Expr id =>
-        let (out1, work2) ←
-          analysis.resolve_columns.push_format_expr_work graph id child_schema
-            out work1
-        ok (cont (work2, out1, steps1))
-      | analysis.resolve_columns.FormatWork.Static s =>
+    match item with
+    | analysis.resolve_columns.FormatWork.Expr id =>
+      let idx ← lift (UScalar.cast .Usize id)
+      let i ← alloc.vec.Vec.len active
+      if idx < i
+      then
+        let b ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+        if b
+        then ok (cont (work1, out, active))
+        else
+          let (_, index_mut_back) ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+          let work2 ←
+            alloc.vec.Vec.push work1
+              (analysis.resolve_columns.FormatWork.ExitExpr id)
+          let (out1, work3) ←
+            analysis.resolve_columns.push_format_expr_work graph id
+              child_schema out work2
+          let active1 := index_mut_back true
+          ok (cont (work3, out1, active1))
+      else ok (cont (work1, out, active))
+    | analysis.resolve_columns.FormatWork.ExitExpr id =>
+      let idx ← lift (UScalar.cast .Usize id)
+      let i ← alloc.vec.Vec.len active
+      if idx < i
+      then
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+        let active1 := index_mut_back false
+        ok (cont (work1, out, active1))
+      else ok (cont (work1, out, active))
+    | analysis.resolve_columns.FormatWork.Static s =>
+      let out1 ← alloc.string.String.push_str out s
+      ok (cont (work1, out1, active))
+    | analysis.resolve_columns.FormatWork.Symbol sym =>
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
+      let o1 ← sail_plan_core.graph.symbol.SymbolTable.get st sym
+      match o1 with
+      | core.option.Option.None => ok (cont (work1, out, active))
+      | core.option.Option.Some s =>
         let out1 ← alloc.string.String.push_str out s
-        ok (cont (work1, out1, steps1))
-      | analysis.resolve_columns.FormatWork.Symbol sym =>
-        let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
-        let o1 ← sail_plan_core.graph.symbol.SymbolTable.get st sym
-        match o1 with
-        | core.option.Option.None => ok (cont (work1, out, steps1))
-        | core.option.Option.Some s =>
-          let out1 ← alloc.string.String.push_str out s
-          ok (cont (work1, out1, steps1))
-      | analysis.resolve_columns.FormatWork.DataType type_id =>
-        let out1 ←
-          analysis.resolve_columns.format_spark_sql_type graph type_id out
-        ok (cont (work1, out1, steps1))
+        ok (cont (work1, out1, active))
+    | analysis.resolve_columns.FormatWork.DataType type_id =>
+      let out1 ←
+        analysis.resolve_columns.format_spark_sql_type graph type_id out
+      ok (cont (work1, out1, active))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_expression_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3558:4-3577:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3560:4-3586:5 -/
 @[rust_loop]
 def analysis.resolve_columns.format_spark_expression_name_loop
   (work : alloc.vec.Vec analysis.resolve_columns.FormatWork)
   (graph : sail_plan_core.graph.PlanGraph)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (out : alloc.string.String) (steps : Std.Usize) :
+  (out : alloc.string.String) (active : alloc.vec.Vec Bool) :
   RustM alloc.string.String
   := do
   loop
-    (fun (work1, out1, steps1) =>
+    (fun (work1, out1, active1) =>
       analysis.resolve_columns.format_spark_expression_name_loop.body graph
-      child_schema work1 out1 steps1)
-    (work, out, steps)
+      child_schema work1 out1 active1)
+    (work, out, active)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::format_spark_expression_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3548:0-3579:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3550:0-3588:1 -/
 def analysis.resolve_columns.format_spark_expression_name
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -9185,14 +9234,17 @@ def analysis.resolve_columns.format_spark_expression_name
     analysis.resolve_columns.unwrap_cast_projection_root graph root
   let out ← alloc.string.String.new
   let work ← alloc.vec.Vec.new analysis.resolve_columns.FormatWork
+  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
+  let i ← core.slice.Slice.len s
+  let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
   let work1 ←
     alloc.vec.Vec.push work (analysis.resolve_columns.FormatWork.Expr
       effective_root)
   analysis.resolve_columns.format_spark_expression_name_loop work1 graph
-    child_schema out 0#usize
+    child_schema out active
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::derive_spark_expression_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3447:0-3459:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3444:0-3456:1 -/
 def analysis.resolve_columns.derive_spark_expression_name
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -9215,7 +9267,7 @@ def analysis.resolve_columns.derive_spark_expression_name
     sail_plan_core.graph.builder.PlanGraph.intern_symbol_owned graph formatted
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolved_column_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3263:0-3274:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3259:0-3270:1 -/
 def analysis.resolve_columns.resolved_column_attribute
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -9317,7 +9369,7 @@ def analysis.resolve_columns.resolved_column_attribute
       sail_plan_core.graph.data_type.Attribute residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::make_output_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1869:4-1898:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1865:4-1894:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.make_output_attribute
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -9387,7 +9439,7 @@ def
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::append_aggregate_output_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1385:8-1392:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1381:8-1388:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.append_aggregate_output_attributes_loop.body
@@ -9437,7 +9489,7 @@ def
       ok (done (r1, graph1, attributes))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::append_aggregate_output_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1385:8-1392:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1381:8-1388:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.append_aggregate_output_attributes_loop
@@ -9460,7 +9512,7 @@ def
     (iter, graph, attributes)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::append_aggregate_output_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1376:4-1392:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1372:4-1388:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.append_aggregate_output_attributes
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -9483,7 +9535,7 @@ def
     iter self graph aliases child_schema base_position attributes
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::append_grouping_output_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1364:8-1374:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1360:8-1370:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.append_grouping_output_attributes_loop.body
@@ -9527,7 +9579,7 @@ def
   else ok (done (core.result.Result.Ok (), graph, attributes))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::append_grouping_output_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1364:8-1374:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1360:8-1370:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.append_grouping_output_attributes_loop
@@ -9548,7 +9600,7 @@ def
     (graph, attributes, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::append_grouping_output_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1356:4-1374:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1352:4-1370:5 -/
 @[reducible]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.append_grouping_output_attributes
@@ -9565,7 +9617,7 @@ def
     self graph flat_grouping child_schema attributes 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_aggregate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1287:4-1354:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1283:4-1350:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_aggregate
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9853,7 +9905,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_aggregate
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::schema_has_name]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3150:4-3159:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3146:4-3155:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.schema_has_name_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9876,7 +9928,7 @@ def analysis.resolve_columns.schema_has_name_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::schema_has_name]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3150:4-3159:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3146:4-3155:1 -/
 @[rust_loop]
 def analysis.resolve_columns.schema_has_name_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -9890,7 +9942,7 @@ def analysis.resolve_columns.schema_has_name_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::schema_has_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3144:0-3159:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3140:0-3155:1 -/
 def analysis.resolve_columns.schema_has_name
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9904,7 +9956,7 @@ def analysis.resolve_columns.schema_has_name
     case_sensitive
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_natural_join_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3136:4-3140:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3132:4-3136:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.find_natural_join_columns_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -9932,7 +9984,7 @@ def analysis.resolve_columns.find_natural_join_columns_loop.body
     else ok (cont (iter1, common))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_natural_join_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3136:4-3140:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3132:4-3136:5 -/
 @[rust_loop]
 def analysis.resolve_columns.find_natural_join_columns_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -9949,7 +10001,7 @@ def analysis.resolve_columns.find_natural_join_columns_loop
     (iter, common)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_natural_join_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3129:0-3142:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3125:0-3138:1 -/
 def analysis.resolve_columns.find_natural_join_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.data_type.RelationSchema)
@@ -9965,7 +10017,7 @@ def analysis.resolve_columns.find_natural_join_columns
     case_sensitive common
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::make_nullable_attributes]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3086:4-3096:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3082:4-3092:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.make_nullable_attributes_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -9993,7 +10045,7 @@ def analysis.resolve_columns.make_nullable_attributes_loop.body
     ok (cont (iter1, out1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::make_nullable_attributes]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3086:4-3096:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3082:4-3092:5 -/
 @[rust_loop]
 def analysis.resolve_columns.make_nullable_attributes_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -10006,7 +10058,7 @@ def analysis.resolve_columns.make_nullable_attributes_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::make_nullable_attributes]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3084:0-3098:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3080:0-3094:1 -/
 def analysis.resolve_columns.make_nullable_attributes
   (attrs : Slice sail_plan_core.graph.data_type.Attribute) :
   RustM (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -10020,7 +10072,7 @@ def analysis.resolve_columns.make_nullable_attributes
   analysis.resolve_columns.make_nullable_attributes_loop iter out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::concat_relation_schemas]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3075:4-3077:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3071:4-3073:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.concat_relation_schemas_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -10041,7 +10093,7 @@ def analysis.resolve_columns.concat_relation_schemas_loop0.body
     ok (cont (iter1, attributes1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::concat_relation_schemas]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3075:4-3077:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3071:4-3073:5 -/
 @[rust_loop]
 def analysis.resolve_columns.concat_relation_schemas_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -10055,7 +10107,7 @@ def analysis.resolve_columns.concat_relation_schemas_loop0
     (iter, attributes)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::concat_relation_schemas]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3078:4-3080:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3074:4-3076:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.concat_relation_schemas_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -10076,7 +10128,7 @@ def analysis.resolve_columns.concat_relation_schemas_loop1.body
     ok (cont (iter1, attributes1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::concat_relation_schemas]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3078:4-3080:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3074:4-3076:5 -/
 @[rust_loop]
 def analysis.resolve_columns.concat_relation_schemas_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -10090,7 +10142,7 @@ def analysis.resolve_columns.concat_relation_schemas_loop1
     (iter, attributes)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::concat_relation_schemas]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3073:0-3082:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3069:0-3078:1 -/
 def analysis.resolve_columns.concat_relation_schemas
   (left : sail_plan_core.graph.data_type.RelationSchema)
   (right : sail_plan_core.graph.data_type.RelationSchema) :
@@ -10114,7 +10166,7 @@ def analysis.resolve_columns.concat_relation_schemas
   sail_plan_core.graph.data_type.RelationSchema.new attributes2
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_join_output_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3100:0-3127:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3096:0-3123:1 -/
 def analysis.resolve_columns.build_join_output_schema
   (kind : sail_plan_core.graph.relation.join.JoinKind)
   (left : sail_plan_core.graph.data_type.RelationSchema)
@@ -10164,7 +10216,7 @@ def analysis.resolve_columns.build_join_output_schema
       right
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::combine_raw_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3060:4-3071:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3056:4-3067:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.combine_raw_conjuncts_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10201,7 +10253,7 @@ def analysis.resolve_columns.combine_raw_conjuncts_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::combine_raw_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3060:4-3071:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3056:4-3067:1 -/
 @[rust_loop]
 def analysis.resolve_columns.combine_raw_conjuncts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -10218,7 +10270,7 @@ def analysis.resolve_columns.combine_raw_conjuncts_loop
     (iter, graph, acc)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::combine_raw_conjuncts]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3052:0-3071:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3048:0-3067:1 -/
 def analysis.resolve_columns.combine_raw_conjuncts
   (graph : sail_plan_core.graph.PlanGraph)
   (conjuncts : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -10241,7 +10293,7 @@ def analysis.resolve_columns.combine_raw_conjuncts
     analysis.resolve_columns.combine_raw_conjuncts_loop iter graph acc
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::resolve_columns::JoinSidesVisitor<'_0>}::visit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3030:4-3049:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3026:4-3045:5
     Visibility: public -/
 def
   analysis.resolve_columns.JoinSidesVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -10390,7 +10442,7 @@ def
       sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_analyzer::analysis::resolve_columns::JoinSidesVisitor<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3029:0-3050:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3025:0-3046:1 -/
 @[reducible]
 def
   analysis.resolve_columns.JoinSidesVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -10401,7 +10453,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::expr_side_usage]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3006:0-3020:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3002:0-3016:1 -/
 def analysis.resolve_columns.expr_side_usage
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -10417,7 +10469,7 @@ def analysis.resolve_columns.expr_side_usage
   ok (visitor.has_left, visitor.has_right)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::try_extract_equi_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2967:0-3004:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2963:0-3000:1 -/
 def analysis.resolve_columns.try_extract_equi_key
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -10697,7 +10749,7 @@ def analysis.resolve_columns.try_extract_equi_key
       sail_plan_core.graph.relation.join.JoinKeyPair residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_join_condition]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2952:4-2958:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2948:4-2954:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.extract_join_condition_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10730,7 +10782,7 @@ def analysis.resolve_columns.extract_join_condition_loop.body
       ok (cont (iter1, equi_keys1, residuals))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_join_condition]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2952:4-2958:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2948:4-2954:5 -/
 @[rust_loop]
 def analysis.resolve_columns.extract_join_condition_loop
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -10749,7 +10801,7 @@ def analysis.resolve_columns.extract_join_condition_loop
     (iter, equi_keys, residuals)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_join_condition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2943:0-2965:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2939:0-2961:1 -/
 def analysis.resolve_columns.extract_join_condition
   (graph : sail_plan_core.graph.PlanGraph)
   (predicate : sail_plan_core.graph.id.ExpressionId)
@@ -10793,7 +10845,7 @@ def analysis.resolve_columns.extract_join_condition
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1942:8-1950:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1938:8-1946:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_join_keys_loop.body
@@ -10844,7 +10896,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_join_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1942:8-1950:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1938:8-1946:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_join_keys_loop
@@ -10865,7 +10917,7 @@ def
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_join_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1934:4-1950:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1930:4-1946:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_join_keys
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -10887,7 +10939,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_join_keys
     iter self graph left_schema right_schema out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::contains_attr_id]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2513:4-2519:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2509:4-2515:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.contains_attr_id_loop.body
   (target : sail_plan_core.graph.id.AttributeId)
@@ -10908,7 +10960,7 @@ def analysis.resolve_columns.contains_attr_id_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::contains_attr_id]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2513:4-2519:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2509:4-2515:1 -/
 @[rust_loop]
 def analysis.resolve_columns.contains_attr_id_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -10921,7 +10973,7 @@ def analysis.resolve_columns.contains_attr_id_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::contains_attr_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2512:0-2519:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2508:0-2515:1 -/
 def analysis.resolve_columns.contains_attr_id
   (ids : Slice sail_plan_core.graph.id.AttributeId)
   (target : sail_plan_core.graph.id.AttributeId) :
@@ -10933,7 +10985,7 @@ def analysis.resolve_columns.contains_attr_id
   analysis.resolve_columns.contains_attr_id_loop iter target
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_non_key_join_projections]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2495:4-2510:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2491:4-2506:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.append_non_key_join_projections_loop.body
   (left_key_ids : Slice sail_plan_core.graph.id.AttributeId)
@@ -10994,7 +11046,7 @@ def analysis.resolve_columns.append_non_key_join_projections_loop.body
           ok (done (r1, graph1, proj_items, proj_attrs))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_non_key_join_projections]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2495:4-2510:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2491:4-2506:1 -/
 @[rust_loop]
 def analysis.resolve_columns.append_non_key_join_projections_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -11016,7 +11068,7 @@ def analysis.resolve_columns.append_non_key_join_projections_loop
     (iter, graph, proj_items, proj_attrs)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_non_key_join_projections]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2486:0-2510:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2482:0-2506:1 -/
 def analysis.resolve_columns.append_non_key_join_projections
   (graph : sail_plan_core.graph.PlanGraph)
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -11037,7 +11089,7 @@ def analysis.resolve_columns.append_non_key_join_projections
     left_key_ids right_key_ids origin proj_items proj_attrs
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_single_using_key_projection]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2411:0-2484:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2407:0-2480:1 -/
 def analysis.resolve_columns.build_single_using_key_projection
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.join.JoinKind)
@@ -11534,7 +11586,7 @@ def analysis.resolve_columns.build_single_using_key_projection
       ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_using_key_projections]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2388:4-2408:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2384:4-2404:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.build_using_key_projections_loop.body
   (kind : sail_plan_core.graph.relation.join.JoinKind)
@@ -11590,7 +11642,7 @@ def analysis.resolve_columns.build_using_key_projections_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_using_key_projections]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2388:4-2408:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2384:4-2404:1 -/
 @[rust_loop]
 def analysis.resolve_columns.build_using_key_projections_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -11617,7 +11669,7 @@ def analysis.resolve_columns.build_using_key_projections_loop
     (iter, graph, proj_items, proj_attrs)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_using_key_projections]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2375:0-2408:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2371:0-2404:1 -/
 def analysis.resolve_columns.build_using_key_projections
   (graph : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.relation.join.JoinKind)
@@ -11648,7 +11700,7 @@ def analysis.resolve_columns.build_using_key_projections
     proj_items proj_attrs
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3415:0-3426:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3411:0-3422:1 -/
 def analysis.resolve_columns.find_column
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -11674,7 +11726,7 @@ def analysis.resolve_columns.find_column
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_single_using_join_key]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2345:0-2372:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2341:0-2368:1 -/
 def analysis.resolve_columns.build_single_using_join_key
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId)
@@ -11754,7 +11806,7 @@ def analysis.resolve_columns.build_single_using_join_key
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_using_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2329:4-2343:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2325:4-2339:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.build_using_join_keys_loop.body
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -11803,7 +11855,7 @@ def analysis.resolve_columns.build_using_join_keys_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_using_join_keys]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2329:4-2343:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2325:4-2339:1 -/
 @[rust_loop]
 def analysis.resolve_columns.build_using_join_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -11828,7 +11880,7 @@ def analysis.resolve_columns.build_using_join_keys_loop
     (iter, graph, equi_keys, left_key_ids, right_key_ids)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::build_using_join_keys]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2318:0-2343:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2314:0-2339:1 -/
 def analysis.resolve_columns.build_using_join_keys
   (graph : sail_plan_core.graph.PlanGraph)
   (using_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -11856,7 +11908,7 @@ def analysis.resolve_columns.build_using_join_keys
     right_schema case_sensitive origin equi_keys left_key_ids right_key_ids
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_using_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1207:4-1285:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1203:4-1281:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_using_join
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -11993,7 +12045,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_using_join
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1082:4-1204:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1078:4-1200:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_join
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12292,7 +12344,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_join
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::remap_relation_ids]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3196:4-3200:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3192:4-3196:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.remap_relation_ids_loop.body
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
@@ -12324,7 +12376,7 @@ def analysis.resolve_columns.remap_relation_ids_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::remap_relation_ids]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3196:4-3200:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3192:4-3196:1 -/
 @[rust_loop]
 def analysis.resolve_columns.remap_relation_ids_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.RelationId)
@@ -12340,7 +12392,7 @@ def analysis.resolve_columns.remap_relation_ids_loop
     (iter, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::remap_relation_ids]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3190:0-3200:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3186:0-3196:1 -/
 def analysis.resolve_columns.remap_relation_ids
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.RelationId))
   (inputs : Slice sail_plan_core.graph.id.RelationId)
@@ -12356,7 +12408,7 @@ def analysis.resolve_columns.remap_relation_ids
   analysis.resolve_columns.remap_relation_ids_loop iter mapped origin out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_extension]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1054:4-1078:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1050:4-1074:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_extension
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12396,7 +12448,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_extension
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_schema_pivot]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1036:8-1052:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1032:8-1048:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_schema_pivot_loop.body
@@ -12449,7 +12501,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_schema_pivot]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1036:8-1052:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1032:8-1048:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_schema_pivot_loop
@@ -12471,7 +12523,7 @@ def
     (iter, graph, attributes)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_schema_pivot]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1027:4-1052:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1023:4-1048:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_schema_pivot
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -12504,7 +12556,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_seeded_random]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1002:4-1025:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 998:4-1021:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_seeded_random
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -12571,7 +12623,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_spark_partition_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 978:4-1000:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 974:4-996:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_spark_partition_id
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -12638,7 +12690,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_monotonic_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 954:4-976:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 950:4-972:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_monotonic_id
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -12705,7 +12757,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_non_negative_u64]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3215:0-3228:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3211:0-3224:1 -/
 def analysis.resolve_columns.extract_non_negative_u64
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -12865,7 +12917,7 @@ def analysis.resolve_columns.extract_non_negative_u64
       Std.U64 residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_tail_limit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3428:0-3437:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3424:0-3433:1 -/
 def analysis.resolve_columns.resolve_tail_limit
   (graph : sail_plan_core.graph.PlanGraph)
   (existing : core.option.Option Std.U64)
@@ -12878,7 +12930,7 @@ def analysis.resolve_columns.resolve_tail_limit
   | core.option.Option.Some _ => ok existing
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_tail]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 932:4-952:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 928:4-948:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_tail
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12941,7 +12993,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_tail
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sample]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 909:4-930:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 905:4-926:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sample
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -12988,7 +13040,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sample
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_repartition]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 880:4-907:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 876:4-903:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_repartition
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13078,7 +13130,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_repartition
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_generate]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 857:8-878:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 853:8-874:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_generate_loop.body
@@ -13141,7 +13193,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_generate]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 857:8-878:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 853:8-874:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_generate_loop
@@ -13165,7 +13217,7 @@ def
     (iter, graph, attributes)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_generate]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 846:4-878:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 842:4-874:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_generate
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13227,7 +13279,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_generate
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_distinct]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 823:4-844:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 819:4-840:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_distinct
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13300,7 +13352,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_distinct
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolve_limit_bound]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2680:0-2692:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2676:0-2688:1 -/
 def analysis.resolve_columns.resolve_limit_bound
   (graph : sail_plan_core.graph.PlanGraph)
   (resolved : core.option.Option Std.U64)
@@ -13316,7 +13368,7 @@ def analysis.resolve_columns.resolve_limit_bound
   | core.option.Option.Some _ => ok resolved
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_limit]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 799:4-821:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 795:4-817:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_limit
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13375,7 +13427,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_limit
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3988:4-3998:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3997:4-4007:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_outer_refs_in_sort_orders_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -13407,7 +13459,7 @@ def analysis.resolve_columns.bind_outer_refs_in_sort_orders_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3988:4-3998:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3997:4-4007:1 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_outer_refs_in_sort_orders_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -13425,7 +13477,7 @@ def analysis.resolve_columns.bind_outer_refs_in_sort_orders_loop
     (iter, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3981:0-3998:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3990:0-4007:1 -/
 def analysis.resolve_columns.bind_outer_refs_in_sort_orders
   (graph : sail_plan_core.graph.PlanGraph)
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
@@ -13442,7 +13494,7 @@ def analysis.resolve_columns.bind_outer_refs_in_sort_orders
     outer_schema case_sensitive placeholder_null_type
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_unqualified_unresolved_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2575:0-2587:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2571:0-2583:1 -/
 def analysis.resolve_columns.extract_unqualified_unresolved_name
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -13541,7 +13593,7 @@ def analysis.resolve_columns.extract_unqualified_unresolved_name
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_unresolved_all_keyword]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2589:0-2605:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2585:0-2601:1 -/
 def analysis.resolve_columns.is_unresolved_all_keyword
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -13588,7 +13640,7 @@ def analysis.resolve_columns.is_unresolved_all_keyword
       ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1606:12-1619:31 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1602:12-1615:31 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders_loop0.body
@@ -13640,7 +13692,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1606:12-1619:31 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1602:12-1615:31 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders_loop0
@@ -13660,7 +13712,7 @@ def
     (iter, graph, expanded)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort_orders]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1622:8-1644:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1618:8-1640:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders_loop1.body
@@ -13752,7 +13804,7 @@ def
           ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort_orders]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1622:8-1644:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1618:8-1640:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders_loop1
@@ -13780,7 +13832,7 @@ def
     (iter, graph, resolved)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort_orders]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1622:8-1644:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1618:8-1640:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders_loop2.body
@@ -13857,7 +13909,7 @@ def
           ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort_orders]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1622:8-1644:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1618:8-1640:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders_loop2
@@ -13878,7 +13930,7 @@ def
     (iter, graph, resolved)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort_orders]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1589:4-1644:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1585:4-1640:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -13938,7 +13990,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort_orders
       iter self graph child_schema origin resolved
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_sort]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 767:4-797:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 763:4-793:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -14024,7 +14076,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_sort
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4007:4-4017:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4016:4-4026:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_outer_refs_in_window_items_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -14056,7 +14108,7 @@ def analysis.resolve_columns.bind_outer_refs_in_window_items_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4007:4-4017:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4016:4-4026:1 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_outer_refs_in_window_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
@@ -14074,7 +14126,7 @@ def analysis.resolve_columns.bind_outer_refs_in_window_items_loop
     (iter, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4000:0-4017:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4009:0-4026:1 -/
 def analysis.resolve_columns.bind_outer_refs_in_window_items
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.relation.window.WindowItem)
@@ -14091,7 +14143,7 @@ def analysis.resolve_columns.bind_outer_refs_in_window_items
     outer_schema case_sensitive placeholder_null_type
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_window_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1568:8-1587:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1564:8-1583:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_window_items_loop.body
@@ -14157,7 +14209,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_window_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1568:8-1587:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1564:8-1583:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_window_items_loop
@@ -14180,7 +14232,7 @@ def
     (iter, graph, resolved, attributes)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_window_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1560:4-1587:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1556:4-1583:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_window_items
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -14208,7 +14260,7 @@ def
     attributes
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_window_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 737:4-765:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 733:4-761:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_window_relation
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -14296,7 +14348,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_lateral_join]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 699:4-735:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 695:4-731:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_lateral_join
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -14498,7 +14550,7 @@ def
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4026:4-4038:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4035:4-4047:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_outer_refs_in_project_items_loop.body
   (outer_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -14537,7 +14589,7 @@ def analysis.resolve_columns.bind_outer_refs_in_project_items_loop.body
       ok (cont (iter1, graph))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4026:4-4038:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4035:4-4047:1 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_outer_refs_in_project_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
@@ -14555,7 +14607,7 @@ def analysis.resolve_columns.bind_outer_refs_in_project_items_loop
     (iter, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4019:0-4038:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4028:0-4047:1 -/
 def analysis.resolve_columns.bind_outer_refs_in_project_items
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -14572,7 +14624,7 @@ def analysis.resolve_columns.bind_outer_refs_in_project_items
     outer_schema case_sensitive placeholder_null_type
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::first_qualifier_or_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2868:0-2874:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2864:0-2870:1 -/
 def analysis.resolve_columns.first_qualifier_or_name
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
   («name» : sail_plan_core.graph.id.SymbolId) :
@@ -14584,7 +14636,7 @@ def analysis.resolve_columns.first_qualifier_or_name
   else Slice.index_usize qualifier 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::expr_references_pending_lateral]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2876:0-2892:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2872:0-2888:1 -/
 def analysis.resolve_columns.expr_references_pending_lateral
   (graph : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.expression.Expression)
@@ -14659,7 +14711,7 @@ def analysis.resolve_columns.expr_references_pending_lateral
   | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::select_item_references_pending_lateral]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2842:4-2866:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2838:4-2862:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.select_item_references_pending_lateral_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -14709,7 +14761,7 @@ def analysis.resolve_columns.select_item_references_pending_lateral_loop.body
             ok (cont (stack2, visited1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::select_item_references_pending_lateral]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2842:4-2866:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2838:4-2862:1 -/
 @[rust_loop]
 def analysis.resolve_columns.select_item_references_pending_lateral_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -14727,7 +14779,7 @@ def analysis.resolve_columns.select_item_references_pending_lateral_loop
     (stack, visited)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::select_item_references_pending_lateral]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2829:0-2866:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2825:0-2862:1 -/
 def analysis.resolve_columns.select_item_references_pending_lateral
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -14749,7 +14801,7 @@ def analysis.resolve_columns.select_item_references_pending_lateral
   | sail_plan_core.graph.expression.SelectItem.Regex _ _ => ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_extract_value_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3473:0-3478:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3470:0-3475:1 -/
 def analysis.resolve_columns.is_extract_value_expression
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -14817,7 +14869,7 @@ def analysis.resolve_columns.is_extract_value_expression
     else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::extract_qualified_unresolved_leaf]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3461:0-3471:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3458:0-3468:1 -/
 def analysis.resolve_columns.extract_qualified_unresolved_leaf
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -14908,7 +14960,7 @@ def analysis.resolve_columns.extract_qualified_unresolved_leaf
       sail_plan_core.graph.id.SymbolId residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::SymbolId,), (sail_plan_core::graph::id::SymbolId, sail_plan_core::graph::id::AttributeId)> for sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1856:38-1856:65 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1852:38-1852:65 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item.closure.Insts.CoreOpsFunctionFnOnceTupleSymbolIdPairSymbolIdAttributeId.call_once
   (c :
@@ -14920,7 +14972,7 @@ def
   ok (tupled_args, c)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::SymbolId,), (sail_plan_core::graph::id::SymbolId, sail_plan_core::graph::id::AttributeId)> for sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1856:38-1856:65 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1852:38-1852:65 -/
 @[reducible]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item.closure.Insts.CoreOpsFunctionFnOnceTupleSymbolIdPairSymbolIdAttributeId
@@ -14933,7 +14985,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1770:4-1867:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1766:4-1863:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -15356,7 +15408,7 @@ def
       used_ids)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::attrs_contain_id]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2821:4-2827:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2817:4-2823:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.attrs_contain_id_loop.body
   (target : sail_plan_core.graph.id.AttributeId)
@@ -15377,7 +15429,7 @@ def analysis.resolve_columns.attrs_contain_id_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::attrs_contain_id]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2821:4-2827:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2817:4-2823:1 -/
 @[rust_loop]
 def analysis.resolve_columns.attrs_contain_id_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -15390,7 +15442,7 @@ def analysis.resolve_columns.attrs_contain_id_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::attrs_contain_id]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2820:0-2827:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2816:0-2823:1 -/
 def analysis.resolve_columns.attrs_contain_id
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
   (target : sail_plan_core.graph.id.AttributeId) :
@@ -15402,7 +15454,7 @@ def analysis.resolve_columns.attrs_contain_id
   analysis.resolve_columns.attrs_contain_id_loop iter target
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_layer_pending_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2798:4-2818:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2794:4-2814:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.append_layer_pending_items_loop.body
   (pending_items : Slice (Std.Usize ×
@@ -15479,7 +15531,7 @@ def analysis.resolve_columns.append_layer_pending_items_loop.body
       resolved_items))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_layer_pending_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2798:4-2818:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2794:4-2814:1 -/
 @[rust_loop]
 def analysis.resolve_columns.append_layer_pending_items_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15503,7 +15555,7 @@ def analysis.resolve_columns.append_layer_pending_items_loop
     (graph, layer_items, layer_attrs, resolved_items, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_layer_pending_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2789:0-2818:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2785:0-2814:1 -/
 @[reducible]
 def analysis.resolve_columns.append_layer_pending_items
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15524,7 +15576,7 @@ def analysis.resolve_columns.append_layer_pending_items
     layer_items layer_attrs resolved_items origin 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_layer_passthrough_attrs]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2772:4-2787:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2768:4-2783:1 -/
 @[rust_loop_body]
 def analysis.resolve_columns.append_layer_passthrough_attrs_loop.body
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -15574,7 +15626,7 @@ def analysis.resolve_columns.append_layer_passthrough_attrs_loop.body
   else ok (done (core.result.Result.Ok (), graph, layer_items, layer_attrs))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_layer_passthrough_attrs]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2772:4-2787:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2768:4-2783:1 -/
 @[rust_loop]
 def analysis.resolve_columns.append_layer_passthrough_attrs_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15594,7 +15646,7 @@ def analysis.resolve_columns.append_layer_passthrough_attrs_loop
     (graph, layer_items, layer_attrs, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::append_layer_passthrough_attrs]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2764:0-2787:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2760:0-2783:1 -/
 @[reducible]
 def analysis.resolve_columns.append_layer_passthrough_attrs
   (graph : sail_plan_core.graph.PlanGraph)
@@ -15611,7 +15663,7 @@ def analysis.resolve_columns.append_layer_passthrough_attrs
     layer_items layer_attrs origin 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::flush_lateral_project_layer]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1720:4-1767:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1716:4-1763:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.flush_lateral_project_layer
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -15737,7 +15789,7 @@ def
     ok (r1, graph1, resolved_items)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1683:16-1685:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1679:16-1681:17 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop0_loop0.body
@@ -15760,7 +15812,7 @@ def
     ok (cont (iter1, committed_laterals1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1683:16-1685:17 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1679:16-1681:17 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop0_loop0
@@ -15778,7 +15830,7 @@ def
     (iter, committed_laterals)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1663:8-1718:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1659:8-1714:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop0.body
@@ -15987,7 +16039,7 @@ def
           ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1663:8-1718:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1659:8-1714:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop0
@@ -16028,7 +16080,7 @@ def
       pending_laterals, all_passthrough)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1646:4-1718:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1642:4-1714:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -16069,7 +16121,7 @@ def
     committed_laterals true
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 655:4-697:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 651:4-693:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16168,7 +16220,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_filter]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 626:4-653:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 622:4-649:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_filter
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16253,7 +16305,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_filter
     ok (r1, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1928:8-1932:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1924:8-1928:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_value_rows_loop.body
@@ -16292,7 +16344,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_value_rows]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1928:8-1932:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1924:8-1928:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_value_rows_loop
@@ -16313,7 +16365,7 @@ def
     (iter, graph, out)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_value_rows]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1921:4-1932:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1917:4-1928:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_value_rows
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16334,7 +16386,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_value_rows
     iter self graph schema out
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::allocate_placeholder_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1908:8-1919:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1904:8-1915:5 -/
 @[rust_loop_body]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.allocate_placeholder_columns_loop.body
@@ -16390,7 +16442,7 @@ def
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::allocate_placeholder_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1908:8-1919:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1904:8-1915:5 -/
 @[rust_loop]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.allocate_placeholder_columns_loop
@@ -16410,7 +16462,7 @@ def
     (iter, graph, attrs)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::allocate_placeholder_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1900:4-1919:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1896:4-1915:5 -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.allocate_placeholder_columns
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
@@ -16427,7 +16479,7 @@ def
     attrs
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_values]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 602:4-624:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 598:4-620:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_values
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16484,7 +16536,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_values
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_range]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 589:4-600:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 585:4-596:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_range
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16539,7 +16591,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_range
     ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_scan]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 561:4-587:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 557:4-583:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_scan
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16618,7 +16670,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_scan
         ok (core.result.Result.Ok id, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::rewrite_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 495:4-559:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 491:4-555:5 -/
 def analysis.resolve_columns.ResolveColumnsRelationRewriter.rewrite_relation
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16813,7 +16865,7 @@ def analysis.resolve_columns.ResolveColumnsRelationRewriter.rewrite_relation
       self, graph)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 478:4-491:5
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 474:4-487:5
     Visibility: public -/
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -16852,7 +16904,7 @@ def
     ok (r1, self1, graph1)
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 477:0-492:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 473:0-488:1 -/
 @[reducible]
 def
   analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -16863,7 +16915,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_lambda_struct_path]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 436:4-439:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 432:4-435:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.rewrite_lambda_struct_path_loop.body
   (fields : Slice sail_plan_core.graph.id.SymbolId)
@@ -16882,7 +16934,7 @@ def analysis.resolve_columns.rewrite_lambda_struct_path_loop.body
   else ok (done full_path)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_lambda_struct_path]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 436:4-439:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 432:4-435:5 -/
 @[rust_loop]
 def analysis.resolve_columns.rewrite_lambda_struct_path_loop
   (fields : Slice sail_plan_core.graph.id.SymbolId)
@@ -16897,7 +16949,7 @@ def analysis.resolve_columns.rewrite_lambda_struct_path_loop
     (full_path, f)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_lambda_struct_path]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 426:0-446:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 422:0-442:1 -/
 def analysis.resolve_columns.rewrite_lambda_struct_path
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -16931,7 +16983,7 @@ def analysis.resolve_columns.rewrite_lambda_struct_path
       }))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_lambda_param]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 456:4-462:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 452:4-458:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.find_lambda_param_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16964,7 +17016,7 @@ def analysis.resolve_columns.find_lambda_param_loop.body
   else ok (done found)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_lambda_param]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 456:4-462:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 452:4-458:5 -/
 @[rust_loop]
 def analysis.resolve_columns.find_lambda_param_loop
   (graph : sail_plan_core.graph.PlanGraph)
@@ -16981,7 +17033,7 @@ def analysis.resolve_columns.find_lambda_param_loop
     (i, found)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::find_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 448:0-464:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 444:0-460:1 -/
 def analysis.resolve_columns.find_lambda_param
   (graph : sail_plan_core.graph.PlanGraph)
   (scope : Slice (sail_plan_core.graph.id.SymbolId ×
@@ -16994,7 +17046,7 @@ def analysis.resolve_columns.find_lambda_param
     case_sensitive i core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::push_lambda_param]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 306:0-314:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 303:0-311:1 -/
 def analysis.resolve_columns.push_lambda_param
   (params : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
   sail_plan_core.graph.id.LambdaId))
@@ -17008,7 +17060,7 @@ def analysis.resolve_columns.push_lambda_param
   | core.option.Option.Some sym => alloc.vec.Vec.push params (sym, param_id)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::slice_last_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 298:0-304:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 295:0-301:1 -/
 def analysis.resolve_columns.slice_last_symbol
   (syms : Slice sail_plan_core.graph.id.SymbolId) :
   RustM (core.option.Option sail_plan_core.graph.id.SymbolId)
@@ -17023,7 +17075,7 @@ def analysis.resolve_columns.slice_last_symbol
     ok (core.option.Option.Some si)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::classify_lambda_expr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 352:28-355:29 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 349:28-352:29 -/
 @[rust_loop_body]
 def analysis.resolve_columns.classify_lambda_expr_loop0.body
   (v : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -17044,7 +17096,7 @@ def analysis.resolve_columns.classify_lambda_expr_loop0.body
   else ok (done fields)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::classify_lambda_expr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 352:28-355:29 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 349:28-352:29 -/
 @[rust_loop]
 def analysis.resolve_columns.classify_lambda_expr_loop0
   (v : alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
@@ -17057,7 +17109,7 @@ def analysis.resolve_columns.classify_lambda_expr_loop0
     (fields, q)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::classify_lambda_expr]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 330:12-335:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 327:12-332:13 -/
 @[rust_loop_body]
 def analysis.resolve_columns.classify_lambda_expr_loop1.body
   (lambda : sail_plan_core.graph.expression.LambdaExpression)
@@ -17084,7 +17136,7 @@ def analysis.resolve_columns.classify_lambda_expr_loop1.body
   else ok (done (lambda.body, params))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::classify_lambda_expr]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 330:12-335:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 327:12-332:13 -/
 @[rust_loop]
 def analysis.resolve_columns.classify_lambda_expr_loop1
   (lambda : sail_plan_core.graph.expression.LambdaExpression)
@@ -17100,7 +17152,7 @@ def analysis.resolve_columns.classify_lambda_expr_loop1
     (params, p)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::classify_lambda_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 316:0-384:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 313:0-381:1 -/
 def analysis.resolve_columns.classify_lambda_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -17369,7 +17421,7 @@ def analysis.resolve_columns.classify_lambda_expr
       ok (analysis.resolve_columns.LambdaBindAction.VisitChildren children1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::step_bind_lambda_expr]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 408:12-411:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 405:12-408:13 -/
 @[rust_loop_body]
 def analysis.resolve_columns.step_bind_lambda_expr_loop0.body
   (params : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
@@ -17394,7 +17446,7 @@ def analysis.resolve_columns.step_bind_lambda_expr_loop0.body
   else ok (done scope)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::step_bind_lambda_expr]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 408:12-411:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 405:12-408:13 -/
 @[rust_loop]
 def analysis.resolve_columns.step_bind_lambda_expr_loop0
   (scope : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
@@ -17411,7 +17463,7 @@ def analysis.resolve_columns.step_bind_lambda_expr_loop0
     (scope, p)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::step_bind_lambda_expr]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 418:12-421:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 414:12-417:13 -/
 @[rust_loop_body]
 def analysis.resolve_columns.step_bind_lambda_expr_loop1.body
   (children : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -17435,7 +17487,7 @@ def analysis.resolve_columns.step_bind_lambda_expr_loop1.body
   else ok (done stack)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::step_bind_lambda_expr]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 418:12-421:13 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 414:12-417:13 -/
 @[rust_loop]
 def analysis.resolve_columns.step_bind_lambda_expr_loop1
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize ×
@@ -17451,7 +17503,7 @@ def analysis.resolve_columns.step_bind_lambda_expr_loop1
     (stack, c)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::step_bind_lambda_expr]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 386:0-424:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 383:0-420:1 -/
 def analysis.resolve_columns.step_bind_lambda_expr
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) (case_sensitive : Bool)
@@ -17504,9 +17556,8 @@ def analysis.resolve_columns.step_bind_lambda_expr
     let saved ← alloc.vec.Vec.len scope
     let scope1 ←
       analysis.resolve_columns.step_bind_lambda_expr_loop0 scope params 0#usize
-    let stack1 ← alloc.vec.Vec.push stack (expr_id, saved, true)
-    let stack2 ← alloc.vec.Vec.push stack1 (body, saved, false)
-    ok (graph, scope1, stack2)
+    let stack1 ← alloc.vec.Vec.push stack (body, saved, false)
+    ok (graph, scope1, stack1)
   | analysis.resolve_columns.LambdaBindAction.VisitChildren children =>
     let cur_len ← alloc.vec.Vec.len scope
     let stack1 ←
@@ -17515,7 +17566,7 @@ def analysis.resolve_columns.step_bind_lambda_expr
     ok (graph, scope, stack1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::collect_all_root_expressions]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 284:4-287:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 281:4-284:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.collect_all_root_expressions_loop.body
   (relations : Slice sail_plan_core.graph.relation.Relation)
@@ -17536,7 +17587,7 @@ def analysis.resolve_columns.collect_all_root_expressions_loop.body
   else ok (done roots)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::collect_all_root_expressions]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 284:4-287:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 281:4-284:5 -/
 @[rust_loop]
 def analysis.resolve_columns.collect_all_root_expressions_loop
   (roots : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -17550,7 +17601,7 @@ def analysis.resolve_columns.collect_all_root_expressions_loop
     (roots, r)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::collect_all_root_expressions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 275:0-289:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 272:0-286:1 -/
 def analysis.resolve_columns.collect_all_root_expressions
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -17572,7 +17623,7 @@ def analysis.resolve_columns.collect_all_root_expressions
     0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::graph_has_lambda]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 266:4-271:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 263:4-268:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.graph_has_lambda_loop.body
   (expressions : Slice sail_plan_core.graph.expression.Expression)
@@ -17644,7 +17695,7 @@ def analysis.resolve_columns.graph_has_lambda_loop.body
   else ok (done has_lambda)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::graph_has_lambda]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 266:4-271:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 263:4-268:5 -/
 @[rust_loop]
 def analysis.resolve_columns.graph_has_lambda_loop
   (has_lambda : Bool)
@@ -17659,14 +17710,14 @@ def analysis.resolve_columns.graph_has_lambda_loop
     (has_lambda, e)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::graph_has_lambda]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 262:0-273:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 259:0-270:1 -/
 def analysis.resolve_columns.graph_has_lambda
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   let expressions ← sail_plan_core.graph.access.PlanGraph.expressions graph
   analysis.resolve_columns.graph_has_lambda_loop false expressions 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_lambda_vars_in_graph]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 236:4-239:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 237:4-240:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_lambda_vars_in_graph_loop0.body
   (roots : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -17689,7 +17740,7 @@ def analysis.resolve_columns.bind_lambda_vars_in_graph_loop0.body
   else ok (done stack)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_lambda_vars_in_graph]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 236:4-239:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 237:4-240:5 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_lambda_vars_in_graph_loop0
   (roots : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -17705,7 +17756,7 @@ def analysis.resolve_columns.bind_lambda_vars_in_graph_loop0
     (stack, i)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_lambda_vars_in_graph]: loop body 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 251:20-253:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 247:12-249:13 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_lambda_vars_in_graph_loop1_loop0.body
   (restore_len : Std.Usize)
@@ -17722,7 +17773,7 @@ def analysis.resolve_columns.bind_lambda_vars_in_graph_loop1_loop0.body
   else ok (done scope)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_lambda_vars_in_graph]: loop 2:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 251:20-253:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 247:12-249:13 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_lambda_vars_in_graph_loop1_loop0
   (scope : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
@@ -17737,64 +17788,81 @@ def analysis.resolve_columns.bind_lambda_vars_in_graph_loop1_loop0
     scope
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_lambda_vars_in_graph]: loop body 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 243:4-259:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 241:4-256:5 -/
 @[rust_loop_body]
 def analysis.resolve_columns.bind_lambda_vars_in_graph_loop1.body
-  (case_sensitive : Bool) (max_steps : Std.Usize)
-  (graph : sail_plan_core.graph.PlanGraph)
-  (scope : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.id.LambdaId))
+  (case_sensitive : Bool)
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize ×
-  Bool)) (steps : Std.Usize) (running : Bool) :
-  RustM (ControlFlow (sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
+  Bool)) (graph : sail_plan_core.graph.PlanGraph)
+  (scope : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.id.LambdaId)) (active : alloc.vec.Vec Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Std.Usize × Bool)) × sail_plan_core.graph.PlanGraph × (alloc.vec.Vec
     (sail_plan_core.graph.id.SymbolId × sail_plan_core.graph.id.LambdaId)) ×
-    (alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize × Bool))
-    × Std.Usize × Bool) sail_plan_core.graph.PlanGraph)
+    (alloc.vec.Vec Bool)) sail_plan_core.graph.PlanGraph)
   := do
-  if running
-  then
-    if steps < max_steps
+  let (o, stack1) ← alloc.vec.Vec.pop stack
+  match o with
+  | core.option.Option.None => ok (done graph)
+  | core.option.Option.Some t =>
+    let (expr_id, restore_len, is_exit) := t
+    let idx ← lift (UScalar.cast .Usize expr_id)
+    if is_exit
     then
-      let (o, stack1) ← alloc.vec.Vec.pop stack
-      match o with
-      | core.option.Option.None =>
-        ok (cont (graph, scope, stack1, steps, false))
-      | core.option.Option.Some t =>
-        let (expr_id, restore_len, is_exit) := t
-        let steps1 ← steps + 1#usize
-        if is_exit
+      let i ← alloc.vec.Vec.len active
+      let active1 ←
+        if idx < i
         then
-          let scope1 ←
-            analysis.resolve_columns.bind_lambda_vars_in_graph_loop1_loop0
-              scope restore_len
-          ok (cont (graph, scope1, stack1, steps1, running))
+          do
+          let (_, index_mut_back) ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+          ok (index_mut_back false)
+        else ok active
+      let scope1 ←
+        analysis.resolve_columns.bind_lambda_vars_in_graph_loop1_loop0 scope
+          restore_len
+      ok (cont (stack1, graph, scope1, active1))
+    else
+      let i ← alloc.vec.Vec.len active
+      if idx < i
+      then
+        let b ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+        if b
+        then ok (cont (stack1, graph, scope, active))
         else
-          let (graph1, scope1, stack2) ←
+          let (_, index_mut_back) ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+          let saved ← alloc.vec.Vec.len scope
+          let stack2 ← alloc.vec.Vec.push stack1 (expr_id, saved, true)
+          let (graph1, scope1, stack3) ←
             analysis.resolve_columns.step_bind_lambda_expr graph expr_id
-              case_sensitive scope stack1
-          ok (cont (graph1, scope1, stack2, steps1, running))
-    else ok (done graph)
-  else ok (done graph)
+              case_sensitive scope stack2
+          let active1 := index_mut_back true
+          ok (cont (stack3, graph1, scope1, active1))
+      else ok (cont (stack1, graph, scope, active))
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_lambda_vars_in_graph]: loop 1:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 243:4-259:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 241:4-256:5 -/
 @[rust_loop]
 def analysis.resolve_columns.bind_lambda_vars_in_graph_loop1
-  (graph : sail_plan_core.graph.PlanGraph) (case_sensitive : Bool)
-  (scope : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
-  sail_plan_core.graph.id.LambdaId))
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Std.Usize ×
-  Bool)) (max_steps : Std.Usize) (steps : Std.Usize) (running : Bool) :
+  Bool)) (graph : sail_plan_core.graph.PlanGraph) (case_sensitive : Bool)
+  (scope : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
+  sail_plan_core.graph.id.LambdaId)) (active : alloc.vec.Vec Bool) :
   RustM sail_plan_core.graph.PlanGraph
   := do
   loop
-    (fun (graph1, scope1, stack1, steps1, running1) =>
+    (fun (stack1, graph1, scope1, active1) =>
       analysis.resolve_columns.bind_lambda_vars_in_graph_loop1.body
-      case_sensitive max_steps graph1 scope1 stack1 steps1 running1)
-    (graph, scope, stack, steps, running)
+      case_sensitive stack1 graph1 scope1 active1)
+    (stack, graph, scope, active)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_lambda_vars_in_graph]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 228:0-260:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 228:0-257:1 -/
 def analysis.resolve_columns.bind_lambda_vars_in_graph
   (graph : sail_plan_core.graph.PlanGraph) (case_sensitive : Bool) :
   RustM sail_plan_core.graph.PlanGraph
@@ -17806,18 +17874,17 @@ def analysis.resolve_columns.bind_lambda_vars_in_graph
     let scope ←
       alloc.vec.Vec.new (sail_plan_core.graph.id.SymbolId ×
         sail_plan_core.graph.id.LambdaId)
+    let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
+    let i ← core.slice.Slice.len s
+    let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
     let stack ←
       alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId × Std.Usize ×
         Bool)
     let stack1 ←
       analysis.resolve_columns.bind_lambda_vars_in_graph_loop0 roots stack
         0#usize
-    let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
-    let i ← core.slice.Slice.len s
-    let i1 ← i * 4#usize
-    let max_steps ← i1 + 16#usize
-    analysis.resolve_columns.bind_lambda_vars_in_graph_loop1 graph
-      case_sensitive scope stack1 max_steps 0#usize true
+    analysis.resolve_columns.bind_lambda_vars_in_graph_loop1 stack1 graph
+      case_sensitive scope active
   else ok graph
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::is_unshadowed_dml_default_expr]: loop body 0:

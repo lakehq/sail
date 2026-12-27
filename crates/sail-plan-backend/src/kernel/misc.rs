@@ -210,19 +210,29 @@ pub fn build_generate_execution_plan(
             "expected FunctionCall in Generate".to_string(),
         ));
     };
-    let gen_name = match call.function {
-        sail_plan_core::graph::Deferred::Ready(fn_id) => {
-            let def = graph.resources().function(fn_id).ok_or_else(|| {
-                PlanBackendError::Admission(format!("invalid function id {}", fn_id.0))
-            })?;
-            graph
-                .symbols()
-                .get(def.key.name)
-                .unwrap_or("explode")
-                .to_ascii_lowercase()
-        }
-        sail_plan_core::graph::Deferred::Pending(_) => "explode".to_string(),
+    let sail_plan_core::graph::Deferred::Ready(fn_id) = call.function else {
+        return Err(PlanBackendError::Admission(
+            "unresolved generator function".to_string(),
+        ));
     };
+    let def = graph
+        .resources()
+        .function(fn_id)
+        .ok_or_else(|| PlanBackendError::Admission(format!("invalid function id {}", fn_id.0)))?;
+    if def.kind != sail_plan_core::graph::FunctionKind::Generator {
+        return Err(PlanBackendError::Admission(format!(
+            "expected generator function kind, got {:?}",
+            def.kind
+        )));
+    }
+    let primitive_name = require_symbol(graph.symbols(), def.primitive.name)?;
+    if def.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+        return Err(PlanBackendError::MissingKernel {
+            name: primitive_name,
+            version: def.primitive.version,
+        });
+    }
+    let gen_name = require_symbol(graph.symbols(), def.key.name)?.to_ascii_lowercase();
     let is_inline_wrapped = gen_name == "variant_explode"
         || gen_name == "variant_explode_outer"
         || gen_name == "stack"

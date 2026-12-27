@@ -23,8 +23,6 @@ use crate::analysis::helpers::{
     remap_mapped_window_frame,
 };
 
-const MAX_BIND_STEPS: usize = 65536;
-
 /// Binds top-down lexical scopes (`WithParameters`, `WithRelations`, `NamedWindows`, `WithCtes`)
 /// before asynchronous source resolution and surface desugaring.
 #[rule(
@@ -239,6 +237,7 @@ impl LexicalScope {
 
 enum WorkItem {
     EvalRelation(RelationId),
+    ExitRelation(RelationId),
     PushScope(LexicalScope),
     PopScope,
     BindCteResult(SymbolId),
@@ -263,7 +262,14 @@ fn bind_relation_iterative(
     let mut scope_stack = vec![initial_scope];
     let mut work_stack = vec![WorkItem::EvalRelation(root)];
     let mut value_stack = Vec::new();
-    run_bind_work_loop(graph, &mut scope_stack, &mut work_stack, &mut value_stack)?;
+    let mut active_relations = vec![false; graph.relations().len()];
+    run_bind_work_loop(
+        graph,
+        &mut scope_stack,
+        &mut work_stack,
+        &mut value_stack,
+        &mut active_relations,
+    )?;
     value_stack.pop().ok_or(PlanError::InvalidGraph {
         origin: Origin::none(),
     })
@@ -274,16 +280,17 @@ fn run_bind_work_loop(
     scope_stack: &mut Vec<LexicalScope>,
     work_stack: &mut Vec<WorkItem>,
     value_stack: &mut Vec<RelationId>,
+    active_relations: &mut Vec<bool>,
 ) -> PlanResult<()> {
-    let mut steps = 0usize;
     while let Some(item) = work_stack.pop() {
-        if steps >= MAX_BIND_STEPS {
-            return Err(PlanError::CycleDetected {
-                origin: Origin::none(),
-            });
-        }
-        steps += 1;
-        step_bind_work_item(graph, item, scope_stack, work_stack, value_stack)?;
+        step_bind_work_item(
+            graph,
+            item,
+            scope_stack,
+            work_stack,
+            value_stack,
+            active_relations,
+        )?;
     }
     Ok(())
 }
@@ -294,8 +301,16 @@ fn step_bind_work_item(
     scope_stack: &mut Vec<LexicalScope>,
     work_stack: &mut Vec<WorkItem>,
     value_stack: &mut Vec<RelationId>,
+    active_relations: &mut Vec<bool>,
 ) -> PlanResult<()> {
     match item {
+        WorkItem::ExitRelation(id) => {
+            let idx = id.0 as usize;
+            if idx < active_relations.len() {
+                active_relations[idx] = false;
+            }
+            Ok(())
+        }
         WorkItem::PushScope(scope) => {
             scope_stack.push(scope);
             Ok(())
@@ -351,6 +366,17 @@ fn step_bind_work_item(
                     origin: Origin::none(),
                 });
             };
+            let idx = id.0 as usize;
+            while active_relations.len() <= idx {
+                active_relations.push(false);
+            }
+            if active_relations[idx] {
+                return Err(PlanError::CycleDetected {
+                    origin: Origin::none(),
+                });
+            }
+            active_relations[idx] = true;
+            work_stack.push(WorkItem::ExitRelation(id));
             eval_relation_item(graph, id, &scope, work_stack, value_stack)
         }
         WorkItem::FinishRelation {

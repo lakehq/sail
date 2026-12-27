@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
+
 use crate::graph::{
     Deferred, ExchangeDistribution, ExchangeInputMode, PlanGraph, RelationId, RelationKind,
 };
@@ -70,8 +72,13 @@ impl PhysicalRequirement {
 /// Computes the physical properties provided by `id` bottom up.
 pub fn provided_properties(graph: &PlanGraph, id: RelationId) -> Option<PhysicalProperties> {
     let mut current = id;
-    let max_steps = graph.relations().len() + 1;
-    for _ in 0..max_steps {
+    let mut visited = vec![false; graph.relations().len()];
+    loop {
+        let idx = current.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return None;
+        }
+        visited[idx] = true;
         match step_provided_properties(graph, current) {
             StepProperties::Done(properties) => return Some(properties),
             StepProperties::Follow(next) => {
@@ -80,7 +87,6 @@ pub fn provided_properties(graph: &PlanGraph, id: RelationId) -> Option<Physical
             StepProperties::Invalid => return None,
         }
     }
-    None
 }
 
 /// Computes the physical properties required for input `input_index` of `id`.

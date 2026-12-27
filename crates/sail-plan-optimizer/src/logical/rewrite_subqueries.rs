@@ -4379,21 +4379,26 @@ fn unwrap_boolean_in_subquery_filter(
     let mut current = expr_id;
     let mut flip = false;
     let mut found = None;
-    let mut steps = 0usize;
+    let mut visited = vec![false; graph.expressions().len()];
     let mut keep_going = true;
-    while keep_going && steps < 32 {
-        steps += 1;
-        match step_unwrap_boolean_in_subquery(graph, current, flip) {
-            UnwrapInSubqueryStep::Found(e, s, n) => {
-                found = Some((e, s, n));
-                keep_going = false;
-            }
-            UnwrapInSubqueryStep::Continue(next, next_flip) => {
-                current = next;
-                flip = next_flip;
-            }
-            UnwrapInSubqueryStep::Stop => {
-                keep_going = false;
+    while keep_going {
+        let idx = current.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            keep_going = false;
+        } else {
+            visited[idx] = true;
+            match step_unwrap_boolean_in_subquery(graph, current, flip) {
+                UnwrapInSubqueryStep::Found(e, s, n) => {
+                    found = Some((e, s, n));
+                    keep_going = false;
+                }
+                UnwrapInSubqueryStep::Continue(next, next_flip) => {
+                    current = next;
+                    flip = next_flip;
+                }
+                UnwrapInSubqueryStep::Stop => {
+                    keep_going = false;
+                }
             }
         }
     }
@@ -5257,7 +5262,9 @@ fn expr_is_non_volatile(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
 
 enum EquivTask {
     Expr(ExpressionId, ExpressionId, bool),
+    ExitExpr(ExpressionId),
     Rel(RelationId, RelationId),
+    ExitRel(RelationId),
 }
 
 fn push_expr_slice_pairs(
@@ -5587,27 +5594,53 @@ fn step_expr_equiv(
 
 fn exprs_membership_equiv(graph: &PlanGraph, a_id: ExpressionId, b_id: ExpressionId) -> bool {
     let mut stack = vec![EquivTask::Expr(a_id, b_id, false)];
-    let mut steps = 0usize;
-    let mut ok = true;
-    while ok && steps < 1024 {
-        steps += 1;
+    let mut active_exprs = vec![false; graph.expressions().len()];
+    let mut active_rels = vec![false; graph.relations().len()];
+    let mut matched = true;
+    while matched {
         match stack.pop() {
+            Some(EquivTask::ExitExpr(ea)) => {
+                let idx = ea.0 as usize;
+                if idx < active_exprs.len() {
+                    active_exprs[idx] = false;
+                }
+            }
+            Some(EquivTask::ExitRel(ra)) => {
+                let idx = ra.0 as usize;
+                if idx < active_rels.len() {
+                    active_rels[idx] = false;
+                }
+            }
             Some(EquivTask::Expr(ea, eb, inside)) => {
-                if !step_expr_equiv(graph, ea, eb, inside, &mut stack) {
-                    ok = false;
+                let idx = ea.0 as usize;
+                if idx >= active_exprs.len() || active_exprs[idx] {
+                    matched = false;
+                } else {
+                    active_exprs[idx] = true;
+                    stack.push(EquivTask::ExitExpr(ea));
+                    if !step_expr_equiv(graph, ea, eb, inside, &mut stack) {
+                        matched = false;
+                    }
                 }
             }
             Some(EquivTask::Rel(ra, rb)) => {
-                if !step_rel_equiv(graph, ra, rb, &mut stack) {
-                    ok = false;
+                let idx = ra.0 as usize;
+                if idx >= active_rels.len() || active_rels[idx] {
+                    matched = false;
+                } else {
+                    active_rels[idx] = true;
+                    stack.push(EquivTask::ExitRel(ra));
+                    if !step_rel_equiv(graph, ra, rb, &mut stack) {
+                        matched = false;
+                    }
                 }
             }
             None => {
-                steps = 1024;
+                break;
             }
         }
     }
-    ok && stack.is_empty()
+    matched
 }
 
 fn literal_values_equal(

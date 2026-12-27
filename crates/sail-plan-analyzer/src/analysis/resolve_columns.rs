@@ -231,30 +231,27 @@ fn bind_lambda_vars_in_graph(graph: &mut PlanGraph, case_sensitive: bool) {
     }
     let roots = collect_all_root_expressions(graph);
     let mut scope: Vec<(SymbolId, LambdaId)> = Vec::new();
+    let mut active = vec![false; graph.expressions().len()];
     let mut stack: Vec<(ExpressionId, usize, bool)> = Vec::new();
     let mut i = 0;
     while i < roots.len() {
         stack.push((roots[i], 0, false));
         i += 1;
     }
-    let max_steps = graph.expressions().len() * 4 + 16;
-    let mut steps = 0usize;
-    let mut running = true;
-    while running && steps < max_steps {
-        match stack.pop() {
-            None => {
-                running = false;
+    while let Some((expr_id, restore_len, is_exit)) = stack.pop() {
+        let idx = expr_id.0 as usize;
+        if is_exit {
+            if idx < active.len() {
+                active[idx] = false;
             }
-            Some((expr_id, restore_len, is_exit)) => {
-                steps += 1;
-                if is_exit {
-                    while scope.len() > restore_len {
-                        scope.pop();
-                    }
-                } else {
-                    step_bind_lambda_expr(graph, expr_id, case_sensitive, &mut scope, &mut stack);
-                }
+            while scope.len() > restore_len {
+                scope.pop();
             }
+        } else if idx < active.len() && !active[idx] {
+            active[idx] = true;
+            let saved = scope.len();
+            stack.push((expr_id, saved, true));
+            step_bind_lambda_expr(graph, expr_id, case_sensitive, &mut scope, &mut stack);
         }
     }
 }
@@ -409,7 +406,6 @@ fn step_bind_lambda_expr(
                 scope.push(params[p]);
                 p += 1;
             }
-            stack.push((expr_id, saved, true));
             stack.push((body, saved, false));
         }
         LambdaBindAction::VisitChildren(children) => {
@@ -3438,6 +3434,7 @@ fn resolve_tail_limit(
 
 enum FormatWork {
     Expr(ExpressionId),
+    ExitExpr(ExpressionId),
     Static(&'static str),
     Symbol(SymbolId),
     DataType(DataTypeId),
@@ -3503,20 +3500,25 @@ fn unwrap_cast_projection_root(graph: &PlanGraph, root: ExpressionId) -> Express
         CastNaming::DataFrameProjectionItem => {
             let mut cur = cast.expression;
             let mut result = root;
+            let mut visited = vec![false; graph.expressions().len()];
             let mut done = false;
-            let mut steps = 0usize;
-            while steps < 32 && !done {
-                steps += 1;
-                if is_column_expression(graph, cur) {
-                    result = cur;
+            while !done {
+                let idx = cur.0 as usize;
+                if idx >= visited.len() || visited[idx] {
                     done = true;
                 } else {
-                    match unwrap_single_cast_or_uuid_cast(graph, cur) {
-                        Some(next) => {
-                            cur = next;
-                        }
-                        None => {
-                            done = true;
+                    visited[idx] = true;
+                    if is_column_expression(graph, cur) {
+                        result = cur;
+                        done = true;
+                    } else {
+                        match unwrap_single_cast_or_uuid_cast(graph, cur) {
+                            Some(next) => {
+                                cur = next;
+                            }
+                            None => {
+                                done = true;
+                            }
                         }
                     }
                 }
@@ -3553,13 +3555,9 @@ fn format_spark_expression_name(
     let effective_root = unwrap_cast_projection_root(graph, root);
     let mut out = alloc::string::String::new();
     let mut work = Vec::new();
+    let mut active = vec![false; graph.expressions().len()];
     work.push(FormatWork::Expr(effective_root));
-    let mut steps = 0usize;
     while let Some(item) = work.pop() {
-        if steps >= 512 {
-            break;
-        }
-        steps += 1;
         match item {
             FormatWork::Static(s) => out.push_str(s),
             FormatWork::Symbol(sym) => {
@@ -3570,8 +3568,19 @@ fn format_spark_expression_name(
             FormatWork::DataType(type_id) => {
                 format_spark_sql_type(graph, type_id, &mut out);
             }
+            FormatWork::ExitExpr(id) => {
+                let idx = id.0 as usize;
+                if idx < active.len() {
+                    active[idx] = false;
+                }
+            }
             FormatWork::Expr(id) => {
-                push_format_expr_work(graph, id, child_schema, &mut out, &mut work);
+                let idx = id.0 as usize;
+                if idx < active.len() && !active[idx] {
+                    active[idx] = true;
+                    work.push(FormatWork::ExitExpr(id));
+                    push_format_expr_work(graph, id, child_schema, &mut out, &mut work);
+                }
             }
         }
     }
@@ -4105,14 +4114,14 @@ fn drain_subquery_relations(
     rel_stack: &mut Vec<RelationId>,
     expr_stack: &mut Vec<ExpressionId>,
     visited_rels: &mut Vec<RelationId>,
-    rel_visits: &mut usize,
-    max_rels: usize,
+    rel_visited: &mut [bool],
 ) {
-    while *rel_visits < max_rels {
-        let Some(rel_id) = rel_stack.pop() else {
-            return;
-        };
-        *rel_visits += 1;
+    while let Some(rel_id) = rel_stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= rel_visited.len() || rel_visited[idx] {
+            continue;
+        }
+        rel_visited[idx] = true;
         visited_rels.push(rel_id);
         if let Some(rel) = graph.relation(rel_id) {
             rel.kind.push_inputs(rel_stack);
@@ -4576,23 +4585,22 @@ fn rewrite_outer_struct_in_relation(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 fn drain_subquery_expressions(
     graph: &mut PlanGraph,
     rel_stack: &mut Vec<RelationId>,
     expr_stack: &mut Vec<ExpressionId>,
-    expr_visits: &mut usize,
-    max_exprs: usize,
+    expr_visited: &mut [bool],
     outer_schema: &RelationSchema,
     case_sensitive: bool,
     placeholder_null_type: DataTypeId,
     has_outer_struct: &mut bool,
 ) -> PlanResult<()> {
-    while *expr_visits < max_exprs {
-        let Some(expr_id) = expr_stack.pop() else {
-            return Ok(());
-        };
-        *expr_visits += 1;
+    while let Some(expr_id) = expr_stack.pop() {
+        let idx = expr_id.0 as usize;
+        if idx >= expr_visited.len() || expr_visited[idx] {
+            continue;
+        }
+        expr_visited[idx] = true;
         let unresolved_opt = inspect_subquery_expression(graph, expr_id, rel_stack, expr_stack);
         if let Some((qualifier, col_name, plan_id, origin)) = unresolved_opt {
             if is_outer_index_sentinel(graph, qualifier.as_slice())
@@ -4686,28 +4694,22 @@ fn bind_outer_refs_in_relation_tree(
     let mut rel_stack = vec![root_rel];
     let mut expr_stack = Vec::new();
     let mut visited_rels = Vec::new();
-    let max_rels = graph.relations().len() + 1;
-    let max_exprs = graph.expressions().len() + 1;
-    let mut rel_visits = 0usize;
-    let mut expr_visits = 0usize;
+    let mut rel_visited = vec![false; graph.relations().len()];
+    let mut expr_visited = vec![false; graph.expressions().len()];
     let mut has_outer_struct = false;
-    while (!rel_stack.is_empty() && rel_visits < max_rels)
-        || (!expr_stack.is_empty() && expr_visits < max_exprs)
-    {
+    while !rel_stack.is_empty() || !expr_stack.is_empty() {
         drain_subquery_relations(
             graph,
             &mut rel_stack,
             &mut expr_stack,
             &mut visited_rels,
-            &mut rel_visits,
-            max_rels,
+            rel_visited.as_mut_slice(),
         );
         drain_subquery_expressions(
             graph,
             &mut rel_stack,
             &mut expr_stack,
-            &mut expr_visits,
-            max_exprs,
+            expr_visited.as_mut_slice(),
             outer_schema,
             case_sensitive,
             placeholder_null_type,
