@@ -10,6 +10,8 @@ pub mod datasource;
 pub mod display;
 pub mod error;
 pub mod extension;
+pub mod fallibility;
+pub mod filtered_udaf;
 pub mod float_semantics;
 pub mod formatter;
 pub mod input_file;

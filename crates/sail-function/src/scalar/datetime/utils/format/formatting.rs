@@ -2,7 +2,7 @@
 
 use std::fmt::{self, Write};
 
-use arrow::datatypes::TimeUnit;
+use arrow::datatypes::{DataType, TimeUnit};
 use chrono::{Datelike, FixedOffset, NaiveDateTime, Timelike};
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use sail_common::datetime::calendar::{
@@ -210,6 +210,31 @@ impl<'a> WideDateTimeFormatInput<'a> {
 }
 
 impl DateTimeFormat {
+    /// Returns `true` when every required top-level item in `self` is supported for values of
+    /// `data_type` (note that `Optional` `[...]` sections gracefully skip unsupported fields).
+    pub(crate) fn supports_format_input_type(&self, data_type: &DataType) -> bool {
+        let (has_date, has_time, has_zone) = match data_type {
+            DataType::Null => return true,
+            DataType::Date32 | DataType::Date64 => (true, false, false),
+            DataType::Time32(_) | DataType::Time64(_) => (false, true, false),
+            DataType::Timestamp(_, None) => (true, true, false),
+            DataType::Timestamp(_, Some(_)) => (true, true, true),
+            _ => return false,
+        };
+        self.items.iter().all(|item| match item {
+            DateTimeItem::Literal(_) | DateTimeItem::Optional(_) => true,
+            DateTimeItem::Field(spec) => {
+                if spec.kind.is_time_field() {
+                    has_time
+                } else {
+                    has_date
+                }
+            }
+            DateTimeItem::Fraction(_) => has_time,
+            DateTimeItem::Zone(_) => has_zone,
+        })
+    }
+
     /// Formats `input` directly into any [`std::fmt::Write`] sink (including
     /// `arrow::array::StringBuilder` or a reusable `String`) with zero per-row heap allocations.
     pub fn write_into(

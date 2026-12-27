@@ -364,6 +364,7 @@ pub struct WinFunctionInput<'a> {
     pub window_frame: WindowFrame,
     pub ignore_nulls: Option<bool>,
     pub distinct: bool,
+    pub filter: Option<Box<expr::Expr>>,
     pub function_context: FunctionContextInput<'a>,
 }
 
@@ -384,6 +385,7 @@ impl WinFunctionBuilder {
                 window_frame,
                 ignore_nulls,
                 distinct,
+                filter,
                 function_context: _function_context,
             } = input;
             let null_treatment = get_null_treatment(ignore_nulls);
@@ -394,7 +396,7 @@ impl WinFunctionBuilder {
                     partition_by,
                     order_by,
                     window_frame,
-                    filter: None,
+                    filter,
                     null_treatment,
                     distinct,
                 },
@@ -414,11 +416,19 @@ impl WinFunctionBuilder {
                 window_frame,
                 ignore_nulls,
                 distinct,
+                filter,
                 function_context,
             } = input;
+            let udf = f();
+            if filter.is_some() {
+                return Err(PlanError::analysis(format!(
+                    "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{}` does not support FILTER clause.",
+                    udf.name()
+                )));
+            }
             let null_treatment = get_null_treatment(ignore_nulls);
             let win_func_expr = expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-                fun: WindowFunctionDefinition::WindowUDF(f()),
+                fun: WindowFunctionDefinition::WindowUDF(udf),
                 params: WindowFunctionParams {
                     args: arguments,
                     partition_by,

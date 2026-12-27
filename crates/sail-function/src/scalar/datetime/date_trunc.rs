@@ -81,6 +81,17 @@ fn is_valid_for_date(level: TruncLevel) -> bool {
     )
 }
 
+pub(crate) fn is_valid_trunc_unit(raw: &str, val_dt: &DataType) -> bool {
+    let Some(level) = parse_trunc_level(raw) else {
+        return false;
+    };
+    match unwrap_dictionary_and_ree(val_dt) {
+        DataType::Date32 | DataType::Date64 => is_valid_for_date(level),
+        DataType::Timestamp(_, _) | DataType::Null => true,
+        _ => false,
+    }
+}
+
 #[inline]
 fn sub_minute_step_ticks(level: TruncLevel, unit: TimeUnit) -> Option<i64> {
     match (level, unit) {

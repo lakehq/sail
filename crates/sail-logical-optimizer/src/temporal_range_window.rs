@@ -1152,7 +1152,25 @@ fn rewrite_window_node(
                     }
                 };
                 let inner_arg_count = wf.params.args.len();
-                let mut packed_args = wf.params.args;
+                let mut inner_args = wf.params.args;
+                let filter_opt = wf.params.filter.map(|f| *f);
+                if let Some(ref filter_expr) = filter_opt {
+                    let ansi_mode =
+                        sail_common_datafusion::session::time_zone::session_ansi_mode(config);
+                    inner_args = inner_args
+                        .into_iter()
+                        .map(|arg| {
+                            Ok(crate::short_circuit::mask_filtered_window_arg(
+                                arg,
+                                filter_expr,
+                                new_input_schema,
+                                ansi_mode,
+                            )?
+                            .data)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                }
+                let mut packed_args = inner_args;
                 packed_args.push(udwf_order_expr);
                 if let Some(expr) = start_expr {
                     packed_args.push(expr);
@@ -1160,8 +1178,8 @@ fn rewrite_window_node(
                 if let Some(expr) = end_expr {
                     packed_args.push(expr);
                 }
-                let has_filter = if let Some(filter) = wf.params.filter {
-                    packed_args.push(*filter);
+                let has_filter = if let Some(filter) = filter_opt {
+                    packed_args.push(filter);
                     true
                 } else {
                     false

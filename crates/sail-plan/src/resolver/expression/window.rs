@@ -4,10 +4,11 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, IntervalDayTime, IntervalMonthDayNano};
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::{
-    AggregateUDF, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameUnits, expr,
+    AggregateUDF, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameUnits, cast, expr,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec::{self};
@@ -87,7 +88,7 @@ impl PlanResolver<'_> {
                 is_internal: _,
                 is_distinct,
                 ignore_nulls,
-                filter: None,
+                filter,
                 // TODO: `window` and `window_function` both have an `order_by` field.
                 //  Check: Which one should we use? Are they the same? Is one of them empty?
                 order_by: None,
@@ -122,6 +123,11 @@ impl PlanResolver<'_> {
                         })
                 });
                 if let Some(udaf) = registered_udaf {
+                    if filter.is_some() {
+                        return Err(PlanError::analysis(format!(
+                            "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{function_name}` does not support FILTER clause."
+                        )));
+                    }
                     let (udaf, arguments, argument_display_names) = self
                         .resolve_registered_pyspark_udaf(
                             udaf,
@@ -145,6 +151,13 @@ impl PlanResolver<'_> {
                     }));
                     (window, function_name, argument_display_names, is_distinct)
                 } else {
+                    let filter = match filter {
+                        Some(x) => Some(Box::new(validate_window_filter_expr(
+                            self.resolve_expression(*x, schema, state).await?,
+                            schema,
+                        )?)),
+                        None => None,
+                    };
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
                         .await?;
@@ -156,6 +169,7 @@ impl PlanResolver<'_> {
                         window_frame,
                         ignore_nulls,
                         distinct: is_distinct,
+                        filter,
                         function_context: FunctionContextInput {
                             argument_display_names: &argument_display_names,
                             plan_config: &self.config,
@@ -163,8 +177,9 @@ impl PlanResolver<'_> {
                             schema,
                         },
                     };
+                    let resolved_window = function(input)?;
                     (
-                        function(input)?,
+                        resolved_window,
                         function_name,
                         argument_display_names,
                         is_distinct,
@@ -597,6 +612,35 @@ impl PlanResolver<'_> {
                 })
             }
         }
+    }
+}
+
+fn validate_window_filter_expr(
+    filter_expr: expr::Expr,
+    schema: &DFSchemaRef,
+) -> PlanResult<expr::Expr> {
+    if filter_expr.is_volatile() {
+        return Err(PlanError::analysis(
+            "[INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC] FILTER expression must be deterministic.",
+        ));
+    }
+    if filter_expr.exists(|e| Ok(matches!(e, expr::Expr::AggregateFunction(_))))? {
+        return Err(PlanError::analysis(
+            "[INVALID_AGGREGATE_FILTER.CONTAINS_AGGREGATE] FILTER expression cannot contain an aggregate function.",
+        ));
+    }
+    if filter_expr.exists(|e| Ok(matches!(e, expr::Expr::WindowFunction(_))))? {
+        return Err(PlanError::analysis(
+            "[INVALID_AGGREGATE_FILTER.CONTAINS_WINDOW_FUNCTION] FILTER expression cannot contain a window function.",
+        ));
+    }
+    let filter_dt = filter_expr.get_type(schema)?;
+    match unwrap_dictionary_and_ree(&filter_dt) {
+        DataType::Boolean => Ok(filter_expr),
+        DataType::Null => Ok(cast(filter_expr, DataType::Boolean)),
+        _ => Err(PlanError::analysis(format!(
+            "[INVALID_AGGREGATE_FILTER.NOT_BOOLEAN] FILTER expression must be of boolean type, got {filter_dt}."
+        ))),
     }
 }
 

@@ -21,6 +21,7 @@ use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_expr::intervals::utils::check_support;
 use datafusion_physical_expr::{AnalysisContext, analyze};
 use log::trace;
+use sail_common_datafusion::fallibility::physical_expr_is_volatile;
 use sail_physical_plan::shared_cte::SharedCteScanExec;
 
 use crate::join_reorder::JoinReorderOptions;
@@ -222,7 +223,11 @@ impl GraphBuilder {
 
         // TODO: Extend to support `SortMergeJoinExec`.
         if let Some(join_plan) = plan.downcast_ref::<HashJoinExec>() {
-            if join_plan.join_type() == &JoinType::Inner {
+            if join_plan.join_type() == &JoinType::Inner
+                && !join_plan
+                    .filter()
+                    .is_some_and(|f| physical_expr_is_volatile(f.expression()))
+            {
                 trace!(
                     "Visiting hash join ({:?}): {}",
                     join_plan.join_type(),

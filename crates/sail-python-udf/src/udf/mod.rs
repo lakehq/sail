@@ -2,7 +2,8 @@
 
 use datafusion_common::Result;
 use datafusion_common::tree_node::TreeNode;
-use datafusion_expr::{AggregateUDF, Expr, ScalarUDFImpl, WindowFunctionDefinition};
+use datafusion_expr::{AggregateUDF, Expr, ScalarUDF, ScalarUDFImpl, WindowFunctionDefinition};
+use sail_common_datafusion::fallibility::{SailScalarUdfFallibility, ScalarUdfFallibilityArgs};
 
 use self::pyspark_batch_collector::PySparkBatchCollectorUDF;
 use self::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
@@ -25,6 +26,39 @@ pub mod pyspark_unresolved_udf;
 pub fn is_python_scalar_udf(udf: &dyn ScalarUDFImpl) -> bool {
     let any: &dyn std::any::Any = udf;
     any.is::<PySparkUDF>() || any.is::<PySparkUnresolvedUDF>() || any.is::<PySparkCoGroupMapUDF>()
+}
+
+impl SailScalarUdfFallibility for PySparkUDF {
+    fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+        true
+    }
+}
+
+impl SailScalarUdfFallibility for PySparkCoGroupMapUDF {
+    fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+        true
+    }
+}
+
+impl SailScalarUdfFallibility for PySparkUnresolvedUDF {
+    fn can_fail(&self, _args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+        true
+    }
+}
+
+/// Dispatches [`SailScalarUdfFallibility::can_fail`] for Sail's Python scalar UDFs via `downcast_ref`.
+pub fn pyspark_udf_can_fail(udf: &ScalarUDF, args: &ScalarUdfFallibilityArgs<'_>) -> Option<bool> {
+    let inner = udf.inner();
+    if let Some(u) = inner.downcast_ref::<PySparkUDF>() {
+        return Some(u.can_fail(args));
+    }
+    if let Some(u) = inner.downcast_ref::<PySparkCoGroupMapUDF>() {
+        return Some(u.can_fail(args));
+    }
+    if let Some(u) = inner.downcast_ref::<PySparkUnresolvedUDF>() {
+        return Some(u.can_fail(args));
+    }
+    None
 }
 
 // Detects Python UDFs in an expression, including nested scalar, aggregate, and

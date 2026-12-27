@@ -40,6 +40,7 @@ use datafusion_physical_expr::{Partitioning, RangePartitioning, create_physical_
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
 use sail_catalog_system::planner::SystemTablePhysicalPlanner;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::filtered_udaf::rewrite_filtered_window_aggregates;
 use sail_common_datafusion::logical_rewriter::LogicalRewriter;
 use sail_common_datafusion::rename::physical_plan::rename_projected_physical_plan;
 use sail_common_datafusion::scan::with_parquet_options;
@@ -303,6 +304,7 @@ impl ExtensionQueryPlanner {
         }
         logical_plan = sail_plan::function::prepare_async_functions(logical_plan)?;
         logical_plan = rewrite_nested_nullability_casts(logical_plan)?;
+        logical_plan = rewrite_filtered_window_aggregates(logical_plan)?;
         let extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
             Arc::new(DeltaPhysicalPlanner),
             Arc::new(IcebergPhysicalPlanner),

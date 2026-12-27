@@ -23,8 +23,8 @@ use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use half::f16;
 use sail_common::datetime::calendar::{
     MICROS_PER_DAY, MILLIS_PER_DAY, NANOS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_MILLI,
-    NANOS_PER_SECOND, civil_from_days, ticks_per_day, ticks_per_second, write_iso_date,
-    write_iso_time, write_iso_timestamp_with_span,
+    NANOS_PER_SECOND, civil_from_days, ticks_per_day, ticks_per_second, truncate_nanos,
+    write_iso_date, write_iso_time, write_iso_timestamp_with_span,
 };
 use sail_common::datetime::parse::{
     TimestampParseCache, TimestampParseOptions, evaluate_special_date, evaluate_special_timestamp,
@@ -52,7 +52,6 @@ use super::container::{SparkCastContext, mask_inactive};
 use super::semantics::day_time_end_field_multiplier;
 use crate::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use crate::scalar::conversion::float_to_decimal::FloatToDecimal;
-use crate::scalar::datetime::time::truncate_nanos;
 use crate::scalar::datetime::timestamp::numeric::{
     NumericTimestampMode, eval_temporal_to_numeric_array, timestamp_from_seconds,
 };
@@ -145,8 +144,7 @@ fn format_fast_into<S: StringOutputSink>(
                 if prim.is_null(i) {
                     sink.append_null();
                 } else {
-                    write_spark_f32(prim.value(i).to_f32(), &mut sink)
-                        .map_err(|e| exec_datafusion_err!("{e}"))?;
+                    write!(sink, "{}", prim.value(i)).map_err(|e| exec_datafusion_err!("{e}"))?;
                     sink.commit_row();
                 }
             }
