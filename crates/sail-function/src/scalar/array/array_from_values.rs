@@ -9,7 +9,6 @@ use datafusion::arrow::array::{
     OffsetSizeTrait, make_array, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::{Result, internal_err, plan_datafusion_err, plan_err};
@@ -174,7 +173,7 @@ impl ScalarUDFImpl for ArrayFromValues {
             .map(|source| {
                 if source.is_null()
                     && matches!(
-                        new_type,
+                        sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&new_type),
                         DataType::FixedSizeBinary(16)
                             | DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth)
                             | DataType::Duration(arrow::datatypes::TimeUnit::Microsecond)
@@ -288,7 +287,11 @@ fn array_array<O: OffsetSizeTrait>(args: &[ArrayRef], field: FieldRef) -> Result
         } else if arg.data_type() == field.data_type() {
             arg.to_data()
         } else {
-            cast(arg, field.data_type())?.to_data()
+            sail_common_datafusion::array::record_batch::cast_array_positionally_recursively(
+                arg,
+                field.data_type(),
+            )?
+            .to_data()
         };
         total_len += arg_data.len();
         data.push(arg_data);

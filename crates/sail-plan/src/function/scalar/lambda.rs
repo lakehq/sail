@@ -3,7 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use datafusion_common::arrow::compute::can_cast_types;
-use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue, plan_err};
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
@@ -11,8 +11,11 @@ use datafusion_expr::{
     ExprSchemable, HigherOrderUDF, LambdaParametersProgress, ScalarUDF, ValueOrLambda, cast, expr,
     lit,
 };
-use datafusion_functions_nested::expr_fn;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, field_with_type_metadata,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use sail_common_datafusion::udf::maybe_preserve_top_level_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_aggregate::{ArrayAggregate, accumulator_field};
 use sail_function::scalar::array::array_exists::ArrayExists;
@@ -31,6 +34,7 @@ use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::map::utils::map_type_from_key_value_types;
 use sail_logical_optimizer::type_coercion::TypeCoercionRewriter;
 
+use super::array::df_array_sort;
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
@@ -320,36 +324,140 @@ fn bind_map_entry_function(
     Ok((map, function))
 }
 
+fn preserve_hof_list_lambda_metadata(
+    hof_expr: expr::Expr,
+    lambda_expr: &expr::Expr,
+    schema: &DFSchema,
+) -> expr::Expr {
+    let expr::Expr::Lambda(Lambda { body, .. }) = lambda_expr else {
+        return hof_expr;
+    };
+    let (Ok((_, hof_field)), Ok((_, body_field))) =
+        (hof_expr.to_field(schema), body.to_field(schema))
+    else {
+        return hof_expr;
+    };
+    if !TYPE_METADATA_KEYS
+        .iter()
+        .any(|&key| body_field.metadata().contains_key(key))
+    {
+        return hof_expr;
+    }
+    let target_dt = match hof_field.data_type() {
+        DataType::List(elem) => {
+            let new_elem = Arc::new(field_with_type_metadata(
+                elem.name(),
+                body_field.as_ref(),
+                elem.is_nullable(),
+            ));
+            if &new_elem == elem {
+                return hof_expr;
+            }
+            DataType::List(new_elem)
+        }
+        DataType::LargeList(elem) => {
+            let new_elem = Arc::new(field_with_type_metadata(
+                elem.name(),
+                body_field.as_ref(),
+                elem.is_nullable(),
+            ));
+            if &new_elem == elem {
+                return hof_expr;
+            }
+            DataType::LargeList(new_elem)
+        }
+        _ => return hof_expr,
+    };
+    cast(hof_expr, target_dt)
+}
+
+fn preserve_hof_map_lambda_metadata(
+    hof_expr: expr::Expr,
+    lambda_expr: &expr::Expr,
+    schema: &DFSchema,
+    update_key: bool,
+) -> expr::Expr {
+    let expr::Expr::Lambda(Lambda { body, .. }) = lambda_expr else {
+        return hof_expr;
+    };
+    let (Ok((_, hof_field)), Ok((_, body_field))) =
+        (hof_expr.to_field(schema), body.to_field(schema))
+    else {
+        return hof_expr;
+    };
+    if !TYPE_METADATA_KEYS
+        .iter()
+        .any(|&key| body_field.metadata().contains_key(key))
+    {
+        return hof_expr;
+    }
+    let DataType::Map(entries, sorted) = hof_field.data_type() else {
+        return hof_expr;
+    };
+    let DataType::Struct(fields) = entries.data_type() else {
+        return hof_expr;
+    };
+    let (Some(key), Some(value)) = (fields.first(), fields.get(1)) else {
+        return hof_expr;
+    };
+    let (new_key, new_value) = if update_key {
+        let updated = Arc::new(field_with_type_metadata(
+            key.name(),
+            body_field.as_ref(),
+            false,
+        ));
+        if &updated == key {
+            return hof_expr;
+        }
+        (updated, Arc::clone(value))
+    } else {
+        let updated = Arc::new(field_with_type_metadata(
+            value.name(),
+            body_field.as_ref(),
+            value.is_nullable(),
+        ));
+        if &updated == value {
+            return hof_expr;
+        }
+        (Arc::clone(key), updated)
+    };
+    let new_entries = Arc::new(
+        entries
+            .as_ref()
+            .clone()
+            .with_data_type(DataType::Struct(Fields::from(vec![new_key, new_value]))),
+    );
+    cast(hof_expr, DataType::Map(new_entries, *sorted))
+}
+
 fn transform_values(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
     let (map, function) = input.arguments.two()?;
-    let (map, function) = bind_map_entry_function(
-        "transform_values",
-        map,
-        function,
-        input.function_context.schema,
-    )?;
-    Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
+    let (map, function) = bind_map_entry_function("transform_values", map, function, schema)?;
+    let hof = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::clone(&SPARK_TRANSFORM_VALUES_UDF),
-        vec![map, function],
-    )))
+        vec![map, function.clone()],
+    ));
+    Ok(preserve_hof_map_lambda_metadata(
+        hof, &function, schema, false,
+    ))
 }
 
 fn transform_keys(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let (map, function) = input.arguments.two()?;
-    let (map, function) = bind_map_entry_function(
-        "transform_keys",
-        map,
-        function,
-        input.function_context.schema,
-    )?;
-    Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
+    let (map, function) = bind_map_entry_function("transform_keys", map, function, schema)?;
+    let hof = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::new(
             last_value_wins,
         ))),
-        vec![map, function],
-    )))
+        vec![map, function.clone()],
+    ));
+    Ok(preserve_hof_map_lambda_metadata(
+        hof, &function, schema, true,
+    ))
 }
 
 fn validate_map_filter_null_expr(expression: &expr::Expr, schema: &DFSchema) -> PlanResult<()> {
@@ -386,12 +494,18 @@ fn validate_map_filter_null_expr(expression: &expr::Expr, schema: &DFSchema) -> 
 }
 
 fn transform(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    array_lambda_with_index(
+    let schema = input.function_context.schema;
+    let lambda_arg = input.arguments.get(1).cloned();
+    let hof = array_lambda_with_index(
         "transform",
         input,
         &SPARK_ARRAY_TRANSFORM_UDF,
         &SPARK_ARRAY_TRANSFORM_INDEX_FIRST_UDF,
-    )
+    )?;
+    Ok(match lambda_arg {
+        Some(ref lambda) => preserve_hof_list_lambda_metadata(hof, lambda, schema),
+        None => hof,
+    })
 }
 
 fn exists(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -486,10 +600,17 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             };
             let (_, zero_field) = zero.to_field(input.function_context.schema)?;
             let finish_field = accumulator_field(acc.clone(), &zero_field);
-            let finish = expr::Expr::Lambda(Lambda::new(
-                vec![acc.clone()],
-                expr::Expr::LambdaVariable(LambdaVariable::new(acc, Some(finish_field))),
+            let mut finish_body = expr::Expr::LambdaVariable(LambdaVariable::new(
+                acc.clone(),
+                Some(Arc::clone(&finish_field)),
             ));
+            if TYPE_METADATA_KEYS
+                .iter()
+                .any(|&key| finish_field.metadata().contains_key(key))
+            {
+                finish_body = cast_with_type_metadata(finish_body, finish_field.as_ref());
+            }
+            let finish = expr::Expr::Lambda(Lambda::new(vec![acc], finish_body));
             (array, zero, merge, finish)
         }
         4 => args.four()?,
@@ -519,10 +640,30 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         }
         merge => (Arc::clone(&SPARK_ARRAY_AGGREGATE_UDF), merge),
     };
-    Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
+    let finish_body_field = match &finish {
+        expr::Expr::Lambda(Lambda { body, .. }) => body
+            .to_field(input.function_context.schema)
+            .ok()
+            .map(|(_, f)| f),
+        _ => None,
+    };
+    let hof = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         func,
         vec![array, zero, merge, finish],
-    )))
+    ));
+    if let Some(body_field) = finish_body_field
+        && TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| body_field.metadata().contains_key(key))
+    {
+        let dt = body_field.data_type().clone();
+        return Ok(maybe_preserve_top_level_type_metadata(
+            hof,
+            &[body_field],
+            &dt,
+        )?);
+    }
+    Ok(hof)
 }
 
 /// Spark's array_sort always puts NULLs last, regardless of sort direction
@@ -543,7 +684,7 @@ fn array_sort_spark(array: expr::Expr, asc: expr::Expr) -> PlanResult<expr::Expr
             )));
         }
     };
-    Ok(expr_fn::array_sort(array, sort, nulls))
+    Ok(df_array_sort(array, sort, nulls))
 }
 
 /// Builds `array_sort(array)` (no comparator) and the comparator form
@@ -619,21 +760,27 @@ pub(super) fn list_built_in_lambda_functions() -> Vec<(&'static str, ScalarFunct
 }
 
 fn zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
     let (left, right, function) = input.arguments.three()?;
     let (left, right, function) = bind_zip_function(
         "zip_with",
         left,
         right,
         function,
-        input.function_context.schema,
+        schema,
         &["__zip_left", "__zip_right"],
         untyped_null_array_type(),
     )?;
     let right = lambda_with_fresh_parameter(right, "__zip_right")?;
-    Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
+    let hof = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::clone(&SPARK_ARRAY_ZIP_WITH_UDF),
-        vec![left, right, function],
-    )))
+        vec![left, right, function.clone()],
+    ));
+    Ok(preserve_hof_list_lambda_metadata(
+        hof,
+        &function,
+        schema.as_ref(),
+    ))
 }
 
 fn map_key_type(data_type: &DataType) -> Option<&DataType> {
@@ -757,8 +904,14 @@ fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
     let right = lambda_with_fresh_parameter(right, "__map_zip_right")?;
     let udf = MapZipWith::new(plan_config.ansi_mode, plan_config.session_timezone_label());
-    Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
+    let hof = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::new(HigherOrderUDF::new_from_impl(udf)),
-        vec![left, right, function],
-    )))
+        vec![left, right, function.clone()],
+    ));
+    Ok(preserve_hof_map_lambda_metadata(
+        hof,
+        &function,
+        schema.as_ref(),
+        false,
+    ))
 }

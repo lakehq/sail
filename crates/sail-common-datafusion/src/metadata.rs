@@ -10,7 +10,7 @@ use arrow_schema::extension::{
 };
 use datafusion_common::error::_plan_err;
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::{DataFusionError, ScalarValue};
+use datafusion_common::{DFSchema, DataFusionError, ScalarValue};
 use datafusion_expr::{Cast, Expr};
 pub use sail_common::spec::SPARK_TIME_PRECISION_METADATA_KEY;
 use sail_common::spec::{
@@ -206,6 +206,27 @@ fn field_tree_any(field: &Field, pred: &impl Fn(&Field) -> bool) -> bool {
     pred(field) || data_type_tree_any(field.data_type(), pred)
 }
 
+/// Returns `true` if `data_type` or any nested descendant data type is an Arrow `Time32`/`Time64`
+/// (including inside `Dictionary`, `RunEndEncoded`, `List`, `Struct`, `Map`, and `Union`).
+pub fn data_type_contains_time(data_type: &DataType) -> bool {
+    match crate::data_type::unwrap_dictionary_and_ree(data_type) {
+        DataType::Time32(_) | DataType::Time64(_) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => data_type_contains_time(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_time(f.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| data_type_contains_time(f.data_type())),
+        _ => false,
+    }
+}
+
 /// Returns `true` if `field` or any nested child field carries time precision metadata.
 pub fn contains_time_precision_metadata(field: &Field) -> bool {
     field_tree_any(field, &|f| {
@@ -327,6 +348,69 @@ pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
         target_field.is_nullable(),
     ));
     Expr::Cast(Cast::new_from_field(Box::new(expr), field))
+}
+
+/// Pre-widens top-level `Time32`/`Time64` arguments when `arguments` mixes distinct Arrow time
+/// units (such as `Time64(Microsecond)` for `TIME(0..6)` and `Time64(Nanosecond)` for
+/// `TIME(7..9)`), stamping each argument's effective `"SPARK::time::precision"` onto its
+/// `Expr::Cast` target `Field`.
+///
+/// Upstream DataFusion's `Expr::ScalarFunction::to_field` runs `verify_function_arguments` ->
+/// `udf.coerce_types(&[DataType])` and overwrites each argument `Field`'s `DataType` in-memory
+/// before calling `return_field_from_args` (including in pre-`TypeCoercion` callers like
+/// `typeof(...)`). Without this explicit metadata-preserving cast, a unit-default argument such as
+/// `TIME(6)` (`Time64(Microsecond)` with empty metadata) has its `DataType` overwritten to
+/// `Time64(Nanosecond)` with empty metadata and would be misread as `TIME(9)`.
+pub fn widen_mixed_time_arguments(arguments: Vec<Expr>, schema: &DFSchema) -> Vec<Expr> {
+    use datafusion_expr::ExprSchemable as _;
+
+    let fields = arguments
+        .iter()
+        .map(|e| e.to_field(schema).ok().map(|(_, f)| f))
+        .collect::<Vec<_>>();
+    let mut common_time: Option<DataType> = None;
+    let mut saw_distinct_unit = false;
+    for f in fields.iter().flatten() {
+        let dt = crate::data_type::unwrap_dictionary_and_ree(f.data_type());
+        if !matches!(dt, DataType::Time32(_) | DataType::Time64(_)) {
+            if !dt.is_null() {
+                return arguments;
+            }
+            continue;
+        }
+        common_time = match common_time {
+            None => Some(dt.clone()),
+            Some(prev) => {
+                if &prev != dt {
+                    saw_distinct_unit = true;
+                }
+                crate::type_coercion::binary_type_coercion::time_coercion(&prev, dt).or(Some(prev))
+            }
+        };
+    }
+    let (Some(target_dt), true) = (common_time, saw_distinct_unit) else {
+        return arguments;
+    };
+    arguments
+        .into_iter()
+        .zip(fields)
+        .map(|(arg, opt_f)| {
+            let Some(src_field) = opt_f else {
+                return arg;
+            };
+            if src_field.data_type().is_null() || src_field.data_type() == &target_dt {
+                return arg;
+            }
+            let Some(src_p) = field_time_precision(src_field.as_ref()) else {
+                return arg;
+            };
+            let target_field = field_with_time_precision(
+                Field::new("cast", target_dt.clone(), src_field.is_nullable()),
+                src_p,
+            );
+            cast_with_type_metadata(arg, &target_field)
+        })
+        .collect()
 }
 
 /// Casts `expr` (whose current field is `src_field`) to `target_field`, emitting an

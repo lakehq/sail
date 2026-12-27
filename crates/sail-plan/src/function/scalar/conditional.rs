@@ -8,11 +8,12 @@ use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerced_type_field,
-    field_time_precision, field_with_time_precision, time_data_type_for_precision,
+    cast_expr_to_field, coerced_type_field, data_type_contains_time, field_time_precision,
+    field_with_time_precision, time_data_type_for_precision, widen_mixed_time_arguments,
 };
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -92,6 +93,7 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     };
     let arguments = coerce_date_timestamp_values(arguments, &function_context)?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
+    let arguments = widen_mixed_time_arguments(arguments, function_context.schema);
     Ok(ScalarUDF::from(CoalesceFunc::new()).call(arguments))
 }
 
@@ -108,15 +110,12 @@ fn nvl2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     })
 }
 
-fn preserve_left_type_metadata(expr: expr::Expr, left_return_field: &Field) -> expr::Expr {
-    if TYPE_METADATA_KEYS
-        .iter()
-        .any(|&key| left_return_field.metadata().contains_key(key))
-    {
-        cast_with_type_metadata(expr, left_return_field)
-    } else {
-        expr
-    }
+fn df_nullif(left: expr::Expr, right: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions::core::nullif(),
+        MetadataShape::DirectFirst,
+    )
+    .call(vec![left, right])
 }
 
 fn coerce_nullif_time_comparison(
@@ -129,7 +128,7 @@ fn coerce_nullif_time_comparison(
     let (_, right_field) = right.to_field(schema)?;
     let left_dt = left_field.data_type();
     let right_dt = right_field.data_type();
-    if (!field_contains_time(left_field.as_ref()) && !field_contains_time(right_field.as_ref()))
+    if (!data_type_contains_time(left_dt) && !data_type_contains_time(right_dt))
         || (left_dt == right_dt)
     {
         return Ok((left, right));
@@ -141,7 +140,7 @@ fn coerce_nullif_time_comparison(
         &Field::new("cmp", common_dt, true),
         &[left_field.as_ref(), right_field.as_ref()],
     )?;
-    if !field_contains_time(&coerced_target) {
+    if !data_type_contains_time(coerced_target.data_type()) {
         return Ok((left, right));
     }
     let coerce_side = |operand: expr::Expr, src_field: &Field| -> PlanResult<expr::Expr> {
@@ -182,20 +181,29 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // The first argument is evaluated twice, so a volatile one keeps the native function.
     // TODO: The native function returns the common type rather than the first argument's type.
     if left.is_volatile() {
-        return Ok(preserve_left_type_metadata(
-            expr_fn::nullif(left, right),
-            &left_return_field,
-        ));
+        let (left, right) = coerce_nullif_time_comparison(
+            left,
+            right,
+            schema,
+            function_context.plan_config.ansi_mode,
+        )?;
+        let call = df_nullif(left, right);
+        if data_type_contains_time(&left_type) {
+            let (_, call_field) = call.to_field(schema)?;
+            return Ok(cast_expr_to_field(
+                call,
+                call_field.as_ref(),
+                &left_return_field,
+            ));
+        }
+        return Ok(call);
     }
     let timezone = &function_context.plan_config.session_timezone;
     // The native function returns the common type of the arguments, which is the type of the
     // first argument here. Unlike a CASE expression, it is always nullable, as in Spark.
     let right_type = right.get_type(schema)?;
     if right_type == left_type || right_type.is_null() {
-        return Ok(preserve_left_type_metadata(
-            expr_fn::nullif(left, right),
-            &left_return_field,
-        ));
+        return Ok(df_nullif(left, right));
     }
     // Like Spark's comparison, a DATE compares to a TIMESTAMP at the start of its day in the
     // session time zone, and a TIMESTAMP_NTZ compares to a TIMESTAMP in the session time zone.
@@ -439,29 +447,6 @@ fn is_time_type(data_type: &DataType) -> bool {
         unwrap_dictionary_and_ree(data_type),
         DataType::Time32(_) | DataType::Time64(_)
     )
-}
-
-fn is_data_type_containing_time(data_type: &DataType) -> bool {
-    match unwrap_dictionary_and_ree(data_type) {
-        DataType::Time32(_) | DataType::Time64(_) => true,
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _) => is_data_type_containing_time(f.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|f| is_data_type_containing_time(f.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| is_data_type_containing_time(f.data_type())),
-        _ => false,
-    }
-}
-
-fn field_contains_time(field: &Field) -> bool {
-    is_data_type_containing_time(field.data_type())
 }
 
 fn is_temporal_type(data_type: &DataType) -> bool {

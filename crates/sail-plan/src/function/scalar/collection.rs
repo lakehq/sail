@@ -5,6 +5,9 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use datafusion_functions::math::expr_fn::abs;
 use datafusion_functions_nested::expr_fn;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, field_with_type_metadata,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::{array_element, map_element};
@@ -53,17 +56,33 @@ fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanResult<expr::Expr
     };
 
     Ok(match collection.get_type(input.function_context.schema)? {
-        DataType::List(_)
-        | DataType::ListView(_)
-        | DataType::FixedSizeList(..)
-        | DataType::LargeList(_)
-        | DataType::LargeListView(_) => {
-            when(element.clone().eq(lit(0)), ScalarUDF::from(RaiseError::new()).call(
-            vec![lit(format!("{name}: the index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1)"))]
-                )).when( abs(element.clone()).not_between(lit(1), expr_fn::array_length(collection.clone())),
-                null_or_out_of_bounds
-                )
-                .when(lit(true), array_element(collection, element)).end()?
+        DataType::List(field)
+        | DataType::ListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::LargeList(field)
+        | DataType::LargeListView(field) => {
+            let target_field = field_with_type_metadata("cast", field.as_ref(), true);
+            let case_expr = when(
+                element.clone().eq(lit(0)),
+                ScalarUDF::from(RaiseError::new()).call(vec![lit(format!(
+                    "{name}: the index 0 is invalid. An index shall be either < 0 or > 0 (the first element has index 1)"
+                ))]),
+            )
+            .when(
+                abs(element.clone())
+                    .not_between(lit(1), expr_fn::array_length(collection.clone())),
+                null_or_out_of_bounds,
+            )
+            .when(lit(true), array_element(collection, element))
+            .end()?;
+            if TYPE_METADATA_KEYS
+                .iter()
+                .any(|&key| target_field.metadata().contains_key(key))
+            {
+                cast_with_type_metadata(case_expr, &target_field)
+            } else {
+                case_expr
+            }
         }
         DataType::Map(..) => map_element(collection, element),
         wrong_type => ScalarUDF::from(RaiseError::new()).call(vec![lit(format!(

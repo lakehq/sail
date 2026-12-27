@@ -149,9 +149,11 @@ impl PlanResolver<'_> {
     }
 
     fn delta_partition_filter(&self, field: &Field, value: ScalarValue) -> PlanResult<Expr> {
+        use std::borrow::Cow;
+
         use datafusion_expr::{Operator, binary_expr};
         use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
-        use sail_data_source::listing::cast_catalog_partition_value;
+        use sail_data_source::listing::cast_catalog_partition_value_for_field;
 
         // ShowDeltaPartitionsCommand compares the column to a string literal with <=>.
         // Unlike assignment, Spark's string promotion widens both comparison operands.
@@ -191,8 +193,22 @@ impl PlanResolver<'_> {
                 "[CAST_INVALID_INPUT] Cannot cast '{text}' to {comparison_type}"
             )));
         } else {
-            cast_catalog_partition_value(text, comparison_type, ansi, &self.config.session_timezone)
-                .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?
+            let comparison_field = if comparison_type != ty {
+                Cow::Owned(Field::new(
+                    field.name(),
+                    comparison_type.clone(),
+                    field.is_nullable(),
+                ))
+            } else {
+                Cow::Borrowed(field)
+            };
+            cast_catalog_partition_value_for_field(
+                text,
+                comparison_field.as_ref(),
+                ansi,
+                &self.config.session_timezone,
+            )
+            .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?
         };
         Ok(binary_expr(
             column,

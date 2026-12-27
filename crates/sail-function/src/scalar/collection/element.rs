@@ -2,14 +2,18 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
 use datafusion_functions_nested::extract::ArrayElement;
 use datafusion_functions_nested::map_extract::MapExtract;
-use sail_common_datafusion::metadata::field_with_type_metadata;
+use sail_common_datafusion::metadata::{
+    field_time_precision, field_with_time_precision, field_with_type_metadata,
+};
+use sail_common_datafusion::type_coercion::binary_type_coercion::time_coercion;
+use sail_common_datafusion::udf::relabel_columnar_to_type;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -61,6 +65,25 @@ impl ScalarUDFImpl for CollectionElement {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         if self.map {
+            if let [DataType::Map(entries, sorted), key_dt] = arg_types
+                && let DataType::Struct(fields) = entries.data_type()
+                && let (Some(key_field), Some(value_field)) = (fields.first(), fields.get(1))
+                && let Some(common_time) = time_coercion(key_field.data_type(), key_dt)
+            {
+                let src_p = field_time_precision(key_field.as_ref());
+                let mut new_key = key_field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(common_time.clone());
+                if let Some(p) = src_p {
+                    new_key = field_with_time_precision(new_key, p);
+                }
+                let new_entries =
+                    Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(
+                        Fields::from(vec![Arc::new(new_key), Arc::clone(value_field)]),
+                    )));
+                return Ok(vec![DataType::Map(new_entries, *sorted), common_time]);
+            }
             MapExtract::new().coerce_types(arg_types)
         } else {
             ArrayElement::new().coerce_types(arg_types)
@@ -78,7 +101,15 @@ impl ScalarUDFImpl for CollectionElement {
             return exec_err!("{} expects two arguments", self.name());
         };
         let field = match collection.data_type() {
-            DataType::List(field) | DataType::LargeList(field) if !self.map => field,
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
+                if !self.map =>
+            {
+                field
+            }
             DataType::Map(entries, _) if self.map => {
                 let DataType::Struct(fields) = entries.data_type() else {
                     return exec_err!("expected map entries struct");
@@ -126,7 +157,9 @@ impl ScalarUDFImpl for CollectionElement {
                 Arc::new(Field::new("index", DataType::Int64, false)),
             ];
         }
+        let desired_return_type = args.return_field.data_type().clone();
         let result = ArrayElement::new().invoke_with_args(args)?;
+        let result = relabel_columnar_to_type(result, &desired_return_type)?;
         match result {
             ColumnarValue::Array(array) if scalar => {
                 Ok(ColumnarValue::Scalar(scalar_from_array(&array, 0)?))

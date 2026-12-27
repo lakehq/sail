@@ -635,11 +635,8 @@ impl PartitionDiscovery {
 
 fn truncate_time_nanos_for_field(nanos: i64, field: &Field) -> i64 {
     match sail_common_datafusion::metadata::field_time_precision(field) {
-        Some(p) if p < 9 => 10_i64
-            .checked_pow(u32::from(9 - p))
-            .and_then(|scale| nanos.checked_div(scale).and_then(|q| q.checked_mul(scale)))
-            .unwrap_or(nanos),
-        _ => nanos,
+        Some(p) => sail_common::datetime::calendar::truncate_nanos(nanos, p),
+        None => nanos,
     }
 }
 

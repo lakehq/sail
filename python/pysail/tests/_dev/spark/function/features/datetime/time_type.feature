@@ -774,3 +774,262 @@ Feature: TIME data type support
         | col_name | data_type | comment    |
         | id       | int       | NULL       |
         | c        | string    | event time |
+
+    @spark-4.1
+    Scenario: COALESCE, NVL, and IFNULL preserve TIME(0..9) precision with non-literal NULL columns and cross-unit operands
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH cte AS (
+          SELECT
+            1 AS id,
+            NULL AS n,
+            '12:34:56.987654' AS s,
+            CAST(TIME '12:34:56' AS TIME(0)) AS t0,
+            CAST(TIME '12:34:56.12' AS TIME(2)) AS t2,
+            TIME '12:34:56.123456' AS t6,
+            CAST(TIME '12:34:56.1234567' AS TIME(7)) AS t7,
+            TIME '12:34:56.123456789' AS t9
+        )
+        SELECT
+          COALESCE(n, t0) AS c_n_t0,
+          COALESCE(t0, n) AS c_t0_n,
+          NVL(n, t0) AS nvl_n_t0,
+          IFNULL(n, t2) AS ifnull_n_t2,
+          COALESCE(n, CASE WHEN id > 0 THEN t2 ELSE t2 END) AS c_n_expr_t2,
+          COALESCE(n, TRY_CAST(s AS TIME(2))) AS c_n_try_t2,
+          COALESCE(n, t6) AS c_n_t6,
+          COALESCE(t6, n) AS c_t6_n,
+          COALESCE(n, t9) AS c_n_t9,
+          COALESCE(t9, n) AS c_t9_n,
+          COALESCE(t6, t7) AS c_t6_t7
+        FROM cte
+        """
+      Then query schema
+        """
+        root
+         |-- c_n_t0: time(0) (nullable = false)
+         |-- c_t0_n: time(0) (nullable = false)
+         |-- nvl_n_t0: time(0) (nullable = false)
+         |-- ifnull_n_t2: time(2) (nullable = false)
+         |-- c_n_expr_t2: time(2) (nullable = false)
+         |-- c_n_try_t2: time(2) (nullable = true)
+         |-- c_n_t6: time(6) (nullable = false)
+         |-- c_t6_n: time(6) (nullable = false)
+         |-- c_n_t9: time(9) (nullable = false)
+         |-- c_t9_n: time(9) (nullable = false)
+         |-- c_t6_t7: time(7) (nullable = false)
+        """
+      When query
+        """
+        WITH cte AS (
+          SELECT
+            NULL AS n,
+            '12:34:56.987654' AS s,
+            CAST(TIME '12:34:56' AS TIME(0)) AS t0,
+            TIME '12:34:56.123456' AS t6,
+            CAST(TIME '12:34:56.1234567' AS TIME(7)) AS t7,
+            TIME '12:34:56.123456789' AS t9
+        )
+        SELECT
+          typeof(COALESCE(n, t0)) AS ty_n_t0,
+          typeof(COALESCE(t0, n)) AS ty_t0_n,
+          typeof(NVL(n, t0)) AS ty_nvl_t0,
+          typeof(COALESCE(n, CAST(s AS TIME(2)))) AS ty_expr_t2,
+          typeof(COALESCE(t6, t7)) AS ty_t6_t7,
+          CAST(COALESCE(n, t0) AS STRING) AS v_t0,
+          CAST(COALESCE(n, CAST(s AS TIME(2))) AS STRING) AS v_expr_t2,
+          CAST(COALESCE(n, t6) AS STRING) AS v_n_t6,
+          CAST(COALESCE(t6, n) AS STRING) AS v_t6_n,
+          CAST(COALESCE(n, t9) AS STRING) AS v_n_t9,
+          CAST(COALESCE(t9, n) AS STRING) AS v_t9_n
+        FROM cte
+        """
+      Then query result
+        | ty_n_t0 | ty_t0_n | ty_nvl_t0 | ty_expr_t2 | ty_t6_t7 | v_t0     | v_expr_t2   | v_n_t6          | v_t6_n          | v_n_t9             | v_t9_n             |
+        | time(0) | time(0) | time(0)   | time(2)    | time(7)  | 12:34:56 | 12:34:56.98 | 12:34:56.123456 | 12:34:56.123456 | 12:34:56.123456789 | 12:34:56.123456789 |
+      When query
+        """
+        SELECT
+          typeof(NULLIF(CASE WHEN rand() >= 0 THEN CAST(TIME '04:05:06.12' AS TIME(2)) END, CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS vn2_ty,
+          CAST(NULLIF(CASE WHEN rand() >= 0 THEN CAST(TIME '04:05:06.12' AS TIME(2)) END, CAST(TIME '01:02:03.12345678' AS TIME(8))) AS STRING) AS vn2_val,
+          typeof(NULLIF(CASE WHEN rand() >= 0 THEN TIME '04:05:06.123456' END, CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS vn6_ty,
+          CAST(NULLIF(CASE WHEN rand() >= 0 THEN TIME '04:05:06.123456' END, CAST(TIME '01:02:03.12345678' AS TIME(8))) AS STRING) AS vn6_val,
+          NULLIF(CASE WHEN rand() >= 0 THEN CAST(TIME '04:05:06.12' AS TIME(2)) END, '04:05:06.129999') AS vn_str_eq,
+          typeof(ARRAY(TIME '12:34:56.123456', CAST(TIME '12:34:56.1234567' AS TIME(7)))) AS arr_67_ty,
+          typeof(MAP('a', TIME '12:34:56.123456', 'b', CAST(TIME '12:34:56.1234567' AS TIME(7)))) AS map_67_ty,
+          typeof(array_append(array(CAST(TIME '12:34:56.1234567' AS TIME(7))), TIME '12:34:56.123456')) AS app_76_ty
+        """
+      Then query result
+        | vn2_ty  | vn2_val     | vn6_ty  | vn6_val         | vn_str_eq | arr_67_ty      | map_67_ty           | app_76_ty      |
+        | time(2) | 04:05:06.12 | time(6) | 04:05:06.123456 | NULL      | array<time(7)> | map<string,time(7)> | array<time(7)> |
+
+    @spark-4.1
+    Scenario: MAP ANSI string promotion preserves TIME(0..9) precision and truncates sub-precision digits
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          typeof(MAP('k1', CAST(TIME '01:02:03' AS TIME(0)), 'k2', '12:34:56.987654')) AS mv0_ty,
+          CAST(MAP('k1', CAST(TIME '01:02:03' AS TIME(0)), 'k2', '12:34:56.987654')['k2'] AS STRING) AS mv0_val,
+          typeof(MAP(CAST(TIME '01:02:03' AS TIME(2)), 10, '12:34:56.987654', 20)) AS mk2_ty,
+          MAP(CAST(TIME '01:02:03' AS TIME(2)), 10, '12:34:56.987654', 20)[CAST(TIME '12:34:56.98' AS TIME(2))] AS mk2_val,
+          typeof(MAP('k1', CAST(TIME '01:02:03' AS TIME(2)), 'k2', CAST(TIME '04:05:06.1234567' AS TIME(7)), 'k3', '12:34:56.987654321')) AS mv7_ty,
+          CAST(MAP('k1', CAST(TIME '01:02:03' AS TIME(2)), 'k2', CAST(TIME '04:05:06.1234567' AS TIME(7)), 'k3', '12:34:56.987654321')['k3'] AS STRING) AS mv7_val
+        """
+      Then query result
+        | mv0_ty              | mv0_val  | mk2_ty          | mk2_val | mv7_ty              | mv7_val          |
+        | map<string,time(0)> | 12:34:56 | map<time(2),int> | 20      | map<string,time(7)> | 12:34:56.9876543 |
+
+  Rule: VALUES inline tables reject mixing STRING with temporal types across ANSI modes
+
+    @spark-4.1
+    Scenario Outline: VALUES rejects <case> under ansi=<ansi>
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = <ansi>
+      When query
+        """
+        SELECT * FROM VALUES <rows>
+        """
+      Then query error (?i)(incompatible types|inconsistent data type|inconsistent metadata)
+
+      Examples:
+        | case                     | ansi  | rows                                                                 |
+        | DATE and valid STRING    | true  | (DATE '2024-01-15'), ('2024-01-16')                                  |
+        | DATE and valid STRING    | false | (DATE '2024-01-15'), ('2024-01-16')                                  |
+        | DATE and invalid STRING  | true  | (DATE '2024-01-15'), ('not-a-date')                                  |
+        | DATE and invalid STRING  | false | (DATE '2024-01-15'), ('not-a-date')                                  |
+        | TIME and STRING          | true  | (TIME '01:02:03'), ('01:02:04')                                      |
+        | TIME and STRING          | false | (TIME '01:02:03'), ('01:02:04')                                      |
+        | TIME(2) and STRING       | true  | (CAST(TIME '01:02:03' AS TIME(2))), ('01:02:04')                     |
+        | TIME(2) and STRING       | false | (CAST(TIME '01:02:03' AS TIME(2))), ('01:02:04')                     |
+        | STRING and TIMESTAMP     | true  | ('2024-01-15 00:30:00'), (TIMESTAMP '2024-01-15 01:00:00')           |
+        | STRING and TIMESTAMP     | false | ('2024-01-15 00:30:00'), (TIMESTAMP '2024-01-15 01:00:00')           |
+        | TIMESTAMP_NTZ and STRING | true  | (TIMESTAMP_NTZ '2024-01-15 00:30:00'), ('2024-01-15 01:00:00')       |
+        | TIMESTAMP_NTZ and STRING | false | (TIMESTAMP_NTZ '2024-01-15 00:30:00'), ('2024-01-15 01:00:00')       |
+        | INTERVAL and STRING      | true  | (INTERVAL '1' DAY), ('2 DAYS')                                       |
+        | INTERVAL and STRING      | false | (INTERVAL '1' DAY), ('2 DAYS')                                       |
+        | STRUCT<DATE> and STRING  | true  | (named_struct('d', DATE '2024-01-15')), (named_struct('d', '2024-01-16')) |
+        | STRUCT<DATE> and STRING  | false | (named_struct('d', DATE '2024-01-15')), (named_struct('d', '2024-01-16')) |
+        | ARRAY<TIME> and STRING   | true  | (array(TIME '01:02:03')), (array('01:02:04'))                        |
+        | ARRAY<TIME> and STRING   | false | (array(TIME '01:02:03')), (array('01:02:04'))                        |
+        | MAP<STRING,DATE> vs STR  | true  | (map('k', DATE '2024-01-15')), (map('k', '2024-01-16'))              |
+        | MAP<STRING,DATE> vs STR  | false | (map('k', DATE '2024-01-15')), (map('k', '2024-01-16'))              |
+
+  Rule: Collection and higher-order functions preserve and widen TIME(0..9) precision metadata
+
+    @spark-4.1
+    Scenario: Array, map, subscript, and higher-order functions preserve and widen TIME(0..9) precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        WITH src AS (
+          SELECT
+            array(CAST(TIME '12:34:56' AS TIME(0))) AS a0,
+            array(CAST(TIME '12:34:56.12' AS TIME(2))) AS a2,
+            array(CAST(TIME '12:34:56.12000000' AS TIME(8))) AS a8_same,
+            array(CAST(TIME '12:34:56.12000001' AS TIME(8))) AS a8_diff,
+            map(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '04:05:06.1234' AS TIME(4))) AS m24
+        )
+        SELECT
+          typeof(a0[0]) AS sub_ty,
+          a0[0] = '12:34:56.987654' AS sub_eq,
+          typeof(get(a0, 0)) AS get_ty,
+          get(a0, 0) = '12:34:56.987654' AS get_eq,
+          typeof(element_at(a0, 1)) AS elem_ty,
+          element_at(a0, 1) = '12:34:56.987654' AS elem_eq,
+          typeof(try_element_at(a0, 1)) AS try_elem_ty,
+          try_element_at(a0, 1) = '12:34:56.987654' AS try_elem_eq,
+          typeof(array_repeat(CAST(TIME '12:34:56.12' AS TIME(2)), 2)) AS rep_ty,
+          typeof(flatten(array(a2))) AS flat_ty,
+          typeof(array_append(a2, CAST(TIME '01:02:03.12345' AS TIME(5)))) AS app_same_ty,
+          typeof(array_append(a2, CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS app_cross_ty,
+          typeof(array_prepend(a2, CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS prep_cross_ty,
+          typeof(array_insert(a2, 1, CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS ins_cross_ty,
+          typeof(array_union(a2, a8_diff)) AS union_ty,
+          typeof(array_intersect(a2, a8_same)) AS inter_ty,
+          size(array_intersect(a2, a8_same)) AS inter_same_len,
+          size(array_intersect(a2, a8_diff)) AS inter_diff_len,
+          typeof(array_except(a2, a8_diff)) AS exc_ty,
+          array_contains(a2, CAST(TIME '12:34:56.12000000' AS TIME(8))) AS cont_true,
+          array_contains(a2, CAST(TIME '12:34:56.12000001' AS TIME(8))) AS cont_false,
+          arrays_overlap(a2, a8_same) AS ov_true,
+          arrays_overlap(a2, a8_diff) AS ov_false,
+          typeof(concat(a2, a8_diff)) AS concat_ty
+        FROM src
+        """
+      Then query result
+        | sub_ty  | sub_eq | get_ty  | get_eq | elem_ty | elem_eq | try_elem_ty | try_elem_eq | rep_ty         | flat_ty        | app_same_ty    | app_cross_ty   | prep_cross_ty  | ins_cross_ty   | union_ty       | inter_ty       | inter_same_len | inter_diff_len | exc_ty         | cont_true | cont_false | ov_true | ov_false | concat_ty      |
+        | time(0) | true   | time(0) | true   | time(0) | true    | time(0)     | true        | array<time(2)> | array<time(2)> | array<time(5)> | array<time(8)> | array<time(8)> | array<time(8)> | array<time(8)> | array<time(8)> | 1              | 0              | array<time(8)> | true      | false      | true    | false    | array<time(8)> |
+      When query
+        """
+        WITH src AS (
+          SELECT
+            array(CAST(TIME '12:34:56' AS TIME(0))) AS a0,
+            array(CAST(TIME '12:34:56.12' AS TIME(2))) AS a2,
+            map(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '04:05:06.1234' AS TIME(4))) AS m24
+        )
+        SELECT
+          typeof(map_keys(m24)) AS mk_ty,
+          typeof(map_values(m24)) AS mv_ty,
+          typeof(map_entries(m24)) AS me_ty,
+          typeof(map_from_entries(map_entries(m24))) AS mfe_ty,
+          typeof(map_from_arrays(map_keys(m24), map_values(m24))) AS mfa_ty,
+          typeof(map_concat(m24, map(CAST(TIME '07:08:09' AS TIME(8)), CAST(TIME '10:11:12' AS TIME(5))))) AS mc_ty,
+          map_contains_key(m24, CAST(TIME '01:02:03.12000000' AS TIME(8))) AS mck_true,
+          map_contains_key(m24, CAST(TIME '01:02:03.12000001' AS TIME(8))) AS mck_false,
+          typeof(m24[CAST(TIME '01:02:03.12' AS TIME(2))]) AS msub_ty,
+          m24[CAST(TIME '01:02:03.12' AS TIME(2))] = '04:05:06.123499' AS msub_eq,
+          typeof(element_at(m24, CAST(TIME '01:02:03.12000000' AS TIME(8)))) AS melem_ty,
+          element_at(m24, CAST(TIME '01:02:03.12000000' AS TIME(8))) = '04:05:06.123499' AS melem_eq,
+          try_element_at(m24, CAST(TIME '01:02:03.12000001' AS TIME(8))) IS NULL AS melem_miss,
+          typeof(transform(a0, x -> x)) AS tr_ty,
+          transform(a0, x -> x)[0] = '12:34:56.987654' AS tr_eq,
+          size(filter(a0, x -> x = '12:34:56.987654')) AS filt_len,
+          typeof(aggregate(a2, CAST(TIME '00:00:00' AS TIME(2)), (acc, x) -> x)) AS agg_ty,
+          typeof(zip_with(a2, a2, (x, y) -> x)) AS zw_ty,
+          typeof(transform_keys(m24, (k, v) -> k)) AS tk_ty,
+          typeof(transform_values(m24, (k, v) -> v)) AS tv_ty,
+          typeof(map_zip_with(m24, m24, (k, v1, v2) -> v1)) AS mzw_ty
+        FROM src
+        """
+      Then query result
+        | mk_ty          | mv_ty          | me_ty                                    | mfe_ty              | mfa_ty              | mc_ty               | mck_true | mck_false | msub_ty | msub_eq | melem_ty | melem_eq | melem_miss | tr_ty          | tr_eq | filt_len | agg_ty  | zw_ty          | tk_ty               | tv_ty               | mzw_ty              |
+        | array<time(2)> | array<time(4)> | array<struct<key:time(2),value:time(4)>> | map<time(2),time(4)> | map<time(2),time(4)> | map<time(8),time(5)> | true     | false     | time(4) | true    | time(4)  | true     | true       | array<time(0)> | true  | 1        | time(2) | array<time(2)> | map<time(2),time(4)> | map<time(2),time(4)> | map<time(2),time(4)> |
+
+  Rule: Partitioned table TRUNCATE TABLE truncates TIME(p) partition literals
+
+    @spark-4.1
+    Scenario: TRUNCATE TABLE PARTITION matches TIME(2) partition after truncating sub-precision string digits
+      Given config spark.sql.timeType.enabled = true
+      Given final statement
+        """
+        DROP TABLE IF EXISTS time_part_truncate_test
+        """
+      Given statement
+        """
+        CREATE TABLE time_part_truncate_test (
+          id INT,
+          pt TIME(2)
+        ) USING parquet PARTITIONED BY (pt)
+        """
+      Given statement
+        """
+        INSERT INTO time_part_truncate_test VALUES
+          (1, CAST(TIME '12:34:56.98' AS TIME(2))),
+          (2, CAST(TIME '01:02:03.45' AS TIME(2)))
+        """
+      Given statement
+        """
+        TRUNCATE TABLE time_part_truncate_test PARTITION (pt = '12:34:56.987654')
+        """
+      When query
+        """
+        SELECT id, typeof(pt) AS ty, CAST(pt AS STRING) AS pt_str
+        FROM time_part_truncate_test
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ty      | pt_str      |
+        | 2  | time(2) | 01:02:03.45 |

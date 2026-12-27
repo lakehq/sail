@@ -9,7 +9,8 @@ use arrow::array::{
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type,
-    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
 };
 use datafusion::common::{
     DataFusionError, Result as DataFusionResult, ScalarValue, exec_err, internal_err,
@@ -72,26 +73,31 @@ impl ScalarUDFImpl for ArrayPosition {
         }
 
         let element_type = &arg_types[1];
+        let rebuild_elem_field = |field: &FieldRef, target_dt: &DataType| -> FieldRef {
+            if field.data_type() == target_dt {
+                Arc::clone(field)
+            } else {
+                Arc::new(Field::new(
+                    field.name(),
+                    target_dt.clone(),
+                    field.is_nullable(),
+                ))
+            }
+        };
         let (array_type, element_type) = match &arg_types[0] {
             DataType::List(field)
             | DataType::ListView(field)
             | DataType::FixedSizeList(field, _) => {
                 let element_type = coerced_element_type(field.data_type(), element_type)?;
                 (
-                    DataType::List(Arc::new(Field::new_list_field(
-                        element_type.clone(),
-                        field.is_nullable(),
-                    ))),
+                    DataType::List(rebuild_elem_field(field, &element_type)),
                     element_type,
                 )
             }
             DataType::LargeList(field) | DataType::LargeListView(field) => {
                 let element_type = coerced_element_type(field.data_type(), element_type)?;
                 (
-                    DataType::LargeList(Arc::new(Field::new_list_field(
-                        element_type.clone(),
-                        field.is_nullable(),
-                    ))),
+                    DataType::LargeList(rebuild_elem_field(field, &element_type)),
                     element_type,
                 )
             }
@@ -187,6 +193,18 @@ fn generic_array_position<O: OffsetSizeTrait>(
         }
         DataType::Date32 => {
             position_primitive::<O, Date32Type>(list_array, offsets, values, element)
+        }
+        DataType::Time32(arrow::datatypes::TimeUnit::Second) => {
+            position_primitive::<O, Time32SecondType>(list_array, offsets, values, element)
+        }
+        DataType::Time32(arrow::datatypes::TimeUnit::Millisecond) => {
+            position_primitive::<O, Time32MillisecondType>(list_array, offsets, values, element)
+        }
+        DataType::Time64(arrow::datatypes::TimeUnit::Microsecond) => {
+            position_primitive::<O, Time64MicrosecondType>(list_array, offsets, values, element)
+        }
+        DataType::Time64(arrow::datatypes::TimeUnit::Nanosecond) => {
+            position_primitive::<O, Time64NanosecondType>(list_array, offsets, values, element)
         }
         DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, _) => {
             position_primitive::<O, TimestampMicrosecondType>(list_array, offsets, values, element)

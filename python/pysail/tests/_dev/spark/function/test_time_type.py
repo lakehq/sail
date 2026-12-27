@@ -693,7 +693,7 @@ def test_parquet_merge_schema_widens_time_precision(spark, tmp_path):
 
 @pytest.mark.spark(
     skip_if_jvm=True,
-    reason="Tests TimeTruncate UDF protobuf serialization across Sail local-cluster workers",
+    reason="Tests TimeTruncate and MetadataPreserving UDF protobuf serialization across Sail local-cluster workers",
 )
 def test_local_cluster_time_truncate_codec():
     with (
@@ -707,17 +707,24 @@ def test_local_cluster_time_truncate_codec():
             .selectExpr(
                 "CAST(CONCAT('12:34:56.9', CAST(id AS STRING), '9999') AS TIME(2)) AS t2",
                 "CAST(named_struct('t7', CAST('12:34:56.987654321' AS TIME(7))) AS STRUCT<t7: TIME(7)>) AS s",
+                "array_append(array(CAST(TIME '01:02:03' AS TIME(2))), CAST(TIME '04:05:06.12345678' AS TIME(8))) AS arr8",
+                "aggregate(array(CAST(TIME '01:02:03.12' AS TIME(2))), CAST(TIME '00:00:00' AS TIME(2)), (acc, x) -> x) AS agg2",
             )
             .repartition(2, "t2")
-            .selectExpr("CAST(t2 AS STRING) AS s2", "CAST(s.t7 AS STRING) AS s7")
+            .selectExpr(
+                "CAST(t2 AS STRING) AS s2",
+                "CAST(s.t7 AS STRING) AS s7",
+                "CAST(arr8[1] AS STRING) AS a8",
+                "CAST(agg2 AS STRING) AS ag2",
+            )
             .orderBy("s2")
             .collect()
         )
-        assert [(r.s2, r.s7) for r in rows] == [
-            ("12:34:56.9", "12:34:56.9876543"),
-            ("12:34:56.91", "12:34:56.9876543"),
-            ("12:34:56.92", "12:34:56.9876543"),
-            ("12:34:56.93", "12:34:56.9876543"),
+        assert [(r.s2, r.s7, r.a8, r.ag2) for r in rows] == [
+            ("12:34:56.9", "12:34:56.9876543", "04:05:06.12345678", "01:02:03.12"),
+            ("12:34:56.91", "12:34:56.9876543", "04:05:06.12345678", "01:02:03.12"),
+            ("12:34:56.92", "12:34:56.9876543", "04:05:06.12345678", "01:02:03.12"),
+            ("12:34:56.93", "12:34:56.9876543", "04:05:06.12345678", "01:02:03.12"),
         ]
 
 
@@ -831,3 +838,121 @@ def test_arrow_nanosecond_timestamp_to_time_in_non_arrow_session_time_zones(spar
         assert (r_sub.t9, r_sub.t7) == ("22:05:41.789123456", "22:05:41.7891234")
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+def test_map_ansi_string_coercion_all_precisions(spark):
+    expected_strings = [
+        "12:34:56",
+        "12:34:56.9",
+        "12:34:56.98",
+        "12:34:56.987",
+        "12:34:56.9876",
+        "12:34:56.98765",
+        "12:34:56.987654",
+        "12:34:56.9876543",
+        "12:34:56.98765432",
+        "12:34:56.987654321",
+    ]
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        for p in range(10):
+            row = spark.sql(
+                f"SELECT "
+                f"typeof(MAP('k1', CAST(TIME '01:02:03' AS TIME({p})), 'k2', '12:34:56.987654321')) AS mv_ty, "
+                f"CAST(MAP('k1', CAST(TIME '01:02:03' AS TIME({p})), 'k2', '12:34:56.987654321')['k2'] AS STRING) AS mv_val, "
+                f"typeof(MAP(CAST(TIME '01:02:03' AS TIME({p})), 10, '12:34:56.987654321', 20)) AS mk_ty, "
+                f"MAP(CAST(TIME '01:02:03' AS TIME({p})), 10, '12:34:56.987654321', 20)"
+                f"[CAST(TIME '{expected_strings[p]}' AS TIME({p}))] AS mk_val"
+            ).collect()[0]
+            assert (row.mv_ty, row.mv_val, row.mk_ty, row.mk_val) == (
+                f"map<string,time({p})>",
+                expected_strings[p],
+                f"map<time({p}),int>",
+                20,
+            )
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail Arrow Dictionary and RunEndEncoded TIME(p) with non-literal NULL in COALESCE and ARRAY",
+)
+def test_encoded_time_coalesce_and_array_with_non_literal_null(spark):
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    s_ticks = 12 * 3_600 + 34 * 60 + 56
+    us_val = s_ticks * 1_000_000 + 980_000
+    ns_val = (s_ticks * 1_000_000 + 987_654) * 1_000 + 320
+    dict_col = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int32()),
+        pa.array([us_val], type=pa.time64("us")),
+    )
+    ree_col = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], type=pa.int32()),
+        pa.array([ns_val], type=pa.time64("ns")),
+    )
+    schema = pa.schema(
+        [
+            pa.field("n", pa.null()),
+            pa.field("d_t2", dict_col.type, metadata={b"SPARK::time::precision": b"2"}),
+            pa.field("r_t8", ree_col.type, metadata={b"SPARK::time::precision": b"8"}),
+        ]
+    )
+    batch = pa.record_batch([pa.nulls(1), dict_col, ree_col], schema=schema)
+    df = DataFrame(LocalRelation(pa.Table.from_batches([batch])), spark)
+    out = df.selectExpr(
+        "COALESCE(n, d_t2) AS cd",
+        "COALESCE(d_t2, n) AS dc",
+        "COALESCE(n, r_t8) AS cr",
+        "ARRAY(n, d_t2) AS ad",
+        "ARRAY(n, r_t8) AS ar",
+    )
+    assert out.schema == T.StructType(
+        [
+            T.StructField("cd", T.TimeType(2), True),
+            T.StructField("dc", T.TimeType(2), True),
+            T.StructField("cr", T.TimeType(8), True),
+            T.StructField("ad", T.ArrayType(T.TimeType(2), True), False),
+            T.StructField("ar", T.ArrayType(T.TimeType(8), True), False),
+        ]
+    )
+    row = out.selectExpr(
+        "cd = '12:34:56.987654' AS cd_eq",
+        "dc = '12:34:56.987654' AS dc_eq",
+        "cr = '12:34:56.987654329' AS cr_eq",
+        "CAST(ad[1] AS STRING) AS ad_s",
+        "CAST(ar[1] AS STRING) AS ar_s",
+    ).collect()[0]
+    assert (row.cd_eq, row.dc_eq, row.cr_eq, row.ad_s, row.ar_s) == (
+        True,
+        True,
+        True,
+        "12:34:56.98",
+        "12:34:56.98765432",
+    )
+
+
+def test_catalog_partition_truncate_time_precision_all_units(spark):
+    try:
+        spark.sql(
+            "CREATE TABLE catalog_time_part_t (id INT, pt2 TIME(2), pt7 TIME(7)) USING parquet PARTITIONED BY (pt2, pt7)"
+        )
+        spark.sql(
+            "INSERT INTO catalog_time_part_t VALUES "
+            "(1, CAST(TIME '12:34:56.98' AS TIME(2)), CAST(TIME '12:34:56.9876543' AS TIME(7))), "
+            "(2, CAST(TIME '01:02:03.45' AS TIME(2)), CAST(TIME '01:02:03.4567891' AS TIME(7)))"
+        )
+        spark.sql("TRUNCATE TABLE catalog_time_part_t PARTITION (pt2 = '12:34:56.987654', pt7 = '12:34:56.987654321')")
+        rows = spark.sql(
+            "SELECT id, typeof(pt2) AS ty2, CAST(pt2 AS STRING) AS s2, "
+            "typeof(pt7) AS ty7, CAST(pt7 AS STRING) AS s7 "
+            "FROM catalog_time_part_t ORDER BY id"
+        ).collect()
+        assert [(r.id, r.ty2, r.s2, r.ty7, r.s7) for r in rows] == [
+            (2, "time(2)", "01:02:03.45", "time(7)", "01:02:03.4567891"),
+        ]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS catalog_time_part_t")

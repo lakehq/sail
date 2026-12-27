@@ -12,7 +12,7 @@ use sail_common::spec;
 use sail_common_datafusion::metadata::{
     cast_expr_to_field, coerce_nested_type, coerced_type_field, field_has_type_metadata,
 };
-use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use sail_common_datafusion::type_coercion::binary_type_coercion::values_coercion;
 use sail_logical_optimizer::type_coercion::cast_nested_value;
 
 use crate::error::{PlanError, PlanResult};
@@ -231,7 +231,7 @@ impl PlanResolver<'_> {
                         all_same_meta = false;
                     }
                 }
-                has_map |= matches!(field.data_type(), DataType::Map(..));
+                has_map |= contains_map_type(field.data_type());
                 has_temporal_or_meta |= contains_temporal_or_interval_type(field.data_type())
                     || field_has_type_metadata(field.as_ref());
                 col_fields.push(field);
@@ -239,7 +239,7 @@ impl PlanResolver<'_> {
             if (!has_map && !has_temporal_or_meta) || (all_same_type && all_same_meta) {
                 continue;
             }
-            let contributing_fields: Vec<&Field> = col_fields
+            let mut contributing_fields: Vec<&Field> = col_fields
                 .iter()
                 .map(AsRef::as_ref)
                 .filter(|field| {
@@ -247,6 +247,13 @@ impl PlanResolver<'_> {
                         && (!has_map || !is_empty_null_key_map(field.data_type()))
                 })
                 .collect();
+            if contributing_fields.is_empty() {
+                contributing_fields = col_fields
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .filter(|field| !field.data_type().is_null())
+                    .collect();
+            }
             let Some((first_field, rest_fields)) = contributing_fields.split_first() else {
                 continue;
             };
@@ -256,12 +263,7 @@ impl PlanResolver<'_> {
                 rest_fields
                     .iter()
                     .try_fold(first_field.data_type().clone(), |acc, next| {
-                        set_operation_coercion(
-                            &acc,
-                            next.data_type(),
-                            self.config.ansi_mode,
-                            &session_timezone,
-                        )
+                        values_coercion(&acc, next.data_type(), &session_timezone)
                     })
             }) else {
                 continue;
@@ -276,6 +278,26 @@ impl PlanResolver<'_> {
             apply_values_column_coercion(values, col_idx, &col_fields, &unified_field);
         }
         Ok(())
+    }
+}
+
+fn contains_map_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Map(..) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::RunEndEncoded(_, field) => contains_map_type(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_map_type(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_map_type(field.data_type())),
+        DataType::Dictionary(_, value_type) => contains_map_type(value_type),
+        _ => false,
     }
 }
 

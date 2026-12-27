@@ -14,7 +14,8 @@ use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerce_nested_type,
-    coerced_type_field, field_with_type_metadata, fields_have_same_logical_type,
+    coerced_type_field, data_type_contains_time, field_with_type_metadata,
+    fields_have_same_logical_type,
 };
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
@@ -722,25 +723,6 @@ fn coerce_case_result_values(
         Ok(cast_with_type_metadata(case_expr, &coerced_target))
     } else {
         Ok(case_expr)
-    }
-}
-
-fn data_type_contains_time(data_type: &DataType) -> bool {
-    match unwrap_dictionary_and_ree(data_type) {
-        DataType::Time32(_) | DataType::Time64(_) => true,
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _) => data_type_contains_time(f.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|f| data_type_contains_time(f.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| data_type_contains_time(f.data_type())),
-        _ => false,
     }
 }
 

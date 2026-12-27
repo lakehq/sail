@@ -14,6 +14,9 @@ use datafusion_functions_nested::expr_fn::array_length;
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, field_with_type_metadata,
+};
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::collection::element::{array_element, map_element};
@@ -419,16 +422,27 @@ impl PlanResolver<'_> {
                             " elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.",
                         ),
                     ]);
-                    let error = cast(
-                        ScalarUDF::from(RaiseError::new()).call(vec![message]),
-                        field.data_type().clone(),
-                    );
+                    let target_field = field_with_type_metadata("cast", field.as_ref(), true);
+                    let has_top_level_meta = TYPE_METADATA_KEYS
+                        .iter()
+                        .any(|&key| target_field.metadata().contains_key(key));
+                    let raise_expr = ScalarUDF::from(RaiseError::new()).call(vec![message]);
+                    let error = if has_top_level_meta {
+                        cast_with_type_metadata(raise_expr, &target_field)
+                    } else {
+                        cast(raise_expr, field.data_type().clone())
+                    };
                     let out_of_bounds = match index {
                         Some(index) if index < 0 => expr.is_not_null(),
                         Some(index) => expr.is_not_null().and(length.lt_eq(lit(index))),
                         None => lit(false),
                     };
-                    when(out_of_bounds, error).otherwise(element)?
+                    let case_expr = when(out_of_bounds, error).otherwise(element)?;
+                    if has_top_level_meta {
+                        cast_with_type_metadata(case_expr, &target_field)
+                    } else {
+                        case_expr
+                    }
                 } else {
                     element
                 }

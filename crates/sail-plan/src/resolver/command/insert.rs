@@ -20,7 +20,9 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
-use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
+use sail_data_source::listing::{
+    cast_catalog_partition_value_for_field, cast_interval_partition_value,
+};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
 
@@ -397,7 +399,12 @@ impl PlanResolver<'_> {
             (ty, ScalarValue::Utf8(Some(text)))
                 if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
             {
-                cast_catalog_partition_value(text, ty, !legacy, &self.config.session_timezone)?
+                cast_catalog_partition_value_for_field(
+                    text,
+                    field,
+                    !legacy,
+                    &self.config.session_timezone,
+                )?
             }
             (
                 DataType::Interval(IntervalUnit::YearMonth)

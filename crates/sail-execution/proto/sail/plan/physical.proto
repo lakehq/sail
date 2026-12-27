@@ -381,6 +381,8 @@ message ExtendedScalarUdf {
     SparkToJsonUdf spark_to_json = 44;
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
+    MetadataPreservingUdf metadata_preserving = 47;
+    PreserveTypeMetadataUdf preserve_type_metadata = 48;
     TimeTruncateUdf time_truncate = 61;
   }
 }
@@ -671,6 +673,30 @@ message ExtendedWindowUdf {
 }
 
 message StandardUdwf {}
+
+enum MetadataPreservingShape {
+  METADATA_PRESERVING_SHAPE_UNSPECIFIED = 0;
+  METADATA_PRESERVING_SHAPE_DIRECT_FIRST = 1;
+  METADATA_PRESERVING_SHAPE_LIST_ELEM_EXTRACT = 2;
+  METADATA_PRESERVING_SHAPE_LIST_PRESERVE_FIRST = 3;
+  METADATA_PRESERVING_SHAPE_LIST_APPEND_ELEM = 4;
+  METADATA_PRESERVING_SHAPE_LIST_PREPEND_ELEM = 5;
+  METADATA_PRESERVING_SHAPE_LIST_WRAP_FIRST_ELEM = 6;
+  METADATA_PRESERVING_SHAPE_LIST_MERGE_ALL = 7;
+  METADATA_PRESERVING_SHAPE_FLATTEN_LIST = 8;
+  METADATA_PRESERVING_SHAPE_MAP_KEYS = 9;
+  METADATA_PRESERVING_SHAPE_MAP_VALUES = 10;
+}
+
+message MetadataPreservingUdf {
+  string inner_name = 1;
+  bytes inner_buf = 2;
+  MetadataPreservingShape shape = 3;
+}
+
+message PreserveTypeMetadataUdf {
+  map<string, string> metadata = 1;
+}
 
 message SparkFirstLastValueUdwf {
   bool first = 1;

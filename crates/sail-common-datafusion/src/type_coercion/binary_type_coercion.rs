@@ -985,6 +985,42 @@ pub fn set_operation_coercion(
     }
 }
 
+/// Spark inline-table (`VALUES`) column type unification (`TypeCoercion.findWiderTypeWithoutStringPromotion`).
+/// Widens compatible temporal, interval, numeric, and container types (`DATE` + `TIMESTAMP_NTZ` / `TIMESTAMP`,
+/// `TIME(p1)` + `TIME(p2)`, `NULL` + temporal, empty `map()` + `MAP<...>`) without promoting strings
+/// against non-string types.
+pub fn values_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    session_timezone: &str,
+) -> Option<DataType> {
+    use DataType::*;
+
+    let lhs_leaf = crate::data_type::unwrap_dictionary_and_ree(lhs_type);
+    let rhs_leaf = crate::data_type::unwrap_dictionary_and_ree(rhs_type);
+    if (lhs_leaf.is_string() && !rhs_leaf.is_string() && !rhs_leaf.is_null())
+        || (rhs_leaf.is_string() && !lhs_leaf.is_string() && !lhs_leaf.is_null())
+    {
+        return None;
+    }
+    match (lhs_type, rhs_type) {
+        (Date32 | Date64, Timestamp(_, timezone)) | (Timestamp(_, timezone), Date32 | Date64) => {
+            Some(Timestamp(
+                Microsecond,
+                timezone.as_ref().map(|_| session_timezone.into()),
+            ))
+        }
+        (Timestamp(u1, Some(_)), Timestamp(u2, None))
+        | (Timestamp(u1, None), Timestamp(u2, Some(_))) => Some(Timestamp(
+            timeunit_coercion(u1, u2),
+            Some(session_timezone.into()),
+        )),
+        _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
+            values_coercion(left, right, session_timezone)
+        }),
+    }
+}
+
 fn type_union_coercion_inner<F>(
     lhs_type: &DataType,
     rhs_type: &DataType,
@@ -2212,7 +2248,7 @@ fn time_type_for_unit(unit: TimeUnit) -> DataType {
     }
 }
 
-pub(crate) fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+pub fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::{Time32, Time64};
 
     match (lhs_type, rhs_type) {
