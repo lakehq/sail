@@ -45,7 +45,7 @@ pub use crate::transaction::conflict_checker::CommitReadScope;
 pub(crate) use crate::transaction::conflict_checker::{
     PreparedConflictChecker, WinningCommitSummary, effective_isolation_level,
 };
-pub(crate) use crate::transaction::partition_predicate::extract_add_partition_key;
+pub(crate) use crate::transaction::partition_predicate::extract_add_partition_key_in_tz;
 
 pub(crate) mod clustering;
 mod conflict_checker;

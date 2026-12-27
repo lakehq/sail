@@ -8,6 +8,7 @@
 use chrono::DateTime;
 use object_store::ObjectMeta;
 use object_store::path::Path;
+use sail_common::datetime::timezone::SparkTimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::parse_commit_version;
@@ -152,6 +153,10 @@ pub struct DeltaSnapshotConfig {
     pub log_batch_size: usize,
     /// Catalog-ratified commits for a catalog-managed Delta snapshot.
     pub catalog_managed_commits: Option<CatalogManagedCommitSet>,
+    /// Session time zone used when parsing legacy zoneless Delta `TIMESTAMP` partition values
+    /// and zoneless JSON statistics (matching Delta Lake `DeltaFileProviderUtils.scala` and
+    /// `PartitionUtils.scala`).
+    pub session_tz: SparkTimeZone,
 }
 
 impl Default for DeltaSnapshotConfig {
@@ -162,6 +167,7 @@ impl Default for DeltaSnapshotConfig {
             log_buffer_size: default_parallelism() * 4,
             log_batch_size: 1024,
             catalog_managed_commits: None,
+            session_tz: SparkTimeZone::UTC,
         }
     }
 }

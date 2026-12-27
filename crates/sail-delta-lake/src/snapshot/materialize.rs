@@ -11,30 +11,39 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::scalar::ScalarValue;
+use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::DeltaSnapshot;
-use crate::conversion::parse_optional_partition_value;
+use crate::conversion::parse_optional_partition_value_in_tz;
 use crate::spec::fields::{
     FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED,
 };
 use crate::spec::{
     Add, ColumnMappingMode, ColumnName, DataType, DeltaError as DeltaTableError, DeltaResult,
-    StructField, StructType, TableProperties, clustering_columns, parse_stats_json_array,
+    StructField, StructType, TableProperties, clustering_columns, parse_stats_json_array_in_tz,
     stats_schema,
 };
 
 impl DeltaSnapshot {
     pub(crate) fn build_files_batch_from_adds(&self, adds: &[Add]) -> DeltaResult<RecordBatch> {
+        self.build_files_batch_with_tz_dependency(adds)
+            .map(|(batch, _)| batch)
+    }
+
+    fn build_files_batch_with_tz_dependency(
+        &self,
+        adds: &[Add],
+    ) -> DeltaResult<(RecordBatch, bool)> {
         let raw = encode_snapshot_add_rows(adds)?;
         parse_scan_row_columns(raw, self)
     }
 
-    pub(super) fn build_active_files_batch(&self) -> DeltaResult<RecordBatch> {
-        self.build_files_batch_from_adds(self.adds())
+    pub(super) fn build_active_files_batch(&self) -> DeltaResult<(RecordBatch, bool)> {
+        self.build_files_batch_with_tz_dependency(self.adds())
     }
 
-    pub(super) fn build_empty_files_batch(&self) -> DeltaResult<RecordBatch> {
-        self.build_files_batch_from_adds(&[])
+    pub(super) fn build_empty_files_batch(&self) -> DeltaResult<(RecordBatch, bool)> {
+        self.build_files_batch_with_tz_dependency(&[])
     }
 }
 
@@ -99,7 +108,10 @@ pub(crate) fn partition_struct_type(
     Ok(Some(StructType::try_new(fields)?))
 }
 
-fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaResult<RecordBatch> {
+fn parse_scan_row_columns(
+    raw: RecordBatch,
+    snapshot: &DeltaSnapshot,
+) -> DeltaResult<(RecordBatch, bool)> {
     let mut fields = raw.schema().fields().to_vec();
     let mut columns = raw.columns().to_vec();
     let mode = snapshot.effective_column_mapping_mode();
@@ -110,6 +122,8 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
     } else {
         None
     };
+    let session_tz = snapshot.session_tz();
+    let mut used_session_tz = snapshot.has_ltz_partition_column();
 
     if let Some((stats_idx, _)) = stats_col
         && let Some(table_schema) = table_schema.as_ref()
@@ -131,7 +145,10 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
             .ok_or_else(|| {
                 DeltaTableError::schema("expected Utf8 stats column when parsing stats".to_string())
             })?;
-        let stats_array = Arc::new(parse_stats_json_array(stats_json, &arrow_stats_schema)?);
+        let (parsed_stats, stats_used_tz) =
+            parse_stats_json_array_in_tz(stats_json, &arrow_stats_schema, &session_tz)?;
+        used_session_tz |= stats_used_tz;
+        let stats_array = Arc::new(parsed_stats);
         fields.push(Arc::new(Field::new(
             FIELD_NAME_STATS_PARSED,
             stats_array.data_type().to_owned(),
@@ -143,8 +160,13 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
     if let Some(table_schema) = table_schema.as_ref()
         && let Some(partition_schema) = partition_struct_type(table_schema, partition_columns)?
     {
-        let partition_array =
-            parse_partition_values_array(&raw, &partition_schema, "partitionValues", mode)?;
+        let partition_array = parse_partition_values_array_in_tz(
+            &raw,
+            &partition_schema,
+            "partitionValues",
+            mode,
+            &session_tz,
+        )?;
         fields.push(Arc::new(Field::new(
             FIELD_NAME_PARTITION_VALUES_PARSED,
             partition_array.data_type().to_owned(),
@@ -153,10 +175,10 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
         columns.push(Arc::new(partition_array));
     }
 
-    Ok(RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(fields)),
-        columns,
-    )?)
+    Ok((
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?,
+        used_session_tz,
+    ))
 }
 
 pub(crate) fn parse_partition_values_array(
@@ -164,6 +186,22 @@ pub(crate) fn parse_partition_values_array(
     partition_schema: &StructType,
     path: &str,
     column_mapping_mode: ColumnMappingMode,
+) -> DeltaResult<StructArray> {
+    parse_partition_values_array_in_tz(
+        batch,
+        partition_schema,
+        path,
+        column_mapping_mode,
+        &SparkTimeZone::UTC,
+    )
+}
+
+pub(crate) fn parse_partition_values_array_in_tz(
+    batch: &RecordBatch,
+    partition_schema: &StructType,
+    path: &str,
+    column_mapping_mode: ColumnMappingMode,
+    session_tz: &SparkTimeZone,
 ) -> DeltaResult<StructArray> {
     let partitions = map_array_from_path(batch, path)?;
     let num_rows = partitions.len();
@@ -228,9 +266,10 @@ pub(crate) fn parse_partition_values_array(
             let scalar_values: Vec<ScalarValue> = raw_values
                 .iter()
                 .map(|value| {
-                    parse_optional_partition_value(value.as_deref(), arrow_dt).map_err(|e| {
-                        DeltaTableError::generic(format!("partition value parse error: {e}"))
-                    })
+                    parse_optional_partition_value_in_tz(value.as_deref(), arrow_dt, session_tz)
+                        .map_err(|e| {
+                            DeltaTableError::generic(format!("partition value parse error: {e}"))
+                        })
                 })
                 .collect::<DeltaResult<Vec<_>>>()?;
             let array = if scalar_values.is_empty() {

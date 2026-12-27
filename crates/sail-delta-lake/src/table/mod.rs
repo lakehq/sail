@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use chrono::{DateTime, Utc};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::SessionConfig;
@@ -18,6 +18,8 @@ use datafusion_common::{DataFusionError, Result};
 use object_store::{ObjectMeta, ObjectStore};
 use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::manager::CatalogManager;
+use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
 };
@@ -28,6 +30,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceMetadata;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use url::Url;
 
 use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
@@ -498,14 +501,14 @@ pub(crate) async fn delta_table_properties(
 fn delta_read_snapshot_config(
     metadata_only: bool,
     options: &DeltaReadOptions,
+    session_tz: SparkTimeZone,
 ) -> DeltaSnapshotConfig {
-    if metadata_only || options.metadata_as_data_read || options.read_change_feed {
-        DeltaSnapshotConfig {
-            require_files: false,
-            ..Default::default()
-        }
-    } else {
-        Default::default()
+    DeltaSnapshotConfig {
+        require_files: !(metadata_only
+            || options.metadata_as_data_read
+            || options.read_change_feed),
+        session_tz,
+        ..Default::default()
     }
 }
 
@@ -1037,7 +1040,7 @@ where
         catalog_table,
     )
     .await?;
-    let mut table = DeltaTable::new(log_store, config);
+    let mut table = DeltaTable::new(log_store, snapshot.load_config().clone());
     table.state = Some(snapshot);
     Ok(table)
 }
@@ -1478,7 +1481,8 @@ pub(crate) async fn load_delta_read_state(
         create_logstore_with_object_store(object_store, table_url.clone(), storage_config)?;
 
     let catalog_managed = resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some();
-    let mut table_config = delta_read_snapshot_config(metadata_only, &options);
+    let session_tz = session_spark_time_zone(ctx.config_options());
+    let mut table_config = delta_read_snapshot_config(metadata_only, &options, session_tz);
     let require_files = table_config.require_files;
 
     // The reads of a table in a statement read the snapshot that the first of them read,
@@ -1499,7 +1503,7 @@ pub(crate) async fn load_delta_read_state(
             if (pinned.load_config().require_files || !require_files)
                 && (metadata_only || pinned.has_authoritative_header()) =>
         {
-            pinned
+            pinned.with_session_tz(session_tz)
         }
         Some(pinned) => {
             // The read loads the files of the version that the statement read, reusing the
@@ -1857,7 +1861,7 @@ async fn load_table_as_of_timestamp(
     original_require_files: bool,
     authoritative: bool,
 ) -> Result<()> {
-    let datetime = parse_timestamp_as_of(timestamp)?;
+    let datetime = parse_timestamp_as_of_in_tz(timestamp, &table.config.session_tz)?;
     let (target_version, _) = find_commit_for_timestamp(table, datetime)
         .await
         .map_err(|e| {
@@ -2114,37 +2118,36 @@ pub(crate) fn earliest_searchable_version(
     Some(earliest)
 }
 
-pub(crate) fn parse_timestamp_as_of(timestamp: &str) -> DeltaResult<DateTime<Utc>> {
-    let rfc3339_result = DateTime::parse_from_rfc3339(timestamp);
-    if let Ok(datetime) = rfc3339_result {
+pub(crate) fn parse_timestamp_as_of_in_tz(
+    timestamp: &str,
+    session_tz: &SparkTimeZone,
+) -> DeltaResult<DateTime<Utc>> {
+    if let Ok(datetime) = DateTime::parse_from_rfc3339(timestamp) {
         return Ok(datetime.with_timezone(&Utc));
     }
 
-    let mut last_error = rfc3339_result
-        .err()
-        .map(|e| format!("RFC3339 parsing error: {e}"));
+    let micros = parse_iso_timestamp_ticks(
+        timestamp,
+        TimeUnit::Microsecond,
+        true,
+        session_tz,
+        TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            allow_just_time: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| {
+        DeltaTableError::generic(format!(
+            "Invalid timestamp string: {timestamp}. Supported formats are: RFC3339 (e.g. '2024-01-02T03:04:05Z'), '%Y-%m-%d %H:%M:%S%.f', '%Y-%m-%dT%H:%M:%S%.f', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'."
+        ))
+    })?;
 
-    for format in [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-    ] {
-        match NaiveDateTime::parse_from_str(timestamp, format) {
-            Ok(naive) => return Ok(Utc.from_utc_datetime(&naive)),
-            Err(e) => {
-                last_error = Some(format!("Failed to parse with format '{format}': {e}"));
-            }
-        }
-    }
-
-    let detail = last_error
-        .map(|e| format!(" Details: {e}"))
-        .unwrap_or_default();
-
-    Err(DeltaTableError::generic(format!(
-        "Invalid timestamp string: {timestamp}. Supported formats are: RFC3339 (e.g. '2024-01-02T03:04:05Z'), '%Y-%m-%d %H:%M:%S%.f', '%Y-%m-%dT%H:%M:%S%.f', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'.{detail}",
-    )))
+    DateTime::from_timestamp_micros(micros).ok_or_else(|| {
+        DeltaTableError::generic(format!(
+            "Timestamp out of range for time travel: {timestamp}"
+        ))
+    })
 }
 
 #[cfg(test)]

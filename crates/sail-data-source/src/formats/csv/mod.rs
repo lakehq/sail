@@ -15,12 +15,12 @@ mod decoder;
 mod options;
 mod projected;
 mod read;
-mod source;
-mod write;
+pub mod source;
+pub mod write;
 
 pub use read::CsvReadFormat;
 pub use source::CsvSource;
-pub use write::CsvWriteFormat;
+pub use write::{CsvWriteFormat, SparkCsvSink};
 
 pub type CsvDataSource = ListingDataSource<CsvFormatFactory>;
 
@@ -96,11 +96,13 @@ impl FormatFactory for CsvFormatFactory {
 
     fn read(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Read> {
         let options = CsvReadOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
+        options.temporal_options().validate_time_zone()?;
         Ok(CsvReadFormat { options })
     }
 
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = CsvWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
+        options.temporal_options().validate_time_zone()?;
         Ok(CsvWriteFormat { options })
     }
 

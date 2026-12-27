@@ -38,7 +38,7 @@ use crate::physical::scan_planner::{align_delta_scan_output, build_eager_adds_in
 use crate::physical_plan::DeltaScanByAddsExec;
 use crate::schema::{get_physical_schema, make_physical_arrow_schema};
 use crate::spec::{Action, Add, ColumnMappingMode, Metadata, Remove, StructType, commit_path};
-use crate::table::{DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
+use crate::table::{DeltaSnapshot, DeltaTable, parse_timestamp_as_of_in_tz};
 
 pub(crate) const CHANGE_TYPE_COLUMN: &str = "_change_type";
 
@@ -235,15 +235,16 @@ impl ChangeDataFeedSource {
         if options.ending_version.is_some() && options.ending_timestamp.is_some() {
             return plan_err!("Specify only one of endingVersion and endingTimestamp");
         }
+        let session_tz = snapshot.session_tz();
         let starting_timestamp = options
             .starting_timestamp
             .as_deref()
-            .map(parse_timestamp_as_of)
+            .map(|ts| parse_timestamp_as_of_in_tz(ts, &session_tz))
             .transpose()?;
         let ending_timestamp = options
             .ending_timestamp
             .as_deref()
-            .map(parse_timestamp_as_of)
+            .map(|ts| parse_timestamp_as_of_in_tz(ts, &session_tz))
             .transpose()?;
         if let (Some(start), Some(end)) = (starting_timestamp, ending_timestamp)
             && start > end

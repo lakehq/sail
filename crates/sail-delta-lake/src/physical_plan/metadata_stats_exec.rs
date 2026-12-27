@@ -20,13 +20,15 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::TryStreamExt;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::datasource::pruning::widen_timestamp_max_stat;
 use crate::schema::type_widening::is_supported_type_change;
 use crate::spec::fields::{
     FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES,
 };
-use crate::spec::{DataType as DeltaDataType, parse_stats_json_array};
+use crate::spec::{DataType as DeltaDataType, parse_stats_json_array_in_tz};
 
 /// The column name used by the replay pipeline for the raw JSON stats string.
 const REPLAY_STATS_JSON_COLUMN: &str = "stats_json";
@@ -105,7 +107,11 @@ impl DeltaMetadataStatsExec {
             .unwrap_or_default()
     }
 
-    fn parse_stats_array(&self, batch: &RecordBatch) -> Result<ArrayRef> {
+    fn parse_stats_array(
+        &self,
+        batch: &RecordBatch,
+        session_tz: &SparkTimeZone,
+    ) -> Result<ArrayRef> {
         // Priority 1: if the batch already has a typed `stats_parsed` struct column
         // (e.g. read from a checkpoint that persists stats in struct form), normalize it.
         // TODO: The log scan does not feed `stats_parsed` into this path yet. If it ever does, it
@@ -148,8 +154,9 @@ impl DeltaMetadataStatsExec {
                 )
             })?;
 
-        let stats_array: ArrayRef =
-            Arc::new(parse_stats_json_array(stats_json, &self.stats_schema)?);
+        let (parsed_stats, _) =
+            parse_stats_json_array_in_tz(stats_json, &self.stats_schema, session_tz)?;
+        let stats_array: ArrayRef = Arc::new(parsed_stats);
         Ok(widen_timestamp_max_values(stats_array))
     }
 }
@@ -300,6 +307,7 @@ impl ExecutionPlan for DeltaMetadataStatsExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = Arc::clone(&self.output_schema);
+        let session_tz = session_spark_time_zone(context.session_config().options());
         let input_stream = self.input.execute(partition, context)?;
         let exec = self.clone();
         let stream_schema = Arc::clone(&schema);
@@ -312,7 +320,7 @@ impl ExecutionPlan for DeltaMetadataStatsExec {
                     return Ok(None);
                 }
 
-                let stats_array = exec.parse_stats_array(&batch)?;
+                let stats_array = exec.parse_stats_array(&batch, &session_tz)?;
                 let batch_schema = batch.schema();
                 let mut columns = Vec::with_capacity(stream_schema.fields().len());
                 let mut stats_column_inserted = false;
