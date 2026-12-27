@@ -181,6 +181,7 @@ use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
 use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_function::aggregate::tuple_sketch::{TupleIntersectionAgg, TupleSketchAgg, TupleUnionAgg};
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::scalar::array::array_compact::ArrayCompact;
@@ -271,6 +272,7 @@ use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use sail_function::scalar::misc::theta_sketch::{
     ThetaDifference, ThetaIntersection, ThetaSketchEstimate, ThetaUnion,
 };
+use sail_function::scalar::misc::tuple_sketch::TupleSketchScalar;
 use sail_function::scalar::misc::uuid::Uuid;
 use sail_function::scalar::misc::version::Version;
 use sail_function::scalar::mixed_numeric::MixedNumeric;
@@ -329,6 +331,7 @@ use sail_function::scalar::xml::schema_of_xml::SchemaOfXml;
 use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
+use sail_function::sketch::SummaryKind;
 use sail_function::window::{FirstLastValue, FirstLastValueKind, Ntile};
 use sail_iceberg::datasource::iceberg_schema_evolution_adapter;
 use sail_iceberg::datasource::imported_source::IcebergImportedFileSource;
@@ -5183,6 +5186,29 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "theta_intersection" => Ok(Arc::new(ScalarUDF::from(ThetaIntersection::new()))),
             "theta_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(ThetaSketchEstimate::new()))),
             "theta_union" => Ok(Arc::new(ScalarUDF::from(ThetaUnion::new()))),
+            "tuple_sketch_estimate_double"
+            | "tuple_sketch_estimate_integer"
+            | "tuple_sketch_summary_double"
+            | "tuple_sketch_summary_integer"
+            | "tuple_sketch_theta_double"
+            | "tuple_sketch_theta_integer"
+            | "tuple_union_theta_double"
+            | "tuple_union_theta_integer"
+            | "tuple_union_double"
+            | "tuple_union_integer"
+            | "tuple_intersection_theta_double"
+            | "tuple_intersection_theta_integer"
+            | "tuple_intersection_double"
+            | "tuple_intersection_integer"
+            | "tuple_difference_theta_double"
+            | "tuple_difference_theta_integer"
+            | "tuple_difference_double"
+            | "tuple_difference_integer" => {
+                let udf = TupleSketchScalar::from_name(name).ok_or_else(|| {
+                    plan_datafusion_err!("could not find scalar function: {name}")
+                })?;
+                Ok(Arc::new(ScalarUDF::from(udf)))
+            }
             "spark_sha1" | "sha" | "sha1" => Ok(Arc::new(ScalarUDF::from(SparkSha1::new()))),
             "crc32" => Ok(Arc::new(ScalarUDF::from(SparkCrc32::new()))),
             "overlay" => Ok(Arc::new(ScalarUDF::from(OverlayFunc::new()))),
@@ -5454,6 +5480,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ThetaIntersection>()
             || node_inner.is::<ThetaSketchEstimate>()
             || node_inner.is::<ThetaUnion>()
+            || node_inner.is::<TupleSketchScalar>()
             || node_inner.is::<Unbase64>()
             || node_inner.is::<Uniform>()
             || node_inner.is::<UnHex>()
@@ -5847,6 +5874,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 }
                 "theta_sketch_agg" => Ok(Arc::new(AggregateUDF::from(ThetaSketchAgg::new()))),
                 "theta_union_agg" => Ok(Arc::new(AggregateUDF::from(ThetaUnionAgg::new()))),
+                "tuple_sketch_agg_double" => Ok(Arc::new(AggregateUDF::from(TupleSketchAgg::new(
+                    SummaryKind::Double,
+                )))),
+                "tuple_sketch_agg_integer" => Ok(Arc::new(AggregateUDF::from(
+                    TupleSketchAgg::new(SummaryKind::Integer),
+                ))),
+                "tuple_union_agg_double" => Ok(Arc::new(AggregateUDF::from(TupleUnionAgg::new(
+                    SummaryKind::Double,
+                )))),
+                "tuple_union_agg_integer" => Ok(Arc::new(AggregateUDF::from(TupleUnionAgg::new(
+                    SummaryKind::Integer,
+                )))),
+                "tuple_intersection_agg_double" => Ok(Arc::new(AggregateUDF::from(
+                    TupleIntersectionAgg::new(SummaryKind::Double),
+                ))),
+                "tuple_intersection_agg_integer" => Ok(Arc::new(AggregateUDF::from(
+                    TupleIntersectionAgg::new(SummaryKind::Integer),
+                ))),
                 "try_avg" => Ok(Arc::new(AggregateUDF::from(TryAvg::new()))),
                 "try_sum" => Ok(Arc::new(AggregateUDF::from(SparkTrySum::new()))),
                 "vector_avg" => Ok(Arc::new(AggregateUDF::from(VectorAvg::new()))),
@@ -6017,6 +6062,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<ThetaIntersectionAgg>()
             || node.inner().is::<ThetaSketchAgg>()
             || node.inner().is::<ThetaUnionAgg>()
+            || node.inner().is::<TupleSketchAgg>()
+            || node.inner().is::<TupleUnionAgg>()
+            || node.inner().is::<TupleIntersectionAgg>()
             || node.inner().is::<TryAvg>()
             || node.inner().is::<SparkTrySum>()
             || node.inner().is::<VectorAvg>()

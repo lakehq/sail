@@ -565,7 +565,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -587,7 +587,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -609,7 +609,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -631,7 +631,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -653,7 +653,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -675,7 +675,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -697,7 +697,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -719,7 +719,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -741,7 +741,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -763,7 +763,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -785,7 +785,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -807,7 +807,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -829,7 +829,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -851,7 +851,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -873,7 +873,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -895,7 +895,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -917,7 +917,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -939,7 +939,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     }
   ]

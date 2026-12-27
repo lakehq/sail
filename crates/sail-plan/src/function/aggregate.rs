@@ -45,12 +45,14 @@ use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
 use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_function::aggregate::tuple_sketch::{TupleIntersectionAgg, TupleSketchAgg, TupleUnionAgg};
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+use sail_function::sketch::SummaryKind;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
@@ -1147,27 +1149,39 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("sum", F::custom(spark_sum)),
         (
             "tuple_intersection_agg_double",
-            F::unknown("tuple_intersection_agg_double"),
+            F::default(|| {
+                Arc::new(AggregateUDF::from(TupleIntersectionAgg::new(
+                    SummaryKind::Double,
+                )))
+            }),
         ),
         (
             "tuple_intersection_agg_integer",
-            F::unknown("tuple_intersection_agg_integer"),
+            F::default(|| {
+                Arc::new(AggregateUDF::from(TupleIntersectionAgg::new(
+                    SummaryKind::Integer,
+                )))
+            }),
         ),
         (
             "tuple_sketch_agg_double",
-            F::unknown("tuple_sketch_agg_double"),
+            F::default(|| Arc::new(AggregateUDF::from(TupleSketchAgg::new(SummaryKind::Double)))),
         ),
         (
             "tuple_sketch_agg_integer",
-            F::unknown("tuple_sketch_agg_integer"),
+            F::default(|| {
+                Arc::new(AggregateUDF::from(TupleSketchAgg::new(
+                    SummaryKind::Integer,
+                )))
+            }),
         ),
         (
             "tuple_union_agg_double",
-            F::unknown("tuple_union_agg_double"),
+            F::default(|| Arc::new(AggregateUDF::from(TupleUnionAgg::new(SummaryKind::Double)))),
         ),
         (
             "tuple_union_agg_integer",
-            F::unknown("tuple_union_agg_integer"),
+            F::default(|| Arc::new(AggregateUDF::from(TupleUnionAgg::new(SummaryKind::Integer)))),
         ),
         ("try_avg", F::custom(try_avg)),
         ("try_sum", F::custom(try_sum)),

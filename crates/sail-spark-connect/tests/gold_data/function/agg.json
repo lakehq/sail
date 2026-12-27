@@ -4443,7 +4443,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -4465,7 +4465,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_intersection_agg_double"
+        "failure": "error in DataFusion: Execution error: tuple_intersection_agg_double cannot produce a result without any non-null input sketches"
       }
     },
     {
@@ -4487,7 +4487,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -4509,7 +4509,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_double"
+        "success": "ok"
       }
     },
     {
@@ -4531,7 +4531,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -4553,7 +4553,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_intersection_agg_integer"
+        "failure": "error in DataFusion: Execution error: tuple_intersection_agg_integer cannot produce a result without any non-null input sketches"
       }
     },
     {
@@ -4575,7 +4575,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
@@ -4597,7 +4597,7 @@
         }
       },
       "output": {
-        "failure": "not implemented: function: tuple_sketch_agg_integer"
+        "success": "ok"
       }
     },
     {
