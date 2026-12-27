@@ -5099,7 +5099,7 @@ async fn resolve_effective_overwrite_mode(
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
         if is_volatile {
             return Err(DataFusionError::Plan(
-                "Non-deterministic expressions are not allowed in overwrite condition".to_string(),
+                "Non-deterministic expressions are not allowed in OVERWRITE conditions".to_string(),
             ));
         }
         return Ok((
@@ -5130,7 +5130,8 @@ async fn resolve_effective_overwrite_mode(
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             if is_volatile {
                 return Err(DataFusionError::Plan(
-                    "Non-deterministic expressions are not allowed in replaceWhere".to_string(),
+                    "Non-deterministic expressions are not allowed in OVERWRITE conditions"
+                        .to_string(),
                 ));
             }
             return Ok((

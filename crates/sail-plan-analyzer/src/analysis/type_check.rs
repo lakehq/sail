@@ -46,10 +46,12 @@ fn run_propagate_pass(
     int32_type: DataTypeId,
     int64_type: DataTypeId,
     utf8_type: DataTypeId,
+    null_type: DataTypeId,
     default_name: SymbolId,
 ) -> PlanResult<(PlanGraph, bool)> {
     let mut known_lambda_params = collect_known_lambda_params(&graph);
-    let inferred = infer_lambda_parameter_fields(&mut graph, int32_type, &mut known_lambda_params);
+    let inferred =
+        infer_lambda_parameter_fields(&mut graph, int32_type, null_type, &mut known_lambda_params);
     let rel_count = graph.relations().len();
     let known_attributes = collect_known_attributes(&graph);
     let mut rewriter = TypeCheckRelationRewriter {
@@ -216,6 +218,7 @@ impl PropagateTypes {
         let int32_type = graph.add_data_type(DataType::Int32)?;
         let int64_type = graph.add_data_type(DataType::Int64)?;
         let utf8_type = graph.add_data_type(DataType::Utf8)?;
+        let null_type = graph.add_data_type(DataType::Null)?;
         let default_name = graph.intern_symbol("expression")?;
         let (mut graph, _) = run_propagate_pass(
             graph,
@@ -223,6 +226,7 @@ impl PropagateTypes {
             int32_type,
             int64_type,
             utf8_type,
+            null_type,
             default_name,
         )?;
         let max_lambda_rounds = graph.expressions().len() + 1;
@@ -230,8 +234,12 @@ impl PropagateTypes {
         while lambda_round < max_lambda_rounds {
             lambda_round += 1;
             let mut probe_lambdas = collect_known_lambda_params(&graph);
-            let inferred =
-                infer_lambda_parameter_fields(&mut graph, int32_type, &mut probe_lambdas);
+            let inferred = infer_lambda_parameter_fields(
+                &mut graph,
+                int32_type,
+                null_type,
+                &mut probe_lambdas,
+            );
             if !inferred {
                 break;
             }
@@ -241,6 +249,7 @@ impl PropagateTypes {
                 int32_type,
                 int64_type,
                 utf8_type,
+                null_type,
                 default_name,
             )?;
             graph = next_graph;
@@ -622,9 +631,15 @@ impl CheckTypes {
         let int32_type = graph.add_data_type(DataType::Int32)?;
         let int64_type = graph.add_data_type(DataType::Int64)?;
         let utf8_type = graph.add_data_type(DataType::Utf8)?;
+        let null_type = graph.add_data_type(DataType::Null)?;
         let default_name = graph.intern_symbol("expression")?;
         let mut known_lambda_params = collect_known_lambda_params(&graph);
-        let _ = infer_lambda_parameter_fields(&mut graph, int32_type, &mut known_lambda_params);
+        let _ = infer_lambda_parameter_fields(
+            &mut graph,
+            int32_type,
+            null_type,
+            &mut known_lambda_params,
+        );
         let rel_count = graph.relations().len();
         let known_attributes = collect_known_attributes(&graph);
         let mut rewriter = TypeCheckRelationRewriter {
@@ -842,10 +857,25 @@ fn lambda_field_changed(
     }
 }
 
+fn select_lambda_param_field(
+    param_fields: &[Field],
+    index: usize,
+    null_type: DataTypeId,
+) -> Option<Field> {
+    if index < param_fields.len() {
+        Some(param_fields[index].clone())
+    } else if !param_fields.is_empty() {
+        Some(Field::new(param_fields[0].name, null_type, true))
+    } else {
+        None
+    }
+}
+
 fn apply_lambda_param_update(
     graph: &mut PlanGraph,
     lambda_expr_id: ExpressionId,
     param_fields: &[Field],
+    null_type: DataTypeId,
     known: &mut Vec<(LambdaId, Field)>,
 ) -> bool {
     let mut changed = false;
@@ -853,17 +883,18 @@ fn apply_lambda_param_update(
         && let ExpressionKind::Lambda(lambda) = &mut slot.kind
     {
         let mut p = 0;
-        while p < lambda.parameters.len() && p < param_fields.len() {
-            let mut f = param_fields[p].clone();
-            if let Some(&param_name) = lambda.parameters[p].name.last() {
-                f.name = param_name;
-            }
-            let field_changed =
-                lambda_field_changed(&lambda.parameters[p].field, f.data_type, f.nullable);
-            lambda.parameters[p].field = Deferred::Ready(f.clone());
-            upsert_known_lambda_param(known, lambda.parameters[p].id, f);
-            if field_changed {
-                changed = true;
+        while p < lambda.parameters.len() {
+            if let Some(mut f) = select_lambda_param_field(param_fields, p, null_type) {
+                if let Some(&param_name) = lambda.parameters[p].name.last() {
+                    f.name = param_name;
+                }
+                let field_changed =
+                    lambda_field_changed(&lambda.parameters[p].field, f.data_type, f.nullable);
+                lambda.parameters[p].field = Deferred::Ready(f.clone());
+                upsert_known_lambda_param(known, lambda.parameters[p].id, f);
+                if field_changed {
+                    changed = true;
+                }
             }
             p += 1;
         }
@@ -874,6 +905,7 @@ fn apply_lambda_param_update(
 fn infer_lambda_parameter_fields(
     graph: &mut PlanGraph,
     int32_type: DataTypeId,
+    null_type: DataTypeId,
     known: &mut Vec<(LambdaId, Field)>,
 ) -> bool {
     let mut updates: Vec<(ExpressionId, Vec<Field>)> = Vec::new();
@@ -889,7 +921,13 @@ fn infer_lambda_parameter_fields(
     let mut u = 0;
     while u < updates.len() {
         let (lambda_expr_id, param_fields) = &updates[u];
-        if apply_lambda_param_update(graph, *lambda_expr_id, param_fields.as_slice(), known) {
+        if apply_lambda_param_update(
+            graph,
+            *lambda_expr_id,
+            param_fields.as_slice(),
+            null_type,
+            known,
+        ) {
             changed = true;
         }
         u += 1;

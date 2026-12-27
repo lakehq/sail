@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow::array::Array;
 use datafusion_common::ScalarValue;
 use sail_plan_core::graph::{
     DataType, DataTypeId, Field, IntervalUnit, Metadata, MetadataEntry, PlanGraph, RelationSchema,
@@ -573,6 +574,61 @@ pub fn scalar_to_typed_value(
             days: v.days,
             nanoseconds: v.nanoseconds,
         },
+        ScalarValue::List(arr) => {
+            let elem_arr = arr.value(0);
+            let mut items = Vec::with_capacity(elem_arr.len());
+            for i in 0..elem_arr.len() {
+                let elem = ScalarValue::try_from_array(&elem_arr, i)?;
+                let tv = scalar_to_typed_value(symbols, data_types, values, &elem)?;
+                items.push(tv.value);
+            }
+            Value::List(items)
+        }
+        ScalarValue::LargeList(arr) => {
+            let elem_arr = arr.value(0);
+            let mut items = Vec::with_capacity(elem_arr.len());
+            for i in 0..elem_arr.len() {
+                let elem = ScalarValue::try_from_array(&elem_arr, i)?;
+                let tv = scalar_to_typed_value(symbols, data_types, values, &elem)?;
+                items.push(tv.value);
+            }
+            Value::List(items)
+        }
+        ScalarValue::FixedSizeList(arr) => {
+            let elem_arr = arr.value(0);
+            let mut items = Vec::with_capacity(elem_arr.len());
+            for i in 0..elem_arr.len() {
+                let elem = ScalarValue::try_from_array(&elem_arr, i)?;
+                let tv = scalar_to_typed_value(symbols, data_types, values, &elem)?;
+                items.push(tv.value);
+            }
+            Value::List(items)
+        }
+        ScalarValue::Struct(arr) => {
+            let mut fields = Vec::with_capacity(arr.num_columns());
+            for col in arr.columns() {
+                let elem = ScalarValue::try_from_array(col, 0)?;
+                let tv = scalar_to_typed_value(symbols, data_types, values, &elem)?;
+                fields.push(tv.value);
+            }
+            Value::Struct(fields)
+        }
+        ScalarValue::Map(arr) => {
+            let entries = arr.value(0);
+            let key_col = entries.column(0);
+            let val_col = entries.column(1);
+            let mut keys = Vec::with_capacity(entries.len());
+            let mut vals = Vec::with_capacity(entries.len());
+            for i in 0..entries.len() {
+                let k = ScalarValue::try_from_array(key_col, i)?;
+                let v = ScalarValue::try_from_array(val_col, i)?;
+                let k_tv = scalar_to_typed_value(symbols, data_types, values, &k)?;
+                let v_tv = scalar_to_typed_value(symbols, data_types, values, &v)?;
+                keys.push(k_tv.value);
+                vals.push(v_tv.value);
+            }
+            Value::Map { keys, values: vals }
+        }
         other => {
             return Err(PlanBackendError::Unsupported(format!(
                 "converting ScalarValue to portable TypedValue: {other:?}"
@@ -747,10 +803,199 @@ pub fn typed_value_to_scalar_from_tables(
                 )),
             }
         }
+        (Value::List(items), arrow_schema::DataType::List(item_field)) => {
+            let Some(DataType::List { item }) = data_types.get(typed_value.data_type.0 as usize)
+            else {
+                return Err(PlanBackendError::Admission(
+                    "mismatched list data type for list value".to_string(),
+                ));
+            };
+            let child_array = build_array_from_opt_values(
+                symbols,
+                data_types,
+                values,
+                items,
+                item.data_type,
+                item_field.data_type(),
+            )?;
+            let offsets = arrow::buffer::OffsetBuffer::from_lengths([items.len()]);
+            let list_array = arrow::array::ListArray::try_new(
+                Arc::clone(item_field),
+                offsets,
+                child_array,
+                None,
+            )?;
+            Ok(ScalarValue::List(Arc::new(list_array)))
+        }
+        (Value::List(items), arrow_schema::DataType::LargeList(item_field)) => {
+            let Some(DataType::LargeList { item }) =
+                data_types.get(typed_value.data_type.0 as usize)
+            else {
+                return Err(PlanBackendError::Admission(
+                    "mismatched large list data type for list value".to_string(),
+                ));
+            };
+            let child_array = build_array_from_opt_values(
+                symbols,
+                data_types,
+                values,
+                items,
+                item.data_type,
+                item_field.data_type(),
+            )?;
+            let offsets = arrow::buffer::OffsetBuffer::<i64>::from_lengths([items.len()]);
+            let list_array = arrow::array::LargeListArray::try_new(
+                Arc::clone(item_field),
+                offsets,
+                child_array,
+                None,
+            )?;
+            Ok(ScalarValue::LargeList(Arc::new(list_array)))
+        }
+        (Value::List(items), arrow_schema::DataType::FixedSizeList(item_field, size)) => {
+            let Some(DataType::FixedSizeList { item, .. }) =
+                data_types.get(typed_value.data_type.0 as usize)
+            else {
+                return Err(PlanBackendError::Admission(
+                    "mismatched fixed-size list data type for list value".to_string(),
+                ));
+            };
+            let child_array = build_array_from_opt_values(
+                symbols,
+                data_types,
+                values,
+                items,
+                item.data_type,
+                item_field.data_type(),
+            )?;
+            let list_array = arrow::array::FixedSizeListArray::try_new(
+                Arc::clone(item_field),
+                *size,
+                child_array,
+                None,
+            )?;
+            Ok(ScalarValue::FixedSizeList(Arc::new(list_array)))
+        }
+        (Value::Struct(field_vals), arrow_schema::DataType::Struct(arrow_fields)) => {
+            let Some(DataType::Struct { fields }) =
+                data_types.get(typed_value.data_type.0 as usize)
+            else {
+                return Err(PlanBackendError::Admission(
+                    "mismatched struct data type for struct value".to_string(),
+                ));
+            };
+            if field_vals.len() != fields.len() || field_vals.len() != arrow_fields.len() {
+                return Err(PlanBackendError::Admission(
+                    "struct literal field count mismatch".to_string(),
+                ));
+            }
+            if arrow_fields.is_empty() {
+                return Ok(ScalarValue::Struct(Arc::new(
+                    arrow::array::StructArray::new_empty_fields(1, None),
+                )));
+            }
+            let mut columns = Vec::with_capacity(field_vals.len());
+            for (val_opt, field) in field_vals.iter().zip(fields.iter()) {
+                let scalar = typed_value_to_scalar_from_tables(
+                    symbols,
+                    data_types,
+                    values,
+                    TypedValue {
+                        data_type: field.data_type,
+                        value: *val_opt,
+                    },
+                )?;
+                columns.push(scalar.to_array_of_size(1)?);
+            }
+            let struct_array =
+                arrow::array::StructArray::try_new(arrow_fields.clone(), columns, None)?;
+            Ok(ScalarValue::Struct(Arc::new(struct_array)))
+        }
+        (
+            Value::Map {
+                keys,
+                values: map_vals,
+            },
+            arrow_schema::DataType::Map(entries_field, ordered),
+        ) => {
+            let Some(DataType::Map { key, value, .. }) =
+                data_types.get(typed_value.data_type.0 as usize)
+            else {
+                return Err(PlanBackendError::Admission(
+                    "mismatched map data type for map value".to_string(),
+                ));
+            };
+            let arrow_schema::DataType::Struct(entry_fields) = entries_field.data_type() else {
+                return Err(PlanBackendError::Admission(
+                    "expected struct entries field in Arrow Map type".to_string(),
+                ));
+            };
+            if keys.len() != map_vals.len() || entry_fields.len() != 2 {
+                return Err(PlanBackendError::Admission(
+                    "invalid map literal entry layout".to_string(),
+                ));
+            }
+            let key_arr = build_array_from_opt_values(
+                symbols,
+                data_types,
+                values,
+                keys,
+                key.data_type,
+                entry_fields[0].data_type(),
+            )?;
+            let val_arr = build_array_from_opt_values(
+                symbols,
+                data_types,
+                values,
+                map_vals,
+                value.data_type,
+                entry_fields[1].data_type(),
+            )?;
+            let entries = arrow::array::StructArray::try_new(
+                entry_fields.clone(),
+                vec![key_arr, val_arr],
+                None,
+            )?;
+            let offsets = arrow::buffer::OffsetBuffer::from_lengths([keys.len()]);
+            let map_array = arrow::array::MapArray::try_new(
+                Arc::clone(entries_field),
+                offsets,
+                entries,
+                None,
+                *ordered,
+            )?;
+            Ok(ScalarValue::Map(Arc::new(map_array)))
+        }
         _ => Err(PlanBackendError::Unsupported(format!(
             "literal value {value:?} with Arrow type {arrow_type:?}"
         ))),
     }
+}
+
+fn build_array_from_opt_values(
+    symbols: &SymbolTable,
+    data_types: &[DataType],
+    values: &ValueStore,
+    items: &[Option<sail_plan_core::graph::ValueId>],
+    elem_type_id: DataTypeId,
+    arrow_elem_type: &arrow_schema::DataType,
+) -> PlanBackendResult<arrow::array::ArrayRef> {
+    if items.is_empty() {
+        return Ok(arrow::array::new_empty_array(arrow_elem_type));
+    }
+    let mut scalars = Vec::with_capacity(items.len());
+    for &val_opt in items {
+        scalars.push(typed_value_to_scalar_from_tables(
+            symbols,
+            data_types,
+            values,
+            TypedValue {
+                data_type: elem_type_id,
+                value: val_opt,
+            },
+        )?);
+    }
+    Ok(ScalarValue::iter_to_array(scalars)?)
 }
 
 /// Verifies that `actual` matches `expected` by field position, name (including duplicate names),
