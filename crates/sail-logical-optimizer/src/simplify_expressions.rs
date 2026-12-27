@@ -46,18 +46,14 @@ impl OptimizerRule for SimplifyExpressions {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        let ansi_mode =
+            sail_common_datafusion::session::time_zone::session_ansi_mode(&config.options());
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
             .transform_data(|plan| {
-                let ansi_mode = sail_common_datafusion::session::time_zone::session_ansi_mode(
-                    &config.options(),
-                );
                 crate::short_circuit::insert_short_circuit_barriers_node(plan, ansi_mode)
             })?
             .transform_data(|plan| {
-                let ansi_mode = sail_common_datafusion::session::time_zone::session_ansi_mode(
-                    &config.options(),
-                );
                 let orig_nested_fields = capture_projection_nested_fields(&plan);
                 self.0
                     .rewrite(plan, config)?

@@ -196,6 +196,65 @@ Feature: Short-circuit evaluation in window functions and filtered aggregates
         | 4  | 60      | 50      | 3        | [10, 10] | 10 | 20 | 10 |
         | 5  | 60      | 30      | 3        | [10, 10] | 10 | 30 | 10 |
 
+    Scenario: DATE RANGE INTERVAL 1 MONTH window aggregates with FILTER short-circuit fallible arguments, prevent CSE hoisting, and discard filtered-out rows in mode
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          dt,
+          sum(CAST(s AS INT)) FILTER (WHERE ok) OVER (
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS s_cast
+        FROM VALUES
+          (DATE '2024-01-10', false, 'bad'),
+          (DATE '2024-01-20', true, '10')
+        AS t(dt, ok, s)
+        ORDER BY dt
+        """
+      Then query result ordered
+        | dt         | s_cast |
+        | 2024-01-10 | NULL   |
+        | 2024-01-20 | 10     |
+      When query
+        """
+        SELECT
+          dt,
+          sum(10 / x) FILTER (WHERE x > 0) OVER (
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS sum_div,
+          max(10 / x) FILTER (WHERE x > 0) OVER (
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS max_div
+        FROM VALUES
+          (DATE '2024-01-10', 0),
+          (DATE '2024-01-20', 2)
+        AS t(dt, x)
+        ORDER BY dt
+        """
+      Then query result ordered
+        | dt         | sum_div | max_div |
+        | 2024-01-10 | NULL    | NULL    |
+        | 2024-01-20 | 5.0     | 5.0     |
+      When query
+        """
+        SELECT
+          dt,
+          mode(v) FILTER (WHERE ok) OVER (
+            ORDER BY dt RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW
+          ) AS md
+        FROM VALUES
+          (DATE '2024-01-05', false, 99),
+          (DATE '2024-01-10', false, 99),
+          (DATE '2024-01-20', true, 7)
+        AS t(dt, ok, v)
+        ORDER BY dt
+        """
+      Then query result ordered
+        | dt         | md   |
+        | 2024-01-05 | NULL |
+        | 2024-01-10 | NULL |
+        | 2024-01-20 | 7    |
+
     Scenario: Co-located lag and nth_value with volatile short-circuit arguments are evaluated independently
       Given config spark.sql.ansi.enabled = true
       When query

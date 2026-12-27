@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::TypeId;
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
 use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::ScalarValue;
 use datafusion_expr::async_udf::AsyncScalarUDF;
-use datafusion_expr::{HigherOrderUDF, ScalarUDF};
+use datafusion_expr::{HigherOrderUDF, ScalarUDF, WindowUDF};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{
     CastSemantics, is_safe_divisor_scalar, unwrap_dictionary_and_ree,
@@ -44,7 +48,7 @@ use crate::scalar::datetime::convert_tz::{ConvertTz, ConvertTzLazy};
 use crate::scalar::datetime::date::Date;
 use crate::scalar::datetime::date_format::{DateFormat, FromUnixTime};
 use crate::scalar::datetime::date_part::{DatePart, ExtractPart};
-use crate::scalar::datetime::date_trunc::{DateTrunc, is_valid_trunc_unit};
+use crate::scalar::datetime::date_trunc::DateTrunc;
 use crate::scalar::datetime::last_day::LastDay;
 use crate::scalar::datetime::make_time::MakeTime;
 use crate::scalar::datetime::make_timestamp::{MakeDate, MakeTimestamp};
@@ -235,7 +239,6 @@ impl_const_scalar_fallibility!(false => [
     Reverse,
     CoalesceFunc,
     CastStringToInt32,
-    LastDay,
     SparkClock,
     StAsBinary,
     Murmur3Hash,
@@ -249,7 +252,6 @@ impl_const_scalar_fallibility!(false => [
     TryMod,
     TryMult,
     TrySubtract,
-    UnHex,
     TryAESEncrypt,
     TryAESDecrypt,
     MonotonicallyIncreasingId,
@@ -270,7 +272,6 @@ impl_const_scalar_fallibility!(false => [
     LowerFunc,
     LtrimFunc,
     MakeValidUtf8,
-    Mask,
     Quote,
     ReplaceFunc,
     RtrimFunc,
@@ -295,6 +296,9 @@ impl_const_scalar_fallibility!(true => [
     MakeTime,
     MakeYmInterval,
     TimestampDiff,
+    DateTrunc,
+    LastDay,
+    TimeDiff,
     ConvertTz,
     WindowBuckets,
     Explode,
@@ -377,39 +381,60 @@ impl SailScalarUdfFallibility for FloatToDecimal {
     }
 }
 
+fn ceil_floor_can_fail(ansi_mode: bool, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+    // 1-arg `ceil(x)` / `floor(x)` is 100% total even in ANSI mode; only 2-arg
+    // `ceil(float, scale)` / `floor(float, scale)` casts through `Decimal128` under ANSI mode.
+    ansi_mode
+        && args.arg_types.len() == 2
+        && args
+            .arg_types
+            .first()
+            .map(unwrap_dictionary_and_ree)
+            .is_some_and(|dt| {
+                matches!(
+                    dt,
+                    DataType::Float16 | DataType::Float32 | DataType::Float64
+                )
+            })
+}
+
+fn signed_negation_can_fail(ansi_mode: bool, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+    ansi_mode
+        && args
+            .arg_types
+            .first()
+            .map(unwrap_dictionary_and_ree)
+            .is_some_and(|dt| {
+                matches!(
+                    dt,
+                    DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::Duration(_)
+                        | DataType::Interval(_)
+                )
+            })
+}
+
+fn regexp_extract_can_fail(args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+    let pat_sv = args.scalar_args.get(1).copied().flatten();
+    let idx_ok = match args.scalar_args.get(2) {
+        None => true,
+        Some(opt_sv) => is_non_negative_or_null_int_scalar(*opt_sv),
+    };
+    !idx_ok || !is_valid_or_null_scalar_str(pat_sv, |p| regex::Regex::new(p).is_ok())
+}
+
 impl SailScalarUdfFallibility for Ceil {
     fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        // 1-arg `ceil(x)` is 100% total even in ANSI mode; only 2-arg `ceil(float, scale)` casts
-        // through `Decimal128` with `safe = false` under ANSI mode.
-        self.ansi_mode()
-            && args.arg_types.len() == 2
-            && args
-                .arg_types
-                .first()
-                .map(unwrap_dictionary_and_ree)
-                .is_some_and(|dt| {
-                    matches!(
-                        dt,
-                        DataType::Float16 | DataType::Float32 | DataType::Float64
-                    )
-                })
+        ceil_floor_can_fail(self.ansi_mode(), args)
     }
 }
 
 impl SailScalarUdfFallibility for Floor {
     fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        self.ansi_mode()
-            && args.arg_types.len() == 2
-            && args
-                .arg_types
-                .first()
-                .map(unwrap_dictionary_and_ree)
-                .is_some_and(|dt| {
-                    matches!(
-                        dt,
-                        DataType::Float16 | DataType::Float32 | DataType::Float64
-                    )
-                })
+        ceil_floor_can_fail(self.ansi_mode(), args)
     }
 }
 
@@ -421,43 +446,13 @@ impl SailScalarUdfFallibility for BRound {
 
 impl SailScalarUdfFallibility for Abs {
     fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        self.ansi_mode()
-            && args
-                .arg_types
-                .first()
-                .map(unwrap_dictionary_and_ree)
-                .is_some_and(|dt| {
-                    matches!(
-                        dt,
-                        DataType::Int8
-                            | DataType::Int16
-                            | DataType::Int32
-                            | DataType::Int64
-                            | DataType::Duration(_)
-                            | DataType::Interval(_)
-                    )
-                })
+        signed_negation_can_fail(self.ansi_mode(), args)
     }
 }
 
 impl SailScalarUdfFallibility for Negative {
     fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        self.ansi_mode()
-            && args
-                .arg_types
-                .first()
-                .map(unwrap_dictionary_and_ree)
-                .is_some_and(|dt| {
-                    matches!(
-                        dt,
-                        DataType::Int8
-                            | DataType::Int16
-                            | DataType::Int32
-                            | DataType::Int64
-                            | DataType::Duration(_)
-                            | DataType::Interval(_)
-                    )
-                })
+        signed_negation_can_fail(self.ansi_mode(), args)
     }
 }
 
@@ -481,6 +476,18 @@ impl SailScalarUdfFallibility for Div {
             .copied()
             .flatten()
             .is_some_and(is_safe_divisor_scalar)
+    }
+}
+
+impl SailScalarUdfFallibility for UnHex {
+    fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+        args.arg_types.len() > 1
+    }
+}
+
+impl SailScalarUdfFallibility for Mask {
+    fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+        args.arg_types.len() != 1
     }
 }
 
@@ -565,6 +572,9 @@ impl SailScalarUdfFallibility for DateFormat {
         let Some(val_dt) = args.arg_types.first().map(unwrap_dictionary_and_ree) else {
             return true;
         };
+        if matches!(val_dt, DataType::Time32(_) | DataType::Time64(_)) {
+            return true;
+        }
         if matches!(val_dt, DataType::Timestamp(_, Some(_)))
             && SparkTimeZone::parse(self.session_timezone()).is_err()
         {
@@ -630,30 +640,7 @@ impl SailScalarUdfFallibility for DatePart {
     }
 }
 
-impl SailScalarUdfFallibility for DateTrunc {
-    fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        if self
-            .timezone()
-            .is_some_and(|tz| SparkTimeZone::parse(tz).is_err())
-        {
-            return true;
-        }
-        let Some(val_dt) = args.arg_types.get(1) else {
-            return true;
-        };
-        let part_sv = args.scalar_args.first().copied().flatten();
-        !is_valid_or_null_scalar_str(part_sv, |u| is_valid_trunc_unit(u, val_dt))
-    }
-}
-
 impl SailScalarUdfFallibility for TimeTrunc {
-    fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        let unit_sv = args.scalar_args.first().copied().flatten();
-        !is_valid_or_null_scalar_str(unit_sv, |u| parse_time_unit_nanos(u).is_some())
-    }
-}
-
-impl SailScalarUdfFallibility for TimeDiff {
     fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
         let unit_sv = args.scalar_args.first().copied().flatten();
         !is_valid_or_null_scalar_str(unit_sv, |u| parse_time_unit_nanos(u).is_some())
@@ -699,23 +686,13 @@ impl SailScalarUdfFallibility for RLike {
 
 impl SailScalarUdfFallibility for RegexpExtract {
     fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        let pat_sv = args.scalar_args.get(1).copied().flatten();
-        let idx_ok = match args.scalar_args.get(2) {
-            None => true,
-            Some(opt_sv) => is_non_negative_or_null_int_scalar(*opt_sv),
-        };
-        !idx_ok || !is_valid_or_null_scalar_str(pat_sv, |p| regex::Regex::new(p).is_ok())
+        regexp_extract_can_fail(args)
     }
 }
 
 impl SailScalarUdfFallibility for RegexpExtractAll {
     fn can_fail(&self, args: &ScalarUdfFallibilityArgs<'_>) -> bool {
-        let pat_sv = args.scalar_args.get(1).copied().flatten();
-        let idx_ok = match args.scalar_args.get(2) {
-            None => true,
-            Some(opt_sv) => is_non_negative_or_null_int_scalar(*opt_sv),
-        };
-        !idx_ok || !is_valid_or_null_scalar_str(pat_sv, |p| regex::Regex::new(p).is_ok())
+        regexp_extract_can_fail(args)
     }
 }
 
@@ -775,6 +752,234 @@ impl_const_hof_fallibility!(true => [
     RegexpInstr,
 ]);
 
+// ============================================================================
+// Upstream Concrete `ScalarUDFImpl` Classification (`TypeId` / `is::<T>()`)
+// ============================================================================
+
+fn udf_impl_type_id(udf: &ScalarUDF) -> TypeId {
+    let any: &dyn std::any::Any = udf.inner().as_ref();
+    any.type_id()
+}
+
+static INFALLIBLE_UPSTREAM_UDF_TYPES: LazyLock<HashSet<TypeId>> = LazyLock::new(|| {
+    use datafusion_functions::{core, crypto, math, string, unicode};
+    use datafusion_functions_nested as nested;
+    use datafusion_spark::function as spark_fn;
+
+    let mut set = HashSet::new();
+    // `datafusion_functions::core` (excluding `OverlayFunc`, `ArrowCastFunc`, `CastToTypeFunc`)
+    set.extend([
+        TypeId::of::<core::coalesce::CoalesceFunc>(),
+        TypeId::of::<core::getfield::GetFieldFunc>(),
+        TypeId::of::<core::greatest::GreatestFunc>(),
+        TypeId::of::<core::input_file_name::InputFileNameFunc>(),
+        TypeId::of::<core::least::LeastFunc>(),
+        TypeId::of::<core::named_struct::NamedStructFunc>(),
+        TypeId::of::<core::nullif::NullIfFunc>(),
+        TypeId::of::<core::nvl::NVLFunc>(),
+        TypeId::of::<core::nvl2::NVL2Func>(),
+        TypeId::of::<core::r#struct::StructFunc>(),
+    ]);
+    // `datafusion_functions::crypto`
+    set.extend([
+        TypeId::of::<crypto::digest::DigestFunc>(),
+        TypeId::of::<crypto::md5::Md5Func>(),
+        TypeId::of::<crypto::sha::SHAFunc>(),
+    ]);
+    // `datafusion_functions::math` (excluding `PowerFunc`, `SqrtFunc`, `FactorialFunc`,
+    // `CeilFunc`, `FloorFunc`, `RoundFunc`, `TruncFunc`, `GcdFunc`, `LcmFunc`, `LogFunc`, `AbsFunc`)
+    set.extend([
+        TypeId::of::<math::cot::CotFunc>(),
+        TypeId::of::<math::iszero::IsZeroFunc>(),
+        TypeId::of::<math::nans::IsNanFunc>(),
+        TypeId::of::<math::nanvl::NanvlFunc>(),
+        TypeId::of::<math::pi::PiFunc>(),
+        TypeId::of::<math::random::RandomFunc>(),
+        TypeId::of::<math::signum::SignumFunc>(),
+        udf_impl_type_id(math::acos().as_ref()),
+        udf_impl_type_id(math::acosh().as_ref()),
+        udf_impl_type_id(math::asin().as_ref()),
+        udf_impl_type_id(math::asinh().as_ref()),
+        udf_impl_type_id(math::atan().as_ref()),
+        udf_impl_type_id(math::atan2().as_ref()),
+        udf_impl_type_id(math::atanh().as_ref()),
+        udf_impl_type_id(math::cbrt().as_ref()),
+        udf_impl_type_id(math::cos().as_ref()),
+        udf_impl_type_id(math::cosh().as_ref()),
+        udf_impl_type_id(math::degrees().as_ref()),
+        udf_impl_type_id(math::exp().as_ref()),
+        udf_impl_type_id(math::ln().as_ref()),
+        udf_impl_type_id(math::log2().as_ref()),
+        udf_impl_type_id(math::log10().as_ref()),
+        udf_impl_type_id(math::radians().as_ref()),
+        udf_impl_type_id(math::sin().as_ref()),
+        udf_impl_type_id(math::sinh().as_ref()),
+        udf_impl_type_id(math::tan().as_ref()),
+        udf_impl_type_id(math::tanh().as_ref()),
+    ]);
+    // `datafusion_functions::string` (excluding `ChrFunc`, `RepeatFunc`, `SplitPartFunc`)
+    set.extend([
+        TypeId::of::<string::ascii::AsciiFunc>(),
+        TypeId::of::<string::bit_length::BitLengthFunc>(),
+        TypeId::of::<string::btrim::BTrimFunc>(),
+        TypeId::of::<string::concat::ConcatFunc>(),
+        TypeId::of::<string::concat_ws::ConcatWsFunc>(),
+        TypeId::of::<string::contains::ContainsFunc>(),
+        TypeId::of::<string::ends_with::EndsWithFunc>(),
+        TypeId::of::<string::levenshtein::LevenshteinFunc>(),
+        TypeId::of::<string::lower::LowerFunc>(),
+        TypeId::of::<string::ltrim::LtrimFunc>(),
+        TypeId::of::<string::octet_length::OctetLengthFunc>(),
+        TypeId::of::<string::replace::ReplaceFunc>(),
+        TypeId::of::<string::rtrim::RtrimFunc>(),
+        TypeId::of::<string::starts_with::StartsWithFunc>(),
+        TypeId::of::<string::to_hex::ToHexFunc>(),
+        TypeId::of::<string::upper::UpperFunc>(),
+        TypeId::of::<string::uuid::UuidFunc>(),
+    ]);
+    // `datafusion_functions::unicode` (excluding `SubstrFunc`, handled conditionally below)
+    set.extend([
+        TypeId::of::<unicode::character_length::CharacterLengthFunc>(),
+        TypeId::of::<unicode::find_in_set::FindInSetFunc>(),
+        TypeId::of::<unicode::initcap::InitcapFunc>(),
+        TypeId::of::<unicode::left::LeftFunc>(),
+        TypeId::of::<unicode::lpad::LPadFunc>(),
+        TypeId::of::<unicode::reverse::ReverseFunc>(),
+        TypeId::of::<unicode::right::RightFunc>(),
+        TypeId::of::<unicode::rpad::RPadFunc>(),
+        TypeId::of::<unicode::strpos::StrposFunc>(),
+        TypeId::of::<unicode::substrindex::SubstrIndexFunc>(),
+        TypeId::of::<unicode::translate::TranslateFunc>(),
+    ]);
+    // `datafusion_functions_nested` (excluding `ArraySlice`, `ArrayElement`, `ArrayPosition`,
+    // `ArraySort`, `ArrayRepeat`, `ArrayResize`, `Range`)
+    set.extend([
+        TypeId::of::<nested::array_compact::ArrayCompact>(),
+        TypeId::of::<nested::array_has::ArrayHas>(),
+        TypeId::of::<nested::array_has::ArrayHasAll>(),
+        TypeId::of::<nested::array_has::ArrayHasAny>(),
+        TypeId::of::<nested::cardinality::Cardinality>(),
+        TypeId::of::<nested::concat::ArrayAppend>(),
+        TypeId::of::<nested::concat::ArrayConcat>(),
+        TypeId::of::<nested::concat::ArrayPrepend>(),
+        TypeId::of::<nested::dimension::ArrayDims>(),
+        TypeId::of::<nested::empty::ArrayEmpty>(),
+        TypeId::of::<nested::except::ArrayExcept>(),
+        TypeId::of::<nested::flatten::Flatten>(),
+        TypeId::of::<nested::length::ArrayLength>(),
+        TypeId::of::<nested::make_array::MakeArray>(),
+        TypeId::of::<nested::map_entries::MapEntriesFunc>(),
+        TypeId::of::<nested::map_keys::MapKeysFunc>(),
+        udf_impl_type_id(nested::map_values::map_values_udf().as_ref()),
+        TypeId::of::<nested::remove::ArrayRemove>(),
+        TypeId::of::<nested::remove::ArrayRemoveAll>(),
+        TypeId::of::<nested::remove::ArrayRemoveN>(),
+        TypeId::of::<nested::replace::ArrayReplace>(),
+        TypeId::of::<nested::reverse::ArrayReverse>(),
+        TypeId::of::<nested::set_ops::ArrayDistinct>(),
+        TypeId::of::<nested::set_ops::ArrayIntersect>(),
+        TypeId::of::<nested::set_ops::ArrayUnion>(),
+        TypeId::of::<nested::string::ArrayToString>(),
+        TypeId::of::<nested::string::StringToArray>(),
+    ]);
+    // `datafusion_spark::function` (excluding `SparkBitGet`, `SparkSpace`, `SparkElt`,
+    // `FormatStringFunc`, `UrlDecode`, `SparkMakeInterval`, `SparkMakeDtInterval`)
+    set.extend([
+        TypeId::of::<spark_fn::bitmap::bitmap_count::BitmapCount>(),
+        TypeId::of::<spark_fn::bitwise::bit_count::SparkBitCount>(),
+        TypeId::of::<spark_fn::bitwise::bit_shift::SparkBitShift>(),
+        TypeId::of::<spark_fn::bitwise::bitwise_not::SparkBitwiseNot>(),
+        TypeId::of::<spark_fn::hash::crc32::SparkCrc32>(),
+        TypeId::of::<spark_fn::hash::sha1::SparkSha1>(),
+        TypeId::of::<spark_fn::hash::xxhash64::SparkXxhash64>(),
+        TypeId::of::<spark_fn::math::expm1::SparkExpm1>(),
+        TypeId::of::<spark_fn::math::hex::SparkHex>(),
+        TypeId::of::<spark_fn::math::rint::SparkRint>(),
+        TypeId::of::<spark_fn::math::width_bucket::SparkWidthBucket>(),
+        TypeId::of::<spark_fn::string::ascii::SparkAscii>(),
+        TypeId::of::<spark_fn::string::base64::SparkBase64>(),
+        TypeId::of::<spark_fn::string::concat::SparkConcat>(),
+        TypeId::of::<spark_fn::string::concat_ws::SparkConcatWs>(),
+        TypeId::of::<spark_fn::string::is_valid_utf8::SparkIsValidUtf8>(),
+        TypeId::of::<spark_fn::string::length::SparkLengthFunc>(),
+        TypeId::of::<spark_fn::string::luhn_check::SparkLuhnCheck>(),
+        TypeId::of::<spark_fn::string::make_valid_utf8::SparkMakeValidUtf8>(),
+        TypeId::of::<spark_fn::string::quote::SparkQuote>(),
+        TypeId::of::<spark_fn::string::soundex::SparkSoundex>(),
+        TypeId::of::<spark_fn::string::to_binary::SparkTryToBinary>(),
+        TypeId::of::<spark_fn::url::try_parse_url::TryParseUrl>(),
+        TypeId::of::<spark_fn::url::try_url_decode::TryUrlDecode>(),
+        TypeId::of::<spark_fn::url::url_encode::UrlEncode>(),
+    ]);
+    set
+});
+
+fn upstream_substr_can_fail(args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+    // DataFusion's `SubstrFunc` errors only when `start == i64::MIN` or `count < 0`.
+    let start_cannot_be_i64_min = args
+        .arg_types
+        .get(1)
+        .map(unwrap_dictionary_and_ree)
+        .is_some_and(|dt| {
+            matches!(
+                dt,
+                DataType::Null
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+            )
+        })
+        || args
+            .scalar_args
+            .get(1)
+            .copied()
+            .flatten()
+            .is_some_and(|sv| !matches!(sv, ScalarValue::Int64(Some(v)) if *v == i64::MIN));
+    if !start_cannot_be_i64_min {
+        return true;
+    }
+    if args.arg_types.len() <= 2 {
+        return false;
+    }
+    let count_non_negative = args
+        .arg_types
+        .get(2)
+        .map(unwrap_dictionary_and_ree)
+        .is_some_and(|dt| {
+            matches!(
+                dt,
+                DataType::Null
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+            )
+        })
+        || is_non_negative_or_null_int_scalar(args.scalar_args.get(2).copied().flatten());
+    !count_non_negative
+}
+
+fn upstream_regexp_replace_can_fail(args: &ScalarUdfFallibilityArgs<'_>) -> bool {
+    let pat_sv = args.scalar_args.get(1).copied().flatten();
+    let flags_ok = match args.scalar_args.get(3) {
+        None => true,
+        Some(opt_sv) => is_valid_or_null_scalar_str(*opt_sv, |f| {
+            f.chars().all(|c| matches!(c, 'g' | 'i')) && f.matches('g').count() <= 1
+        }),
+    };
+    !flags_ok || !is_valid_or_null_scalar_str(pat_sv, |p| regex::Regex::new(p).is_ok())
+}
+
+/// Returns `true` when `udwf` is a Sail-owned ranking window UDF (such as `ntile`) whose
+/// `UInt64` output fits losslessly in `Int32`.
+pub fn is_sail_ranking_window_udf(udwf: &WindowUDF) -> bool {
+    udwf.inner().is::<crate::window::Ntile>()
+}
+
 macro_rules! dispatch_fallibility {
     ($inner:expr, $args:expr, [$($ty:ty),+ $(,)?]) => {{
         $(
@@ -796,7 +1001,8 @@ macro_rules! dispatch_hof_fallibility {
     }};
 }
 
-/// Dispatches [`SailScalarUdfFallibility::can_fail`] for Sail's own scalar UDFs via `downcast_ref`.
+/// Dispatches [`SailScalarUdfFallibility::can_fail`] for Sail's own scalar UDFs and concrete
+/// upstream DataFusion / `datafusion_spark` structs via `downcast_ref` / `TypeId`.
 pub fn udf_can_fail_override(udf: &ScalarUDF, args: &ScalarUdfFallibilityArgs<'_>) -> Option<bool> {
     let inner = udf.inner();
     if inner.downcast_ref::<AsyncScalarUDF>().is_some() {
@@ -978,6 +1184,28 @@ pub fn udf_can_fail_override(udf: &ScalarUDF, args: &ScalarUdfFallibilityArgs<'_
             VectorNormalize,
         ]
     );
+    if inner.is::<datafusion_functions::math::abs::AbsFunc>() {
+        return Some(
+            args.arg_types
+                .first()
+                .map(unwrap_dictionary_and_ree)
+                .is_some_and(|dt| {
+                    matches!(
+                        dt,
+                        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+                    )
+                }),
+        );
+    }
+    if inner.is::<datafusion_functions::unicode::substr::SubstrFunc>() {
+        return Some(upstream_substr_can_fail(args));
+    }
+    if inner.is::<datafusion_functions::regex::regexpreplace::RegexpReplaceFunc>() {
+        return Some(upstream_regexp_replace_can_fail(args));
+    }
+    if INFALLIBLE_UPSTREAM_UDF_TYPES.contains(&udf_impl_type_id(udf)) {
+        return Some(false);
+    }
     None
 }
 

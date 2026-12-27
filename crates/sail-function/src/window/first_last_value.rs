@@ -253,11 +253,29 @@ impl PartitionEvaluator for FirstLastValueEvaluator {
         let Some(array) = values.first() else {
             return exec_err!("first_value/last_value/nth_value requires an argument");
         };
+        if range.end > array.len() {
+            return exec_err!(
+                "first_value/last_value/nth_value frame range {}..{} exceeds array length {}",
+                range.start,
+                range.end,
+                array.len()
+            );
+        }
         if range.start >= range.end {
             return ScalarValue::try_from(array.data_type());
         }
         let filter_mask = if self.has_filter {
-            values.get(1).map(|arr| as_boolean_array(arr)).transpose()?
+            let mask = values.get(1).map(|arr| as_boolean_array(arr)).transpose()?;
+            if let Some(m) = mask
+                && range.end > m.len()
+            {
+                return exec_err!(
+                    "first_value/last_value/nth_value filter mask length {} is smaller than frame end {}",
+                    m.len(),
+                    range.end
+                );
+            }
+            mask
         } else {
             None
         };
