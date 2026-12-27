@@ -11,11 +11,11 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::CastOptions;
 use datafusion::arrow::datatypes::{
     DataType, DurationMicrosecondType, Field, FieldRef, Fields, IntervalDayTimeType, IntervalUnit,
-    Metadata, Schema, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    Metadata, Schema, TimeUnit,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result};
-use sail_common::datetime::calendar::{MICROS_PER_DAY, MICROS_PER_MILLI, NANOS_PER_MICRO};
+use sail_common::datetime::calendar::{MICROS_PER_DAY, MICROS_PER_MILLI};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY;
 
@@ -24,9 +24,7 @@ use crate::array::record_batch::{
 };
 use crate::array::relabel::{can_relabel_zero_copy_allowing_uuid_strip, utc_tz};
 use crate::data_type::unpacked_values_nullable;
-use crate::metadata::{
-    SPARK_TIME_PRECISION_METADATA_KEY, field_time_precision, field_with_time_precision,
-};
+use crate::metadata::{SPARK_TIME_PRECISION_METADATA_KEY, field_time_precision};
 use crate::uuid::UUID_EXTENSION_NAME;
 
 /// Recursively widens every field in a schema to nullable while preserving
@@ -183,14 +181,6 @@ impl PySparkWireOptions {
     pub fn python_udf(large_var_types: bool) -> Self {
         Self {
             timestamp_tz: Arc::clone(utc_tz()),
-            utf8_and_binary_to_large: large_var_types,
-            large_to_utf8_and_binary: !large_var_types,
-        }
-    }
-
-    pub fn python_udf_with_session_tz(session_tz: &str, large_var_types: bool) -> Self {
-        Self {
-            timestamp_tz: Self::pyarrow_session_tz_label(session_tz),
             utf8_and_binary_to_large: large_var_types,
             large_to_utf8_and_binary: !large_var_types,
         }
@@ -497,128 +487,6 @@ pub fn pyspark_wire_record_batch<'a>(
         columns,
         &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
     )?))
-}
-
-/// Normalizes an inbound PySpark Arrow IPC [`Field`], converting `Time64(Nanosecond)` tagged
-/// with `"SPARK::time::precision" = p` (`0..=6`) back to Sail's 2-tier `Time64(Microsecond)`
-/// representation (`field_with_time_precision`) while leaving untagged foreign Arrow
-/// `Time64(Nanosecond)` columns untouched at precision `9`.
-pub fn inbound_pyspark_field(field: &Field) -> Field {
-    let child = |f: &FieldRef| Arc::new(inbound_pyspark_field(f));
-    let new_dt = match field.data_type() {
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            let explicit_p = field
-                .metadata()
-                .get(SPARK_TIME_PRECISION_METADATA_KEY)
-                .or_else(|| field.metadata().get("sail:time_precision"))
-                .and_then(|s| s.parse::<u8>().ok());
-            match explicit_p {
-                Some(p @ 0..=6) => {
-                    let base = field
-                        .clone()
-                        .with_data_type(DataType::Time64(TimeUnit::Microsecond));
-                    return field_with_time_precision(base, p);
-                }
-                Some(p @ 7..=9) => {
-                    return field_with_time_precision(field.clone(), p);
-                }
-                _ => DataType::Time64(TimeUnit::Nanosecond),
-            }
-        }
-        DataType::List(f) => DataType::List(child(f)),
-        DataType::LargeList(f) => DataType::LargeList(child(f)),
-        DataType::FixedSizeList(f, size) => DataType::FixedSizeList(child(f), *size),
-        DataType::ListView(f) => DataType::ListView(child(f)),
-        DataType::LargeListView(f) => DataType::LargeListView(child(f)),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
-        DataType::Map(entries, sorted) => DataType::Map(child(entries), *sorted),
-        DataType::Union(fields, mode) => {
-            DataType::Union(fields.iter().map(|(id, f)| (id, child(f))).collect(), *mode)
-        }
-        DataType::Dictionary(k, v) => {
-            let inner = Field::new("value", v.as_ref().clone(), field.is_nullable())
-                .with_metadata(field.metadata().clone());
-            let mapped = inbound_pyspark_field(&inner);
-            let mut out = field.clone().with_data_type(DataType::Dictionary(
-                Box::new(k.as_ref().clone()),
-                Box::new(mapped.data_type().clone()),
-            ));
-            if mapped.metadata() != field.metadata() {
-                out = out.with_metadata(mapped.metadata().clone());
-            }
-            return out;
-        }
-        DataType::RunEndEncoded(re, v) => DataType::RunEndEncoded(Arc::clone(re), child(v)),
-        other => other.clone(),
-    };
-    field.clone().with_data_type(new_dt)
-}
-
-pub fn inbound_pyspark_schema(schema: &Schema) -> Schema {
-    Schema::new_with_metadata(
-        schema
-            .fields()
-            .iter()
-            .map(|f| inbound_pyspark_field(f))
-            .collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    )
-}
-
-pub fn inbound_pyspark_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
-    let target_schema = Arc::new(inbound_pyspark_schema(batch.schema().as_ref()));
-    if target_schema.as_ref() == batch.schema().as_ref() {
-        return Ok(batch.clone());
-    }
-    let cast_options = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    let columns = batch
-        .columns()
-        .iter()
-        .zip(batch.schema().fields().iter())
-        .zip(target_schema.fields().iter())
-        .map(|((col, sf), tf)| {
-            if sf.as_ref() == tf.as_ref() {
-                return Ok(Arc::clone(col));
-            }
-            transform_arrow_array_with_fields(
-                col,
-                sf,
-                tf,
-                None,
-                &cast_options,
-                false,
-                &mut |arr, _, leaf_tf, _| {
-                    if matches!(
-                        (arr.data_type(), leaf_tf.data_type()),
-                        (
-                            DataType::Time64(TimeUnit::Nanosecond),
-                            DataType::Time64(TimeUnit::Microsecond),
-                        )
-                    ) {
-                        let prim =
-                            arr.as_primitive_opt::<Time64NanosecondType>()
-                                .ok_or_else(|| {
-                                    DataFusionError::Internal(
-                                        "Failed to downcast Time64NanosecondArray".to_string(),
-                                    )
-                                })?;
-                        let out: PrimitiveArray<Time64MicrosecondType> =
-                            prim.unary(|ns| ns.div_euclid(NANOS_PER_MICRO));
-                        return Ok(Some(Arc::new(out)));
-                    }
-                    Ok(None)
-                },
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RecordBatch::try_new_with_options(
-        target_schema,
-        columns,
-        &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
-    )?)
 }
 
 // SPDX-SnippetBegin

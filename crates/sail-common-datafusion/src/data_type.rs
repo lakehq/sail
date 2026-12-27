@@ -260,12 +260,6 @@ pub fn is_simple_flat_dictionary(dt: &adt::DataType) -> bool {
     )
 }
 
-/// Returns `true` iff `dt` can safely be used directly as a grouping, distinct, or sort key in
-/// DataFusion / Arrow (`is_recursively_unencoded` or top-level `is_simple_flat_dictionary`).
-pub fn supports_group_or_sort_encoding(dt: &adt::DataType) -> bool {
-    is_recursively_unencoded(dt) || is_simple_flat_dictionary(dt)
-}
-
 fn widen_field_for_take_null(field: &adt::FieldRef) -> adt::FieldRef {
     let dt = widen_data_type_for_take_null(field.data_type());
     if field.is_nullable() && &dt == field.data_type() {
@@ -929,27 +923,6 @@ pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt:
                 )
         }
         _ => left == right,
-    }
-}
-
-/// Returns `true` if `dt` is or recursively contains a `Map` type.
-pub fn data_type_contains_map(dt: &adt::DataType) -> bool {
-    match dt {
-        adt::DataType::Map(_, _) => true,
-        adt::DataType::List(f)
-        | adt::DataType::LargeList(f)
-        | adt::DataType::FixedSizeList(f, _)
-        | adt::DataType::ListView(f)
-        | adt::DataType::LargeListView(f)
-        | adt::DataType::RunEndEncoded(_, f) => data_type_contains_map(f.data_type()),
-        adt::DataType::Dictionary(_, v) => data_type_contains_map(v),
-        adt::DataType::Struct(fields) => {
-            fields.iter().any(|f| data_type_contains_map(f.data_type()))
-        }
-        adt::DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| data_type_contains_map(f.data_type())),
-        _ => false,
     }
 }
 
