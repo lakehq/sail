@@ -144,7 +144,19 @@ pub fn build_window_execution_plan(
         let definition = graph.resources().function(function_id).ok_or_else(|| {
             PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
         })?;
+        if definition.kind != sail_plan_core::graph::FunctionKind::Window {
+            return Err(PlanBackendError::Admission(format!(
+                "expected window function kind, got {:?}",
+                definition.kind
+            )));
+        }
         let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
+        if definition.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+            return Err(PlanBackendError::MissingKernel {
+                name: primitive_name,
+                version: definition.primitive.version,
+            });
+        }
         let Deferred::Ready(return_field) = &expr_node.field else {
             return Err(PlanBackendError::Admission(
                 "missing ready field on window expression".to_string(),

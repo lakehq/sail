@@ -2258,92 +2258,6 @@ fn agg_grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<Groupin
     }
 }
 
-fn agg_exprs_equal(graph: &PlanGraph, left: ExpressionId, right: ExpressionId) -> bool {
-    if left == right {
-        return true;
-    }
-    let mut stack = Vec::new();
-    stack.push((left, right));
-    let mut steps = 0usize;
-    while let Some((a_id, b_id)) = stack.pop() {
-        if a_id == b_id {
-            continue;
-        }
-        if steps >= 64 {
-            return false;
-        }
-        steps += 1;
-        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
-            return false;
-        };
-        if !step_agg_exprs_equal(graph, &a.kind, &b.kind, &mut stack) {
-            return false;
-        }
-    }
-    true
-}
-
-fn step_agg_exprs_equal(
-    graph: &PlanGraph,
-    a: &ExpressionKind,
-    b: &ExpressionKind,
-    stack: &mut Vec<(ExpressionId, ExpressionId)>,
-) -> bool {
-    match a {
-        ExpressionKind::Column(ca) => {
-            let Some(cb) = b.as_column() else {
-                return false;
-            };
-            ca == cb
-        }
-        ExpressionKind::Literal(la) => {
-            let Some(lb) = b.as_literal() else {
-                return false;
-            };
-            la.data_type == lb.data_type && literal_values_equal(graph, la.value, lb.value)
-        }
-        ExpressionKind::Cast(ca) => {
-            let Some(cb) = b.as_cast() else {
-                return false;
-            };
-            if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
-                return false;
-            }
-            stack.push((ca.expression, cb.expression));
-            true
-        }
-        ExpressionKind::Unary {
-            operator: oa,
-            expression: ea,
-        } => {
-            let Some((ob, eb)) = b.as_unary() else {
-                return false;
-            };
-            if *oa != ob {
-                return false;
-            }
-            stack.push((*ea, eb));
-            true
-        }
-        ExpressionKind::Binary {
-            operator: oa,
-            left: la,
-            right: ra,
-        } => {
-            let Some((ob, lb, rb)) = b.as_binary() else {
-                return false;
-            };
-            if *oa != ob {
-                return false;
-            }
-            stack.push((*ra, rb));
-            stack.push((*la, lb));
-            true
-        }
-        _ => false,
-    }
-}
-
 fn agg_grouping_contains_expr(
     graph: &PlanGraph,
     existing: &[(ExpressionId, bool)],
@@ -2351,7 +2265,7 @@ fn agg_grouping_contains_expr(
 ) -> bool {
     let mut i = 0usize;
     while i < existing.len() {
-        if agg_exprs_equal(graph, existing[i].0, target) {
+        if sail_plan_core::graph::exprs_equal_bound(graph, existing[i].0, target) {
             return true;
         }
         i += 1;

@@ -34147,7 +34147,7 @@ def graph.expr_fragment.copy_opt_typed_value_into_fragment
       ok (r1, tables1)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_opt_typed_values_into_fragment]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2684:4-2693:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2684:4-2691:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.copy_opt_typed_values_into_fragment_loop.body
   (graph1 : graph.PlanGraph)
@@ -34182,7 +34182,7 @@ def graph.expr_fragment.copy_opt_typed_values_into_fragment_loop.body
   else ok (done (core.result.Result.Ok out, tables))
 
 /-- [sail_plan_core::graph::expr_fragment::copy_opt_typed_values_into_fragment]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2684:4-2693:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2684:4-2691:1 -/
 @[rust_loop]
 def graph.expr_fragment.copy_opt_typed_values_into_fragment_loop
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
@@ -34200,7 +34200,7 @@ def graph.expr_fragment.copy_opt_typed_values_into_fragment_loop
     (tables, out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::copy_opt_typed_values_into_fragment]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2677:0-2693:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2677:0-2691:1 -/
 def graph.expr_fragment.copy_opt_typed_values_into_fragment
   (graph1 : graph.PlanGraph) (tables : graph.expr_fragment.CompactTableBuilder)
   (values : Slice (core.option.Option graph.value.TypedValue)) :
@@ -36755,7 +36755,7 @@ def graph.expr_fragment.require_dt
   | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_core::graph::expr_fragment::import_opt_typed_value]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2695:0-2713:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2693:0-2711:1 -/
 def graph.expr_fragment.import_opt_typed_value
   (opt : core.option.Option graph.value.TypedValue)
   (type_map : Slice graph.id.DataTypeId) (value_map : Slice graph.id.ValueId) :
@@ -36799,7 +36799,7 @@ def graph.expr_fragment.import_opt_typed_value
           (core.convert.From.Blanket error.PlanError) residual
 
 /-- [sail_plan_core::graph::expr_fragment::import_opt_typed_values]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2722:4-2727:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2720:4-2725:1 -/
 @[rust_loop_body]
 def graph.expr_fragment.import_opt_typed_values_loop.body
   (values : Slice (core.option.Option graph.value.TypedValue))
@@ -36830,7 +36830,7 @@ def graph.expr_fragment.import_opt_typed_values_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_core::graph::expr_fragment::import_opt_typed_values]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2722:4-2727:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2720:4-2725:1 -/
 @[rust_loop]
 def graph.expr_fragment.import_opt_typed_values_loop
   (values : Slice (core.option.Option graph.value.TypedValue))
@@ -36846,7 +36846,7 @@ def graph.expr_fragment.import_opt_typed_values_loop
     (out, i)
 
 /-- [sail_plan_core::graph::expr_fragment::import_opt_typed_values]:
-    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2715:0-2727:1 -/
+    Source: 'crates/sail-plan-core/src/graph/expr_fragment.rs', lines 2713:0-2725:1 -/
 def graph.expr_fragment.import_opt_typed_values
   (values : Slice (core.option.Option graph.value.TypedValue))
   (type_map : Slice graph.id.DataTypeId) (value_map : Slice graph.id.ValueId) :

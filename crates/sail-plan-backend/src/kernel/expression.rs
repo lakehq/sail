@@ -905,6 +905,12 @@ fn build_physical_expression_inner(
                 )));
             }
             let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
+            if definition.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+                return Err(PlanBackendError::MissingKernel {
+                    name: primitive_name,
+                    version: definition.primitive.version,
+                });
+            }
             let Deferred::Ready(return_field) = &expression.field else {
                 return Err(PlanBackendError::Admission(
                     "missing ready field on function call".to_string(),

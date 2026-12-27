@@ -14,7 +14,7 @@ use sail_plan_core::graph::{
     RelationExtension, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
     Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr,
     SparkPartitionId, SymbolId, Tail, TimeUnit, TimestampZone, UnaryOperator, UpdateFields, Values,
-    WindowExpression, WindowItem, WindowRelation, WindowSpec,
+    WindowExpression, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -2302,8 +2302,7 @@ impl TypeCheckRelationRewriter {
                 origin,
             ));
         }
-        let (child_field, child_properties) =
-            graph.require_expression_field_and_properties(child, origin)?;
+        let (child_field, _) = graph.require_expression_field_and_properties(child, origin)?;
         let child_type_id = child_field.data_type;
         let child_nullable = child_field.nullable;
         let child_metadata = child_field.metadata.clone();
@@ -2333,6 +2332,7 @@ impl TypeCheckRelationRewriter {
             }
             UnaryOperator::BitwiseNot => (child, child_type_id, child_nullable, Metadata::empty()),
         };
+        let child_properties = require_expression_properties(graph, child, origin)?;
         graph.add_expression(Expression {
             kind: ExpressionKind::Unary {
                 operator,
@@ -2371,12 +2371,10 @@ impl TypeCheckRelationRewriter {
                 origin,
             ));
         }
-        let (left_field, left_properties) =
-            graph.require_expression_field_and_properties(left, origin)?;
+        let (left_field, _) = graph.require_expression_field_and_properties(left, origin)?;
         let left_type_id = left_field.data_type;
         let left_nullable = left_field.nullable;
-        let (right_field, right_properties) =
-            graph.require_expression_field_and_properties(right, origin)?;
+        let (right_field, _) = graph.require_expression_field_and_properties(right, origin)?;
         let right_type_id = right_field.data_type;
         let right_nullable = right_field.nullable;
         let (left, right, result_type, result_nullable, extra_fallible) = match operator.kind() {
@@ -2450,6 +2448,8 @@ impl TypeCheckRelationRewriter {
                 )
             }
         };
+        let left_properties = require_expression_properties(graph, left, origin)?;
+        let right_properties = require_expression_properties(graph, right, origin)?;
         let mut properties = left_properties.combine(right_properties);
         properties.fallible = properties.fallible || extra_fallible;
         graph.add_expression(Expression {
@@ -2638,6 +2638,13 @@ impl TypeCheckRelationRewriter {
             )?),
             None => None,
         };
+        let properties = combine_case_properties(
+            graph,
+            operand,
+            coerced_when_then.as_slice(),
+            else_expr,
+            origin,
+        )?;
         graph.add_expression(Expression {
             kind: ExpressionKind::Case(CaseExpression {
                 operand,
@@ -2645,7 +2652,7 @@ impl TypeCheckRelationRewriter {
                 else_expr,
             }),
             field: Deferred::Ready(Field::new(self.default_name, result_type, nullable)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            properties: Deferred::Ready(properties),
             origin,
         })
     }
@@ -2728,8 +2735,7 @@ impl TypeCheckRelationRewriter {
                 origin,
             ));
         }
-        let (expr_field, expr_props) =
-            graph.require_expression_field_and_properties(expr, origin)?;
+        let (expr_field, _) = graph.require_expression_field_and_properties(expr, origin)?;
         let expr_dt = expr_field.data_type;
         let expr_null = expr_field.nullable;
         let (common, nullable) =
@@ -2737,6 +2743,9 @@ impl TypeCheckRelationRewriter {
         let expr = wrap_cast(graph, expr, common, self.default_name, origin)?;
         let coerced_list =
             coerce_expr_list(graph, list.as_slice(), common, self.default_name, origin)?;
+        let expr_props = require_expression_properties(graph, expr, origin)?;
+        let properties =
+            combine_expr_list_properties(graph, expr_props, coerced_list.as_slice(), origin)?;
         graph.add_expression(Expression {
             kind: ExpressionKind::InList(InListExpression {
                 expression: expr,
@@ -2744,7 +2753,7 @@ impl TypeCheckRelationRewriter {
                 negated: in_list.negated,
             }),
             field: Deferred::Ready(Field::new(self.default_name, self.boolean_type, nullable)),
-            properties: Deferred::Ready(expr_props),
+            properties: Deferred::Ready(properties),
             origin,
         })
     }
@@ -2910,8 +2919,6 @@ impl TypeCheckRelationRewriter {
                 origin,
             ));
         }
-        let (_, cp) = graph.require_expression_field_and_properties(child, origin)?;
-        let (_, ep) = graph.require_expression_field_and_properties(extraction, origin)?;
         let Some(child_dt) = graph.data_type(child_field.data_type).cloned() else {
             return Err(PlanError::InvalidIndex { origin });
         };
@@ -2930,6 +2937,8 @@ impl TypeCheckRelationRewriter {
             origin,
         )?;
         let extraction = coerce_map_extraction_key(graph, &child_dt, extraction, origin)?;
+        let cp = require_expression_properties(graph, child, origin)?;
+        let ep = require_expression_properties(graph, extraction, origin)?;
         graph.add_expression(Expression {
             kind: ExpressionKind::ExtractValue { child, extraction },
             field: Deferred::Ready(result_field),
@@ -3015,6 +3024,11 @@ impl TypeCheckRelationRewriter {
             case_sensitive,
         )?;
         let new_dt = graph.add_data_type(DataType::Struct { fields: new_fields })?;
+        let mut properties = require_expression_properties(graph, struct_expr, origin)?;
+        if let Some(v) = value_expr {
+            let v_props = require_expression_properties(graph, v, origin)?;
+            properties = properties.combine(v_props);
+        }
         graph.add_expression(Expression {
             kind: ExpressionKind::UpdateFields(UpdateFields {
                 struct_expr,
@@ -3022,7 +3036,7 @@ impl TypeCheckRelationRewriter {
                 value_expr,
             }),
             field: Deferred::Ready(Field::new(self.default_name, new_dt, struct_field.nullable)),
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            properties: Deferred::Ready(properties),
             origin,
         })
     }
@@ -3054,10 +3068,11 @@ impl TypeCheckRelationRewriter {
             None if !self.strict => Deferred::pending(),
             None => return Err(PlanError::InvalidStorage { origin }),
         };
+        let properties = combine_window_properties(graph, function, &spec);
         graph.add_expression(Expression {
             kind: ExpressionKind::Window(WindowExpression { function, spec }),
             field,
-            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            properties: Deferred::Ready(properties),
             origin,
         })
     }
@@ -4311,6 +4326,11 @@ fn wrap_cast(
         return Ok(child);
     }
     let nullable = child_nullable || cast_may_produce_null(graph, child_data_type, target_type);
+    let properties = ExpressionProperties {
+        volatile: child_properties.volatile,
+        fallible: child_properties.fallible || graph.context().semantic.ansi_mode,
+        constant: child_properties.constant,
+    };
     graph.add_expression(Expression {
         kind: ExpressionKind::Cast(CastExpression {
             expression: child,
@@ -4324,9 +4344,120 @@ fn wrap_cast(
             nullable,
             metadata: Metadata::empty(),
         }),
-        properties: Deferred::Ready(child_properties),
+        properties: Deferred::Ready(properties),
         origin,
     })
+}
+
+fn combine_case_properties(
+    graph: &PlanGraph,
+    operand: Option<ExpressionId>,
+    when_then: &[(ExpressionId, ExpressionId)],
+    else_expr: Option<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<ExpressionProperties> {
+    let mut props = ExpressionProperties::constant_total();
+    if let Some(op) = operand {
+        let op_props = require_expression_properties(graph, op, origin)?;
+        props = props.combine(op_props);
+    }
+    let mut i = 0usize;
+    while i < when_then.len() {
+        let (when_expr, then_expr) = when_then[i];
+        let when_props = require_expression_properties(graph, when_expr, origin)?;
+        props = props.combine(when_props);
+        let then_props = require_expression_properties(graph, then_expr, origin)?;
+        props = props.combine(then_props);
+        i += 1;
+    }
+    if let Some(el) = else_expr {
+        let el_props = require_expression_properties(graph, el, origin)?;
+        props = props.combine(el_props);
+    }
+    Ok(props)
+}
+
+fn combine_expr_list_properties(
+    graph: &PlanGraph,
+    initial: ExpressionProperties,
+    exprs: &[ExpressionId],
+    origin: Origin,
+) -> PlanResult<ExpressionProperties> {
+    let mut props = initial;
+    let mut i = 0usize;
+    while i < exprs.len() {
+        let item_props = require_expression_properties(graph, exprs[i], origin)?;
+        props = props.combine(item_props);
+        i += 1;
+    }
+    Ok(props)
+}
+
+fn combine_optional_expr_properties(
+    graph: &PlanGraph,
+    props: ExpressionProperties,
+    id: ExpressionId,
+) -> ExpressionProperties {
+    match graph.expression(id) {
+        Some(expr) => match expr.properties {
+            Deferred::Ready(p) => props.combine(p),
+            Deferred::Pending(_) => props,
+        },
+        None => props,
+    }
+}
+
+fn combine_window_boundary_properties(
+    graph: &PlanGraph,
+    props: ExpressionProperties,
+    boundary: WindowFrameBoundary,
+) -> ExpressionProperties {
+    match boundary {
+        WindowFrameBoundary::Preceding(id)
+        | WindowFrameBoundary::Following(id)
+        | WindowFrameBoundary::Value(id) => combine_optional_expr_properties(graph, props, id),
+        WindowFrameBoundary::UnboundedPreceding
+        | WindowFrameBoundary::CurrentRow
+        | WindowFrameBoundary::UnboundedFollowing => props,
+    }
+}
+
+fn combine_window_properties(
+    graph: &PlanGraph,
+    function: ExpressionId,
+    spec: &WindowSpec,
+) -> ExpressionProperties {
+    let mut props =
+        combine_optional_expr_properties(graph, ExpressionProperties::pure_total(), function);
+    if let WindowSpec::Inline {
+        cluster_by,
+        partition_by,
+        order_by,
+        frame,
+    } = spec
+    {
+        let mut i = 0usize;
+        while i < cluster_by.len() {
+            props = combine_optional_expr_properties(graph, props, cluster_by[i]);
+            i += 1;
+        }
+        let mut p = 0usize;
+        while p < partition_by.len() {
+            props = combine_optional_expr_properties(graph, props, partition_by[p]);
+            p += 1;
+        }
+        let mut o = 0usize;
+        while o < order_by.len() {
+            props = combine_optional_expr_properties(graph, props, order_by[o].expression);
+            o += 1;
+        }
+        if let Some(frame) = frame {
+            props = combine_window_boundary_properties(graph, props, frame.lower);
+            props = combine_window_boundary_properties(graph, props, frame.upper);
+        }
+    }
+    props.constant = false;
+    props
 }
 
 fn coerce_expr_list(

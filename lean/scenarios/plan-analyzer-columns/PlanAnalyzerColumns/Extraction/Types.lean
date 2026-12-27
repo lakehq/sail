@@ -47,12 +47,12 @@ structure analysis.resolve_columns.ResolveColumnsRelationRewriter where
   utf8_type : sail_plan_core.graph.id.DataTypeId
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::rewrite_outer_struct_in_relation::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4559:52-4559:70 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4563:52-4563:70 -/
 @[reducible]
 def analysis.resolve_columns.rewrite_outer_struct_in_relation.closure := Unit
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::OuterStructSteps]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4168:0-4171:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4172:0-4175:1 -/
 @[discriminant isize]
 inductive analysis.resolve_columns.OuterStructSteps where
 | StructFields :
@@ -63,14 +63,14 @@ inductive analysis.resolve_columns.OuterStructSteps where
   analysis.resolve_columns.OuterStructSteps
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::OuterStructRefRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4252:0-4256:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4256:0-4260:1 -/
 structure analysis.resolve_columns.OuterStructRefRewriter where
   outer_schema : sail_plan_core.graph.data_type.RelationSchema
   case_sensitive : Bool
   placeholder_null_type : sail_plan_core.graph.id.DataTypeId
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::bind_outer_refs_in_expression_subqueries::OuterSubqueryCollector]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4061:4-4063:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4065:4-4067:5 -/
 structure analysis.resolve_columns.bind_outer_refs_in_expression_subqueries.OuterSubqueryCollector
   where
   subqueries : alloc.vec.Vec sail_plan_core.graph.id.RelationId
@@ -93,7 +93,7 @@ structure analysis.resolve_columns.ResolveColumnsExpressionRewriter where
   allow_dml_default : Bool
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::TypeFormatWork]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4806:0-4812:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 4810:0-4816:1 -/
 @[discriminant isize]
 inductive analysis.resolve_columns.TypeFormatWork where
 | «Type» :
@@ -111,7 +111,7 @@ inductive analysis.resolve_columns.TypeFormatWork where
   analysis.resolve_columns.TypeFormatWork
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::FormatWork]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3435:0-3440:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3439:0-3444:1 -/
 @[discriminant isize]
 inductive analysis.resolve_columns.FormatWork where
 | Expr :
@@ -126,7 +126,7 @@ inductive analysis.resolve_columns.FormatWork where
   analysis.resolve_columns.FormatWork
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::JoinSidesVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3018:0-3023:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 3022:0-3027:1 -/
 structure analysis.resolve_columns.JoinSidesVisitor where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : sail_plan_core.graph.data_type.RelationSchema

@@ -2837,13 +2837,17 @@ fn select_item_references_pending_lateral(
         return false;
     };
     let mut stack = Vec::new();
+    let mut visited = vec![false; graph.expressions().len()];
     stack.push(*expression);
-    let mut steps = 0usize;
     while let Some(expr_id) = stack.pop() {
-        if steps >= 4096 {
-            return true;
+        let idx = expr_id.0 as usize;
+        if idx >= visited.len() {
+            continue;
         }
-        steps += 1;
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
         let Some(expr) = graph.expression(expr_id) else {
             continue;
         };

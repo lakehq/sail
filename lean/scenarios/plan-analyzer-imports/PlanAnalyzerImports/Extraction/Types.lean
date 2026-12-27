@@ -143,7 +143,7 @@ structure analysis.resolve_functions.FunctionBindingQueue where
   remaining_pending : Std.Usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::SubqueryBlockedVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 646:0-650:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 758:0-762:1 -/
 structure analysis.resolve_functions.SubqueryBlockedVisitor where
   rel_has_pending : Slice Bool
   rel_blocked : Slice Bool
@@ -161,18 +161,18 @@ structure analysis.resolve_functions.QueueIndexState where
   remaining_pending : Std.Usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::HasPendingFunctionVisitor]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 693:0-695:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 805:0-807:1 -/
 structure analysis.resolve_functions.HasPendingFunctionVisitor where
   found : Bool
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 818:0-820:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 930:0-932:1
     Visibility: public -/
 structure analysis.resolve_functions.ImportBoundFunctions where
   bound : alloc.vec.Vec analysis.resolve_functions.BoundFunctionEntry
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1289:0-1289:28
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1401:0-1401:28
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions := Unit

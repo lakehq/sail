@@ -88,9 +88,9 @@ pub fn rewrite_expression<R: ExpressionRewriter>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(lean), derive(Debug))]
 pub enum WalkControl {
-    /// Continue descending into the current node's children.
+    /// Continue descending into children of the current node.
     Continue,
-    /// Skip descending into the current node's children, but continue walking siblings.
+    /// Skip descending into children of the current node, but continue walking siblings.
     SkipChildren,
     /// Stop the walk immediately.
     Stop,

@@ -390,7 +390,7 @@ def schedule.markers.RequirementsMetMarker := Unit
 def schedule.markers.ExchangesValidMarker := Unit
 
 /-- [sail_plan_engine::schedule::pipeline::ScheduleMode]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 48:0-51:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 49:0-52:1
     Visibility: public -/
 @[discriminant isize]
 inductive schedule.pipeline.ScheduleMode where
@@ -398,7 +398,7 @@ inductive schedule.pipeline.ScheduleMode where
 | Compile : schedule.pipeline.ScheduleMode
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningOutput]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 55:0-58:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 56:0-59:1
     Visibility: public -/
 @[discriminant isize]
 inductive schedule.pipeline.PlanningOutput where
@@ -406,35 +406,35 @@ inductive schedule.pipeline.PlanningOutput where
 | Physical : schedule.markers.PhysicalPlan → schedule.pipeline.PlanningOutput
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningStep]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 62:0-65:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 63:0-66:1
     Visibility: public -/
 structure schedule.pipeline.PlanningStep where
   rule : alloc.string.String
   scope : runtime.ScopeId
 
 /-- [sail_plan_engine::schedule::pipeline::PendingScanReadWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 134:0-138:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 135:0-139:1 -/
 structure schedule.pipeline.PendingScanReadWait where
   candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingFunctionWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 128:0-132:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 129:0-133:1 -/
 structure schedule.pipeline.PendingFunctionWait where
   item : sail_plan_analyzer.analysis.resolve_functions.PendingFunctionItem
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingPivotWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 122:0-126:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 123:0-127:1 -/
 structure schedule.pipeline.PendingPivotWait where
   item : sail_plan_analyzer.analysis.pivot.PendingPivotItem
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingDiscoveryWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 116:0-120:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 117:0-121:1 -/
 structure schedule.pipeline.PendingDiscoveryWait where
   item :
     sail_plan_analyzer.analysis.resolve_functions.PendingFunctionDiscoveryItem
@@ -442,14 +442,14 @@ structure schedule.pipeline.PendingDiscoveryWait where
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::PendingSourceWait]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 110:0-114:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 111:0-115:1 -/
 structure schedule.pipeline.PendingSourceWait where
   item : sail_plan_analyzer.analysis.source.PendingSourceItem
   origin : sail_plan_core.graph.origin.Origin
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::pipeline::EngineStage]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 140:0-213:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 141:0-214:1 -/
 @[discriminant isize]
 inductive schedule.pipeline.EngineStage where
 | BindScopes :
@@ -560,7 +560,7 @@ inductive schedule.pipeline.EngineStage where
   schedule.pipeline.EngineStage
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningState]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 84:0-91:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 85:0-92:1
     Visibility: public -/
 structure schedule.pipeline.PlanningState where
   mode : schedule.pipeline.ScheduleMode
@@ -572,7 +572,7 @@ structure schedule.pipeline.PlanningState where
   stage : schedule.pipeline.EngineStage
 
 /-- [sail_plan_engine::schedule::pipeline::PlanningProgress]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 68:0-80:1
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 69:0-81:1
     Visibility: public -/
 @[discriminant isize]
 inductive schedule.pipeline.PlanningProgress where
@@ -593,7 +593,7 @@ inductive schedule.pipeline.PlanningProgress where
   schedule.pipeline.PlanningProgress
 
 /-- [sail_plan_engine::schedule::pipeline::StateHead]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 368:0-374:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 369:0-375:1 -/
 structure schedule.pipeline.StateHead where
   mode : schedule.pipeline.ScheduleMode
   observable : Bool
@@ -603,7 +603,7 @@ structure schedule.pipeline.StateHead where
     (alloc.vec.Vec alloc.string.String))
 
 /-- [sail_plan_engine::schedule::pipeline::StepOutcome]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 320:0-325:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 321:0-326:1 -/
 @[discriminant isize]
 inductive schedule.pipeline.StepOutcome where
 | Continue : schedule.pipeline.PlanningState → schedule.pipeline.StepOutcome
@@ -615,7 +615,7 @@ inductive schedule.pipeline.StepOutcome where
 | Complete : schedule.pipeline.PlanningOutput → schedule.pipeline.StepOutcome
 
 /-- [sail_plan_engine::schedule::pipeline::ViewSiteRange]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1120:0-1124:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 1121:0-1125:1 -/
 structure schedule.pipeline.ViewSiteRange where
   start_site : Std.U32
   end_site : Std.U32

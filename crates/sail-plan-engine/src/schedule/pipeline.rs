@@ -8,9 +8,10 @@ use sail_plan_analyzer::analysis::{
     FunctionBindingQueue, ImportBoundFunctions, ImportDiscoveredFunctions, ImportResolvedPivots,
     ImportResolvedSources, PendingFunctionDiscoveryItem, PendingFunctionItem, PendingPivotItem,
     PendingSourceItem, PropagateTypes, ResolveColumns, ResolveFunctions, ResolvedPivotEntry,
-    ResolvedSourceEntry, ResolvedSourcePayload, collect_pending_function_discoveries,
-    collect_pending_functions, collect_pending_pivots, collect_pending_sources,
-    collect_reachable_scan_sites, count_fragment_sites, first_pending_function_origin,
+    ResolvedSourceEntry, ResolvedSourcePayload, classify_function_stall,
+    collect_pending_function_discoveries, collect_pending_functions, collect_pending_pivots,
+    collect_pending_sources, collect_reachable_scan_sites, count_fragment_sites,
+    first_pending_function_origin,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{Origin, PlanGraph, SiteId};
@@ -454,7 +455,7 @@ fn step_collect_ready_functions(
     let items = queue.take_ready_items(plan.graph());
     if items.is_empty() {
         if let Some(origin) = first_pending_function_origin(plan.graph()) {
-            return Err(PlanError::UnresolvedFunction { origin });
+            return Err(classify_function_stall(plan.graph(), origin));
         }
         Ok(StepOutcome::Continue(
             head.into_state(EngineStage::ResolveFunctions(plan)),

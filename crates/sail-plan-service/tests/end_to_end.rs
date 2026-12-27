@@ -2116,7 +2116,7 @@ async fn lease_provenance_and_primitive_version_checks_reject_tampering()
         "swapped execution lease must be rejected by backend construction"
     );
 
-    // 2. Tampering with a leased dynamic UDF's primitive version must be rejected.
+    // 2. Tampering with the primitive version of a leased dynamic UDF must be rejected.
     let mut tampered_udf_graph = compiled1.plan.graph().clone();
     tampered_udf_graph
         .resources_mut()
@@ -2137,7 +2137,7 @@ async fn lease_provenance_and_primitive_version_checks_reject_tampering()
         "tampered leased UDF primitive version must be rejected"
     );
 
-    // 3. Tampering with a `grouping_id` aggregate's primitive version must be rejected.
+    // 3. Tampering with the primitive version of a `grouping_id` aggregate must be rejected.
     let grouping_sql = parse_sql(
         "SELECT a, grouping_id(a) AS gid FROM VALUES (1), (2) AS t(a) GROUP BY GROUPING SETS ((a), ())",
     )?;
@@ -3183,6 +3183,238 @@ async fn reusable_temp_view_plan_graph_preserves_replacement_and_local_id_isolat
         .ok_or("expected int32")?
         .value(0);
     assert_eq!((a_id, b_id), (11, 22));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_case_and_in_list_propagate_properties_and_window_kind_version_checked()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_backend::datafusion::build_execution_plan;
+    use sail_plan_engine::schedule::PhysicalPlan;
+    use sail_plan_service::compile::{analyze_spec, compile_spec};
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. CASE and IN LIST expressions with volatile children must propagate volatility.
+    let sql = parse_sql(
+        "SELECT CASE WHEN a = 1 THEN rand() ELSE 0.0 END AS c, \
+         (a IN (1, cast(rand() * 10 as int))) AS m \
+         FROM VALUES (1), (2) AS t(a)",
+    )?;
+    let (analyzed, _) = analyze_spec(&session, &config, Arc::clone(&kernels), &sql).await?;
+    let graph = analyzed.graph();
+    let mut saw_case = false;
+    let mut saw_in_list = false;
+    for expr in graph.expressions() {
+        match &expr.kind {
+            sail_plan_core::graph::ExpressionKind::Case(_) => {
+                saw_case = true;
+                let props = match expr.properties {
+                    sail_plan_core::graph::Deferred::Ready(p) => p,
+                    sail_plan_core::graph::Deferred::Pending(_) => {
+                        return Err("case properties should be ready".into());
+                    }
+                };
+                assert!(props.volatile, "CASE with rand() branch must be volatile");
+                assert!(
+                    !props.constant,
+                    "CASE with rand() branch must not be constant"
+                );
+            }
+            sail_plan_core::graph::ExpressionKind::InList(_) => {
+                saw_in_list = true;
+                let props = match expr.properties {
+                    sail_plan_core::graph::Deferred::Ready(p) => p,
+                    sail_plan_core::graph::Deferred::Pending(_) => {
+                        return Err("in_list properties should be ready".into());
+                    }
+                };
+                assert!(props.volatile, "IN LIST with rand() item must be volatile");
+                assert!(
+                    !props.constant,
+                    "IN LIST with rand() item must not be constant"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_case && saw_in_list);
+
+    // 2. Tampering with window function kind or primitive version must be rejected before lookup.
+    let win_sql =
+        parse_sql("SELECT a, row_number() OVER (ORDER BY a) AS rn FROM VALUES (1), (2) AS t(a)")?;
+    let compiled_win = compile_spec(&session, &config, Arc::clone(&kernels), &win_sql).await?;
+
+    let mut wrong_kind_graph = compiled_win.plan.graph().clone();
+    wrong_kind_graph
+        .resources_mut()
+        .functions
+        .iter_mut()
+        .for_each(|f| f.kind = sail_plan_core::graph::FunctionKind::Scalar);
+    let wrong_kind_plan =
+        PhysicalPlan::try_from_imported_graph(wrong_kind_graph).map_err(|e| format!("{e:?}"))?;
+    let kind_err = build_execution_plan(
+        &wrong_kind_plan,
+        compiled_win.lease(),
+        compiled_win.kernels(),
+        &session.state(),
+    )
+    .await;
+    assert!(
+        kind_err.is_err(),
+        "tampered window function kind must be rejected"
+    );
+
+    let mut wrong_ver_graph = compiled_win.plan.graph().clone();
+    wrong_ver_graph
+        .resources_mut()
+        .functions
+        .iter_mut()
+        .for_each(|f| f.primitive.version = 999);
+    let wrong_ver_plan =
+        PhysicalPlan::try_from_imported_graph(wrong_ver_graph).map_err(|e| format!("{e:?}"))?;
+    let ver_err = build_execution_plan(
+        &wrong_ver_plan,
+        compiled_win.lease(),
+        compiled_win.kernels(),
+        &session.state(),
+    )
+    .await;
+    assert!(
+        ver_err.is_err(),
+        "tampered window primitive version must be rejected"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn function_stall_classifier_distinguishes_cycle_from_missing_dependency()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_analyzer::analysis::classify_function_stall;
+    use sail_plan_core::error::PlanError;
+    use sail_plan_core::graph::{
+        CallArgument, Deferred, Expression, ExpressionKind, FunctionCall, FunctionSyntax, Origin,
+        OriginId, PlanContext, PlanGraph, Project, Relation, RelationId, RelationKind, SelectItem,
+        SiteId,
+    };
+
+    // 1. Missing dependency (pending argument without cycle) -> UnresolvedFunction.
+    let mut missing_graph =
+        PlanGraph::from_empty(PlanContext::default(), true, Origin::new(OriginId(1)));
+    let name_sym = missing_graph
+        .intern_symbol("f")
+        .map_err(|e| format!("{e:?}"))?;
+    let pending_arg = missing_graph
+        .add_expression(Expression::new(
+            ExpressionKind::FunctionCall(FunctionCall {
+                site: SiteId(1),
+                function: Deferred::Pending(FunctionSyntax::simple(vec![name_sym], false)),
+                arguments: Vec::new(),
+                argument_constants: Vec::new(),
+                is_distinct: false,
+                ignore_nulls: None,
+                filter: None,
+                order_by: Vec::new(),
+            }),
+            Origin::new(OriginId(10)),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    let outer_call = missing_graph
+        .add_expression(Expression::new(
+            ExpressionKind::FunctionCall(FunctionCall {
+                site: SiteId(2),
+                function: Deferred::Pending(FunctionSyntax::simple(vec![name_sym], false)),
+                arguments: vec![CallArgument {
+                    name: None,
+                    expression: pending_arg,
+                }],
+                argument_constants: Vec::new(),
+                is_distinct: false,
+                ignore_nulls: None,
+                filter: None,
+                order_by: Vec::new(),
+            }),
+            Origin::new(OriginId(20)),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    let proj = missing_graph
+        .add_relation(Relation::new(
+            RelationKind::Project(Project {
+                input: RelationId(0),
+                items: vec![SelectItem::Expression {
+                    expression: outer_call,
+                    alias: Some(name_sym),
+                    metadata: None,
+                }],
+            }),
+            Origin::new(OriginId(2)),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    missing_graph
+        .set_relation_root(proj)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        classify_function_stall(&missing_graph, Origin::new(OriginId(20))),
+        PlanError::UnresolvedFunction {
+            origin: Origin::new(OriginId(20))
+        }
+    );
+
+    // 2. Genuine cyclic dependency (call references itself) -> CycleDetected.
+    let mut cycle_graph =
+        PlanGraph::from_empty(PlanContext::default(), true, Origin::new(OriginId(1)));
+    let name_sym = cycle_graph
+        .intern_symbol("f")
+        .map_err(|e| format!("{e:?}"))?;
+    let self_ref = cycle_graph
+        .add_expression(Expression::new(
+            ExpressionKind::FunctionCall(FunctionCall {
+                site: SiteId(1),
+                function: Deferred::Pending(FunctionSyntax::simple(vec![name_sym], false)),
+                arguments: Vec::new(),
+                argument_constants: Vec::new(),
+                is_distinct: false,
+                ignore_nulls: None,
+                filter: None,
+                order_by: Vec::new(),
+            }),
+            Origin::new(OriginId(30)),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    if let Some(expr) = cycle_graph.expression_mut(self_ref)
+        && let ExpressionKind::FunctionCall(call) = &mut expr.kind
+    {
+        call.arguments.push(CallArgument {
+            name: None,
+            expression: self_ref,
+        });
+    }
+    let proj = cycle_graph
+        .add_relation(Relation::new(
+            RelationKind::Project(Project {
+                input: RelationId(0),
+                items: vec![SelectItem::Expression {
+                    expression: self_ref,
+                    alias: Some(name_sym),
+                    metadata: None,
+                }],
+            }),
+            Origin::new(OriginId(2)),
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+    cycle_graph
+        .set_relation_root(proj)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        classify_function_stall(&cycle_graph, Origin::new(OriginId(30))),
+        PlanError::CycleDetected {
+            origin: Origin::new(OriginId(30))
+        }
+    );
 
     Ok(())
 }

@@ -520,7 +520,119 @@ fn is_prereq_ready(graph: &PlanGraph, expr_id: ExpressionId, allow_wildcard: boo
     if allow_wildcard && matches!(expr.kind, ExpressionKind::Wildcard { .. }) {
         return true;
     }
-    expr.field.is_ready()
+    if !expr.field.is_ready() {
+        return false;
+    }
+    match &expr.kind {
+        ExpressionKind::Lambda(lambda) => all_lambda_params_ready(lambda.parameters.as_slice()),
+        _ => true,
+    }
+}
+
+fn all_lambda_params_ready(params: &[sail_plan_core::graph::LambdaParam]) -> bool {
+    let mut i = 0usize;
+    while i < params.len() {
+        if !params[i].field.is_ready() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Classifies why pending function binding cannot make progress.
+/// Returns `PlanError::CycleDetected` when a pending expression depends cyclically on itself,
+/// or `PlanError::UnresolvedFunction` when a prerequisite remains missing without a cycle.
+pub fn classify_function_stall(graph: &PlanGraph, origin: Origin) -> PlanError {
+    if has_pending_expression_cycle(graph) {
+        PlanError::CycleDetected { origin }
+    } else {
+        PlanError::UnresolvedFunction { origin }
+    }
+}
+
+fn has_pending_expression_cycle(graph: &PlanGraph) -> bool {
+    let count = graph.expressions().len();
+    let reachable = graph.reachable_expressions();
+    let mut state = vec![0u8; count];
+    let mut i = 0usize;
+    while i < count {
+        if i < reachable.len()
+            && reachable[i]
+            && state[i] == 0
+            && is_pending_function_call_expr(graph, ExpressionId(i as u32))
+            && has_cycle_from_expression(graph, ExpressionId(i as u32), state.as_mut_slice())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_cycle_from_expression(graph: &PlanGraph, start: ExpressionId, state: &mut [u8]) -> bool {
+    let count = state.len();
+    let mut stack: Vec<(ExpressionId, bool)> = Vec::new();
+    stack.push((start, false));
+    while let Some((expr_id, expanded)) = stack.pop() {
+        let idx = expr_id.0 as usize;
+        if idx >= count {
+            continue;
+        }
+        if expanded {
+            state[idx] = 2;
+            continue;
+        }
+        if state[idx] == 1 {
+            return true;
+        }
+        if state[idx] == 2 {
+            continue;
+        }
+        state[idx] = 1;
+        stack.push((expr_id, true));
+        if let Some(expr) = graph.expression(expr_id) {
+            let mut children = Vec::new();
+            expr.push_children(&mut children);
+            if push_cycle_children(children.as_slice(), state, &mut stack) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn push_cycle_children(
+    children: &[ExpressionId],
+    state: &[u8],
+    stack: &mut Vec<(ExpressionId, bool)>,
+) -> bool {
+    let count = state.len();
+    let mut c = 0usize;
+    while c < children.len() {
+        let child_id = children[c];
+        let c_idx = child_id.0 as usize;
+        if c_idx < count {
+            if state[c_idx] == 1 {
+                return true;
+            }
+            if state[c_idx] == 0 {
+                stack.push((child_id, false));
+            }
+        }
+        c += 1;
+    }
+    false
+}
+
+fn is_pending_function_call_expr(graph: &PlanGraph, id: ExpressionId) -> bool {
+    match graph.expression(id) {
+        Some(expr) => match &expr.kind {
+            ExpressionKind::FunctionCall(call) => matches!(call.function, Deferred::Pending(_)),
+            _ => false,
+        },
+        None => false,
+    }
 }
 
 /// Collects reachable pending function calls whose argument fields are ready for binding,
