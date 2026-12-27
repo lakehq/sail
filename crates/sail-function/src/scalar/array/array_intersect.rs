@@ -20,8 +20,9 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
-use sail_common_datafusion::metadata::coerced_type_field;
-use sail_common_datafusion::type_coercion::binary_type_coercion::time_coercion;
+use sail_common_datafusion::metadata::{
+    coerced_type_field, data_type_contains_time, merge_compatible_container_types,
+};
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -178,32 +179,10 @@ impl ScalarUDFImpl for ArrayIntersect {
 }
 
 fn merge_intersect_time_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
-    if let Some(dt) = time_coercion(left, right) {
-        return Ok(Some(dt));
+    if !data_type_contains_time(left) && !data_type_contains_time(right) {
+        return Ok(None);
     }
-    match (left, right) {
-        (DataType::List(l), DataType::List(r)) => {
-            let Some(elem_dt) = merge_intersect_time_types(l.data_type(), r.data_type())? else {
-                return Ok(None);
-            };
-            let target = Field::new(l.name(), elem_dt, l.is_nullable() || r.is_nullable());
-            Ok(Some(DataType::List(Arc::new(coerced_type_field(
-                &target,
-                &[l.as_ref(), r.as_ref()],
-            )?))))
-        }
-        (DataType::LargeList(l), DataType::LargeList(r)) => {
-            let Some(elem_dt) = merge_intersect_time_types(l.data_type(), r.data_type())? else {
-                return Ok(None);
-            };
-            let target = Field::new(l.name(), elem_dt, l.is_nullable() || r.is_nullable());
-            Ok(Some(DataType::LargeList(Arc::new(coerced_type_field(
-                &target,
-                &[l.as_ref(), r.as_ref()],
-            )?))))
-        }
-        _ => Ok(None),
-    }
+    merge_compatible_container_types(left, right)
 }
 
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {

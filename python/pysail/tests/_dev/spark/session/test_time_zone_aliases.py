@@ -496,3 +496,138 @@ def test_arrow_container_and_leaf_encodings_nested_session_casts(
     assert row.llv_s == [expected_epoch]
     assert row.st_ds == expected_epoch
     assert row.st_d64 == expected_d64_epoch
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "SystemV/EST5EDT", "+05:30:45"])
+@pytest.mark.usefixtures("restore_time_zone")
+def test_volatile_nested_struct_session_cast_evaluates_once(spark, zone):
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    no_tear = (
+        spark.sql(
+            """
+            SELECT bool_and(
+                (st.tag = 1 AND unix_seconds(st.ts) = unix_seconds(TIMESTAMP '2024-01-15 00:00:00'))
+                OR (st.tag = 2 AND unix_seconds(st.ts) = unix_seconds(TIMESTAMP '2024-07-15 00:00:00'))
+            ) AS ok
+            FROM (
+                SELECT CAST(
+                    CASE WHEN rand() < 0.5
+                        THEN named_struct('ts', '2024-01-15 00:00:00', 'tag', 1)
+                        ELSE named_struct('ts', '2024-07-15 00:00:00', 'tag', 2)
+                    END
+                    AS STRUCT<ts: TIMESTAMP, tag: INT>
+                ) AS st
+                FROM range(200)
+            )
+            """
+        )
+        .first()
+        .ok
+    )
+    assert no_tear is True
+
+    torn_nulls = (
+        spark.sql(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM (
+                SELECT CAST(
+                    CASE WHEN rand() < 0.5
+                        THEN CAST(NULL AS STRUCT<a: STRING, b: STRING>)
+                        ELSE named_struct('a', '2024-01-15T00:30:00Z', 'b', '2024-07-15T00:30:00Z')
+                    END
+                    AS STRUCT<a: TIMESTAMP, b: TIMESTAMP>
+                ) AS s
+                FROM range(200)
+            )
+            WHERE s IS NOT NULL AND (s.a IS NULL OR s.b IS NULL)
+            """
+        )
+        .first()
+        .cnt
+    )
+    assert torn_nulls == 0
+
+    deep_no_tear = (
+        spark.sql(
+            """
+            SELECT bool_and(
+                (st.inner_a.tag = 1 AND st.inner_b.tag = 1
+                    AND unix_seconds(st.inner_a.ts) = unix_seconds(TIMESTAMP '2024-01-15 00:00:00')
+                    AND unix_seconds(st.inner_b.ts) = unix_seconds(TIMESTAMP '2024-01-15 00:00:00'))
+                OR (st.inner_a.tag = 2 AND st.inner_b.tag = 2
+                    AND unix_seconds(st.inner_a.ts) = unix_seconds(TIMESTAMP '2024-07-15 00:00:00')
+                    AND unix_seconds(st.inner_b.ts) = unix_seconds(TIMESTAMP '2024-07-15 00:00:00'))
+            ) AS ok
+            FROM (
+                SELECT CAST(
+                    CASE WHEN rand() < 0.5
+                        THEN named_struct(
+                            'inner_a', named_struct('ts', '2024-01-15 00:00:00', 'tag', 1),
+                            'inner_b', named_struct('ts', '2024-01-15 00:00:00', 'tag', 1)
+                        )
+                        ELSE named_struct(
+                            'inner_a', named_struct('ts', '2024-07-15 00:00:00', 'tag', 2),
+                            'inner_b', named_struct('ts', '2024-07-15 00:00:00', 'tag', 2)
+                        )
+                    END
+                    AS STRUCT<
+                        inner_a: STRUCT<ts: TIMESTAMP, tag: INT>,
+                        inner_b: STRUCT<ts: TIMESTAMP, tag: INT>
+                    >
+                ) AS st
+                FROM range(200)
+            )
+            """
+        )
+        .first()
+        .ok
+    )
+    assert deep_no_tear is True
+
+
+@pytest.mark.parametrize(
+    ("zone", "expected_wall"),
+    [
+        ("America/New_York", "2024-07-15 12:34:56.789123"),
+        ("SystemV/EST5EDT", "2024-07-15 12:34:56.789123"),
+        ("+05:30:45", "2024-07-15 22:05:41.789123"),
+    ],
+)
+@pytest.mark.usefixtures("restore_time_zone")
+def test_parquet_nested_outbound_timestamp_to_ntz_and_string(spark, tmp_path, zone, expected_wall):
+    pq_dir = tmp_path / f"pq_outbound_{zone.replace('/', '_').replace('+', 'p').replace(':', '_')}"
+    spark.sql("SET TIME ZONE 'UTC'").collect()
+    spark.sql(
+        """
+        SELECT
+            named_struct('t', TIMESTAMP '2024-07-15 16:34:56.789123') AS s,
+            array(TIMESTAMP '2024-07-15 16:34:56.789123') AS a,
+            map('k', TIMESTAMP '2024-07-15 16:34:56.789123') AS m
+        """
+    ).write.parquet(str(pq_dir))
+
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    row = (
+        spark.read.parquet(str(pq_dir))
+        .selectExpr(
+            "CAST(CAST(s AS STRUCT<t: TIMESTAMP_NTZ>).t AS STRING) AS st_ntz",
+            "CAST(s AS STRUCT<t: STRING>).t AS st_str",
+            "CAST(CAST(a AS ARRAY<TIMESTAMP_NTZ>)[0] AS STRING) AS arr_ntz",
+            "CAST(a AS ARRAY<STRING>)[0] AS arr_str",
+            "CAST(CAST(m AS MAP<STRING, TIMESTAMP_NTZ>)['k'] AS STRING) AS map_ntz",
+            "CAST(m AS MAP<STRING, STRING>)['k'] AS map_str",
+            "CAST(CAST(TIMESTAMP_NTZ '2024-07-15 12:34:56' AS TIMESTAMP) AS BIGINT) AS chained_epoch",
+        )
+        .first()
+    )
+    expected_epoch = {"America/New_York": 1721061296, "SystemV/EST5EDT": 1721061296, "+05:30:45": 1721027051}[zone]
+    assert (row.st_ntz, row.st_str, row.arr_ntz, row.arr_str, row.map_ntz, row.map_str, row.chained_epoch) == (
+        expected_wall,
+        expected_wall,
+        expected_wall,
+        expected_wall,
+        expected_wall,
+        expected_wall,
+        expected_epoch,
+    )

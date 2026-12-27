@@ -6,9 +6,10 @@ use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::functions::core::expr_fn::get_field;
+use datafusion::functions_nested::expr_fn::make_array;
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, Result, ScalarValue};
@@ -22,12 +23,17 @@ use datafusion_expr::{
 use sail_common::datetime::calendar::MICROS_PER_DAY;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_function::scalar::array::array_transform::ArrayTransform;
+use sail_function::scalar::collection::element::array_element;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::convert_tz::{ConvertTz, has_timestamp_ntz};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::{
+    cast_timestamp_ltz_to_ntz_with_unit, cast_timestamp_ltz_to_time,
+};
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
@@ -180,6 +186,7 @@ impl Rewriter<'_> {
             | Expr::TryCast(TryCast { expr: value, field })
                 if field.data_type().is_string() && has_timestamp(&value.get_type(schema)?) =>
             {
+                let value = value.transform_down(|e| self.rewrite(e, schema))?.data;
                 let timezone = Some(Arc::from(self.session_timezone));
                 let udf = match field.data_type() {
                     DataType::LargeUtf8 => {
@@ -190,37 +197,54 @@ impl Rewriter<'_> {
                     }
                     _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
                 };
-                Ok(Transformed::yes(udf.call(vec![*value])))
+                Ok(Transformed::new(
+                    udf.call(vec![value]),
+                    true,
+                    TreeNodeRecursion::Jump,
+                ))
             }
             Expr::TryCast(TryCast { expr: value, field }) => {
+                let Transformed {
+                    data: value,
+                    transformed,
+                    ..
+                } = value.transform_down(|e| self.rewrite(e, schema))?;
                 let source_field = value.to_field(schema)?.1;
-                if self.has_session_cast(source_field.data_type(), field.data_type()) {
-                    Ok(Transformed::yes(self.rewrite_cast_expr(
-                        *value,
-                        &source_field,
-                        &field,
-                        schema,
-                        true,
-                    )?))
+                if self.has_session_cast(source_field.data_type(), field.data_type(), false) {
+                    let rewritten =
+                        self.rewrite_cast_expr(value, &source_field, &field, schema, true, false)?;
+                    Ok(Transformed::new(rewritten, true, TreeNodeRecursion::Jump))
                 } else {
-                    Ok(Transformed::no(Expr::TryCast(TryCast {
-                        expr: value,
-                        field,
-                    })))
+                    Ok(Transformed::new(
+                        Expr::TryCast(TryCast {
+                            expr: Box::new(value),
+                            field,
+                        }),
+                        transformed,
+                        TreeNodeRecursion::Jump,
+                    ))
                 }
             }
             Expr::Cast(Cast { expr: value, field }) => {
+                let Transformed {
+                    data: value,
+                    transformed,
+                    ..
+                } = value.transform_down(|e| self.rewrite(e, schema))?;
                 let source_field = value.to_field(schema)?.1;
-                if self.has_session_cast(source_field.data_type(), field.data_type()) {
-                    Ok(Transformed::yes(self.rewrite_cast_expr(
-                        *value,
-                        &source_field,
-                        &field,
-                        schema,
-                        false,
-                    )?))
+                if self.has_session_cast(source_field.data_type(), field.data_type(), false) {
+                    let rewritten =
+                        self.rewrite_cast_expr(value, &source_field, &field, schema, false, false)?;
+                    Ok(Transformed::new(rewritten, true, TreeNodeRecursion::Jump))
                 } else {
-                    Ok(Transformed::no(Expr::Cast(Cast { expr: value, field })))
+                    Ok(Transformed::new(
+                        Expr::Cast(Cast {
+                            expr: Box::new(value),
+                            field,
+                        }),
+                        transformed,
+                        TreeNodeRecursion::Jump,
+                    ))
                 }
             }
             expr => Ok(Transformed::no(expr)),
@@ -233,9 +257,9 @@ impl Rewriter<'_> {
         format!("__sail_tz_{id}")
     }
 
-    fn leaf_needs_session_cast(&self, from: &DataType, to: &DataType) -> bool {
+    fn leaf_needs_session_cast(&self, from: &DataType, to: &DataType, nested: bool) -> bool {
         match (from, to) {
-            (DataType::Dictionary(_, inner), to) => self.leaf_needs_session_cast(inner, to),
+            (DataType::Dictionary(_, inner), to) => self.leaf_needs_session_cast(inner, to, nested),
             (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(label))) => {
                 self.converts && label.as_ref() == self.timezone
             }
@@ -249,29 +273,44 @@ impl Rewriter<'_> {
             (DataType::Timestamp(_, Some(label)), DataType::Date32 | DataType::Date64) => {
                 self.is_non_arrow_zone || label.as_ref() != self.timezone
             }
+            // Top-level LTZ -> NTZ / TIME / STRING casts are already lowered by the resolver
+            // and `session_wall_clock` (which intentionally emit a raw `CAST(ltz AS Timestamp(_, None))`
+            // inside `ConvertTz`). Only unlowered leaves inside container casts need rewriting here.
+            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) if nested => {
+                self.converts
+            }
+            (DataType::Timestamp(_, Some(label)), DataType::Time32(_) | DataType::Time64(_))
+                if nested =>
+            {
+                self.converts || label.as_ref() != self.timezone
+            }
+            (
+                DataType::Timestamp(_, Some(_)),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            ) if nested => true,
             _ => false,
         }
     }
 
-    fn has_session_cast(&self, from: &DataType, to: &DataType) -> bool {
-        if self.leaf_needs_session_cast(from, to) {
+    fn has_session_cast(&self, from: &DataType, to: &DataType, nested: bool) -> bool {
+        if self.leaf_needs_session_cast(from, to, nested) {
             return true;
         }
         match (from, to) {
-            (DataType::Dictionary(_, inner), to) => self.has_session_cast(inner, to),
+            (DataType::Dictionary(_, inner), to) => self.has_session_cast(inner, to, nested),
             (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) => {
-                sa == sb && self.has_session_cast(a.data_type(), b.data_type())
+                sa == sb && self.has_session_cast(a.data_type(), b.data_type(), true)
             }
             (from_list, to_list)
                 if let (Some(a), Some(b)) =
                     (list_element_field(from_list), list_element_field(to_list)) =>
             {
-                self.has_session_cast(a.data_type(), b.data_type())
+                self.has_session_cast(a.data_type(), b.data_type(), true)
             }
             (DataType::Struct(a), DataType::Struct(b)) if a.len() == b.len() => a
                 .iter()
                 .zip(b.iter())
-                .any(|(fa, fb)| self.has_session_cast(fa.data_type(), fb.data_type())),
+                .any(|(fa, fb)| self.has_session_cast(fa.data_type(), fb.data_type(), true)),
             (DataType::Map(a, _), DataType::Map(b, _)) => {
                 let (DataType::Struct(fa), DataType::Struct(fb)) = (a.data_type(), b.data_type())
                 else {
@@ -280,8 +319,8 @@ impl Rewriter<'_> {
                 let ([fa_key, fa_val], [fb_key, fb_val]) = (fa.as_ref(), fb.as_ref()) else {
                     return false;
                 };
-                self.has_session_cast(fa_key.data_type(), fb_key.data_type())
-                    || self.has_session_cast(fa_val.data_type(), fb_val.data_type())
+                self.has_session_cast(fa_key.data_type(), fb_key.data_type(), true)
+                    || self.has_session_cast(fa_val.data_type(), fb_val.data_type(), true)
             }
             _ => false,
         }
@@ -350,7 +389,8 @@ impl Rewriter<'_> {
                 Some((DataType::Struct(struct_fields), converted, is_target))
             }
             (from_leaf, to_leaf)
-                if has_timestamp_ntz(to_leaf) || self.has_session_cast(from_leaf, to_leaf) =>
+                if has_timestamp_ntz(to_leaf)
+                    || self.has_session_cast(from_leaf, to_leaf, true) =>
             {
                 None
             }
@@ -365,6 +405,7 @@ impl Rewriter<'_> {
         target_field: &FieldRef,
         schema: &DFSchema,
         is_try: bool,
+        nested: bool,
     ) -> Result<Expr> {
         if target_field.data_type().is_nested()
             && let Some((ntz_type, true, timestamp_is_target)) = self
@@ -385,7 +426,7 @@ impl Rewriter<'_> {
         }
 
         if let DataType::Dictionary(_, inner) = source_field.data_type()
-            && self.has_session_cast(inner, target_field.data_type())
+            && self.has_session_cast(inner, target_field.data_type(), nested)
         {
             let unpacked_field = Arc::new(
                 source_field
@@ -394,7 +435,14 @@ impl Rewriter<'_> {
                     .with_data_type((**inner).clone()),
             );
             let unpacked = cast(value, (**inner).clone());
-            return self.rewrite_cast_expr(unpacked, &unpacked_field, target_field, schema, is_try);
+            return self.rewrite_cast_expr(
+                unpacked,
+                &unpacked_field,
+                target_field,
+                schema,
+                is_try,
+                nested,
+            );
         }
 
         match (source_field.data_type(), target_field.data_type()) {
@@ -456,6 +504,27 @@ impl Rewriter<'_> {
                     },
                 )
             }
+            (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(target_unit, None))
+                if nested && self.converts =>
+            {
+                let wall_unit = match (from_unit, target_unit) {
+                    (TimeUnit::Nanosecond, _) | (_, TimeUnit::Nanosecond) => TimeUnit::Nanosecond,
+                    _ => TimeUnit::Microsecond,
+                };
+                let local = cast_timestamp_ltz_to_ntz_with_unit(
+                    value,
+                    wall_unit,
+                    self.session_timezone,
+                    is_try,
+                );
+                Ok(
+                    if *target_unit == wall_unit && target_field.metadata().is_empty() {
+                        local
+                    } else {
+                        cast_or_try_cast_field(local, Arc::clone(target_field), is_try)
+                    },
+                )
+            }
             (
                 DataType::Timestamp(from_unit, Some(from_label)),
                 DataType::Date32 | DataType::Date64,
@@ -486,6 +555,40 @@ impl Rewriter<'_> {
                     ))
                 }
             }
+            (
+                DataType::Timestamp(from_unit, Some(from_label)),
+                DataType::Time32(_) | DataType::Time64(_),
+            ) if nested && (self.converts || from_label.as_ref() != self.timezone) => {
+                let time_expr = cast_timestamp_ltz_to_time(
+                    value,
+                    *from_unit,
+                    target_field.data_type().clone(),
+                    self.session_timezone,
+                    is_try,
+                );
+                let truncated = truncate_time_expr_if_needed(
+                    time_expr,
+                    Some(source_field.as_ref()),
+                    target_field.as_ref(),
+                );
+                align_container_field(truncated, target_field, schema, is_try)
+            }
+            (
+                DataType::Timestamp(_, Some(_)),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            ) if nested => {
+                let timezone = Some(Arc::from(self.session_timezone));
+                let udf = match target_field.data_type() {
+                    DataType::LargeUtf8 => {
+                        ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
+                    }
+                    DataType::Utf8View => {
+                        ScalarUDF::from(ToUtf8View::new().with_timezone(timezone))
+                    }
+                    _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
+                };
+                align_container_field(udf.call(vec![value]), target_field, schema, is_try)
+            }
             (from_list, to_list)
                 if let (Some(from_elem), Some(to_elem)) =
                     (list_element_field(from_list), list_element_field(to_list)) =>
@@ -503,7 +606,8 @@ impl Rewriter<'_> {
                     param.clone(),
                     Some(Arc::clone(from_elem)),
                 ));
-                let body = self.rewrite_cast_expr(elem_var, from_elem, to_elem, schema, is_try)?;
+                let body =
+                    self.rewrite_cast_expr(elem_var, from_elem, to_elem, schema, is_try, true)?;
                 let lambda = Expr::Lambda(Lambda::new(vec![param], body));
                 let udf = Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new()));
                 let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -531,7 +635,7 @@ impl Rewriter<'_> {
                     ));
                 };
                 let mut map_expr = value;
-                if self.has_session_cast(from_key.data_type(), to_key.data_type()) {
+                if self.has_session_cast(from_key.data_type(), to_key.data_type(), true) {
                     let key_param = self.next_lambda_param();
                     let val_param = self.next_lambda_param();
                     let key_var = Expr::LambdaVariable(LambdaVariable::new(
@@ -539,7 +643,7 @@ impl Rewriter<'_> {
                         Some(Arc::clone(from_key)),
                     ));
                     let key_body =
-                        self.rewrite_cast_expr(key_var, from_key, to_key, schema, is_try)?;
+                        self.rewrite_cast_expr(key_var, from_key, to_key, schema, is_try, true)?;
                     let lambda = Expr::Lambda(Lambda::new(vec![key_param, val_param], key_body));
                     let udf = Arc::new(HigherOrderUDF::new_from_impl(
                         TransformKeys::new_preserving_duplicates(),
@@ -549,7 +653,7 @@ impl Rewriter<'_> {
                         vec![map_expr, lambda],
                     ));
                 }
-                if self.has_session_cast(from_val.data_type(), to_val.data_type()) {
+                if self.has_session_cast(from_val.data_type(), to_val.data_type(), true) {
                     let key_param = self.next_lambda_param();
                     let val_param = self.next_lambda_param();
                     let val_var = Expr::LambdaVariable(LambdaVariable::new(
@@ -557,7 +661,7 @@ impl Rewriter<'_> {
                         Some(Arc::clone(from_val)),
                     ));
                     let val_body =
-                        self.rewrite_cast_expr(val_var, from_val, to_val, schema, is_try)?;
+                        self.rewrite_cast_expr(val_var, from_val, to_val, schema, is_try, true)?;
                     let lambda = Expr::Lambda(Lambda::new(vec![key_param, val_param], val_body));
                     let udf = Arc::new(HigherOrderUDF::new_from_impl(TransformValues::new()));
                     map_expr = Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -575,72 +679,97 @@ impl Rewriter<'_> {
                     .iter()
                     .zip(to_fields.iter())
                     .all(|(f, t)| f.name() == t.name() && seen.insert(f.name().as_str()));
-                let (work_names, base) = if names_aligned_and_unique {
-                    let names = to_fields
-                        .iter()
-                        .map(|f| f.name().clone())
-                        .collect::<Vec<_>>();
-                    (names, value)
-                } else {
-                    let names = (0..from_fields.len())
+                if !names_aligned_and_unique {
+                    let work_names = (0..from_fields.len())
                         .map(|i| format!("__sail_tz_field_{i}"))
                         .collect::<Vec<_>>();
-                    let renamed_fields: Fields = from_fields
-                        .iter()
-                        .zip(&names)
-                        .map(|(f, name)| Arc::new(f.as_ref().clone().with_name(name)))
-                        .collect();
-                    let renamed =
-                        ScalarUDF::from(StructRename::new(DataType::Struct(renamed_fields)))
-                            .call(vec![value]);
-                    (names, renamed)
-                };
-                let mut acc = base.clone();
-                for ((from_f, to_f), work_name) in
-                    from_fields.iter().zip(to_fields.iter()).zip(&work_names)
-                {
-                    if self.has_session_cast(from_f.data_type(), to_f.data_type()) {
-                        let extracted = get_field(base.clone(), work_name.as_str());
-                        let converted =
-                            self.rewrite_cast_expr(extracted, from_f, to_f, schema, is_try)?;
-                        acc = ScalarUDF::from(UpdateStructField::new(vec![work_name.clone()]))
-                            .call(vec![acc, converted]);
-                    } else if from_f.data_type() != to_f.data_type()
-                        || from_f.metadata() != to_f.metadata()
-                    {
-                        let extracted = get_field(base.clone(), work_name.as_str());
-                        let work_to_f = if names_aligned_and_unique {
-                            Arc::clone(to_f)
-                        } else {
-                            Arc::new(to_f.as_ref().clone().with_name(work_name))
-                        };
-                        let converted = cast_or_try_cast_field(extracted, work_to_f, is_try);
-                        acc = ScalarUDF::from(UpdateStructField::new(vec![work_name.clone()]))
-                            .call(vec![acc, converted]);
-                    }
-                }
-                if !names_aligned_and_unique {
-                    let work_target_fields: Fields = to_fields
+                    let renamed_from_fields: Fields = from_fields
                         .iter()
                         .zip(&work_names)
                         .map(|(f, name)| Arc::new(f.as_ref().clone().with_name(name)))
                         .collect();
-                    let work_target_field = Arc::new(
-                        target_field
+                    let renamed_source_field = Arc::new(
+                        source_field
                             .as_ref()
                             .clone()
-                            .with_data_type(DataType::Struct(work_target_fields)),
+                            .with_data_type(DataType::Struct(renamed_from_fields)),
                     );
-                    acc = align_container_field(acc, &work_target_field, schema, is_try)?;
-                    acc = ScalarUDF::from(StructRename::new(target_field.data_type().clone()))
-                        .call(vec![acc]);
-                    if !target_field.metadata().is_empty() {
-                        acc = cast_or_try_cast_field(acc, Arc::clone(target_field), is_try);
-                    }
-                    Ok(acc)
-                } else {
-                    align_container_field(acc, target_field, schema, is_try)
+                    let work_to_fields: Fields = to_fields
+                        .iter()
+                        .zip(&work_names)
+                        .map(|(f, name)| Arc::new(f.as_ref().clone().with_name(name)))
+                        .collect();
+                    let work_target_field = Arc::new(Field::new(
+                        target_field.name(),
+                        DataType::Struct(work_to_fields),
+                        target_field.is_nullable(),
+                    ));
+                    let renamed = ScalarUDF::from(StructRename::new(
+                        renamed_source_field.data_type().clone(),
+                    ))
+                    .call(vec![value]);
+                    let converted = self.rewrite_cast_expr(
+                        renamed,
+                        &renamed_source_field,
+                        &work_target_field,
+                        schema,
+                        is_try,
+                        true,
+                    )?;
+                    let restored =
+                        ScalarUDF::from(StructRename::new(target_field.data_type().clone()))
+                            .call(vec![converted]);
+                    return align_container_field(restored, target_field, schema, is_try);
                 }
+                if !is_single_eval_atomic(&value) {
+                    let list_input = make_array(vec![value]);
+                    let elem_field = Arc::new(
+                        source_field
+                            .as_ref()
+                            .clone()
+                            .with_name(Field::LIST_FIELD_DEFAULT_NAME)
+                            .with_nullable(true),
+                    );
+                    let param = self.next_lambda_param();
+                    let elem_var = Expr::LambdaVariable(LambdaVariable::new(
+                        param.clone(),
+                        Some(Arc::clone(&elem_field)),
+                    ));
+                    let body = self.rewrite_cast_expr(
+                        elem_var,
+                        &elem_field,
+                        target_field,
+                        schema,
+                        is_try,
+                        true,
+                    )?;
+                    let lambda = Expr::Lambda(Lambda::new(vec![param], body));
+                    let udf = Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new()));
+                    let transformed = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                        udf,
+                        vec![list_input, lambda],
+                    ));
+                    let extracted = array_element(transformed, lit(1_i64));
+                    return align_container_field(extracted, target_field, schema, is_try);
+                }
+                let mut acc = value.clone();
+                for (from_f, to_f) in from_fields.iter().zip(to_fields.iter()) {
+                    if self.has_session_cast(from_f.data_type(), to_f.data_type(), true) {
+                        let extracted = get_field(value.clone(), from_f.name().as_str());
+                        let converted =
+                            self.rewrite_cast_expr(extracted, from_f, to_f, schema, is_try, true)?;
+                        acc = ScalarUDF::from(UpdateStructField::new(vec![from_f.name().clone()]))
+                            .call(vec![acc, converted]);
+                    } else if from_f.data_type() != to_f.data_type()
+                        || from_f.metadata() != to_f.metadata()
+                    {
+                        let extracted = get_field(value.clone(), from_f.name().as_str());
+                        let converted = cast_or_try_cast_field(extracted, Arc::clone(to_f), is_try);
+                        acc = ScalarUDF::from(UpdateStructField::new(vec![from_f.name().clone()]))
+                            .call(vec![acc, converted]);
+                    }
+                }
+                align_container_field(acc, target_field, schema, is_try)
             }
             _ => Ok(cast_or_try_cast_field(
                 value,
@@ -829,8 +958,19 @@ fn is_in_chrono_datetime_range(ticks: i64, unit: TimeUnit) -> bool {
     }
 }
 
-/// Whether the plan node has a cast to TIMESTAMP, STRING, or DATE that may depend on the session
-/// time zone.
+/// Whether `expr` is already an atomic value reference or constant literal that can be read
+/// multiple times without re-evaluating compound or volatile subexpressions.
+fn is_single_eval_atomic(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Column(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::LambdaVariable(_)
+            | Expr::Literal(..)
+    )
+}
+
+/// Whether the plan node has a cast whose target type may depend on the session time zone.
 fn has_timestamp_cast(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_expressions(|expr| {
@@ -838,9 +978,7 @@ fn has_timestamp_cast(plan: &LogicalPlan) -> Result<bool> {
             found = matches!(
                 expr,
                 Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })
-                    if has_timestamp(field.data_type())
-                        || has_date(field.data_type())
-                        || field.data_type().is_string()
+                    if may_be_session_cast_target(field.data_type())
             );
             Ok(if found {
                 TreeNodeRecursion::Stop
@@ -868,18 +1006,29 @@ fn has_timestamp(data_type: &DataType) -> bool {
     }
 }
 
-/// Whether the type is or has DATE values.
-fn has_date(data_type: &DataType) -> bool {
+/// Whether the type is or contains any target type that `convert_session_timestamp_casts` rewrites
+/// (`TIMESTAMP`, `TIMESTAMP_NTZ`, `DATE`, `TIME`, or `STRING`).
+fn may_be_session_cast_target(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Date32 | DataType::Date64 => true,
-        DataType::Dictionary(_, inner) => has_date(inner),
+        DataType::Timestamp(_, _)
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View => true,
+        DataType::Dictionary(_, inner) => may_be_session_cast_target(inner),
         DataType::List(field)
         | DataType::LargeList(field)
         | DataType::FixedSizeList(field, _)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
-        | DataType::Map(field, _) => has_date(field.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|field| has_date(field.data_type())),
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => may_be_session_cast_target(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| may_be_session_cast_target(field.data_type())),
         _ => false,
     }
 }

@@ -11,9 +11,13 @@ use datafusion_expr::{
     ExprSchemable, HigherOrderUDF, LambdaParametersProgress, ScalarUDF, ValueOrLambda, cast, expr,
     lit,
 };
+use sail_common_datafusion::data_type::equals_structurally_ignore_nullability;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_with_type_metadata, field_with_type_metadata,
+    fields_equal_logical_type_structurally,
 };
+use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_common_datafusion::udf::maybe_preserve_top_level_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -585,7 +589,25 @@ fn untyped_null_array_type() -> DataType {
     DataType::List(Arc::new(Field::new_list_field(DataType::Null, true)))
 }
 
+fn resolve_coerced_aggregate_field(expr: &expr::Expr, schema: &DFSchema) -> PlanResult<FieldRef> {
+    let mut rewriter = TypeCoercionRewriter::new(schema);
+    let coerced = expr
+        .clone()
+        .rewrite(&mut rewriter)
+        .map(|t| t.data)
+        .unwrap_or_else(|_| expr.clone());
+    Ok(coerced.to_field(schema)?.1)
+}
+
+fn format_aggregate_field_type(field: &Field, ctx: &datafusion::prelude::SessionContext) -> String {
+    ctx.extension::<PlanService>()
+        .ok()
+        .and_then(|service| service.plan_formatter().field_to_simple_string(field).ok())
+        .unwrap_or_else(|| field.data_type().to_string())
+}
+
 fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
     let args = input.arguments;
     let (array, zero, merge, finish) = match args.len() {
         3 => {
@@ -598,7 +620,7 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                     .unwrap_or_else(|| "acc".to_string()),
                 _ => "acc".to_string(),
             };
-            let (_, zero_field) = zero.to_field(input.function_context.schema)?;
+            let zero_field = resolve_coerced_aggregate_field(&zero, schema)?;
             let finish_field = accumulator_field(acc.clone(), &zero_field);
             let mut finish_body = expr::Expr::LambdaVariable(LambdaVariable::new(
                 acc.clone(),
@@ -622,6 +644,21 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     };
     expect_lambda_arity("merge", &merge, 2)?;
     expect_lambda_arity("finish", &finish, 1)?;
+    if let expr::Expr::Lambda(ref merge_lambda) = merge
+        && let (Ok(zero_field), Ok(merge_field)) = (
+            resolve_coerced_aggregate_field(&zero, schema),
+            resolve_coerced_aggregate_field(&merge_lambda.body, schema),
+        )
+        && equals_structurally_ignore_nullability(zero_field.data_type(), merge_field.data_type())
+        && !fields_equal_logical_type_structurally(&zero_field, &merge_field)
+    {
+        let ctx = input.function_context.session_context;
+        let merge_ty = format_aggregate_field_type(&merge_field, ctx);
+        let zero_ty = format_aggregate_field_type(&zero_field, ctx);
+        return Err(PlanError::AnalysisError(format!(
+            "aggregate merge lambda result type must match zero value type, got {merge_ty} and {zero_ty}"
+        )));
+    }
     let (func, merge) = match merge {
         expr::Expr::Lambda(lambda)
             if lambda.params.len() == 2

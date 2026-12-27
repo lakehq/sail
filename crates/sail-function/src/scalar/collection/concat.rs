@@ -20,8 +20,9 @@ use datafusion_expr::{
 use datafusion_functions_nested::concat::ArrayConcat;
 use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::metadata::{coerced_type_field, fields_have_same_logical_type};
-use sail_common_datafusion::type_coercion::binary_type_coercion::time_coercion;
+use sail_common_datafusion::metadata::{
+    coerced_type_field, fields_have_same_logical_type, merge_compatible_container_types,
+};
 use sail_common_datafusion::udf::relabel_columnar_to_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -523,28 +524,5 @@ fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
 }
 
 fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
-    match (left, right) {
-        (DataType::List(left), DataType::List(right)) => {
-            let Some(data_type) = merge_list_types(left.data_type(), right.data_type())?
-                .or_else(|| {
-                    // Leaf list item types may only differ by field/nullability metadata.
-                    left.data_type()
-                        .equals_datatype(right.data_type())
-                        .then(|| left.data_type().clone())
-                })
-                .or_else(|| time_coercion(left.data_type(), right.data_type()))
-            else {
-                return Ok(None);
-            };
-            let target = Field::new(
-                left.name(),
-                data_type,
-                left.is_nullable() || right.is_nullable(),
-            );
-            let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
-            Ok(Some(DataType::List(Arc::new(merged))))
-        }
-        _ if left.equals_datatype(right) => Ok(Some(left.clone())),
-        _ => Ok(time_coercion(left, right)),
-    }
+    merge_compatible_container_types(left, right)
 }

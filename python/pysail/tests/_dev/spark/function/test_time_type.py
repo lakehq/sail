@@ -956,3 +956,154 @@ def test_catalog_partition_truncate_time_precision_all_units(spark):
         ]
     finally:
         spark.sql("DROP TABLE IF EXISTS catalog_time_part_t")
+
+
+def test_nested_timestamp_to_time_session_zones_and_parquet(spark, tmp_path):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        pq_dir = tmp_path / "nested_ts_to_time"
+        spark.sql("SET TIME ZONE 'UTC'").collect()
+        spark.sql(
+            """
+            SELECT
+                named_struct('t', TIMESTAMP '2024-07-15 16:34:56.789123') AS s,
+                array(TIMESTAMP '2024-07-15 16:34:56.789123') AS a,
+                map('k', TIMESTAMP '2024-07-15 16:34:56.789123') AS m
+            """
+        ).write.parquet(str(pq_dir))
+
+        for zone, pq_expected in [
+            ("America/New_York", "12:34:56.78"),
+            ("SystemV/EST5EDT", "12:34:56.78"),
+            ("+05:30:45", "22:05:41.78"),
+        ]:
+            spark.sql(f"SET TIME ZONE '{zone}'").collect()
+            row = (
+                spark.read.parquet(str(pq_dir))
+                .selectExpr(
+                    "typeof(CAST(named_struct('t', TIMESTAMP '2024-07-15 12:34:56.789123') AS STRUCT<t: TIME(2)>).t) AS lit_ty",
+                    "CAST(CAST(named_struct('t', TIMESTAMP '2024-07-15 12:34:56.789123') AS STRUCT<t: TIME(2)>).t AS STRING) AS lit_st",
+                    "typeof(CAST(s AS STRUCT<t: TIME(2)>).t) AS pq_ty",
+                    "CAST(CAST(s AS STRUCT<t: TIME(2)>).t AS STRING) AS pq_st",
+                    "CAST(CAST(a AS ARRAY<TIME(2)>)[0] AS STRING) AS pq_arr",
+                    "CAST(CAST(m AS MAP<STRING, TIME(2)>)['k'] AS STRING) AS pq_map",
+                )
+                .first()
+            )
+            assert (row.lit_ty, row.lit_st, row.pq_ty, row.pq_st, row.pq_arr, row.pq_map) == (
+                "time(2)",
+                "12:34:56.78",
+                "time(2)",
+                pq_expected,
+                pq_expected,
+                pq_expected,
+            )
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+def test_array_intersect_and_concat_nested_struct_and_map_time_precisions(spark):
+    row = spark.sql(
+        """
+        SELECT
+            typeof(inter_09) AS inter_09_ty,
+            CAST(inter_09 AS STRING) AS inter_09_str,
+            typeof(inter_25) AS inter_25_ty,
+            CAST(inter_25 AS STRING) AS inter_25_str,
+            typeof(cat_st) AS cat_st_ty,
+            CAST(cat_st AS STRING) AS cat_st_str,
+            typeof(cat_mp) AS cat_mp_ty,
+            CAST(cat_mp AS STRING) AS cat_mp_str
+        FROM (
+            SELECT
+                array_intersect(
+                    array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+                    array(
+                        named_struct('t', CAST(TIME '01:02:03.123456789' AS TIME(9))),
+                        named_struct('t', CAST(TIME '01:02:03' AS TIME(9)))
+                    )
+                ) AS inter_09,
+                array_intersect(
+                    array(named_struct('t', CAST(TIME '01:02:03.12' AS TIME(2)))),
+                    array(named_struct('t', CAST(TIME '01:02:03.12000' AS TIME(5))))
+                ) AS inter_25,
+                concat(
+                    array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+                    array(named_struct('t', CAST(TIME '01:02:03.123456789' AS TIME(9))))
+                ) AS cat_st,
+                concat(
+                    array(map(1, CAST(TIME '01:02:03' AS TIME(0)))),
+                    array(map(2, CAST(TIME '01:02:03.123456789' AS TIME(9))))
+                ) AS cat_mp
+        )
+        """
+    ).first()
+    assert (
+        row.inter_09_ty,
+        row.inter_09_str,
+        row.inter_25_ty,
+        row.inter_25_str,
+        row.cat_st_ty,
+        row.cat_st_str,
+        row.cat_mp_ty,
+        row.cat_mp_str,
+    ) == (
+        "array<struct<t:time(9)>>",
+        "[{01:02:03}]",
+        "array<struct<t:time(5)>>",
+        "[{01:02:03.12}]",
+        "array<struct<t:time(9)>>",
+        "[{01:02:03}, {01:02:03.123456789}]",
+        "array<map<int,time(9)>>",
+        "[{1 -> 01:02:03}, {2 -> 01:02:03.123456789}]",
+    )
+
+
+def test_aggregate_time_precision_validation(spark):
+    ok_row = spark.sql(
+        """
+        SELECT
+            typeof(r_acc) AS acc_ty,
+            CAST(r_acc AS STRING) AS acc_str,
+            typeof(r_max) AS max_ty,
+            CAST(r_max AS STRING) AS max_str,
+            r_fin
+        FROM (
+            SELECT
+                aggregate(
+                    array(CAST(TIME '01:02:03.12345' AS TIME(5))),
+                    CAST(TIME '00:00:00.12' AS TIME(2)),
+                    (acc, x) -> acc
+                ) AS r_acc,
+                aggregate(
+                    array(CAST(TIME '01:02:03.12' AS TIME(2))),
+                    CAST(TIME '00:00:00.05' AS TIME(2)),
+                    (acc, x) -> CASE WHEN x > acc THEN x ELSE acc END
+                ) AS r_max,
+                aggregate(
+                    array(CAST(TIME '01:02:03.12' AS TIME(2))),
+                    CAST(TIME '00:00:00.05' AS TIME(2)),
+                    (acc, x) -> greatest(acc, x),
+                    acc -> CAST(acc AS STRING)
+                ) AS r_fin
+        )
+        """
+    ).first()
+    assert (ok_row.acc_ty, ok_row.acc_str, ok_row.max_ty, ok_row.max_str, ok_row.r_fin) == (
+        "time(2)",
+        "00:00:00.12",
+        "time(2)",
+        "01:02:03.12",
+        "01:02:03.12",
+    )
+
+    for bad_sql in [
+        "SELECT aggregate(array(CAST(TIME '01:02:03.12345' AS TIME(5))), CAST(TIME '00:00:00.12' AS TIME(2)), (acc, x) -> x)",
+        "SELECT aggregate(array(CAST(TIME '01:02:03.12345' AS TIME(5))), CAST(TIME '00:00:00.12' AS TIME(2)), (acc, x) -> x, acc -> CAST(acc AS STRING))",
+        "SELECT aggregate(array(CAST(TIME '01:02:03.12' AS TIME(2))), TIME '00:00:00.123456', (acc, x) -> x)",
+        "SELECT aggregate(array(1), named_struct('t', CAST(TIME '00:00:00.12' AS TIME(2))), (acc, x) -> named_struct('t', CAST(TIME '01:02:03.12345' AS TIME(5))))",
+    ]:
+        with pytest.raises(
+            Exception, match=r"(?i)(DATATYPE_MISMATCH|merge lambda result type must match zero value type)"
+        ):
+            spark.sql(bad_sql).collect()

@@ -1295,3 +1295,106 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | CAST(array('2024-01-15 00:30:00', 'bad') AS ARRAY<TIMESTAMP>) |
         | CAST(map('k', 'bad') AS MAP<STRING, TIMESTAMP>)               |
         | CAST(map('bad', 1) AS MAP<TIMESTAMP, INT>)                    |
+
+    @spark-4
+    Scenario Outline: Volatile CASE WHEN rand() nested STRUCT casts evaluate input once without tearing under <zone>
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT
+          bool_and(
+            (st.tag = 1 AND unix_seconds(st.ts) = unix_seconds(TIMESTAMP '2024-01-15 00:00:00'))
+            OR (st.tag = 2 AND unix_seconds(st.ts) = unix_seconds(TIMESTAMP '2024-07-15 00:00:00'))
+          ) AS no_torn_fields
+        FROM (
+          SELECT CAST(
+            CASE WHEN rand() < 0.5
+              THEN named_struct('ts', '2024-01-15 00:00:00', 'tag', 1)
+              ELSE named_struct('ts', '2024-07-15 00:00:00', 'tag', 2)
+            END
+            AS STRUCT<ts: TIMESTAMP, tag: INT>
+          ) AS st
+          FROM range(200)
+        )
+        """
+      Then query result
+        | no_torn_fields |
+        | true           |
+      When query
+        """
+        SELECT COUNT(*) AS torn_null_rows
+        FROM (
+          SELECT CAST(
+            CASE WHEN rand() < 0.5
+              THEN CAST(NULL AS STRUCT<a: STRING, b: STRING>)
+              ELSE named_struct('a', '2024-01-15T00:30:00Z', 'b', '2024-07-15T00:30:00Z')
+            END
+            AS STRUCT<a: TIMESTAMP, b: TIMESTAMP>
+          ) AS s
+          FROM range(200)
+        )
+        WHERE s IS NOT NULL AND (s.a IS NULL OR s.b IS NULL)
+        """
+      Then query result
+        | torn_null_rows |
+        | 0              |
+
+      Examples:
+        | zone             |
+        | America/New_York |
+        | SystemV/EST5EDT  |
+        | +05:30:45        |
+
+    @spark-4
+    Scenario Outline: Nested STRUCT, ARRAY, and MAP outbound TIMESTAMP to TIMESTAMP_NTZ and STRING honor <zone>
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_nested_outbound_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        CREATE TABLE tz_nested_outbound_pq USING parquet AS
+        SELECT
+          named_struct('t', TIMESTAMP '2024-07-15 16:34:56.789123') AS s,
+          array(TIMESTAMP '2024-07-15 16:34:56.789123') AS a,
+          map('k', TIMESTAMP '2024-07-15 16:34:56.789123') AS m
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT
+          CAST(CAST(named_struct('t', TIMESTAMP '2024-07-15 12:34:56.789123') AS STRUCT<t: TIMESTAMP_NTZ>).t AS STRING) AS lit_st_ntz,
+          CAST(named_struct('t', TIMESTAMP '2024-07-15 12:34:56.789123') AS STRUCT<t: STRING>).t AS lit_st_str,
+          CAST(CAST(s AS STRUCT<t: TIMESTAMP_NTZ>).t AS STRING) AS pq_st_ntz,
+          CAST(s AS STRUCT<t: STRING>).t AS pq_st_str,
+          CAST(CAST(a AS ARRAY<TIMESTAMP_NTZ>)[0] AS STRING) AS pq_arr_ntz,
+          CAST(a AS ARRAY<STRING>)[0] AS pq_arr_str,
+          CAST(CAST(m AS MAP<STRING, TIMESTAMP_NTZ>)['k'] AS STRING) AS pq_map_ntz,
+          CAST(m AS MAP<STRING, STRING>)['k'] AS pq_map_str
+        FROM tz_nested_outbound_pq
+        """
+      Then query result
+        | lit_st_ntz                 | lit_st_str                 | pq_st_ntz     | pq_st_str     | pq_arr_ntz    | pq_arr_str    | pq_map_ntz    | pq_map_str    |
+        | 2024-07-15 12:34:56.789123 | 2024-07-15 12:34:56.789123 | <pq_wall_str> | <pq_wall_str> | <pq_wall_str> | <pq_wall_str> | <pq_wall_str> | <pq_wall_str> |
+
+      Examples:
+        | zone             | pq_wall_str                |
+        | America/New_York | 2024-07-15 12:34:56.789123 |
+        | SystemV/EST5EDT  | 2024-07-15 12:34:56.789123 |
+        | +05:30:45        | 2024-07-15 22:05:41.789123 |

@@ -1033,3 +1033,142 @@ Feature: TIME data type support
       Then query result ordered
         | id | ty      | pt_str      |
         | 2  | time(2) | 01:02:03.45 |
+
+  Rule: Nested container TIMESTAMP to TIME(p), array_intersect, concat, and aggregate TIME(p) precision rules
+
+    @spark-4.1
+    Scenario Outline: Nested STRUCT, ARRAY, and MAP TIMESTAMP to TIME(2) honor session zone <zone> including Parquet UTC scans
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS tz_nested_time_pq
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        CREATE TABLE tz_nested_time_pq USING parquet AS
+        SELECT
+          named_struct('t', TIMESTAMP '2024-07-15 16:34:56.789123') AS s,
+          array(TIMESTAMP '2024-07-15 16:34:56.789123') AS a,
+          map('k', TIMESTAMP '2024-07-15 16:34:56.789123') AS m
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT
+          typeof(CAST(named_struct('t', TIMESTAMP '2024-07-15 12:34:56.789123') AS STRUCT<t: TIME(2)>).t) AS lit_ty,
+          CAST(CAST(named_struct('t', TIMESTAMP '2024-07-15 12:34:56.789123') AS STRUCT<t: TIME(2)>).t AS STRING) AS lit_st,
+          typeof(CAST(s AS STRUCT<t: TIME(2)>).t) AS pq_st_ty,
+          CAST(CAST(s AS STRUCT<t: TIME(2)>).t AS STRING) AS pq_st,
+          CAST(CAST(a AS ARRAY<TIME(2)>)[0] AS STRING) AS pq_arr,
+          CAST(CAST(m AS MAP<STRING, TIME(2)>)['k'] AS STRING) AS pq_map
+        FROM tz_nested_time_pq
+        """
+      Then query result
+        | lit_ty  | lit_st      | pq_st_ty | pq_st     | pq_arr    | pq_map    |
+        | time(2) | 12:34:56.78 | time(2)  | <pq_time> | <pq_time> | <pq_time> |
+
+      Examples:
+        | zone             | pq_time     |
+        | America/New_York | 12:34:56.78 |
+        | SystemV/EST5EDT  | 12:34:56.78 |
+        | +05:30:45        | 22:05:41.78 |
+
+    @spark-4.1
+    Scenario: array_intersect and concat widen nested STRUCT and MAP TIME(0..9) elements
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(inter_09) AS inter_09_ty,
+          CAST(inter_09 AS STRING) AS inter_09_str,
+          typeof(inter_25) AS inter_25_ty,
+          CAST(inter_25 AS STRING) AS inter_25_str,
+          typeof(cat_st) AS cat_st_ty,
+          CAST(cat_st AS STRING) AS cat_st_str,
+          typeof(cat_mp) AS cat_mp_ty,
+          CAST(cat_mp AS STRING) AS cat_mp_str
+        FROM (
+          SELECT
+            array_intersect(
+              array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+              array(
+                named_struct('t', CAST(TIME '01:02:03.123456789' AS TIME(9))),
+                named_struct('t', CAST(TIME '01:02:03' AS TIME(9)))
+              )
+            ) AS inter_09,
+            array_intersect(
+              array(named_struct('t', CAST(TIME '01:02:03.12' AS TIME(2)))),
+              array(named_struct('t', CAST(TIME '01:02:03.12000' AS TIME(5))))
+            ) AS inter_25,
+            concat(
+              array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+              array(named_struct('t', CAST(TIME '01:02:03.123456789' AS TIME(9))))
+            ) AS cat_st,
+            concat(
+              array(map(1, CAST(TIME '01:02:03' AS TIME(0)))),
+              array(map(2, CAST(TIME '01:02:03.123456789' AS TIME(9))))
+            ) AS cat_mp
+        )
+        """
+      Then query result
+        | inter_09_ty               | inter_09_str | inter_25_ty               | inter_25_str    | cat_st_ty                 | cat_st_str                         | cat_mp_ty              | cat_mp_str                                 |
+        | array<struct<t:time(9)>>  | [{01:02:03}] | array<struct<t:time(5)>>  | [{01:02:03.12}] | array<struct<t:time(9)>>  | [{01:02:03}, {01:02:03.123456789}] | array<map<int,time(9)>> | [{1 -> 01:02:03}, {2 -> 01:02:03.123456789}] |
+
+    @spark-4.1
+    Scenario: aggregate accepts matching TIME(2) accumulator and merge precisions
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(r_acc) AS acc_ty,
+          CAST(r_acc AS STRING) AS acc_str,
+          typeof(r_max) AS max_ty,
+          CAST(r_max AS STRING) AS max_str,
+          r_fin
+        FROM (
+          SELECT
+            aggregate(
+              array(CAST(TIME '01:02:03.12345' AS TIME(5))),
+              CAST(TIME '00:00:00.12' AS TIME(2)),
+              (acc, x) -> acc
+            ) AS r_acc,
+            aggregate(
+              array(CAST(TIME '01:02:03.12' AS TIME(2))),
+              CAST(TIME '00:00:00.05' AS TIME(2)),
+              (acc, x) -> CASE WHEN x > acc THEN x ELSE acc END
+            ) AS r_max,
+            aggregate(
+              array(CAST(TIME '01:02:03.12' AS TIME(2))),
+              CAST(TIME '00:00:00.05' AS TIME(2)),
+              (acc, x) -> greatest(acc, x),
+              acc -> CAST(acc AS STRING)
+            ) AS r_fin
+        )
+        """
+      Then query result
+        | acc_ty  | acc_str     | max_ty  | max_str     | r_fin       |
+        | time(2) | 00:00:00.12 | time(2) | 01:02:03.12 | 01:02:03.12 |
+
+    @spark-4.1
+    Scenario Outline: aggregate rejects mismatched zero and merge TIME(p) precisions in <expr>
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT <expr> AS bad_agg
+        """
+      Then query error (?i)(DATATYPE_MISMATCH|merge lambda result type must match zero value type)
+
+      Examples:
+        | expr                                                                                                                                    |
+        | aggregate(array(CAST(TIME '01:02:03.12345' AS TIME(5))), CAST(TIME '00:00:00.12' AS TIME(2)), (acc, x) -> x)                            |
+        | aggregate(array(CAST(TIME '01:02:03.12345' AS TIME(5))), CAST(TIME '00:00:00.12' AS TIME(2)), (acc, x) -> x, acc -> CAST(acc AS STRING)) |
+        | aggregate(array(CAST(TIME '01:02:03.12' AS TIME(2))), TIME '00:00:00.123456', (acc, x) -> x)                                            |
+        | aggregate(array(1), named_struct('t', CAST(TIME '00:00:00.12' AS TIME(2))), (acc, x) -> named_struct('t', CAST(TIME '01:02:03.12345' AS TIME(5)))) |
