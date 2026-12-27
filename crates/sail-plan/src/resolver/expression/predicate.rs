@@ -189,7 +189,12 @@ fn apply_timestamp_string_in_coercion(
             }
         }
         TimestampStringInCoercion::ToTimestamp(timezone) => {
-            let target_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
+            let target_label = timezone.as_deref().map(|tz| {
+                Arc::from(
+                    sail_common_datafusion::utils::datetime::arrow_timezone_label(tz).as_ref(),
+                )
+            });
+            let target_type = DataType::Timestamp(TimeUnit::Microsecond, target_label);
             Ok(match data_type {
                 data_type if data_type.is_string() => {
                     ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
@@ -321,7 +326,12 @@ fn timestamp_string_coercion_requires_rewrite(
     match coercion {
         TimestampStringInCoercion::ToString => !is_string_type(data_type),
         TimestampStringInCoercion::ToTimestamp(timezone) => {
-            data_type != &DataType::Timestamp(TimeUnit::Microsecond, timezone.clone())
+            let target_label = timezone.as_deref().map(|tz| {
+                Arc::from(
+                    sail_common_datafusion::utils::datetime::arrow_timezone_label(tz).as_ref(),
+                )
+            });
+            data_type != &DataType::Timestamp(TimeUnit::Microsecond, target_label)
         }
         TimestampStringInCoercion::List { element, .. } => {
             data_type.is_null()
@@ -947,8 +957,10 @@ fn stringify_non_ansi_expression(
             .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
         return Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression, lit(metadata)]));
     }
-    let expression = localize_timestamp_for_string(expression, data_type, session_timezone);
-    Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression]))
+    Ok(
+        ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(session_timezone))))
+            .call(vec![expression]),
+    )
 }
 
 pub(in crate::resolver) fn spark_interval_metadata_for_expression(
@@ -986,20 +998,6 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
         Ok(TreeNodeRecursion::Jump)
     })?;
     Ok(combined)
-}
-
-fn localize_timestamp_for_string(
-    expression: expr::Expr,
-    data_type: &DataType,
-    session_timezone: &Arc<str>,
-) -> expr::Expr {
-    match data_type {
-        DataType::Timestamp(unit, Some(_)) => cast(
-            expression,
-            DataType::Timestamp(*unit, Some(Arc::clone(session_timezone))),
-        ),
-        _ => expression,
-    }
 }
 
 fn non_ansi_in_string_promotable(data_type: &DataType) -> bool {

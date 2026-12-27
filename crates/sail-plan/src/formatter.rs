@@ -4,7 +4,6 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::Hash;
 
 use datafusion::arrow::array::Array;
-use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, ScalarValue, not_impl_err, plan_err};
 use half::f16;
@@ -14,8 +13,6 @@ use sail_common_datafusion::formatter::{
     DurationNanosecondFormatter, DurationSecondFormatter, IntervalDayTimeFormatter,
     IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter, Time32MillisecondFormatter,
     Time32SecondFormatter, Time64MicrosecondFormatter, Time64NanosecondFormatter,
-    TimestampMicrosecondFormatter, TimestampMillisecondFormatter, TimestampNanosecondFormatter,
-    TimestampSecondFormatter,
 };
 use sail_common_datafusion::metadata::field_time_precision;
 use sail_common_datafusion::session::plan::PlanFormatter;
@@ -230,50 +227,33 @@ impl PlanFormatter for SparkPlanFormatter {
                 None => Ok("NULL".to_string()),
             },
             // For timestamp values with no time zone, we use UTC as the time zone for formatting.
-            ScalarValue::TimestampSecond(seconds, timezone) => match seconds {
-                Some(seconds) => {
+            val @ (ScalarValue::TimestampSecond(ticks, timezone)
+            | ScalarValue::TimestampMillisecond(ticks, timezone)
+            | ScalarValue::TimestampMicrosecond(ticks, timezone)
+            | ScalarValue::TimestampNanosecond(ticks, timezone)) => match ticks {
+                Some(ticks) => {
+                    let unit = match val {
+                        ScalarValue::TimestampSecond(_, _) => TimeUnit::Second,
+                        ScalarValue::TimestampMillisecond(_, _) => TimeUnit::Millisecond,
+                        ScalarValue::TimestampMicrosecond(_, _) => TimeUnit::Microsecond,
+                        _ => TimeUnit::Nanosecond,
+                    };
                     let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
+                        let parsed =
+                            sail_common::datetime::timezone::SparkTimeZone::parse(display_timezone)
+                                .map_err(|e| {
+                                    datafusion_common::DataFusionError::Execution(e.to_string())
+                                })?;
+                        ("TIMESTAMP", Some(parsed))
                     } else {
                         ("TIMESTAMP_NTZ", None)
                     };
-                    let timestamp = TimestampSecondFormatter(*seconds, tz.as_ref());
-                    Ok(format!("{prefix} '{timestamp}'"))
-                }
-                None => Ok("NULL".to_string()),
-            },
-            ScalarValue::TimestampMillisecond(milliseconds, timezone) => match milliseconds {
-                Some(milliseconds) => {
-                    let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
-                    } else {
-                        ("TIMESTAMP_NTZ", None)
-                    };
-                    let timestamp = TimestampMillisecondFormatter(*milliseconds, tz.as_ref());
-                    Ok(format!("{prefix} '{timestamp}'"))
-                }
-                None => Ok("NULL".to_string()),
-            },
-            ScalarValue::TimestampMicrosecond(microseconds, timezone) => match microseconds {
-                Some(microseconds) => {
-                    let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
-                    } else {
-                        ("TIMESTAMP_NTZ", None)
-                    };
-                    let timestamp = TimestampMicrosecondFormatter(*microseconds, tz.as_ref());
-                    Ok(format!("{prefix} '{timestamp}'"))
-                }
-                None => Ok("NULL".to_string()),
-            },
-            ScalarValue::TimestampNanosecond(nanoseconds, timezone) => match nanoseconds {
-                Some(nanoseconds) => {
-                    let (prefix, tz) = if timezone.is_some() {
-                        ("TIMESTAMP", Some(display_timezone.parse::<Tz>()?))
-                    } else {
-                        ("TIMESTAMP_NTZ", None)
-                    };
-                    let timestamp = TimestampNanosecondFormatter(*nanoseconds, tz.as_ref());
+                    let timestamp = sail_common::datetime::calendar::format_iso_timestamp(
+                        *ticks,
+                        unit,
+                        tz.as_ref(),
+                    )
+                    .map_err(|e| datafusion_common::DataFusionError::Execution(e.to_string()))?;
                     Ok(format!("{prefix} '{timestamp}'"))
                 }
                 None => Ok("NULL".to_string()),

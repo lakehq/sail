@@ -212,15 +212,22 @@ fn coerce_string_temporal_values(
         .map(|arg| arg.get_type(function_context.schema))
         .collect::<Result<Vec<_>, _>>()?;
     let has_string = data_types.iter().any(is_string_type);
-    let temporal_type =
-        common_temporal_type(&data_types, &function_context.plan_config.session_timezone);
+    let session_label = function_context.plan_config.session_timezone_label();
+    let temporal_type = common_temporal_type(&data_types, &session_label);
     let arguments = if has_string {
         if let Some(temporal_type) = temporal_type {
             if function_context.plan_config.ansi_mode {
                 arguments
                     .into_iter()
                     .zip(data_types.iter())
-                    .map(|(arg, data_type)| coerce_to_temporal(arg, data_type, &temporal_type))
+                    .map(|(arg, data_type)| {
+                        coerce_to_temporal(
+                            arg,
+                            data_type,
+                            &temporal_type,
+                            &function_context.plan_config.session_timezone,
+                        )
+                    })
                     .collect::<PlanResult<Vec<_>>>()?
             } else {
                 arguments
@@ -255,6 +262,7 @@ fn coerce_to_temporal(
     arg: expr::Expr,
     data_type: &DataType,
     target_type: &DataType,
+    session_timezone: &Arc<str>,
 ) -> PlanResult<expr::Expr> {
     if data_type == target_type {
         return Ok(arg);
@@ -264,10 +272,8 @@ fn coerce_to_temporal(
             DataType::Date32 => Ok(ScalarUDF::from(Date::new(false)).call(vec![arg])),
             // This is only reached when ANSI mode requires a temporal common type.
             DataType::Timestamp(_, timezone) => {
-                Ok(
-                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), true, false)?)
-                        .call(vec![arg]),
-                )
+                let parse_tz = timezone.as_ref().map(|_| Arc::clone(session_timezone));
+                Ok(ScalarUDF::from(Timestamp::try_new(parse_tz, true, false)?).call(vec![arg]))
             }
             _ => Ok(cast(arg, target_type.clone())),
         }

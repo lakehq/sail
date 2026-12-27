@@ -342,7 +342,9 @@ fn flatten(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 fn sequence_timestamp_ltz_cast(argument: expr::Expr, timezone: &Arc<str>) -> expr::Expr {
     let timestamp_ntz = cast(argument, DataType::Timestamp(TimeUnit::Microsecond, None));
-    let timestamp_ltz = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(timezone)));
+    let label =
+        Arc::from(sail_common_datafusion::utils::datetime::arrow_timezone_label(timezone).as_ref());
+    let timestamp_ltz = DataType::Timestamp(TimeUnit::Microsecond, Some(label));
     if is_spark_compatible_arrow_fixed_offset(timezone.as_ref()) {
         return cast(timestamp_ntz, timestamp_ltz);
     }
@@ -365,6 +367,7 @@ fn sequence_cast(
     argument: expr::Expr,
     source_type: &DataType,
     target_type: &DataType,
+    session_timezone: &Arc<str>,
     ansi_mode: bool,
 ) -> PlanResult<expr::Expr> {
     if source_type == target_type {
@@ -389,12 +392,14 @@ fn sequence_cast(
         (
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
             DataType::Timestamp(TimeUnit::Microsecond, timezone),
-        ) => ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
-            .call(vec![argument]),
+        ) => {
+            let parse_tz = timezone.as_ref().map(|_| Arc::clone(session_timezone));
+            ScalarUDF::from(Timestamp::try_new(parse_tz, ansi_mode, false)?).call(vec![argument])
+        }
         (
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
-        ) => sequence_timestamp_ltz_cast(argument, timezone),
+            DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+        ) => sequence_timestamp_ltz_cast(argument, session_timezone),
         _ => cast(argument, target_type.clone()),
     })
 }
@@ -426,7 +431,13 @@ fn sequence(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .zip(argument_types)
         .zip(target_types)
         .map(|((argument, source_type), target_type)| {
-            sequence_cast(argument, &source_type, &target_type, config.ansi_mode)
+            sequence_cast(
+                argument,
+                &source_type,
+                &target_type,
+                &config.session_timezone,
+                config.ansi_mode,
+            )
         })
         .collect::<PlanResult<Vec<_>>>()?;
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L577-L1190
+// SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L577-L1190
 
 use arrow::datatypes::TimeUnit;
 

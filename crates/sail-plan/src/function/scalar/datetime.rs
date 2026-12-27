@@ -1006,21 +1006,29 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
     }?;
 
     let timezone = input.function_context.plan_config.session_timezone.clone();
-    let expr = cast(
-        expr,
-        DataType::Timestamp(TimeUnit::Second, Some(timezone.clone())),
-    );
+    let label = input.function_context.plan_config.session_timezone_label();
+    let expr = cast(expr, DataType::Timestamp(TimeUnit::Second, Some(label)));
     Ok(ScalarUDF::from(DateFormat::new_nullable(timezone)).call(vec![expr, format]))
 }
 
 fn unix_time_unit(input: ScalarFunctionInput, time_unit: TimeUnit) -> PlanResult<Expr> {
     let arg = input.arguments.one()?;
+    let arg = if arg.get_type(input.function_context.schema)?.is_string() {
+        ScalarUDF::from(Timestamp::try_new(
+            Some(input.function_context.plan_config.session_timezone.clone()),
+            input.function_context.plan_config.ansi_mode,
+            false,
+        )?)
+        .call(vec![arg])
+    } else {
+        arg
+    };
     Ok(cast(
         cast(
             arg,
             DataType::Timestamp(
                 time_unit,
-                Some(input.function_context.plan_config.session_timezone.clone()),
+                Some(input.function_context.plan_config.session_timezone_label()),
             ),
         ),
         DataType::Int64,
@@ -1055,8 +1063,26 @@ fn current_timestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr
     Ok(ScalarUDF::from(TimestampNow::new(timezone, TimeUnit::Microsecond)).call(vec![]))
 }
 
+fn current_date_in_session_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    if !input.arguments.is_empty() {
+        return Err(PlanError::invalid("current_date takes 0 arguments"));
+    }
+    if needs_wall_clock(&input.function_context) {
+        return Ok(cast(
+            current_timestamp_microseconds(input)?,
+            DataType::Date32,
+        ));
+    }
+    Ok(expr_fn::current_date())
+}
+
 fn current_localtimestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
+    let wall_clock = needs_wall_clock(&input.function_context);
     let expr = current_timestamp_microseconds(input)?;
+    if wall_clock {
+        return Ok(cast_timestamp_ltz_to_ntz(expr, &timezone, false));
+    }
     Ok(expr_fn::to_local_time(vec![expr]))
 }
 
@@ -1182,17 +1208,18 @@ fn utc_ntz_timestamp_and_unit(
     ts: Expr,
     schema: &DFSchemaRef,
     session_tz: &Arc<str>,
+    session_label: &Arc<str>,
     ansi_mode: bool,
 ) -> PlanResult<(Expr, TimeUnit)> {
     let (ts, unit) = match ts.get_type(schema)? {
         DataType::Timestamp(unit, Some(_)) => (ts, unit),
         DataType::Timestamp(unit, None) => {
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
+            let ts = cast(ts, DataType::Timestamp(unit, Some(session_label.clone())));
             (ts, unit)
         }
         DataType::Date32 | DataType::Date64 => {
             let unit = TimeUnit::Microsecond;
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
+            let ts = cast(ts, DataType::Timestamp(unit, Some(session_label.clone())));
             (ts, unit)
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
@@ -1220,11 +1247,13 @@ fn utc_ntz_timestamp_and_unit(
 //  and a dynamic zone is skipped for a NULL timestamp.
 fn from_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let session_tz = input.function_context.plan_config.session_timezone.clone();
+    let session_label = input.function_context.plan_config.session_timezone_label();
     let (ts, to_tz) = input.arguments.two()?;
     let (ts, unit) = utc_ntz_timestamp_and_unit(
         ts,
         input.function_context.schema,
         &session_tz,
+        &session_label,
         input.function_context.plan_config.ansi_mode,
     )?;
     let ts = convert_tz(lit("UTC"), to_tz, ts, false, false)?;
@@ -1234,16 +1263,18 @@ fn from_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
         cast(ts, DataType::Int64),
         DataType::Timestamp(unit, Some(Arc::from("UTC"))),
     );
-    Ok(cast(ts, DataType::Timestamp(unit, Some(session_tz))))
+    Ok(cast(ts, DataType::Timestamp(unit, Some(session_label))))
 }
 
 fn to_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let session_tz = input.function_context.plan_config.session_timezone.clone();
+    let session_label = input.function_context.plan_config.session_timezone_label();
     let (ts, from_tz) = input.arguments.two()?;
     let (ts, unit) = utc_ntz_timestamp_and_unit(
         ts,
         input.function_context.schema,
         &session_tz,
+        &session_label,
         input.function_context.plan_config.ansi_mode,
     )?;
     let ts = convert_tz(from_tz, lit("UTC"), ts, false, false)?;
@@ -1253,7 +1284,7 @@ fn to_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
         cast(ts, DataType::Int64),
         DataType::Timestamp(unit, Some(Arc::from("UTC"))),
     );
-    Ok(cast(ts, DataType::Timestamp(unit, Some(session_tz))))
+    Ok(cast(ts, DataType::Timestamp(unit, Some(session_label))))
 }
 
 fn make_timestamp_ltz(args: Vec<Expr>, session_tz: &Arc<str>, is_try: bool) -> PlanResult<Expr> {
@@ -1261,9 +1292,9 @@ fn make_timestamp_ltz(args: Vec<Expr>, session_tz: &Arc<str>, is_try: bool) -> P
         ScalarUDF::from(MakeTimestampNtz::new(is_try)).call(args)
     } else if args.len() == 3 || args.len() == 7 {
         let mut args = args;
-        let Some(from_tz) = args.pop() else {
-            unreachable!()
-        };
+        let from_tz = args
+            .pop()
+            .ok_or_else(|| PlanError::internal("make_timestamp_ltz missing timezone argument"))?;
         let ntz_ts = ScalarUDF::from(MakeTimestampNtz::new(is_try)).call(args);
         convert_tz(from_tz, lit(session_tz.to_string()), ntz_ts, true, false)?
     } else {
@@ -1273,9 +1304,12 @@ fn make_timestamp_ltz(args: Vec<Expr>, session_tz: &Arc<str>, is_try: bool) -> P
             args
         )));
     };
+    let session_label = Arc::from(
+        sail_common_datafusion::utils::datetime::arrow_timezone_label(session_tz).as_ref(),
+    );
     Ok(cast(
         ntz_ts,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(session_tz.clone())),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(session_label)),
     ))
 }
 
@@ -1540,12 +1574,23 @@ fn window(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let args = input.arguments;
     let spec = parse_window_spec(&args)?;
     let session_tz = input.function_context.plan_config.session_timezone.clone();
+    let session_label = input.function_context.plan_config.session_timezone_label();
     let time = args
         .into_iter()
         .next()
         .ok_or_else(|| PlanError::internal("window missing time column"))?;
-    let field_type = window_field_type(&time.get_type(schema)?, &session_tz)?;
-    let time_ts = cast(time, field_type);
+    let time_type = time.get_type(schema)?;
+    let time_ts = if time_type.is_string() {
+        ScalarUDF::from(Timestamp::try_new(
+            Some(session_tz),
+            input.function_context.plan_config.ansi_mode,
+            false,
+        )?)
+        .call(vec![time])
+    } else {
+        let field_type = window_field_type(&time_type, &session_label)?;
+        cast(time, field_type)
+    };
     let buckets = ScalarUDF::from(WindowBuckets::new(
         spec.window_duration,
         spec.slide_duration,
@@ -1606,8 +1651,8 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             F::custom(|input| interval_arithmetic(input, "days", Operator::Plus)),
         ),
         ("convert_timezone", F::custom(convert_timezone)),
-        ("curdate", F::nullary(expr_fn::current_date)),
-        ("current_date", F::nullary(expr_fn::current_date)),
+        ("curdate", F::custom(current_date_in_session_timezone)),
+        ("current_date", F::custom(current_date_in_session_timezone)),
         ("current_time", F::nullary(expr_fn::current_time)),
         (
             "current_timestamp",

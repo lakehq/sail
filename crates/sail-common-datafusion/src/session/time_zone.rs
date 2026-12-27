@@ -162,31 +162,30 @@ impl ExtensionOptions for QueryStartTimestamp {
     }
 }
 
+fn parse_spark_session_time_zone(time_zone: &str) -> Result<SparkSessionTimeZone> {
+    let tz = SparkTimeZone::parse(time_zone)
+        .map_err(|e| DataFusionError::Configuration(e.to_string()))?;
+    Ok(SparkSessionTimeZone {
+        id: Arc::from(time_zone),
+        tz,
+    })
+}
+
 /// Insert the pre-parsed Spark session time zone extension without modifying
 /// `execution.time_zone`.
-pub fn insert_spark_session_time_zone(
-    options: &mut ConfigOptions,
-    time_zone: impl Into<String>,
-) -> Result<()> {
-    let raw = time_zone.into();
-    let tz =
-        SparkTimeZone::parse(&raw).map_err(|e| DataFusionError::Configuration(e.to_string()))?;
-    options.extensions.insert(SparkSessionTimeZone {
-        id: Arc::from(raw.as_str()),
-        tz,
-    });
+pub fn insert_spark_session_time_zone(options: &mut ConfigOptions, time_zone: &str) -> Result<()> {
+    options
+        .extensions
+        .insert(parse_spark_session_time_zone(time_zone)?);
     Ok(())
 }
 
 /// Keep the pre-parsed Spark session time zone alongside the label used by Arrow and DataFusion.
 pub fn set_spark_session_time_zone(options: &mut ConfigOptions, time_zone: &str) -> Result<()> {
-    let tz = SparkTimeZone::parse(time_zone)
-        .map_err(|e| DataFusionError::Configuration(e.to_string()))?;
-    options.execution.time_zone = Some(arrow_timezone_label(time_zone).parse()?);
-    options.extensions.insert(SparkSessionTimeZone {
-        id: Arc::from(time_zone),
-        tz,
-    });
+    let ext = parse_spark_session_time_zone(time_zone)?;
+    let arrow_tz = arrow_timezone_label(time_zone).parse()?;
+    options.execution.time_zone = Some(arrow_tz);
+    options.extensions.insert(ext);
     Ok(())
 }
 

@@ -248,7 +248,6 @@ Feature: convert_timezone
 
   Rule: Wide timestamp range
 
-    @sail-bug
     Scenario: `convert_timezone` preserves timestamps outside Chrono's range
       Given config spark.sql.session.timeZone = UTC
       When query

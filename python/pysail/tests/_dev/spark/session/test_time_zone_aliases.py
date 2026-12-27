@@ -198,6 +198,11 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
         ("UTC", "UTC"),
         ("Etc/UTC", "Etc/UTC"),
         ("Z", "Z"),
+        ("GMT+0", "GMT+0"),
+        ("GMT-0", "GMT-0"),
+        ("ROC", "GMT+08:00"),
+        (":ROC", "GMT+08:00"),
+        ("SystemV/EST5EDT", "SystemV/EST5EDT"),
         ("America/New_York", "America/New_York"),
         ("EST5EDT", "EST5EDT"),
         ("+05:30", "+05:30"),
@@ -209,7 +214,7 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
         got = spark.sql("SELECT current_timezone() AS z").first().z
         assert got == expected, (raw, got, expected)
 
-    for invalid in ["", ":", "MSK-3", "Nonsense/Zone", "/usr/share/zoneinfo/UTC"]:
+    for invalid in ["", ":", "MSK-3", "Nonsense/Zone", "Invalid/Zone", "/usr/share/zoneinfo/UTC"]:
         os.environ["TZ"] = invalid
         spark.sql("SET TIME ZONE LOCAL").collect()
         got = spark.sql("SELECT current_timezone() AS z").first().z
@@ -226,3 +231,152 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("env_tz", "expected_tz"),
+    [
+        ("ROC", "GMT+08:00"),
+        ("GMT+0", "GMT+0"),
+        ("GMT-0", "GMT-0"),
+        ("Invalid/Zone", None),
+    ],
+)
+@pytest.mark.spark(skip_if_jvm=True, reason="Starts a dedicated Sail server under process TZ env var")
+def test_session_startup_and_reset_under_host_tz_env_var(env_tz, expected_tz):
+    code = f"""
+import contextlib
+from pyspark.sql import SparkSession
+from pysail.testing.spark.session import patch_spark_connect_session, spark_connect_server
+
+with spark_connect_server() as server:
+    spark = SparkSession.builder.remote(server.remote).create()
+    patch_spark_connect_session(spark)
+    try:
+        startup_tz = spark.sql("SELECT current_timezone() AS z").first().z
+        assert startup_tz
+        expected = {expected_tz!r}
+        if expected is not None:
+            assert startup_tz == expected, (startup_tz, expected)
+        assert spark.sql("SELECT TIMESTAMP '2024-01-15 00:30:00' AS t").collect()[0].t is not None
+
+        spark.sql("SET TIME ZONE 'UTC'").collect()
+        assert spark.sql("SELECT current_timezone() AS z").first().z == "UTC"
+
+        spark.sql("SET TIME ZONE LOCAL").collect()
+        assert spark.sql("SELECT current_timezone() AS z").first().z == startup_tz
+
+        spark.sql("SET TIME ZONE 'Asia/Tokyo'").collect()
+        spark.sql("RESET spark.sql.session.timeZone").collect()
+        assert spark.sql("SELECT current_timezone() AS z").first().z == startup_tz
+
+        spark.sql("SET TIME ZONE 'Asia/Tokyo'").collect()
+        spark.sql("RESET").collect()
+        assert spark.sql("SELECT current_timezone() AS z").first().z == startup_tz
+    finally:
+        with contextlib.suppress(Exception):
+            spark.stop()
+"""
+    env = {**os.environ, "TZ": env_tz}
+    env.pop("SPARK_REMOTE", None)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("zone", "winter_epoch", "summer_epoch"),
+    [
+        ("SystemV/EST5EDT", 1705296600, 1721017800),
+        ("+05:30:45", 1705258755, 1720983555),
+    ],
+)
+@pytest.mark.usefixtures("restore_time_zone")
+def test_non_arrow_labelable_zones_end_to_end_collect_and_partition_io(
+    spark, tmp_path, zone, winter_epoch, summer_epoch
+):
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    assert current_time_zone(spark) == zone
+    assert_time_zones_agree(spark)
+
+    # PyArrow IPC schema deserialization on raw TIMESTAMP / ARRAY<TIMESTAMP> / current_timestamp() columns.
+    collected = spark.sql(
+        """
+        SELECT
+          TIMESTAMP '2024-01-15 00:30:00' AS ts_winter,
+          TIMESTAMP '2024-07-15 00:30:00' AS ts_summer,
+          current_timestamp() AS now_ts,
+          current_date() AS now_date,
+          CAST(current_timestamp() AS DATE) AS ts_as_date,
+          sequence(TIMESTAMP '2024-01-15 00:30:00', TIMESTAMP '2024-01-16 00:30:00', INTERVAL 1 DAY) AS seq_ts,
+          to_json(named_struct('t', TIMESTAMP '2024-01-15 00:30:00')) AS json_str
+        """
+    ).collect()[0]
+    assert collected.ts_winter is not None
+    assert collected.ts_summer is not None
+    assert collected.now_ts is not None
+    assert collected.now_date == collected.ts_as_date
+    assert len(collected.seq_ts) == 2
+
+    # Partitioned Parquet write and read round-trip + CONVERT TO DELTA under the non-Arrow-labelable zone.
+    part_dir = tmp_path / "part_parquet"
+    spark.sql(
+        """
+        SELECT id, p_ts, val_ts
+        FROM VALUES
+          (1, TIMESTAMP '2024-01-15 00:30:00', TIMESTAMP '2024-01-15 10:20:30'),
+          (2, TIMESTAMP '2024-07-15 00:30:00', TIMESTAMP '2024-07-15 10:20:30')
+        AS t(id, p_ts, val_ts)
+        """
+    ).write.partitionBy("p_ts").parquet(str(part_dir))
+
+    rows = (
+        spark.read.parquet(str(part_dir))
+        .selectExpr("id", "unix_seconds(p_ts) AS ps", "CAST(p_ts AS STRING) AS p_str")
+        .orderBy("id")
+        .collect()
+    )
+    assert rows == [
+        Row(id=1, ps=winter_epoch, p_str="2024-01-15 00:30:00"),
+        Row(id=2, ps=summer_epoch, p_str="2024-07-15 00:30:00"),
+    ]
+
+    typed_rows = (
+        spark.read.schema("id INT, val_ts TIMESTAMP, p_ts TIMESTAMP")
+        .parquet(str(part_dir))
+        .selectExpr("id", "unix_seconds(p_ts) AS ps", "CAST(p_ts AS STRING) AS p_str")
+        .orderBy("id")
+        .collect()
+    )
+    assert typed_rows == [
+        Row(id=1, ps=winter_epoch, p_str="2024-01-15 00:30:00"),
+        Row(id=2, ps=summer_epoch, p_str="2024-07-15 00:30:00"),
+    ]
+
+    delta_dir = tmp_path / "convert_delta"
+    spark.sql(
+        """
+        SELECT 1 AS id, TIMESTAMP '2024-01-15 00:30:00' AS ts
+        """
+    ).write.parquet(str(delta_dir))
+    spark.sql(f"CONVERT TO DELTA parquet.`{delta_dir}`").collect()
+    delta_rows = spark.read.format("delta").load(str(delta_dir)).selectExpr("id", "unix_seconds(ts) AS ts_s").collect()
+    assert delta_rows == [Row(id=1, ts_s=winter_epoch)]
+
+
+@pytest.mark.usefixtures("restore_time_zone")
+def test_current_date_matches_subminute_offsets_across_utc_midnight(spark):
+    # +14:00:45 and -17:59:45 differ by 32 hours, so at least one of them is on a different
+    # calendar date than UTC at every instant of the day.
+    for zone in ["+14:00:45", "-17:59:45"]:
+        spark.sql(f"SET TIME ZONE '{zone}'").collect()
+        row = spark.sql(
+            "SELECT CAST(current_date() AS STRING) AS d, substr(CAST(current_timestamp() AS STRING), 1, 10) AS ts_d"
+        ).first()
+        assert row.d == row.ts_d, (zone, row)

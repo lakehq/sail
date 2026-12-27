@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// [CREDIT]: https://github.com/openjdk/jdk17u/blob/jdk-17.0.13-ga/src/java.base/share/data/tzdata/jdk11_backward
-// [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L45-L56
+// SPDX-FileComment: Credit: https://github.com/openjdk/jdk17u/blob/jdk-17.0.13-ga/src/java.base/share/data/tzdata/jdk11_backward
+// SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L45-L56
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -1051,19 +1051,6 @@ impl SparkTimeZone {
             })?,
         };
         Ok((civil, offset_secs))
-    }
-
-    #[inline]
-    pub fn utc_to_local_civil_and_offset(
-        &self,
-        utc_ticks: i64,
-        unit: TimeUnit,
-    ) -> CommonResult<(WideCivilDateTime, i32)> {
-        Self::local_civil_from_offset(
-            utc_ticks,
-            unit,
-            self.offset_secs_at_utc_ticks(utc_ticks, unit),
-        )
     }
 
     #[inline]

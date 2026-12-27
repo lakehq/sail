@@ -2877,7 +2877,7 @@ impl PlanResolver<'_> {
         };
         Ok(match (expr.get_type(schema)?, data_type) {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                session_wall_clock(expr, data_type, &self.config.session_timezone_label())
+                session_wall_clock(expr, data_type, &self.config.session_timezone)
             }
             _ => expr.cast_to(data_type, schema)?,
         })

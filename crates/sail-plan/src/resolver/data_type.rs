@@ -15,7 +15,7 @@ use crate::resolver::state::PlanResolverState;
 impl PlanResolver<'_> {
     fn data_type_resolver(&self, allow_large_var_types: bool) -> DataTypeResolver {
         DataTypeResolver {
-            session_timezone: Arc::clone(&self.config.session_timezone),
+            session_timezone: self.config.session_timezone_label(),
             default_timestamp_ltz: self.config.default_timestamp_type
                 == DefaultTimestampType::TimestampLtz,
             use_large_var_types: self.config.arrow_use_large_var_types && allow_large_var_types,

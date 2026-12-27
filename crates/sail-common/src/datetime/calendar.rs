@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// [CREDIT]: https://howardhinnant.github.io/date_algorithms.html
+// SPDX-FileComment: Credit: https://howardhinnant.github.io/date_algorithms.html
 
 use std::fmt::{self, Write};
 
@@ -851,22 +851,6 @@ pub fn write_iso_timestamp_with_span(
         None => split_ticks_to_civil(ticks, unit),
     };
     write_iso_civil_datetime(w, &civil, ' ').map_err(|e| CommonError::internal(e.to_string()))
-}
-
-/// Writes an RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z|±HH:MM[:SS]`) using `cached_span`.
-#[inline]
-pub fn write_iso_timestamp_rfc3339_with_span(
-    w: &mut (impl Write + ?Sized),
-    ticks: i64,
-    unit: TimeUnit,
-    tz: &SparkTimeZone,
-    cached_span: &mut Option<UtcSpan>,
-) -> CommonResult<()> {
-    let (civil, offset_secs) =
-        tz.utc_to_local_civil_and_offset_with_span(ticks, unit, cached_span)?;
-    write_iso_civil_datetime(w, &civil, 'T')
-        .and_then(|()| write_iso_offset(w, offset_secs, true))
-        .map_err(|e| CommonError::internal(e.to_string()))
 }
 
 #[inline]

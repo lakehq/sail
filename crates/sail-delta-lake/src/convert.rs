@@ -24,6 +24,7 @@ use sail_common_datafusion::lakesource::{
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 use sail_common_datafusion::variant::variant_top_level_columns;
 use sail_data_source::formats::parquet::infer_parquet_file_schema;
 use sail_data_source::listing::parse_hive_partition_value;
@@ -720,8 +721,10 @@ pub(crate) async fn prepare(
         .execution
         .meta_fetch_concurrency
         .into();
-    let session_tz: Arc<str> =
-        Arc::from(session_time_zone(ctx.session_config().options()).unwrap_or("UTC"));
+    let session_tz: Arc<str> = Arc::from(
+        arrow_timezone_label(session_time_zone(ctx.session_config().options()).unwrap_or("UTC"))
+            .as_ref(),
+    );
     let loaded: Vec<LoadedParquetFile> = futures::stream::iter(discovered)
         .map(|file| {
             let store = Arc::clone(&store);

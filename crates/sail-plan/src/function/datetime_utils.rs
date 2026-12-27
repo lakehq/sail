@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
-use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
@@ -46,13 +46,18 @@ pub(crate) fn session_timestamp_interval_arithmetic(
     {
         return None;
     }
+    let session_label =
+        sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone);
     // The result is labelled with the session time zone, which functions such as `hour` read it in.
-    let timestamp = if label == session_timezone {
+    let timestamp = if label.as_ref() == session_label.as_ref() {
         timestamp.clone()
     } else {
         cast(
             timestamp.clone(),
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(session_timezone))),
+            DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some(Arc::from(session_label.as_ref())),
+            ),
         )
     };
     // A day-time interval shorter than a day only adds to the instant.
@@ -119,9 +124,10 @@ pub(crate) fn session_timestamp_subtraction(
 /// EST, MST and HST are fixed offsets (`java.time.ZoneId.SHORT_IDS`), unlike the zones of the same
 /// names in the time zone database.
 pub(crate) fn has_constant_offset(timezone: &str) -> bool {
-    is_fixed_zero_offset_timezone(timezone)
-        || timezone.starts_with(['+', '-'])
-        || matches!(timezone, "EST" | "MST" | "HST")
+    matches!(
+        SparkTimeZone::parse(timezone),
+        Ok(SparkTimeZone::FixedOffset(_))
+    )
 }
 
 pub(super) fn is_interval(data_type: &DataType) -> bool {

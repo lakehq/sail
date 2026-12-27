@@ -50,9 +50,11 @@ impl ScalarUDFImpl for TimestampNow {
     }
 
     fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        let label =
+            sail_common_datafusion::utils::datetime::arrow_timezone_label(self.session_timezone());
         Ok(Arc::new(Field::new(
             self.name(),
-            DataType::Timestamp(*self.time_unit(), Some(self.session_timezone().into())),
+            DataType::Timestamp(*self.time_unit(), Some(Arc::from(label.as_ref()))),
             false,
         )))
     }
@@ -69,9 +71,11 @@ impl ScalarUDFImpl for TimestampNow {
             TimeUnit::Microsecond => Some(now.timestamp_micros()),
             TimeUnit::Nanosecond => now.timestamp_nanos_opt(),
         };
+        let label =
+            sail_common_datafusion::utils::datetime::arrow_timezone_label(self.session_timezone());
         let expr = Expr::Cast(datafusion_expr::Cast::new(
             Box::new(Expr::Literal(ScalarValue::Int64(now), None)),
-            DataType::Timestamp(*self.time_unit(), Some(self.session_timezone().into())),
+            DataType::Timestamp(*self.time_unit(), Some(Arc::from(label.as_ref()))),
         ));
         Ok(ExprSimplifyResult::Simplified(expr))
     }

@@ -143,7 +143,7 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 Operator::Plus,
                 &right,
                 right_type,
-                &function_context.plan_config.session_timezone_label(),
+                &function_context.plan_config.session_timezone,
             )
         {
             return Ok(expr);
@@ -232,7 +232,7 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 Operator::Minus,
                 &right,
                 right_type,
-                &function_context.plan_config.session_timezone_label(),
+                &function_context.plan_config.session_timezone,
             )
         {
             return Ok(expr);
@@ -243,7 +243,7 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 left_type,
                 &right,
                 right_type,
-                &function_context.plan_config.session_timezone_label(),
+                &function_context.plan_config.session_timezone,
             )
         {
             return Ok(expr);

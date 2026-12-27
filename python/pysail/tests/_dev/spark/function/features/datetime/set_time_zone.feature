@@ -1021,6 +1021,124 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
 
       Examples:
         | zone            |
-        | SystemV/EST5EDT |
         | SystemV/AST4ADT |
+        | SystemV/EST5EDT |
+        | SystemV/CST6CDT |
+        | SystemV/MST7MDT |
+        | SystemV/PST8PDT |
+        | SystemV/YST9YDT |
         | SystemV/PST8    |
+
+    @spark-4
+    Scenario Outline: Temporal literals, casts, and functions honor non-Arrow-labelable zone <zone>
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT
+          current_timezone() AS zone,
+          unix_seconds(TIMESTAMP '2024-01-15 00:30:00') AS winter_lit,
+          unix_seconds(TIMESTAMP '2024-07-15 00:30:00') AS summer_lit,
+          CAST(TIMESTAMP '2024-01-15 00:30:00' AS STRING) AS winter_str,
+          CAST(TIMESTAMP '2024-07-15 00:30:00' AS STRING) AS summer_str,
+          CAST(CAST('2024-01-15 02:00:00Z' AS TIMESTAMP) AS DATE) AS winter_date,
+          CAST(CAST('2024-07-15 02:00:00Z' AS TIMESTAMP) AS DATE) AS summer_date,
+          unix_seconds(CAST(DATE '2024-01-15' AS TIMESTAMP)) AS winter_d2ts,
+          unix_seconds(CAST(DATE '2024-07-15' AS TIMESTAMP)) AS summer_d2ts,
+          unix_seconds(CAST(TIMESTAMP_NTZ '2024-01-15 10:00:00' AS TIMESTAMP)) AS winter_ntz2ts,
+          unix_seconds(CAST(TIMESTAMP_NTZ '2024-07-15 10:00:00' AS TIMESTAMP)) AS summer_ntz2ts,
+          unix_seconds(TRY_CAST(TIMESTAMP_NTZ '2024-01-15 10:00:00' AS TIMESTAMP)) AS winter_try_ntz2ts,
+          CAST(TRY_CAST(CAST('2024-01-15 02:00:00Z' AS TIMESTAMP) AS DATE) AS STRING) AS winter_try_date
+        """
+      Then query result
+        | zone   | winter_lit   | summer_lit   | winter_str          | summer_str          | winter_date   | summer_date   | winter_d2ts   | summer_d2ts   | winter_ntz2ts   | summer_ntz2ts   | winter_try_ntz2ts | winter_try_date |
+        | <zone> | <winter_lit> | <summer_lit> | 2024-01-15 00:30:00 | 2024-07-15 00:30:00 | <winter_date> | <summer_date> | <winter_d2ts> | <summer_d2ts> | <winter_ntz2ts> | <summer_ntz2ts> | <winter_ntz2ts>   | <winter_date>   |
+
+      Examples:
+        | zone            | winter_lit | summer_lit | winter_date | summer_date | winter_d2ts | summer_d2ts | winter_ntz2ts | summer_ntz2ts |
+        | SystemV/AST4ADT | 1705293000 | 1721014200 | 2024-01-14  | 2024-07-14  | 1705291200  | 1721012400  | 1705327200    | 1721048400    |
+        | SystemV/EST5EDT | 1705296600 | 1721017800 | 2024-01-14  | 2024-07-14  | 1705294800  | 1721016000  | 1705330800    | 1721052000    |
+        | SystemV/CST6CDT | 1705300200 | 1721021400 | 2024-01-14  | 2024-07-14  | 1705298400  | 1721019600  | 1705334400    | 1721055600    |
+        | SystemV/MST7MDT | 1705303800 | 1721025000 | 2024-01-14  | 2024-07-14  | 1705302000  | 1721023200  | 1705338000    | 1721059200    |
+        | SystemV/PST8PDT | 1705307400 | 1721028600 | 2024-01-14  | 2024-07-14  | 1705305600  | 1721026800  | 1705341600    | 1721062800    |
+        | SystemV/YST9YDT | 1705311000 | 1721032200 | 2024-01-14  | 2024-07-14  | 1705309200  | 1721030400  | 1705345200    | 1721066400    |
+        | +05:30:45       | 1705258755 | 1720983555 | 2024-01-15  | 2024-07-15  | 1705256955  | 1720981755  | 1705292955    | 1721017755    |
+
+    @spark-4
+    Scenario: Filter pushdown and temporal functions work in SystemV/EST5EDT and +05:30:45
+      Given variable location for temporary directory set_tz_non_arrow_parquet
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        DROP TABLE IF EXISTS set_tz_non_arrow_parquet
+        """
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement template
+        """
+        CREATE TABLE set_tz_non_arrow_parquet (id INT, ts TIMESTAMP, ntz TIMESTAMP_NTZ)
+        USING parquet LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO set_tz_non_arrow_parquet VALUES
+          (1, TIMESTAMP '2024-01-15 02:00:00', TIMESTAMP_NTZ '2024-01-15 10:00:00'),
+          (2, TIMESTAMP '2024-07-15 02:00:00', TIMESTAMP_NTZ '2024-07-15 10:00:00'),
+          (3, TIMESTAMP '2024-01-14 20:00:00', TIMESTAMP_NTZ '2024-04-28 03:30:00')
+        """
+      Given statement
+        """
+        SET TIME ZONE 'SystemV/EST5EDT'
+        """
+      When query
+        """
+        SELECT
+          (SELECT count(*) FROM set_tz_non_arrow_parquet WHERE CAST(ts AS DATE) = DATE '2024-01-14') AS est_jan14,
+          (SELECT count(*) FROM set_tz_non_arrow_parquet WHERE CAST(ts AS DATE) = DATE '2024-01-15') AS est_jan15,
+          (SELECT count(*) FROM set_tz_non_arrow_parquet WHERE CAST(ts AS DATE) = DATE '2024-07-14') AS edt_jul14,
+          (SELECT id FROM set_tz_non_arrow_parquet WHERE CAST(ntz AS TIMESTAMP) = TIMESTAMP '2024-01-15 10:00:00') AS est_ntz_id,
+          (SELECT id FROM set_tz_non_arrow_parquet WHERE CAST(ntz AS TIMESTAMP) = TIMESTAMP '2024-07-15 10:00:00') AS edt_ntz_id,
+          from_unixtime(1705276800) AS est_unix,
+          from_unixtime(1721001600) AS edt_unix,
+          unix_seconds(from_json('{"t":"2024-01-15 10:20:30"}', 't TIMESTAMP').t) AS est_from_json,
+          CAST(transform(sequence(TIMESTAMP '2024-04-28 01:00:00', TIMESTAMP '2024-04-29 01:00:00', INTERVAL 1 DAY), x -> CAST(x AS STRING)) AS STRING) AS dst_seq,
+          CAST(TIMESTAMP '2024-04-28 01:00:00' + INTERVAL 1 DAY AS STRING) AS dst_add_day,
+          CAST(make_timestamp(2024, 1, 15, 0, 30, 0) AS STRING) AS est_make_ts,
+          TIMESTAMP '2024-01-15 00:30:00' IN ('2024-01-15 00:30:00', '2099-01-01 00:00:00') AS est_in_str
+        """
+      Then query result
+        | est_jan14 | est_jan15 | edt_jul14 | est_ntz_id | edt_ntz_id | est_unix            | edt_unix            | est_from_json | dst_seq                                    | dst_add_day         | est_make_ts         | est_in_str |
+        | 2         | 0         | 1         | 1          | 2          | 2024-01-14 19:00:00 | 2024-07-14 20:00:00 | 1705332030    | [2024-04-28 01:00:00, 2024-04-29 01:00:00] | 2024-04-29 01:00:00 | 2024-01-15 00:30:00 | true       |
+
+    @spark-4
+    Scenario: Sub-minute fixed offset +05:30:45 calendar arithmetic, UTC conversions, and sequence coercion
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '+05:30:45'
+        """
+      When query
+        """
+        SELECT
+          CAST(TIMESTAMP '2024-02-01 01:00:00' + INTERVAL 1 MONTH AS STRING) AS add_month,
+          CAST(from_utc_timestamp('2024-01-15 00:30:00', 'Asia/Tokyo') AS STRING) AS from_utc,
+          CAST(to_utc_timestamp('2024-01-15 09:30:00', 'Asia/Tokyo') AS STRING) AS to_utc,
+          CAST(transform(sequence('2024-01-15 00:30:00', TIMESTAMP '2024-01-16 00:30:00', INTERVAL 1 DAY), x -> unix_seconds(x)) AS STRING) AS seq_epochs,
+          TIMESTAMP '2024-01-15 00:30:00' IN ('2024-01-15 00:30:00') AS in_str
+        """
+      Then query result
+        | add_month           | from_utc            | to_utc              | seq_epochs               | in_str |
+        | 2024-03-01 01:00:00 | 2024-01-15 09:30:00 | 2024-01-15 00:30:00 | [1705258755, 1705345155] | true   |

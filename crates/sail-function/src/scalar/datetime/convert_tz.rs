@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, MappedLocalTime, NaiveDateTime, Offset, TimeZone, Utc};
-use chrono_tz::{GapInfo, Tz};
+use chrono::{DateTime, MappedLocalTime, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, MapArray,
     StructArray, UInt64Array, new_null_array,
@@ -15,7 +13,9 @@ use datafusion::arrow::datatypes::{
     TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion_common::error::DataFusionError;
-use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::expr::Cast;
 use datafusion_expr::function::Hint;
 use datafusion_expr::interval_arithmetic::Interval;
@@ -28,8 +28,8 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::signature::Signature;
 use datafusion_functions::utils::make_scalar_function;
-use sail_common::utils::datetime::{MICROS_PER_SECOND, is_fixed_zero_offset_timezone};
-use sail_common_datafusion::utils::datetime::SparkZone;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::utils::datetime::MICROS_PER_SECOND;
 
 use crate::scalar::utils::lambda::{evaluate_lambdas_until_null, scatter_active_rows};
 
@@ -445,35 +445,14 @@ impl ConvertTz {
     }
 }
 
-/// A time zone of a cast, which can be a fixed offset.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum CastZone {
-    Named(Tz),
-    /// The UTC offset in microseconds.
-    Fixed(i64),
-}
+/// A time zone of a cast, backed by [`SparkTimeZone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CastZone(pub(crate) SparkTimeZone);
 
 pub(crate) fn parse_cast_zone(timezone: &str) -> Result<CastZone> {
-    match timezone.parse::<Tz>() {
-        // A zone that is always UTC converts without looking up its offsets.
-        Ok(tz) if is_fixed_zero_offset_timezone(tz.name()) => Ok(CastZone::Fixed(0)),
-        // A zone name, such as `MST`, converts like the time zone label with the same name.
-        Ok(tz) => Ok(CastZone::Named(tz)),
-        // Spark's offsets can have seconds, and spellings such as `Z` or `GMT+8`.
-        Err(_) => match SparkZone::parse(timezone) {
-            Ok(SparkZone::Fixed(offset)) => Ok(CastZone::Fixed(
-                i64::from(offset.local_minus_utc()) * MICROS_PER_SECOND,
-            )),
-            _ => match LEGACY_TIMEZONES
-                .iter()
-                .find(|(legacy, _)| *legacy == timezone)
-                .and_then(|(_, tz)| tz.parse::<Tz>().ok())
-            {
-                Some(tz) => Ok(CastZone::Named(tz)),
-                None => exec_err!("[INVALID_TIMEZONE] The timezone: {timezone:?} is invalid."),
-            },
-        },
-    }
+    SparkTimeZone::parse(timezone).map(CastZone).map_err(|_| {
+        exec_datafusion_err!("[INVALID_TIMEZONE] The timezone: {timezone:?} is invalid.")
+    })
 }
 
 fn cast_zone_argument(value: &ColumnarValue) -> Result<CastZone> {
@@ -508,55 +487,44 @@ fn literal_timestamp_micros(expr: &Expr) -> Option<i64> {
     }
 }
 
-/// The UTC offset of the time zone at an instant in microseconds. Chrono's time zones keep their
-/// last offset beyond the dates that chrono represents, so the instant is clamped to them.
+/// The UTC offset of the time zone at an instant in microseconds.
 fn cast_zone_offset(zone: &CastZone, utc_micros: i64) -> i64 {
-    match zone {
-        CastZone::Fixed(offset) => *offset,
-        CastZone::Named(tz) => {
-            let micros = utc_micros.clamp(
-                DateTime::<Utc>::MIN_UTC.timestamp_micros(),
-                DateTime::<Utc>::MAX_UTC.timestamp_micros(),
-            );
-            DateTime::<Utc>::from_timestamp_micros(micros).map_or(0, |datetime| {
-                i64::from(
-                    tz.offset_from_utc_datetime(&datetime.naive_utc())
-                        .fix()
-                        .local_minus_utc(),
-                ) * MICROS_PER_SECOND
-            })
-        }
-    }
+    i64::from(
+        zone.0
+            .offset_secs_at_utc_ticks(utc_micros, TimeUnit::Microsecond),
+    ) * MICROS_PER_SECOND
 }
 
 /// Spark's `convertTz` for casts, which takes the wall-clock time of the instant `micros` in `to`
 /// and returns the instant of that wall-clock time in `from`. Returns `None` out of range.
 fn convert_cast_micros(micros: i64, from: &CastZone, to: &CastZone) -> Option<i64> {
-    let local = micros.checked_add(cast_zone_offset(to, micros))?;
-    match from {
-        CastZone::Fixed(offset) => local.checked_sub(*offset),
-        CastZone::Named(tz) => {
-            if let Some(datetime) = DateTime::<Utc>::from_timestamp_micros(local)
-                && let Some(instant) = disambiguate_local_datetime(datetime.naive_utc(), tz)
-            {
-                return Some(instant.timestamp_micros());
-            }
-            local.checked_sub(cast_zone_offset(from, local))
-        }
-    }
+    let local = i128::from(micros) + i128::from(cast_zone_offset(to, micros));
+    from.0.local_to_utc_micros_i128(local)
 }
 
 /// Whether the wall-clock time `micros` in the time zone is a single instant.
 fn is_single_local_time(micros: i64, zone: &CastZone) -> bool {
-    match zone {
-        CastZone::Fixed(_) => true,
-        CastZone::Named(tz) => {
+    if zone.0.fixed_offset_secs().is_some() {
+        return true;
+    }
+    match zone.0 {
+        SparkTimeZone::FixedOffset(_) => true,
+        SparkTimeZone::Iana(tz) => {
             DateTime::<Utc>::from_timestamp_micros(micros).is_some_and(|datetime| {
                 matches!(
-                    datetime.naive_utc().and_local_timezone(*tz),
+                    datetime.naive_utc().and_local_timezone(tz),
                     MappedLocalTime::Single(_)
                 )
             })
+        }
+        SparkTimeZone::SystemV(std_secs) => {
+            let dst_secs = std_secs.saturating_add(3_600);
+            let local_secs = micros.div_euclid(MICROS_PER_SECOND);
+            let u_dst = local_secs.saturating_sub(i64::from(dst_secs));
+            let u_std = local_secs.saturating_sub(i64::from(std_secs));
+            let valid_dst = zone.0.offset_secs_at_utc_ticks(u_dst, TimeUnit::Second) == dst_secs;
+            let valid_std = zone.0.offset_secs_at_utc_ticks(u_std, TimeUnit::Second) == std_secs;
+            valid_dst ^ valid_std
         }
     }
 }
@@ -711,50 +679,16 @@ fn map_timestamp_ntz(
     })
 }
 
-/// Spark's legacy time zone IDs (`java.time.ZoneId.SHORT_IDS`).
-const LEGACY_TIMEZONES: &[(&str, &str)] = &[
-    ("ACT", "Australia/Darwin"),
-    ("AET", "Australia/Sydney"),
-    ("AGT", "America/Argentina/Buenos_Aires"),
-    ("ART", "Africa/Cairo"),
-    ("AST", "America/Anchorage"),
-    ("BET", "America/Sao_Paulo"),
-    ("BST", "Asia/Dhaka"),
-    ("CAT", "Africa/Harare"),
-    ("CNT", "America/St_Johns"),
-    ("CST", "America/Chicago"),
-    ("CTT", "Asia/Shanghai"),
-    ("EAT", "Africa/Addis_Ababa"),
-    ("ECT", "Europe/Paris"),
-    ("EST", "America/New_York"),
-    ("HST", "Pacific/Honolulu"),
-    ("IET", "America/Indianapolis"),
-    ("IST", "Asia/Calcutta"),
-    ("JST", "Asia/Tokyo"),
-    ("MIT", "Pacific/Apia"),
-    ("MST", "America/Denver"),
-    ("NET", "Asia/Yerevan"),
-    ("NST", "Pacific/Auckland"),
-    ("PLT", "Asia/Karachi"),
-    ("PNT", "America/Phoenix"),
-    ("PRT", "America/Puerto_Rico"),
-    ("PST", "America/Los_Angeles"),
-    ("SST", "Pacific/Guadalcanal"),
-    ("VST", "Asia/Saigon"),
-];
-
 fn convert_tz_inner(
     args: &[ArrayRef],
     classic: bool,
     null_short_circuit: bool,
 ) -> Result<ArrayRef> {
-    let legacy_timezones: HashMap<&str, &str> = LEGACY_TIMEZONES.iter().copied().collect();
-
     let parse_tz = |input: Option<&str>| {
         input
-            .map(|tz_str_opt| {
-                let tz_err = |tz_str| {
-                    exec_err!(
+            .map(|tz_str| {
+                SparkTimeZone::parse(tz_str).map(Some).map_err(|_| {
+                    exec_datafusion_err!(
                         "[INVALID_TIMEZONE] The timezone: {tz_str:?} is invalid. \
         The timezone must be either a region-based zone ID or a zone offset. \
         Region IDs must have the form 'area/city', such as 'America/Los_Angeles'. \
@@ -762,18 +696,7 @@ fn convert_tz_inner(
         e.g '-08' , '+01:00' or '-13:33:33', and must be in the range from -18:00 to +18:00. \
         'Z' and 'UTC' are accepted as synonyms for '+00:00'."
                     )
-                };
-
-                match tz_str_opt.parse::<Tz>() {
-                    Ok(tz) => Ok(Some(tz)),
-                    Err(_) => match legacy_timezones.get(tz_str_opt).cloned() {
-                        Some(tz_str) => match tz_str.parse::<Tz>() {
-                            Ok(tz) => Ok(Some(tz)),
-                            Err(_) => tz_err(tz_str),
-                        },
-                        None => tz_err(tz_str_opt),
-                    },
-                }
+                })
             })
             .transpose()
             .map(|opt| opt.flatten())
@@ -796,14 +719,17 @@ fn convert_tz_inner(
             _ => Ok(None),
         };
 
-    let eager_from_to_utc_timestamp_func =
-        |inputs: (Option<i64>, Result<Option<Tz>>, Result<Option<Tz>>)| match inputs {
-            (Some(ts_micros), Ok(Some(from_tz)), Ok(Some(to_tz))) => {
-                Ok(convert(ts_micros, &from_tz, &to_tz))
-            }
-            (_, Err(e), _) | (_, _, Err(e)) => Err(e),
-            _ => Ok(None),
-        };
+    let eager_from_to_utc_timestamp_func = |inputs: (
+        Option<i64>,
+        Result<Option<SparkTimeZone>>,
+        Result<Option<SparkTimeZone>>,
+    )| match inputs {
+        (Some(ts_micros), Ok(Some(from_tz)), Ok(Some(to_tz))) => {
+            Ok(convert(ts_micros, &from_tz, &to_tz))
+        }
+        (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        _ => Ok(None),
+    };
 
     let from_tz_strs_arr = cast::cast(&args[0], &DataType::Utf8)?;
     let to_tz_strs_arr = cast::cast(&args[1], &DataType::Utf8)?;
@@ -879,7 +805,7 @@ fn convert_tz_inner(
                     .collect::<Result<Int64Array>>(),
             }
         } else {
-            let first = |iter: &mut dyn Iterator<Item = Result<Option<Tz>>>| {
+            let first = |iter: &mut dyn Iterator<Item = Result<Option<SparkTimeZone>>>| {
                 iter.next().transpose().map(|opt| opt.flatten())
             };
             let mut from_tzs = from_tz_strs.iter().map(parse_tz);
@@ -936,52 +862,24 @@ fn convert_tz_inner(
     microseconds_to_timestamp(results, time_unit)
 }
 
-// TODO: Support Spark's full i64 microsecond range for conversions between
-// different zones. Chrono cannot represent every Spark timestamp, so this needs
-// wide-range zone-offset and DST arithmetic outside Chrono.
-fn disambiguate_local_datetime(local: NaiveDateTime, tz: &Tz) -> Option<DateTime<Tz>> {
-    // Handle ambiguous or non-existent local date time
-    // in the same way as `java.time.ZonedDateTime#atZone`.
-    match local.and_local_timezone(*tz) {
-        MappedLocalTime::Single(x) => Some(x),
-        MappedLocalTime::Ambiguous(earliest, _latest) => Some(earliest),
-        MappedLocalTime::None => GapInfo::new(&local, tz).and_then(|gap| {
-            if let (Some((start, _)), Some(end)) = (gap.begin, gap.end) {
-                end.checked_add_signed(local - start)
-            } else {
-                None
-            }
-        }),
-    }
-}
-
 /// Reference:
 ///   `org.apache.spark.sql.catalyst.util.DateTimeUtils#convertTimestampNtzToAnotherTz`
-fn convert_tz_classic(ts_micros: i64, from_zone: &Tz, to_zone: &Tz) -> Option<i64> {
-    let local = match DateTime::<Utc>::from_timestamp_micros(ts_micros) {
-        Some(datetime) => datetime.naive_utc(),
-        None if from_zone == to_zone => return Some(ts_micros),
-        None => return None,
-    };
-    let dt = disambiguate_local_datetime(local, from_zone)?;
-    Some(
-        dt.with_timezone(to_zone)
-            .naive_local()
-            .and_utc()
-            .timestamp_micros(),
-    )
+fn convert_tz_classic(
+    ts_micros: i64,
+    from_zone: &SparkTimeZone,
+    to_zone: &SparkTimeZone,
+) -> Option<i64> {
+    from_zone.convert_between_ticks(to_zone, ts_micros, TimeUnit::Microsecond)
 }
 
 /// Reference:
 ///   `org.apache.spark.sql.catalyst.util.SparkDateTimeUtils#convertTz`
-fn convert_tz_non_classic(ts_micros: i64, from_zone: &Tz, to_zone: &Tz) -> Option<i64> {
-    let local = match to_zone.timestamp_micros(ts_micros).single() {
-        Some(datetime) => datetime.naive_local(),
-        None if from_zone == to_zone => return Some(ts_micros),
-        None => return None,
-    };
-    let dt = disambiguate_local_datetime(local, from_zone)?;
-    Some(dt.timestamp_micros())
+fn convert_tz_non_classic(
+    ts_micros: i64,
+    from_zone: &SparkTimeZone,
+    to_zone: &SparkTimeZone,
+) -> Option<i64> {
+    convert_cast_micros(ts_micros, &CastZone(*from_zone), &CastZone(*to_zone))
 }
 
 fn timestamp_to_microseconds(array: &dyn Array) -> Result<Int64Array> {
@@ -1016,13 +914,12 @@ fn timestamp_to_microseconds(array: &dyn Array) -> Result<Int64Array> {
 }
 
 fn microseconds_to_timestamp(array: Int64Array, time_unit: TimeUnit) -> Result<ArrayRef> {
-    if time_unit == TimeUnit::Microsecond {
-        return Ok(cast::cast(&array, &DataType::Timestamp(time_unit, None))?);
-    }
     let values = match time_unit {
+        TimeUnit::Microsecond => {
+            return Ok(cast::cast(&array, &DataType::Timestamp(time_unit, None))?);
+        }
         TimeUnit::Second => numeric::div(&array, &Int64Array::new_scalar(1_000_000))?,
         TimeUnit::Millisecond => numeric::div(&array, &Int64Array::new_scalar(1_000))?,
-        TimeUnit::Microsecond => unreachable!(),
         TimeUnit::Nanosecond => numeric::mul(&array, &Int64Array::new_scalar(1_000))?,
     };
     Ok(cast::cast(&values, &DataType::Timestamp(time_unit, None))?)
@@ -1035,45 +932,48 @@ mod tests {
     #[test]
     fn test_parse_cast_zone_offset_with_seconds() -> Result<()> {
         for zone in ["+05:30:45", "+053045"] {
-            assert!(matches!(
+            assert_eq!(
                 parse_cast_zone(zone)?,
-                CastZone::Fixed(19_845_000_000)
-            ));
+                CastZone(SparkTimeZone::FixedOffset(19_845))
+            );
         }
-        assert!(matches!(
+        assert_eq!(
             parse_cast_zone("+08")?,
-            CastZone::Fixed(28_800_000_000)
-        ));
-        assert!(matches!(
+            CastZone(SparkTimeZone::FixedOffset(28_800))
+        );
+        assert_eq!(
             parse_cast_zone("-0800")?,
-            CastZone::Fixed(-28_800_000_000)
-        ));
+            CastZone(SparkTimeZone::FixedOffset(-28_800))
+        );
         Ok(())
     }
 
     #[test]
     fn test_parse_cast_zone_spark_spellings() -> Result<()> {
-        for (zone, micros) in [
+        for (zone, secs) in [
             ("Z", 0),
             ("UT", 0),
-            ("GMT+8", 28_800_000_000),
-            ("UTC+08:00", 28_800_000_000),
-            ("UT-3:30", -12_600_000_000),
-            ("GMT+05:30:45", 19_845_000_000),
+            ("GMT+8", 28_800),
+            ("UTC+08:00", 28_800),
+            ("UT-3:30", -12_600),
+            ("GMT+05:30:45", 19_845),
+            ("MST", -25_200),
+            ("SystemV/EST5", -18_000),
         ] {
-            assert!(
-                matches!(parse_cast_zone(zone)?, CastZone::Fixed(value) if value == micros),
+            assert_eq!(
+                parse_cast_zone(zone)?,
+                CastZone(SparkTimeZone::FixedOffset(secs)),
                 "{zone}"
             );
         }
-        assert!(matches!(
+        assert_eq!(
             parse_cast_zone("PST")?,
-            CastZone::Named(chrono_tz::America::Los_Angeles)
-        ));
-        assert!(matches!(
-            parse_cast_zone("MST")?,
-            CastZone::Named(chrono_tz::MST)
-        ));
+            CastZone(SparkTimeZone::Iana(chrono_tz::America::Los_Angeles))
+        );
+        assert_eq!(
+            parse_cast_zone("SystemV/EST5EDT")?,
+            CastZone(SparkTimeZone::SystemV(-18_000))
+        );
         Ok(())
     }
 
@@ -1104,12 +1004,18 @@ mod tests {
     #[test]
     fn test_parse_cast_zone_utc_is_fixed() -> Result<()> {
         for name in ["UTC", "Etc/UTC", "GMT", "Zulu"] {
-            assert!(matches!(parse_cast_zone(name)?, CastZone::Fixed(0)));
+            assert_eq!(parse_cast_zone(name)?.0.fixed_offset_secs(), Some(0));
         }
-        assert!(matches!(
-            parse_cast_zone("America/Los_Angeles")?,
-            CastZone::Named(_)
-        ));
+        assert_eq!(
+            parse_cast_zone("America/Los_Angeles")?
+                .0
+                .fixed_offset_secs(),
+            None
+        );
+        assert_eq!(
+            parse_cast_zone("SystemV/EST5EDT")?.0.fixed_offset_secs(),
+            None
+        );
         Ok(())
     }
 
