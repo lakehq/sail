@@ -631,3 +631,63 @@ def test_parquet_nested_outbound_timestamp_to_ntz_and_string(spark, tmp_path, zo
         expected_wall,
         expected_epoch,
     )
+
+
+@pytest.mark.parametrize(
+    ("zone", "expected_epoch"),
+    [
+        ("UTC", 1705278600),
+        ("America/New_York", 1705296600),
+    ],
+)
+@pytest.mark.usefixtures("restore_time_zone")
+def test_nested_string_to_timestamp_cast_under_utc_and_non_utc(spark, zone, expected_epoch):
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.sql(f"SET TIME ZONE '{zone}'").collect()
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        row = spark.sql(
+            """
+            SELECT
+                transform(CAST(array('2024-01-15 00:30:00', 'bad') AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS arr,
+                unix_seconds(CAST(named_struct('ok', '2024-01-15 00:30:00', 'bad', 'bad') AS STRUCT<ok: TIMESTAMP, bad: TIMESTAMP>).ok) AS st_ok,
+                CAST(named_struct('ok', '2024-01-15 00:30:00', 'bad', 'bad') AS STRUCT<ok: TIMESTAMP, bad: TIMESTAMP>).bad AS st_bad
+            """
+        ).first()
+        assert (row.arr, row.st_ok, row.st_bad) == ([expected_epoch, None], expected_epoch, None)
+
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        with pytest.raises(Exception, match=r"(?i)(timestamp|CAST_INVALID_INPUT)"):
+            spark.sql("SELECT CAST(array('2024-01-15 00:30:00', 'bad') AS ARRAY<TIMESTAMP>)").collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Sail raw Arrow Dictionary and ListView wrapping renamed Struct TIMESTAMP_NTZ -> TIMESTAMP casts",
+)
+@pytest.mark.usefixtures("restore_time_zone")
+def test_arrow_dictionary_and_listview_renamed_struct_session_timestamp_cast(spark):
+    import pyarrow as pa
+    from pyspark.sql.connect.dataframe import DataFrame
+    from pyspark.sql.connect.plan import LocalRelation
+
+    # 2024-01-15 00:30:00 wall-clock ticks in microseconds
+    wall_us = 1_705_278_600 * 1_000_000
+    st_type = pa.struct([pa.field("old_ts", pa.timestamp("us", tz=None), nullable=False)])
+    st_vals = pa.array([{"old_ts": wall_us}], type=st_type)
+    dict_st = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int32()), st_vals)
+    lv_st = pa.ListViewArray.from_arrays(
+        pa.array([0], type=pa.int32()),
+        pa.array([1], type=pa.int32()),
+        st_vals,
+    )
+    df = DataFrame(LocalRelation(pa.table({"d": dict_st, "lv": lv_st})), spark)
+
+    spark.sql("SET TIME ZONE 'America/New_York'").collect()
+    row = df.selectExpr(
+        "unix_seconds(CAST(d AS STRUCT<new_ts: TIMESTAMP>).new_ts) AS d_epoch",
+        "unix_seconds(CAST(lv AS ARRAY<STRUCT<new_ts: TIMESTAMP>>)[0].new_ts) AS lv_epoch",
+    ).first()
+    assert (row.d_epoch, row.lv_epoch) == (1705296600, 1705296600)

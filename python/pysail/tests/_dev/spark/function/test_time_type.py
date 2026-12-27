@@ -1107,3 +1107,153 @@ def test_aggregate_time_precision_validation(spark):
             Exception, match=r"(?i)(DATATYPE_MISMATCH|merge lambda result type must match zero value type)"
         ):
             spark.sql(bad_sql).collect()
+
+
+def test_nested_2d_metadata_struct_nullability_and_case_insensitive_fields(spark):
+    row = spark.sql(
+        """
+        SELECT
+            typeof(ins_iv) AS ins_iv_ty,
+            CAST(ins_iv AS STRING) AS ins_iv_str,
+            typeof(mc_iv) AS mc_iv_ty,
+            CAST(mc_iv AS STRING) AS mc_iv_str,
+            typeof(ins_t0) AS ins_t0_ty,
+            CAST(ins_t0 AS STRING) AS ins_t0_str,
+            typeof(mc_t0) AS mc_t0_ty,
+            CAST(mc_t0 AS STRING) AS mc_t0_str,
+            typeof(u6) AS u6_ty,
+            CAST(u6 AS STRING) AS u6_str,
+            typeof(ex6) AS ex6_ty,
+            CAST(ex6 AS STRING) AS ex6_str,
+            typeof(ap0) AS ap0_ty,
+            CAST(ap0 AS STRING) AS ap0_str,
+            typeof(pr0) AS pr0_ty,
+            CAST(pr0 AS STRING) AS pr0_str,
+            typeof(in0) AS in0_ty,
+            CAST(in0 AS STRING) AS in0_str,
+            cont0,
+            typeof(mc_st0) AS mc_st0_ty,
+            CAST(mc_st0 AS STRING) AS mc_st0_str,
+            typeof(ci_inter) AS ci_inter_ty,
+            CAST(ci_inter AS STRING) AS ci_inter_str,
+            typeof(ci_cat) AS ci_cat_ty,
+            CAST(ci_cat AS STRING) AS ci_cat_str,
+            typeof(null_left_cat) AS null_left_cat_ty,
+            CAST(null_left_cat AS STRING) AS null_left_cat_str,
+            typeof(null_left_inter) AS null_left_inter_ty,
+            CAST(null_left_inter AS STRING) AS null_left_inter_str
+        FROM (
+            SELECT
+                array_insert(array(array(INTERVAL '1-2' YEAR TO MONTH)), 3, array(INTERVAL '3-4' YEAR TO MONTH)) AS ins_iv,
+                map_concat(map(1, array(INTERVAL '1-2' YEAR TO MONTH)), map(2, array(INTERVAL '3-4' YEAR TO MONTH))) AS mc_iv,
+                array_insert(array(array(CAST(TIME '01:02:03' AS TIME(0)))), 3, array(CAST(TIME '01:02:03' AS TIME(0)))) AS ins_t0,
+                map_concat(map(1, array(CAST(TIME '01:02:03' AS TIME(0)))), map(2, array(CAST(TIME '01:02:03' AS TIME(0))))) AS mc_t0,
+                array_union(
+                    array(named_struct('t', TIME '01:02:03')),
+                    array(named_struct('t', CAST(NULL AS TIME(6))), named_struct('t', TIME '01:02:03'))
+                ) AS u6,
+                array_except(
+                    array(named_struct('a', CAST(NULL AS TIME(6)), 'b', TIME '01:02:03')),
+                    array(named_struct('a', TIME '01:02:03', 'b', CAST(NULL AS TIME(6))))
+                ) AS ex6,
+                array_append(
+                    array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+                    named_struct('t', CAST(NULL AS TIME(0)))
+                ) AS ap0,
+                array_prepend(
+                    array(named_struct('t', CAST(NULL AS TIME(0)))),
+                    named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))
+                ) AS pr0,
+                array_insert(
+                    array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+                    2,
+                    named_struct('t', CAST(NULL AS TIME(0)))
+                ) AS in0,
+                array_contains(
+                    array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+                    named_struct('t', CAST(NULL AS TIME(0)))
+                ) AS cont0,
+                map_concat(
+                    map('k1', named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))),
+                    map('k2', named_struct('t', CAST(NULL AS TIME(0))))
+                ) AS mc_st0,
+                array_intersect(
+                    array(named_struct('A', CAST(TIME '01:02:03.12' AS TIME(2)), 'B', TIME '04:05:06')),
+                    array(named_struct('a', CAST(TIME '01:02:03.1200000' AS TIME(7)), 'b', CAST(TIME '04:05:06' AS TIME(2))))
+                ) AS ci_inter,
+                concat(
+                    array(named_struct('A', CAST(TIME '01:02:03.12' AS TIME(2)), 'B', CAST(NULL AS TIME(2)))),
+                    array(named_struct('a', CAST(TIME '01:02:03.1234567' AS TIME(7)), 'b', TIME '04:05:06'))
+                ) AS ci_cat,
+                concat(
+                    array(named_struct('A', NULL)),
+                    array(named_struct('a', TIME '01:02:03'))
+                ) AS null_left_cat,
+                array_intersect(
+                    array(named_struct('A', NULL)),
+                    array(named_struct('a', CAST(NULL AS TIME(6))))
+                ) AS null_left_inter
+        )
+        """
+    ).first()
+    assert (
+        row.ins_iv_ty,
+        row.ins_iv_str,
+        row.mc_iv_ty,
+        row.mc_iv_str,
+        row.ins_t0_ty,
+        row.ins_t0_str,
+        row.mc_t0_ty,
+        row.mc_t0_str,
+        row.u6_ty,
+        row.u6_str,
+        row.ex6_ty,
+        row.ex6_str,
+        row.ap0_ty,
+        row.ap0_str,
+        row.pr0_ty,
+        row.pr0_str,
+        row.in0_ty,
+        row.in0_str,
+        row.cont0,
+        row.mc_st0_ty,
+        row.mc_st0_str,
+        row.ci_inter_ty,
+        row.ci_inter_str,
+        row.ci_cat_ty,
+        row.ci_cat_str,
+        row.null_left_cat_ty,
+        row.null_left_cat_str,
+        row.null_left_inter_ty,
+        row.null_left_inter_str,
+    ) == (
+        "array<array<interval year to month>>",
+        "[[INTERVAL '1-2' YEAR TO MONTH], null, [INTERVAL '3-4' YEAR TO MONTH]]",
+        "map<int,array<interval year to month>>",
+        "{1 -> [INTERVAL '1-2' YEAR TO MONTH], 2 -> [INTERVAL '3-4' YEAR TO MONTH]}",
+        "array<array<time(0)>>",
+        "[[01:02:03], null, [01:02:03]]",
+        "map<int,array<time(0)>>",
+        "{1 -> [01:02:03], 2 -> [01:02:03]}",
+        "array<struct<t:time(6)>>",
+        "[{01:02:03}, {null}]",
+        "array<struct<a:time(6),b:time(6)>>",
+        "[{null, 01:02:03}]",
+        "array<struct<t:time(0)>>",
+        "[{01:02:03}, {null}]",
+        "array<struct<t:time(0)>>",
+        "[{01:02:03}, {null}]",
+        "array<struct<t:time(0)>>",
+        "[{01:02:03}, {null}]",
+        False,
+        "map<string,struct<t:time(0)>>",
+        "{k1 -> {01:02:03}, k2 -> {null}}",
+        "array<struct<A:time(7),B:time(6)>>",
+        "[{01:02:03.12, 04:05:06}]",
+        "array<struct<A:time(7),B:time(6)>>",
+        "[{01:02:03.12, null}, {01:02:03.1234567, 04:05:06}]",
+        "array<struct<A:time(6)>>",
+        "[{null}, {01:02:03}]",
+        "array<struct<A:time(6)>>",
+        "[{null}]",
+    )

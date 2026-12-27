@@ -1398,3 +1398,34 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
         | America/New_York | 2024-07-15 12:34:56.789123 |
         | SystemV/EST5EDT  | 2024-07-15 12:34:56.789123 |
         | +05:30:45        | 2024-07-15 22:05:41.789123 |
+
+    @spark-4
+    Scenario Outline: Nested non-ANSI CAST from STRING to TIMESTAMP returns NULL on invalid elements under <zone>
+      Given config spark.sql.ansi.enabled = false
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT
+          CAST(transform(CAST(array('2024-01-15 00:30:00', 'bad') AS ARRAY<TIMESTAMP>), x -> unix_seconds(x)) AS STRING) AS arr_epochs,
+          unix_seconds(CAST(named_struct('ok', '2024-01-15 00:30:00', 'bad', 'bad') AS STRUCT<ok: TIMESTAMP, bad: TIMESTAMP>).ok) AS st_ok,
+          CAST(named_struct('ok', '2024-01-15 00:30:00', 'bad', 'bad') AS STRUCT<ok: TIMESTAMP, bad: TIMESTAMP>).bad AS st_bad,
+          unix_seconds(CAST(map('ok', '2024-01-15 00:30:00', 'bad', 'bad') AS MAP<STRING, TIMESTAMP>)['ok']) AS map_ok,
+          CAST(map('ok', '2024-01-15 00:30:00', 'bad', 'bad') AS MAP<STRING, TIMESTAMP>)['bad'] AS map_bad
+        """
+      Then query result
+        | arr_epochs        | st_ok      | st_bad | map_ok     | map_bad |
+        | [<epoch>, null]   | <epoch>    | NULL   | <epoch>    | NULL    |
+
+      Examples:
+        | zone             | epoch      |
+        | UTC              | 1705278600 |
+        | America/New_York | 1705296600 |
+        | SystemV/EST5EDT  | 1705296600 |

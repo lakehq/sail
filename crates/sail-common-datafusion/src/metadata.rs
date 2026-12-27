@@ -899,7 +899,7 @@ pub fn overlay_type_metadata(base: &Field, typed: &Field) -> Field {
 
 /// Makes nested fields of `data_type` nullable if the corresponding fields of `source` are
 /// nullable.
-fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
+pub(crate) fn with_nested_nullability(data_type: DataType, source: &DataType) -> DataType {
     if crate::variant::is_marked_variant_storage_type(&data_type) {
         return data_type;
     }
@@ -1062,7 +1062,7 @@ fn merge_compatible_container_fields(
     else {
         return Ok(None);
     };
-    let name = if left.data_type().is_null() && !right.data_type().is_null() {
+    let name = if left.name().is_empty() {
         right.name()
     } else {
         left.name()
@@ -1113,6 +1113,16 @@ pub fn merge_compatible_container_types(
         (DataType::FixedSizeList(l, sl), DataType::FixedSizeList(r, sr)) if sl == sr => Ok(
             merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
                 .map(|f| DataType::FixedSizeList(Arc::new(f), *sl)),
+        ),
+        (DataType::ListView(l), DataType::ListView(r)) => {
+            Ok(
+                merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
+                    .map(|f| DataType::ListView(Arc::new(f))),
+            )
+        }
+        (DataType::LargeListView(l), DataType::LargeListView(r)) => Ok(
+            merge_compatible_container_fields(l, r, l.is_nullable() || r.is_nullable())?
+                .map(|f| DataType::LargeListView(Arc::new(f))),
         ),
         (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => {
             let mut merged_fields = Vec::with_capacity(lf.len());

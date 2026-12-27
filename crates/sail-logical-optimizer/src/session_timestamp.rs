@@ -269,7 +269,7 @@ impl Rewriter<'_> {
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Timestamp(_, Some(label)),
-            ) => self.converts && label.as_ref() == self.timezone,
+            ) => label.as_ref() == self.timezone,
             (DataType::Timestamp(_, Some(label)), DataType::Date32 | DataType::Date64) => {
                 self.is_non_arrow_zone || label.as_ref() != self.timezone
             }
@@ -373,7 +373,9 @@ impl Rewriter<'_> {
             (DataType::Map(a, _), DataType::Map(b, sorted)) => {
                 nested(a, b, &|field| DataType::Map(field, *sorted))
             }
-            (DataType::Struct(a), DataType::Struct(b)) if a.len() == b.len() => {
+            (DataType::Struct(a), DataType::Struct(b))
+                if a.len() == b.len() && struct_names_aligned_and_unique(a, b) =>
+            {
                 let fields = a
                     .iter()
                     .zip(b.iter())
@@ -489,7 +491,7 @@ impl Rewriter<'_> {
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Timestamp(unit, Some(label)),
-            ) if self.converts && label.as_ref() == self.timezone => {
+            ) if label.as_ref() == self.timezone => {
                 let udf = ScalarUDF::from(Timestamp::try_new(
                     Some(Arc::from(self.session_timezone)),
                     self.config.execution.enable_ansi_mode,
@@ -674,12 +676,7 @@ impl Rewriter<'_> {
             (DataType::Struct(from_fields), DataType::Struct(to_fields))
                 if from_fields.len() == to_fields.len() =>
             {
-                let mut seen = HashSet::with_capacity(from_fields.len());
-                let names_aligned_and_unique = from_fields
-                    .iter()
-                    .zip(to_fields.iter())
-                    .all(|(f, t)| f.name() == t.name() && seen.insert(f.name().as_str()));
-                if !names_aligned_and_unique {
+                if !struct_names_aligned_and_unique(from_fields, to_fields) {
                     let work_names = (0..from_fields.len())
                         .map(|i| format!("__sail_tz_field_{i}"))
                         .collect::<Vec<_>>();
@@ -1031,6 +1028,14 @@ fn may_be_session_cast_target(data_type: &DataType) -> bool {
             .any(|field| may_be_session_cast_target(field.data_type())),
         _ => false,
     }
+}
+
+fn struct_names_aligned_and_unique(from_fields: &Fields, to_fields: &Fields) -> bool {
+    let mut seen = HashSet::with_capacity(from_fields.len());
+    from_fields
+        .iter()
+        .zip(to_fields.iter())
+        .all(|(f, t)| f.name() == t.name() && seen.insert(f.name().as_str()))
 }
 
 fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {

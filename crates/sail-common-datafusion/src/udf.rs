@@ -28,6 +28,7 @@ use crate::data_type::unwrap_dictionary_and_ree;
 use crate::metadata::{
     TYPE_METADATA_KEYS, coerced_type_field, data_type_contains_time, field_has_type_metadata,
     field_time_precision, field_with_time_precision, fields_have_same_logical_type,
+    with_nested_nullability,
 };
 use crate::type_coercion::binary_type_coercion::{comparison_coercion, try_type_union_resolution};
 
@@ -135,8 +136,10 @@ fn data_type_has_any_metadata(dt: &DataType) -> bool {
         | DataType::FixedSizeList(f, _)
         | DataType::ListView(f)
         | DataType::LargeListView(f)
-        | DataType::Map(f, _)
-        | DataType::RunEndEncoded(_, f) => field_has_any_metadata(f.as_ref()),
+        | DataType::Map(f, _) => field_has_any_metadata(f.as_ref()),
+        DataType::RunEndEncoded(r, f) => {
+            field_has_any_metadata(r.as_ref()) || field_has_any_metadata(f.as_ref())
+        }
         DataType::Struct(fields) => fields.iter().any(|f| field_has_any_metadata(f.as_ref())),
         DataType::Union(fields, _) => fields
             .iter()
@@ -148,6 +151,71 @@ fn data_type_has_any_metadata(dt: &DataType) -> bool {
 
 fn field_has_any_metadata(field: &Field) -> bool {
     !field.metadata().is_empty() || data_type_has_any_metadata(field.data_type())
+}
+
+fn strip_data_type_metadata(dt: &DataType) -> DataType {
+    match dt {
+        DataType::List(f) => DataType::List(Arc::new(strip_field_metadata(f.as_ref()))),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(strip_field_metadata(f.as_ref()))),
+        DataType::FixedSizeList(f, n) => {
+            DataType::FixedSizeList(Arc::new(strip_field_metadata(f.as_ref())), *n)
+        }
+        DataType::ListView(f) => DataType::ListView(Arc::new(strip_field_metadata(f.as_ref()))),
+        DataType::LargeListView(f) => {
+            DataType::LargeListView(Arc::new(strip_field_metadata(f.as_ref())))
+        }
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(strip_field_metadata(f.as_ref())))
+                .collect(),
+        ),
+        DataType::Map(f, sorted) => {
+            DataType::Map(Arc::new(strip_field_metadata(f.as_ref())), *sorted)
+        }
+        DataType::Union(fields, mode) => {
+            let (type_ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
+                .iter()
+                .map(|(id, f)| (id, Arc::new(strip_field_metadata(f.as_ref()))))
+                .unzip();
+            arrow::datatypes::UnionFields::try_new(type_ids, new_fields)
+                .map(|uf| DataType::Union(uf, *mode))
+                .unwrap_or_else(|_| dt.clone())
+        }
+        DataType::Dictionary(k, v) => {
+            DataType::Dictionary(k.clone(), Box::new(strip_data_type_metadata(v.as_ref())))
+        }
+        DataType::RunEndEncoded(r, v) => DataType::RunEndEncoded(
+            Arc::new(strip_field_metadata(r.as_ref())),
+            Arc::new(strip_field_metadata(v.as_ref())),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn strip_field_metadata(field: &Field) -> Field {
+    Field::new(
+        field.name(),
+        strip_data_type_metadata(field.data_type()),
+        field.is_nullable(),
+    )
+}
+
+fn strip_columnar_metadata(value: ColumnarValue) -> Result<ColumnarValue> {
+    let dt = value.data_type();
+    if !data_type_has_any_metadata(&dt) {
+        return Ok(value);
+    }
+    let stripped = strip_data_type_metadata(&dt);
+    relabel_columnar_to_type(value, &stripped)
+}
+
+fn unify_resolved_candidate_types(candidates: &[DataType]) -> Option<DataType> {
+    let resolved = try_type_union_resolution(candidates).ok()?;
+    let first = resolved.into_iter().next()?;
+    Some(candidates.iter().fold(first, |acc, candidate| {
+        with_nested_nullability(acc, candidate)
+    }))
 }
 
 fn list_elem_field(field: &Field) -> Option<&Field> {
@@ -285,10 +353,7 @@ impl MetadataPreservingScalarUdf {
                     None if list_dt.is_null() => vec![elem_dt.clone()],
                     None => return arg_types.to_vec(),
                 };
-                let Ok(resolved) = try_type_union_resolution(&candidates) else {
-                    return arg_types.to_vec();
-                };
-                let Some(common_elem) = resolved.into_iter().next() else {
+                let Some(common_elem) = unify_resolved_candidate_types(&candidates) else {
                     return arg_types.to_vec();
                 };
                 let new_list = if list_dt.is_null() {
@@ -307,10 +372,7 @@ impl MetadataPreservingScalarUdf {
                     None if list_dt.is_null() => vec![elem_dt.clone()],
                     None => return arg_types.to_vec(),
                 };
-                let Ok(resolved) = try_type_union_resolution(&candidates) else {
-                    return arg_types.to_vec();
-                };
-                let Some(common_elem) = resolved.into_iter().next() else {
+                let Some(common_elem) = unify_resolved_candidate_types(&candidates) else {
                     return arg_types.to_vec();
                 };
                 let new_list = if list_dt.is_null() {
@@ -334,10 +396,7 @@ impl MetadataPreservingScalarUdf {
                 if elem_candidates.is_empty() {
                     return arg_types.to_vec();
                 }
-                let Ok(resolved) = try_type_union_resolution(&elem_candidates) else {
-                    return arg_types.to_vec();
-                };
-                let Some(common_elem) = resolved.into_iter().next() else {
+                let Some(common_elem) = unify_resolved_candidate_types(&elem_candidates) else {
                     return arg_types.to_vec();
                 };
                 arg_types
@@ -504,31 +563,43 @@ impl ScalarUDFImpl for MetadataPreservingScalarUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if !has_child_fields(args.return_field.data_type()) {
-            return self.inner.inner().invoke_with_args(args);
-        }
         let return_field = Arc::clone(&args.return_field);
         let has_any_meta = field_has_any_metadata(return_field.as_ref())
             || args
                 .arg_fields
                 .iter()
-                .any(|f| field_has_any_metadata(f.as_ref()));
-        let result = if has_any_meta {
-            let blank_scalars = vec![None; args.arg_fields.len()];
-            let inner_return_field = self.inner.return_field_from_args(ReturnFieldArgs {
-                arg_fields: &args.arg_fields,
-                scalar_arguments: &blank_scalars,
-            })?;
-            self.inner.inner().invoke_with_args(ScalarFunctionArgs {
-                args: args.args,
-                arg_fields: args.arg_fields,
-                number_rows: args.number_rows,
-                return_field: inner_return_field,
-                config_options: args.config_options,
-            })?
-        } else {
-            self.inner.inner().invoke_with_args(args)?
-        };
+                .any(|f| field_has_any_metadata(f.as_ref()))
+            || args
+                .args
+                .iter()
+                .any(|a| data_type_has_any_metadata(&a.data_type()));
+        if !has_any_meta {
+            return self.inner.inner().invoke_with_args(args);
+        }
+        let stripped_args = args
+            .args
+            .into_iter()
+            .map(strip_columnar_metadata)
+            .collect::<Result<Vec<_>>>()?;
+        let stripped_arg_fields = args
+            .arg_fields
+            .iter()
+            .map(|f| {
+                if field_has_any_metadata(f.as_ref()) {
+                    Arc::new(strip_field_metadata(f.as_ref()))
+                } else {
+                    Arc::clone(f)
+                }
+            })
+            .collect::<Vec<_>>();
+        let inner_return_field = Arc::new(strip_field_metadata(return_field.as_ref()));
+        let result = self.inner.inner().invoke_with_args(ScalarFunctionArgs {
+            args: stripped_args,
+            arg_fields: stripped_arg_fields,
+            number_rows: args.number_rows,
+            return_field: inner_return_field,
+            config_options: args.config_options,
+        })?;
         relabel_columnar_to_type(result, return_field.data_type())
     }
 
