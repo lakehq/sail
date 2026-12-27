@@ -2168,10 +2168,16 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                     Some(f) => Deferred::Ready(f),
                     None => Deferred::pending(),
                 };
+                let mut properties = combine_optional_expr_properties(
+                    graph,
+                    ExpressionProperties::pure_total(),
+                    body,
+                );
+                properties.constant = false;
                 graph.add_expression(Expression {
                     kind: ExpressionKind::Lambda(LambdaExpression { parameters, body }),
                     field,
-                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    properties: Deferred::Ready(properties),
                     origin,
                 })
             }
@@ -2215,6 +2221,12 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
             } => {
                 let lhs = require_mapped_expression(mapped, lhs, origin)?;
                 let subquery = remap_typecheck_subquery(types.mapped_rels.as_slice(), subquery);
+                let mut properties = combine_optional_expr_properties(
+                    graph,
+                    ExpressionProperties::pure_total(),
+                    lhs,
+                );
+                properties.constant = false;
                 graph.add_expression(Expression {
                     kind: ExpressionKind::InSubquery {
                         expression: lhs,
@@ -2226,7 +2238,7 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                         types.boolean_type,
                         true,
                     )),
-                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    properties: Deferred::Ready(properties),
                     origin,
                 })
             }

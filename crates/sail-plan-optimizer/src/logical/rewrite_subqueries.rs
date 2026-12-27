@@ -823,30 +823,35 @@ impl ExpressionRewriter for ScalarSubqueryExtractor<'_> {
 
 fn is_zero_on_empty_count_subquery(graph: &PlanGraph, rel_id: RelationId) -> bool {
     let mut cur = rel_id;
-    let mut depth = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut done = false;
     let mut is_count = false;
-    while depth < 4 && !done {
-        depth += 1;
-        match graph.relation(cur) {
-            Some(rel) => match &rel.kind {
-                RelationKind::Aggregate(agg) => {
-                    is_count = agg.aggregates.len() == 1
-                        && is_count_aggregate_expr(graph, agg.aggregates[0]);
+    while !done {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            done = true;
+        } else {
+            visited[idx] = true;
+            match graph.relation(cur) {
+                Some(rel) => match &rel.kind {
+                    RelationKind::Aggregate(agg) => {
+                        is_count = agg.aggregates.len() == 1
+                            && is_count_aggregate_expr(graph, agg.aggregates[0]);
+                        done = true;
+                    }
+                    RelationKind::Project(proj) => {
+                        cur = proj.input;
+                    }
+                    RelationKind::SubqueryAlias(alias) => {
+                        cur = alias.input;
+                    }
+                    _ => {
+                        done = true;
+                    }
+                },
+                None => {
                     done = true;
                 }
-                RelationKind::Project(proj) => {
-                    cur = proj.input;
-                }
-                RelationKind::SubqueryAlias(alias) => {
-                    cur = alias.input;
-                }
-                _ => {
-                    done = true;
-                }
-            },
-            None => {
-                done = true;
             }
         }
     }
@@ -1521,11 +1526,16 @@ fn unwrap_subquery_to_filter(
 ) -> PlanResult<UnwrappedSubqueryFilter> {
     let mut wrappers: Vec<OuterFilterWrapper> = Vec::new();
     let mut current = subquery;
-    let mut depth = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut found_site: Option<FoundCorrSite> = None;
     let mut keep_going = true;
-    while depth < 128 && keep_going {
-        depth += 1;
+    while keep_going {
+        let idx = current.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            keep_going = false;
+            continue;
+        }
+        visited[idx] = true;
         let rel = graph.require_relation(current, origin)?.clone();
         match rel.schema {
             Deferred::Ready(rel_schema) => match rel.kind {
@@ -2783,9 +2793,39 @@ fn append_tail_schema_attrs(
     RelationSchema::new(attrs)
 }
 
-/// Strips all `OuterReference` predicates from a subquery relation (looping up to 8 passes
-/// across stacked filters, joins with correlations on one or both sides, aggregates, windows,
-/// generators, and projections), promoting correlated non-column inner equality keys (such as
+struct CorrelatedSiteCounter {
+    sites: usize,
+}
+
+impl sail_plan_core::rewrite::RelationVisitor for CorrelatedSiteCounter {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        _id: RelationId,
+        relation: &Relation,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        let mut exprs = Vec::new();
+        relation.kind.push_root_expressions(&mut exprs);
+        let mut i = 0usize;
+        while i < exprs.len() {
+            if expression_has_outer_ref(graph, exprs[i]) {
+                self.sites += 1;
+            }
+            i += 1;
+        }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
+    }
+}
+
+fn count_correlated_sites(graph: &PlanGraph, root: RelationId) -> usize {
+    let mut counter = CorrelatedSiteCounter { sites: 0 };
+    let _ = sail_plan_core::rewrite::walk_relations_unique(graph, &[root], &mut counter);
+    counter.sites
+}
+
+/// Strips all `OuterReference` predicates from a subquery relation across stacked filters,
+/// joins with correlations on one or both sides, aggregates, windows, generators, and
+/// projections, promoting correlated non-column inner equality keys (such as
 /// `Cast(i.k, Long) == outer`) into materialized grouping/partitioning columns when an
 /// `Aggregate` or `Window` sits above the correlated filter.
 fn strip_outer_filter(
@@ -2797,9 +2837,8 @@ fn strip_outer_filter(
 ) -> PlanResult<(RelationId, Option<ExpressionId>)> {
     let mut current = subquery;
     let mut combined_outer: Option<ExpressionId> = None;
-    let mut pass = 0usize;
-    while pass < 8 {
-        pass += 1;
+    let mut remaining_sites = count_correlated_sites(graph, current);
+    while remaining_sites > 0 {
         let (next_rel, pass_outer) =
             strip_outer_filter_once(graph, current, boolean_type, and_name, origin)?;
         match pass_outer {
@@ -2813,6 +2852,11 @@ fn strip_outer_filter(
                     and_name,
                     origin,
                 )?;
+                let next_sites = count_correlated_sites(graph, current);
+                if next_sites >= remaining_sites {
+                    break;
+                }
+                remaining_sites = next_sites;
             }
             None => {
                 return Ok((current, combined_outer));
@@ -2831,9 +2875,8 @@ fn strip_outer_filter_leaf(
 ) -> PlanResult<(RelationId, Option<ExpressionId>)> {
     let mut current = subquery;
     let mut combined_outer: Option<ExpressionId> = None;
-    let mut pass = 0usize;
-    while pass < 8 {
-        pass += 1;
+    let mut remaining_sites = count_correlated_sites(graph, current);
+    while remaining_sites > 0 {
         let (next_rel, outer_opt) =
             strip_outer_filter_single_site(graph, current, boolean_type, and_name, origin)?;
         match outer_opt {
@@ -2847,6 +2890,11 @@ fn strip_outer_filter_leaf(
                     and_name,
                     origin,
                 )?;
+                let next_sites = count_correlated_sites(graph, current);
+                if next_sites >= remaining_sites {
+                    break;
+                }
+                remaining_sites = next_sites;
             }
             None => {
                 return Ok((current, combined_outer));
@@ -3487,40 +3535,45 @@ fn strip_exists_top_limit_and_sort(
     let mut cur = subquery;
     let mut offset = 0u64;
     let mut zero_limit = false;
-    let mut depth = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut keep_going = true;
-    while depth < 8 && keep_going {
-        depth += 1;
-        match graph.relation(cur) {
-            Some(rel) => match &rel.kind {
-                RelationKind::Limit(limit) => {
-                    if let Some(fetch) = limit.resolved_fetch
-                        && fetch == 0
-                    {
-                        zero_limit = true;
+    while keep_going {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            keep_going = false;
+        } else {
+            visited[idx] = true;
+            match graph.relation(cur) {
+                Some(rel) => match &rel.kind {
+                    RelationKind::Limit(limit) => {
+                        if let Some(fetch) = limit.resolved_fetch
+                            && fetch == 0
+                        {
+                            zero_limit = true;
+                        }
+                        if let Some(skip) = limit.resolved_skip {
+                            offset = offset.saturating_add(skip);
+                        }
+                        cur = limit.input;
                     }
-                    if let Some(skip) = limit.resolved_skip {
-                        offset = offset.saturating_add(skip);
+                    RelationKind::Sort(sort) => {
+                        if let Some(fetch) = sort.fetch
+                            && fetch == 0
+                        {
+                            zero_limit = true;
+                        }
+                        cur = sort.input;
                     }
-                    cur = limit.input;
-                }
-                RelationKind::Sort(sort) => {
-                    if let Some(fetch) = sort.fetch
-                        && fetch == 0
-                    {
-                        zero_limit = true;
+                    RelationKind::SubqueryAlias(alias) => {
+                        cur = alias.input;
                     }
-                    cur = sort.input;
-                }
-                RelationKind::SubqueryAlias(alias) => {
-                    cur = alias.input;
-                }
-                _ => {
+                    _ => {
+                        keep_going = false;
+                    }
+                },
+                None => {
                     keep_going = false;
                 }
-            },
-            None => {
-                keep_going = false;
             }
         }
     }
@@ -3529,29 +3582,34 @@ fn strip_exists_top_limit_and_sort(
 
 fn is_guaranteed_single_row_aggregate(graph: &PlanGraph, rel_id: RelationId) -> bool {
     let mut cur = rel_id;
-    let mut depth = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut done = false;
     let mut result = false;
-    while depth < 6 && !done {
-        depth += 1;
-        match graph.relation(cur) {
-            Some(rel) => match &rel.kind {
-                RelationKind::Aggregate(agg) => {
-                    result = agg.grouping.is_empty() && agg.having.is_none();
+    while !done {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            done = true;
+        } else {
+            visited[idx] = true;
+            match graph.relation(cur) {
+                Some(rel) => match &rel.kind {
+                    RelationKind::Aggregate(agg) => {
+                        result = agg.grouping.is_empty() && agg.having.is_none();
+                        done = true;
+                    }
+                    RelationKind::Project(proj) => {
+                        cur = proj.input;
+                    }
+                    RelationKind::SubqueryAlias(alias) => {
+                        cur = alias.input;
+                    }
+                    _ => {
+                        done = true;
+                    }
+                },
+                None => {
                     done = true;
                 }
-                RelationKind::Project(proj) => {
-                    cur = proj.input;
-                }
-                RelationKind::SubqueryAlias(alias) => {
-                    cur = alias.input;
-                }
-                _ => {
-                    done = true;
-                }
-            },
-            None => {
-                done = true;
             }
         }
     }
@@ -4617,11 +4675,16 @@ fn unwrap_one_row_project_relation(
     let mut filter_pred: Option<ExpressionId> = None;
     let mut proj_items: Option<Vec<SelectItem>> = None;
     let mut proj_schema: Option<RelationSchema> = None;
-    let mut hops = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut is_one_row = false;
     let mut done = false;
-    while hops < 16 && !done {
-        hops += 1;
+    while !done {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            done = true;
+            continue;
+        }
+        visited[idx] = true;
         let rel = graph.require_relation(cur, origin)?.clone();
         match rel.kind {
             RelationKind::SubqueryAlias(alias) => {
@@ -5021,92 +5084,141 @@ fn extract_i64_literal(graph: &PlanGraph, expr_id: ExpressionId) -> Option<i64> 
     }
 }
 
-fn fold_simple_const(graph: &PlanGraph, expr_id: ExpressionId, depth: usize) -> FoldedConst {
-    if depth >= 16 {
-        return FoldedConst::Unknown;
-    }
-    let Some(expr) = graph.expression(expr_id) else {
-        return FoldedConst::Unknown;
-    };
-    match &expr.kind {
-        ExpressionKind::Literal(tv) => match tv.value {
-            None => FoldedConst::Null,
-            Some(val_id) => match graph.value(val_id) {
-                Some(Value::Boolean(b)) => FoldedConst::Bool(*b),
-                _ => FoldedConst::Unknown,
-            },
-        },
-        ExpressionKind::Alias(a) => fold_simple_const(graph, a.expression, depth + 1),
-        ExpressionKind::Cast(c) => match fold_simple_const(graph, c.expression, depth + 1) {
+enum FoldOp {
+    Cast { is_boolean_target: bool },
+    Not,
+    IsNull,
+    IsNotNull,
+}
+
+fn apply_fold_op(op: FoldOp, value: FoldedConst) -> FoldedConst {
+    match op {
+        FoldOp::Cast { is_boolean_target } => match value {
             FoldedConst::Null => FoldedConst::Null,
-            FoldedConst::Bool(b) if is_boolean_data_type(graph, c.target_type) => {
-                FoldedConst::Bool(b)
-            }
+            FoldedConst::Bool(b) if is_boolean_target => FoldedConst::Bool(b),
             _ => FoldedConst::Unknown,
         },
-        ExpressionKind::Unary {
-            operator,
-            expression: child,
-        } => match operator {
-            UnaryOperator::Not => match fold_simple_const(graph, *child, depth + 1) {
-                FoldedConst::Bool(b) => FoldedConst::Bool(!b),
-                FoldedConst::Null => FoldedConst::Null,
-                FoldedConst::Unknown => FoldedConst::Unknown,
+        FoldOp::Not => match value {
+            FoldedConst::Bool(b) => FoldedConst::Bool(!b),
+            FoldedConst::Null => FoldedConst::Null,
+            FoldedConst::Unknown => FoldedConst::Unknown,
+        },
+        FoldOp::IsNull => match value {
+            FoldedConst::Null => FoldedConst::Bool(true),
+            FoldedConst::Bool(_) => FoldedConst::Bool(false),
+            FoldedConst::Unknown => FoldedConst::Unknown,
+        },
+        FoldOp::IsNotNull => match value {
+            FoldedConst::Null => FoldedConst::Bool(false),
+            FoldedConst::Bool(_) => FoldedConst::Bool(true),
+            FoldedConst::Unknown => FoldedConst::Unknown,
+        },
+    }
+}
+
+fn fold_simple_const(graph: &PlanGraph, expr_id: ExpressionId) -> FoldedConst {
+    let mut cur = expr_id;
+    let mut visited = vec![false; graph.expressions().len()];
+    let mut ops: Vec<FoldOp> = Vec::new();
+    let mut result = FoldedConst::Unknown;
+    let mut done = false;
+    while !done {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            done = true;
+            continue;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(cur) else {
+            done = true;
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Literal(tv) => {
+                result = match tv.value {
+                    None => FoldedConst::Null,
+                    Some(val_id) => match graph.value(val_id) {
+                        Some(Value::Boolean(b)) => FoldedConst::Bool(*b),
+                        _ => FoldedConst::Unknown,
+                    },
+                };
+                done = true;
+            }
+            ExpressionKind::Alias(a) => {
+                cur = a.expression;
+            }
+            ExpressionKind::Cast(c) => {
+                ops.push(FoldOp::Cast {
+                    is_boolean_target: is_boolean_data_type(graph, c.target_type),
+                });
+                cur = c.expression;
+            }
+            ExpressionKind::Unary {
+                operator,
+                expression: child,
+            } => match operator {
+                UnaryOperator::Not => {
+                    ops.push(FoldOp::Not);
+                    cur = *child;
+                }
+                UnaryOperator::IsNull => {
+                    if let Some(f) = graph.expression_field(*child)
+                        && !f.nullable
+                    {
+                        result = FoldedConst::Bool(false);
+                        done = true;
+                    } else {
+                        ops.push(FoldOp::IsNull);
+                        cur = *child;
+                    }
+                }
+                UnaryOperator::IsNotNull => {
+                    if let Some(f) = graph.expression_field(*child)
+                        && !f.nullable
+                    {
+                        result = FoldedConst::Bool(true);
+                        done = true;
+                    } else {
+                        ops.push(FoldOp::IsNotNull);
+                        cur = *child;
+                    }
+                }
+                _ => {
+                    done = true;
+                }
             },
-            UnaryOperator::IsNull => {
-                if let Some(f) = graph.expression_field(*child)
-                    && !f.nullable
-                {
-                    FoldedConst::Bool(false)
-                } else {
-                    match fold_simple_const(graph, *child, depth + 1) {
-                        FoldedConst::Null => FoldedConst::Bool(true),
-                        FoldedConst::Bool(_) => FoldedConst::Bool(false),
-                        FoldedConst::Unknown => FoldedConst::Unknown,
-                    }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => {
+                if let (Some(l), Some(r)) = (
+                    extract_i64_literal(graph, *left),
+                    extract_i64_literal(graph, *right),
+                ) {
+                    result = match operator {
+                        BinaryOperator::Equal | BinaryOperator::IsNotDistinctFrom => {
+                            FoldedConst::Bool(l == r)
+                        }
+                        BinaryOperator::NotEqual => FoldedConst::Bool(l != r),
+                        BinaryOperator::LessThan => FoldedConst::Bool(l < r),
+                        BinaryOperator::LessThanOrEqual => FoldedConst::Bool(l <= r),
+                        BinaryOperator::GreaterThan => FoldedConst::Bool(l > r),
+                        BinaryOperator::GreaterThanOrEqual => FoldedConst::Bool(l >= r),
+                        _ => FoldedConst::Unknown,
+                    };
                 }
+                done = true;
             }
-            UnaryOperator::IsNotNull => {
-                if let Some(f) = graph.expression_field(*child)
-                    && !f.nullable
-                {
-                    FoldedConst::Bool(true)
-                } else {
-                    match fold_simple_const(graph, *child, depth + 1) {
-                        FoldedConst::Null => FoldedConst::Bool(false),
-                        FoldedConst::Bool(_) => FoldedConst::Bool(true),
-                        FoldedConst::Unknown => FoldedConst::Unknown,
-                    }
-                }
-            }
-            _ => FoldedConst::Unknown,
-        },
-        ExpressionKind::Binary {
-            operator,
-            left,
-            right,
-        } => {
-            if let (Some(l), Some(r)) = (
-                extract_i64_literal(graph, *left),
-                extract_i64_literal(graph, *right),
-            ) {
-                match operator {
-                    BinaryOperator::Equal | BinaryOperator::IsNotDistinctFrom => {
-                        FoldedConst::Bool(l == r)
-                    }
-                    BinaryOperator::NotEqual => FoldedConst::Bool(l != r),
-                    BinaryOperator::LessThan => FoldedConst::Bool(l < r),
-                    BinaryOperator::LessThanOrEqual => FoldedConst::Bool(l <= r),
-                    BinaryOperator::GreaterThan => FoldedConst::Bool(l > r),
-                    BinaryOperator::GreaterThanOrEqual => FoldedConst::Bool(l >= r),
-                    _ => FoldedConst::Unknown,
-                }
-            } else {
-                FoldedConst::Unknown
+            _ => {
+                done = true;
             }
         }
-        _ => FoldedConst::Unknown,
     }
+    while let Some(op) = ops.pop() {
+        result = apply_fold_op(op, result);
+    }
+    result
 }
 
 fn is_coalesce_function_call(
@@ -5230,20 +5342,26 @@ fn subquery_has_only_outer_only_corr_filters(graph: &PlanGraph, root: RelationId
 }
 
 fn strip_alias_expr(graph: &PlanGraph, mut expr_id: ExpressionId) -> ExpressionId {
-    let mut hops = 0usize;
-    while hops < 16 {
-        hops += 1;
-        match graph.expression(expr_id) {
-            Some(expr) => match &expr.kind {
-                ExpressionKind::Alias(a) => {
-                    expr_id = a.expression;
+    let mut visited = vec![false; graph.expressions().len()];
+    let mut keep_going = true;
+    while keep_going {
+        let idx = expr_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            keep_going = false;
+        } else {
+            visited[idx] = true;
+            match graph.expression(expr_id) {
+                Some(expr) => match &expr.kind {
+                    ExpressionKind::Alias(a) => {
+                        expr_id = a.expression;
+                    }
+                    _ => {
+                        keep_going = false;
+                    }
+                },
+                None => {
+                    keep_going = false;
                 }
-                _ => {
-                    hops = 16;
-                }
-            },
-            None => {
-                hops = 16;
             }
         }
     }
@@ -5692,7 +5810,7 @@ fn simplify_case_in_expr(
     let mut stopped = false;
     while i < when_then.len() && !stopped {
         let (cond, val) = when_then[i];
-        match fold_simple_const(graph, cond, 0) {
+        match fold_simple_const(graph, cond) {
             FoldedConst::Bool(true) => {
                 if branches.is_empty() {
                     fallback = Some(val);
@@ -5783,7 +5901,7 @@ fn find_single_non_null_coalesce_arg(
     let mut k = 0usize;
     while k < mapped_args.len() && !multi {
         let a = mapped_args[k].expression;
-        if !matches!(fold_simple_const(graph, a, 0), FoldedConst::Null) {
+        if !matches!(fold_simple_const(graph, a), FoldedConst::Null) {
             if single.is_some() {
                 multi = true;
             } else {
@@ -5955,13 +6073,13 @@ impl ExpressionRewriter for SimplifyInPredicateRewriter {
                     && expressions_contain_in_subquery(graph, &[left, right])
                 {
                     if is_expr_boolean(graph, left)
-                        && let FoldedConst::Bool(val) = fold_simple_const(graph, right, 0)
+                        && let FoldedConst::Bool(val) = fold_simple_const(graph, right)
                     {
                         let negate = val == (operator == BinaryOperator::NotEqual);
                         return wrap_optional_not(graph, left, negate, self.boolean_type, origin);
                     }
                     if is_expr_boolean(graph, right)
-                        && let FoldedConst::Bool(val) = fold_simple_const(graph, left, 0)
+                        && let FoldedConst::Bool(val) = fold_simple_const(graph, left)
                     {
                         let negate = val == (operator == BinaryOperator::NotEqual);
                         return wrap_optional_not(graph, right, negate, self.boolean_type, origin);
@@ -6048,6 +6166,24 @@ fn simplify_in_predicate_expr(
     rewrite_expression(graph, root, false, &mut rewriter)
 }
 
+enum PushNotTask {
+    Eval {
+        id: ExpressionId,
+        negate: bool,
+    },
+    Exit(ExpressionId),
+    BuildBinary {
+        orig_id: ExpressionId,
+        orig_left: ExpressionId,
+        orig_right: ExpressionId,
+        operator: BinaryOperator,
+        field: Deferred<Field>,
+        properties: Deferred<ExpressionProperties>,
+        origin: Origin,
+        force_new: bool,
+    },
+}
+
 fn push_not_into_in_subquery_expr(
     graph: &mut PlanGraph,
     root: ExpressionId,
@@ -6055,202 +6191,218 @@ fn push_not_into_in_subquery_expr(
     and_name: SymbolId,
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
-    push_not_in_recursive(graph, root, boolean_type, and_name, origin, 0)
+    let mut stack = vec![PushNotTask::Eval {
+        id: root,
+        negate: false,
+    }];
+    let mut results: Vec<ExpressionId> = Vec::new();
+    let mut active = vec![false; graph.expressions().len()];
+    while let Some(task) = stack.pop() {
+        match task {
+            PushNotTask::Exit(id) => {
+                let idx = id.0 as usize;
+                if idx < active.len() {
+                    active[idx] = false;
+                }
+            }
+            PushNotTask::BuildBinary {
+                orig_id,
+                orig_left,
+                orig_right,
+                operator,
+                field,
+                properties,
+                origin: expr_origin,
+                force_new,
+            } => {
+                let Some(nr) = results.pop() else {
+                    return Err(PlanError::InvalidGraph { origin });
+                };
+                let Some(nl) = results.pop() else {
+                    return Err(PlanError::InvalidGraph { origin });
+                };
+                if !force_new && nl.0 == orig_left.0 && nr.0 == orig_right.0 {
+                    results.push(orig_id);
+                } else {
+                    let built = graph.add_expression(Expression {
+                        kind: ExpressionKind::Binary {
+                            operator,
+                            left: nl,
+                            right: nr,
+                        },
+                        field,
+                        properties,
+                        origin: expr_origin,
+                    })?;
+                    results.push(built);
+                }
+            }
+            PushNotTask::Eval { id, negate } => {
+                step_push_not_eval(
+                    graph,
+                    id,
+                    negate,
+                    boolean_type,
+                    and_name,
+                    origin,
+                    active.as_mut_slice(),
+                    &mut stack,
+                    &mut results,
+                )?;
+            }
+        }
+    }
+    results.pop().ok_or(PlanError::InvalidGraph { origin })
 }
 
-enum PushNotExprKind {
-    UnaryNot(ExpressionId),
-    Binary(BinaryOperator, ExpressionId, ExpressionId),
-    Other,
-}
-
-fn classify_push_not_expr(kind: &ExpressionKind) -> PushNotExprKind {
-    match kind {
+#[expect(clippy::too_many_arguments)]
+fn step_push_not_eval(
+    graph: &mut PlanGraph,
+    id: ExpressionId,
+    negate: bool,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+    active: &mut [bool],
+    stack: &mut Vec<PushNotTask>,
+    results: &mut Vec<ExpressionId>,
+) -> PlanResult<()> {
+    if !expressions_contain_in_subquery(graph, &[id]) {
+        let out = if negate {
+            wrap_optional_not(graph, id, true, boolean_type, origin)?
+        } else {
+            id
+        };
+        results.push(out);
+        return Ok(());
+    }
+    let idx = id.0 as usize;
+    if idx >= active.len() || active[idx] {
+        let out = if negate {
+            wrap_optional_not(graph, id, true, boolean_type, origin)?
+        } else {
+            id
+        };
+        results.push(out);
+        return Ok(());
+    }
+    active[idx] = true;
+    stack.push(PushNotTask::Exit(id));
+    let expr = graph.require_expression(id, origin)?.clone();
+    match expr.kind {
         ExpressionKind::Unary {
             operator: UnaryOperator::Not,
-            expression,
-        } => PushNotExprKind::UnaryNot(*expression),
-        ExpressionKind::Binary {
-            operator,
-            left,
-            right,
-        } => PushNotExprKind::Binary(*operator, *left, *right),
-        _ => PushNotExprKind::Other,
-    }
-}
-
-enum PushNotInnerKind {
-    InSubquery(ExpressionId, RelationId, bool),
-    DoubleNot(ExpressionId),
-    DeMorganOr(ExpressionId, ExpressionId),
-    DeMorganAnd(ExpressionId, ExpressionId),
-    Other,
-}
-
-fn classify_push_not_inner(kind: &ExpressionKind) -> PushNotInnerKind {
-    match kind {
+            expression: inner_id,
+        } => {
+            stack.push(PushNotTask::Eval {
+                id: inner_id,
+                negate: !negate,
+            });
+        }
         ExpressionKind::InSubquery {
             expression,
             subquery,
             negated,
-        } => PushNotInnerKind::InSubquery(*expression, *subquery, *negated),
-        ExpressionKind::Unary {
-            operator: UnaryOperator::Not,
-            expression,
-        } => PushNotInnerKind::DoubleNot(*expression),
-        ExpressionKind::Binary {
-            operator: BinaryOperator::Or,
-            left,
-            right,
-        } => PushNotInnerKind::DeMorganOr(*left, *right),
-        ExpressionKind::Binary {
-            operator: BinaryOperator::And,
-            left,
-            right,
-        } => PushNotInnerKind::DeMorganAnd(*left, *right),
-        _ => PushNotInnerKind::Other,
-    }
-}
-
-fn push_not_in_recursive(
-    graph: &mut PlanGraph,
-    id: ExpressionId,
-    boolean_type: DataTypeId,
-    and_name: SymbolId,
-    origin: Origin,
-    depth: usize,
-) -> PlanResult<ExpressionId> {
-    if depth >= 32 || !expressions_contain_in_subquery(graph, &[id]) {
-        return Ok(id);
-    }
-    let expr = graph.require_expression(id, origin)?.clone();
-    match classify_push_not_expr(&expr.kind) {
-        PushNotExprKind::UnaryNot(inner_id) => push_not_into_unary_not(
-            graph,
-            inner_id,
-            expr.field,
-            expr.properties,
-            expr.origin,
-            boolean_type,
-            and_name,
-            origin,
-            depth,
-        ),
-        PushNotExprKind::Binary(operator, left, right) => {
-            let nl = push_not_in_recursive(graph, left, boolean_type, and_name, origin, depth + 1)?;
-            let nr =
-                push_not_in_recursive(graph, right, boolean_type, and_name, origin, depth + 1)?;
-            if nl.0 == left.0 && nr.0 == right.0 {
-                Ok(id)
-            } else {
-                graph.add_expression(Expression {
-                    kind: ExpressionKind::Binary {
-                        operator,
-                        left: nl,
-                        right: nr,
+        } => {
+            if negate {
+                let flipped = graph.add_expression(Expression {
+                    kind: ExpressionKind::InSubquery {
+                        expression,
+                        subquery,
+                        negated: !negated,
                     },
                     field: expr.field,
                     properties: expr.properties,
                     origin: expr.origin,
-                })
+                })?;
+                results.push(flipped);
+            } else {
+                results.push(id);
             }
         }
-        PushNotExprKind::Other => Ok(id),
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn push_not_into_unary_not(
-    graph: &mut PlanGraph,
-    inner_id: ExpressionId,
-    outer_field: Deferred<Field>,
-    outer_properties: Deferred<ExpressionProperties>,
-    outer_origin: Origin,
-    boolean_type: DataTypeId,
-    and_name: SymbolId,
-    origin: Origin,
-    depth: usize,
-) -> PlanResult<ExpressionId> {
-    let inner_id =
-        push_not_in_recursive(graph, inner_id, boolean_type, and_name, origin, depth + 1)?;
-    let inner = graph.require_expression(inner_id, origin)?.clone();
-    match classify_push_not_inner(&inner.kind) {
-        PushNotInnerKind::InSubquery(expression, subquery, negated) => {
-            graph.add_expression(Expression {
-                kind: ExpressionKind::InSubquery {
-                    expression,
-                    subquery,
-                    negated: !negated,
-                },
-                field: inner.field,
-                properties: inner.properties,
-                origin: inner.origin,
-            })
-        }
-        PushNotInnerKind::DoubleNot(double_inner) => Ok(double_inner),
-        PushNotInnerKind::DeMorganOr(left, right) => push_not_demorgan(
-            graph,
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Or,
             left,
             right,
-            BinaryOperator::And,
-            and_name,
-            boolean_type,
-            and_name,
-            origin,
-            depth,
-        ),
-        PushNotInnerKind::DeMorganAnd(left, right) => {
-            let or_name = graph.intern_symbol("or")?;
-            push_not_demorgan(
-                graph,
-                left,
-                right,
-                BinaryOperator::Or,
-                or_name,
-                boolean_type,
-                and_name,
+        } if negate => {
+            stack.push(PushNotTask::BuildBinary {
+                orig_id: id,
+                orig_left: left,
+                orig_right: right,
+                operator: BinaryOperator::And,
+                field: Deferred::Ready(Field::new(and_name, boolean_type, true)),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
                 origin,
-                depth,
-            )
+                force_new: true,
+            });
+            stack.push(PushNotTask::Eval {
+                id: right,
+                negate: true,
+            });
+            stack.push(PushNotTask::Eval {
+                id: left,
+                negate: true,
+            });
         }
-        PushNotInnerKind::Other => graph.add_expression(Expression {
-            kind: ExpressionKind::Unary {
-                operator: UnaryOperator::Not,
-                expression: inner_id,
-            },
-            field: outer_field,
-            properties: outer_properties,
-            origin: outer_origin,
-        }),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::And,
+            left,
+            right,
+        } if negate => {
+            let or_name = graph.intern_symbol("or")?;
+            stack.push(PushNotTask::BuildBinary {
+                orig_id: id,
+                orig_left: left,
+                orig_right: right,
+                operator: BinaryOperator::Or,
+                field: Deferred::Ready(Field::new(or_name, boolean_type, true)),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+                force_new: true,
+            });
+            stack.push(PushNotTask::Eval {
+                id: right,
+                negate: true,
+            });
+            stack.push(PushNotTask::Eval {
+                id: left,
+                negate: true,
+            });
+        }
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } if !negate => {
+            stack.push(PushNotTask::BuildBinary {
+                orig_id: id,
+                orig_left: left,
+                orig_right: right,
+                operator,
+                field: expr.field,
+                properties: expr.properties,
+                origin: expr.origin,
+                force_new: false,
+            });
+            stack.push(PushNotTask::Eval {
+                id: right,
+                negate: false,
+            });
+            stack.push(PushNotTask::Eval {
+                id: left,
+                negate: false,
+            });
+        }
+        _ => {
+            let out = if negate {
+                wrap_optional_not(graph, id, true, boolean_type, origin)?
+            } else {
+                id
+            };
+            results.push(out);
+        }
     }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn push_not_demorgan(
-    graph: &mut PlanGraph,
-    left: ExpressionId,
-    right: ExpressionId,
-    new_operator: BinaryOperator,
-    field_name: SymbolId,
-    boolean_type: DataTypeId,
-    and_name: SymbolId,
-    origin: Origin,
-    depth: usize,
-) -> PlanResult<ExpressionId> {
-    let not_l = wrap_optional_not(graph, left, true, boolean_type, origin)?;
-    let not_r = wrap_optional_not(graph, right, true, boolean_type, origin)?;
-    let pushed_l = push_not_in_recursive(graph, not_l, boolean_type, and_name, origin, depth + 1)?;
-    let pushed_r = push_not_in_recursive(graph, not_r, boolean_type, and_name, origin, depth + 1)?;
-    graph.add_expression(Expression {
-        kind: ExpressionKind::Binary {
-            operator: new_operator,
-            left: pushed_l,
-            right: pushed_r,
-        },
-        field: Deferred::Ready(Field::new(field_name, boolean_type, true)),
-        properties: Deferred::Ready(ExpressionProperties::pure_total()),
-        origin,
-    })
+    Ok(())
 }
 
 fn grouping_set_has_empty_and_non_empty(
@@ -7869,47 +8021,52 @@ fn extract_top_limit_and_sort(graph: &PlanGraph, subquery: RelationId) -> TopLim
     let mut offset = 0u64;
     let mut fetch: Option<u64> = None;
     let mut has_limit_or_sort = false;
-    let mut depth = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut keep_going = true;
-    while depth < 8 && keep_going {
-        depth += 1;
-        match graph.relation(cur) {
-            Some(rel) => match &rel.kind {
-                RelationKind::Limit(limit) => {
-                    has_limit_or_sort = true;
-                    if let Some(f) = limit.resolved_fetch {
-                        fetch = match fetch {
-                            Some(prev) => Some(if f < prev { f } else { prev }),
-                            None => Some(f),
-                        };
+    while keep_going {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            keep_going = false;
+        } else {
+            visited[idx] = true;
+            match graph.relation(cur) {
+                Some(rel) => match &rel.kind {
+                    RelationKind::Limit(limit) => {
+                        has_limit_or_sort = true;
+                        if let Some(f) = limit.resolved_fetch {
+                            fetch = match fetch {
+                                Some(prev) => Some(if f < prev { f } else { prev }),
+                                None => Some(f),
+                            };
+                        }
+                        if let Some(s) = limit.resolved_skip {
+                            offset = offset.saturating_add(s);
+                        }
+                        cur = limit.input;
                     }
-                    if let Some(s) = limit.resolved_skip {
-                        offset = offset.saturating_add(s);
+                    RelationKind::Sort(sort) => {
+                        has_limit_or_sort = true;
+                        if sort_order.is_empty() {
+                            sort_order = sort.order.clone();
+                        }
+                        if let Some(f) = sort.fetch {
+                            fetch = match fetch {
+                                Some(prev) => Some(if f < prev { f } else { prev }),
+                                None => Some(f),
+                            };
+                        }
+                        cur = sort.input;
                     }
-                    cur = limit.input;
-                }
-                RelationKind::Sort(sort) => {
-                    has_limit_or_sort = true;
-                    if sort_order.is_empty() {
-                        sort_order = sort.order.clone();
+                    RelationKind::SubqueryAlias(alias) => {
+                        cur = alias.input;
                     }
-                    if let Some(f) = sort.fetch {
-                        fetch = match fetch {
-                            Some(prev) => Some(if f < prev { f } else { prev }),
-                            None => Some(f),
-                        };
+                    _ => {
+                        keep_going = false;
                     }
-                    cur = sort.input;
-                }
-                RelationKind::SubqueryAlias(alias) => {
-                    cur = alias.input;
-                }
-                _ => {
+                },
+                None => {
                     keep_going = false;
                 }
-            },
-            None => {
-                keep_going = false;
             }
         }
     }
@@ -8134,24 +8291,29 @@ struct InequalityScalarAggSpec {
 
 fn skip_subquery_alias_and_sort(graph: &PlanGraph, start: RelationId) -> RelationId {
     let mut cur = start;
-    let mut depth = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut keep_going = true;
-    while depth < 8 && keep_going {
-        depth += 1;
-        match graph.relation(cur) {
-            Some(rel) => match &rel.kind {
-                RelationKind::SubqueryAlias(alias) => {
-                    cur = alias.input;
-                }
-                RelationKind::Sort(sort) => {
-                    cur = sort.input;
-                }
-                _ => {
+    while keep_going {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            keep_going = false;
+        } else {
+            visited[idx] = true;
+            match graph.relation(cur) {
+                Some(rel) => match &rel.kind {
+                    RelationKind::SubqueryAlias(alias) => {
+                        cur = alias.input;
+                    }
+                    RelationKind::Sort(sort) => {
+                        cur = sort.input;
+                    }
+                    _ => {
+                        keep_going = false;
+                    }
+                },
+                None => {
                     keep_going = false;
                 }
-            },
-            None => {
-                keep_going = false;
             }
         }
     }

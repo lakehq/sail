@@ -8124,7 +8124,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::extract_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1439:0-1445:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1444:0-1450:1 -/
 def analysis.resolve_functions.extract_function_call
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -8225,7 +8225,7 @@ def analysis.resolve_functions.expression_data_type
     ok (core.option.Option.Some field.data_type)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::coerce_single_call_argument]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1354:0-1391:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1354:0-1396:1 -/
 def analysis.resolve_functions.coerce_single_call_argument
   (graph : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -8255,6 +8255,13 @@ def analysis.resolve_functions.coerce_single_call_argument
         match cf with
         | core.ops.control_flow.ControlFlow.Continue p =>
           let (child_field, child_props) := p
+          let b1 ←
+            if child_props.fallible
+            then ok true
+            else
+              do
+              let pc ← sail_plan_core.graph.access.PlanGraph.context graph
+              ok pc.semantic.ansi_mode
           let m ← sail_plan_core.graph.metadata.Metadata.empty
           sail_plan_core.graph.builder.PlanGraph.add_expression graph
             {
@@ -8270,7 +8277,8 @@ def analysis.resolve_functions.coerce_single_call_argument
                 (sail_plan_core.graph.deferred.Deferred.Ready
                   { child_field with data_type := target_type1, metadata := m }),
               properties :=
-                (sail_plan_core.graph.deferred.Deferred.Ready child_props),
+                (sail_plan_core.graph.deferred.Deferred.Ready
+                  { child_props with fallible := b1 }),
               origin
             }
         | core.ops.control_flow.ControlFlow.Break residual =>
@@ -9643,7 +9651,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.preserves
@@ -9663,7 +9671,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.ensures
@@ -9684,7 +9692,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.requires
@@ -9699,7 +9707,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1423:0-1437:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1428:0-1442:1 -/
 def analysis.resolve_functions.validate_resolved_function_call
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -9726,7 +9734,7 @@ def analysis.resolve_functions.validate_resolved_function_call
       else ok (core.result.Result.Ok ())
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_calls]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1414:4-1421:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1419:4-1426:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.validate_resolved_function_calls_loop.body
   (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
@@ -9765,7 +9773,7 @@ def analysis.resolve_functions.validate_resolved_function_calls_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_calls]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1414:4-1421:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1419:4-1426:1 -/
 @[rust_loop]
 def analysis.resolve_functions.validate_resolved_function_calls_loop
   (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
@@ -9779,7 +9787,7 @@ def analysis.resolve_functions.validate_resolved_function_calls_loop
     i
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::validate_resolved_function_calls]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1410:0-1421:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1415:0-1426:1 -/
 def analysis.resolve_functions.validate_resolved_function_calls
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result Unit sail_plan_core.error.PlanError)
@@ -9792,7 +9800,7 @@ def analysis.resolve_functions.validate_resolved_function_calls
     reachable count 0#usize
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::run]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1404:4-1407:5 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1409:4-1412:5 -/
 def analysis.resolve_functions.ResolveFunctions.run
   (self : analysis.resolve_functions.ResolveFunctions)
   (graph : sail_plan_core.graph.PlanGraph) :
@@ -9810,7 +9818,7 @@ def analysis.resolve_functions.ResolveFunctions.run
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.apply
@@ -9822,7 +9830,7 @@ def
   analysis.resolve_functions.ResolveFunctions.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2 -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.resolve_functions.ResolveFunctions := {
@@ -9837,7 +9845,7 @@ def analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleApplicable
@@ -9853,7 +9861,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Desugared> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -9867,7 +9875,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::ColumnsResolved> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -9881,7 +9889,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::FunctionsResolved> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -9895,7 +9903,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::typing::WellTyped> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMWellTyped
@@ -9910,7 +9918,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::syntax::Decorrelated> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1395:0-1400:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1400:0-1405:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMDecorrelated

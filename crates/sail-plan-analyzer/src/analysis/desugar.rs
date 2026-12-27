@@ -9038,14 +9038,16 @@ impl DesugarPlanRelationRewriter {
         // Build the chain of transparent pre-desugar relations starting at `input_pre`.
         let mut chain_pre = Vec::new();
         let mut cur = Some(input_pre);
-        let mut hops = 0usize;
+        let mut visited = vec![false; self.scopes.len()];
         while let Some(rel_id) = cur {
-            if hops >= 32 {
-                break;
-            }
-            hops += 1;
-            chain_pre.push(rel_id);
             let idx = rel_id.0 as usize;
+            if idx < visited.len() {
+                if visited[idx] {
+                    break;
+                }
+                visited[idx] = true;
+            }
+            chain_pre.push(rel_id);
             if idx < self.scopes.len()
                 && let Some(ref sc) = self.scopes[idx]
             {
@@ -9449,9 +9451,13 @@ fn unwrap_extract_path_chain(
 ) -> Option<(UnresolvedColumn, Vec<SymbolId>)> {
     let mut rev_path: Vec<SymbolId> = Vec::new();
     let mut cur = expr_id;
-    let mut depth = 0usize;
-    while depth < 64 {
-        depth += 1;
+    let mut visited = vec![false; graph.expressions().len()];
+    loop {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            return None;
+        }
+        visited[idx] = true;
         let expr = graph.expression(cur)?;
         match &expr.kind {
             ExpressionKind::Alias(alias) => {
@@ -9477,7 +9483,6 @@ fn unwrap_extract_path_chain(
             _ => return None,
         }
     }
-    None
 }
 
 struct CollectExtractFieldPathsVisitor {
@@ -9827,19 +9832,24 @@ fn collect_actual_post_chain(
 ) -> Option<Vec<RelationId>> {
     let mut chain = Vec::new();
     let mut cur = start;
-    let mut hops = 0usize;
+    let mut visited = vec![false; graph.relations().len()];
     let mut reached = false;
     let mut stuck = false;
-    while hops < 64 && !reached && !stuck {
-        chain.push(cur);
-        if cur == target_leaf {
-            reached = true;
-        } else if let Some(next) = unary_transparent_input(graph, cur) {
-            cur = next;
-        } else {
+    while !reached && !stuck {
+        let idx = cur.0 as usize;
+        if idx >= visited.len() || visited[idx] {
             stuck = true;
+        } else {
+            visited[idx] = true;
+            chain.push(cur);
+            if cur == target_leaf {
+                reached = true;
+            } else if let Some(next) = unary_transparent_input(graph, cur) {
+                cur = next;
+            } else {
+                stuck = true;
+            }
         }
-        hops += 1;
     }
     if reached { Some(chain) } else { None }
 }

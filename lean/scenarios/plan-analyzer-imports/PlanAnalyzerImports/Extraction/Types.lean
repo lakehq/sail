@@ -172,7 +172,7 @@ structure analysis.resolve_functions.ImportBoundFunctions where
   bound : alloc.vec.Vec analysis.resolve_functions.BoundFunctionEntry
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1401:0-1401:28
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 1406:0-1406:28
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions := Unit

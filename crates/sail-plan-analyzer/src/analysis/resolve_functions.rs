@@ -1372,6 +1372,11 @@ fn coerce_single_call_argument(
     let child_name = child_field.name;
     let child_nullable = child_field.nullable;
     let _ = default_name;
+    let properties = sail_plan_core::graph::ExpressionProperties {
+        volatile: child_props.volatile,
+        fallible: child_props.fallible || graph.context().semantic.ansi_mode,
+        constant: child_props.constant,
+    };
     graph.add_expression(Expression {
         kind: ExpressionKind::Cast(CastExpression {
             expression: expr_id,
@@ -1385,7 +1390,7 @@ fn coerce_single_call_argument(
             nullable: child_nullable,
             metadata: Metadata::empty(),
         }),
-        properties: Deferred::Ready(child_props),
+        properties: Deferred::Ready(properties),
         origin,
     })
 }

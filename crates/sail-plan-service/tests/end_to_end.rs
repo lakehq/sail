@@ -3340,6 +3340,77 @@ async fn volatile_case_and_in_list_propagate_properties_and_window_kind_version_
         "tampered generator primitive version must be rejected"
     );
 
+    // 4. Lambda body volatility, InSubquery LHS volatility, and ANSI coerced call casts propagate.
+    let lambda_in_sql = parse_sql(
+        "SELECT transform(array(1, 2), x -> x + rand()) AS arr, \
+         (rand() IN (SELECT 1.0)) AS in_sub \
+         FROM VALUES (1) AS t(a)",
+    )?;
+    let (analyzed_li, _) =
+        analyze_spec(&session, &config, Arc::clone(&kernels), &lambda_in_sql).await?;
+    let mut saw_lambda = false;
+    let mut saw_in_sub = false;
+    for expr in analyzed_li.graph().expressions() {
+        match &expr.kind {
+            sail_plan_core::graph::ExpressionKind::Lambda(_) => {
+                saw_lambda = true;
+                let props = match expr.properties {
+                    sail_plan_core::graph::Deferred::Ready(p) => p,
+                    sail_plan_core::graph::Deferred::Pending(_) => {
+                        return Err("lambda properties should be ready".into());
+                    }
+                };
+                assert!(
+                    props.volatile && !props.constant,
+                    "Lambda with rand() body must propagate volatility"
+                );
+            }
+            sail_plan_core::graph::ExpressionKind::InSubquery { .. } => {
+                saw_in_sub = true;
+                let props = match expr.properties {
+                    sail_plan_core::graph::Deferred::Ready(p) => p,
+                    sail_plan_core::graph::Deferred::Pending(_) => {
+                        return Err("in_subquery properties should be ready".into());
+                    }
+                };
+                assert!(
+                    props.volatile && !props.constant,
+                    "InSubquery with rand() LHS must propagate volatility"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_lambda && saw_in_sub);
+
+    let ansi_config = ServicePlanConfig {
+        ansi_mode: true,
+        ..ServicePlanConfig::default()
+    };
+    let ansi_coerce_sql = parse_sql("SELECT coalesce(a, b) AS v FROM VALUES (1, 2.5) AS t(a, b)")?;
+    let (analyzed_ansi, _) = analyze_spec(
+        &session,
+        &ansi_config,
+        Arc::clone(&kernels),
+        &ansi_coerce_sql,
+    )
+    .await?;
+    let mut saw_fallible_cast = false;
+    for expr in analyzed_ansi.graph().expressions() {
+        if matches!(expr.kind, sail_plan_core::graph::ExpressionKind::Cast(_))
+            && matches!(
+                expr.properties,
+                sail_plan_core::graph::Deferred::Ready(p) if p.fallible
+            )
+        {
+            saw_fallible_cast = true;
+        }
+    }
+    assert!(
+        saw_fallible_cast,
+        "coerced call argument cast in ANSI mode must be marked fallible"
+    );
+
     Ok(())
 }
 
