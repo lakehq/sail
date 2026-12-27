@@ -660,7 +660,10 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         }
         let target = logical.as_ref().clone().with_data_type(requested.clone());
         validate_parquet_field(logical.name(), &target, physical, self.matching)?;
-        if requested == physical.data_type() && !field_needs_same_type_nullability_check(&target) {
+        if requested == physical.data_type()
+            && !field_needs_same_type_nullability_check(&target)
+            && !field_needs_time_truncation(Some(physical), &target)
+        {
             return Ok(Some(leaf));
         }
         Ok(Some(self.apply_type_cast(leaf, &target, physical)?.data))
@@ -2513,17 +2516,7 @@ fn cast_array_with_schema_evolution_inner(
         );
     }
 
-    // 2. Variant storage
-    if is_variant_arrow_field(target_field) && is_variant_storage_type(source.data_type()) {
-        return cast_variant_array_with_schema_evolution(
-            source,
-            target_field,
-            parent_nulls,
-            cast_options,
-        );
-    }
-
-    // 3. Same DataType
+    // 2. Same DataType
     if source.data_type() == target_field.data_type() {
         if type_needs_same_type_nullability_check(target_field.data_type()) {
             validate_same_type_unchecked_nullability(
@@ -2534,6 +2527,16 @@ fn cast_array_with_schema_evolution_inner(
             )?;
         }
         return truncate_array_time_to_field(source, target_field);
+    }
+
+    // 3. Variant storage
+    if is_variant_arrow_field(target_field) && is_variant_storage_type(source.data_type()) {
+        return cast_variant_array_with_schema_evolution(
+            source,
+            target_field,
+            parent_nulls,
+            cast_options,
+        );
     }
 
     // 4. Target::RunEndEncoded (REE -> REE and Non-REE incl. Dict -> REE)

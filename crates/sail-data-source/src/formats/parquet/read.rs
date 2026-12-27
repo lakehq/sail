@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
-    DataType, Field, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit,
+    DataType, Field, FieldRef, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit, UnionFields,
 };
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::ParquetSource;
@@ -35,8 +35,7 @@ use sail_common::geoarrow::extension::{GeoArrowEdges, GeoArrowWkbType};
 use sail_common::spec::{self, SAIL_SPARK_INTERVAL_METADATA_KEY};
 use sail_common_datafusion::data_type::DataTypeResolver;
 use sail_common_datafusion::metadata::{
-    field_has_type_metadata, field_time_precision, field_with_time_precision, type_metadata,
-    widest_interval_metadata,
+    field_time_precision, field_with_time_precision, type_metadata, widest_interval_metadata,
 };
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::parquet_schema::{
@@ -555,7 +554,6 @@ impl ReadFormat for ParquetReadFormat {
                 .metadata
                 .remove("org.apache.spark.sql.parquet.row.metadata")
                 .and_then(|raw| spark_footer_fields(&raw, &resolver));
-            let has_spark_schema = spark_fields.is_some();
             schema.fields = spark_fields
                 .as_ref()
                 .unwrap_or(&schema.fields)
@@ -563,7 +561,7 @@ impl ReadFormat for ParquetReadFormat {
                 .map(|field| normalize_parquet_field(field, merge_timezone))
                 .collect();
             if options.global.skip_metadata {
-                clear_metadata(schema, has_spark_schema)
+                clear_metadata(schema)
             } else {
                 schema
             }
@@ -1045,64 +1043,75 @@ fn normalize_widened_timestamp_timezones<K>(schemas: &mut [(K, Schema)], session
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/eae7bf4fa1c037c0a065d1f36d0669f5bb97a9cf/datafusion/datasource-parquet/src/file_format.rs
 /// Clears all non-type metadata (schema level and field level, recursively) for a schema,
-/// preserving [`sail_common_datafusion::metadata::TYPE_METADATA_KEYS`].
-fn clear_metadata(schema: Schema, has_spark_schema: bool) -> Schema {
+/// preserving [`sail_common_datafusion::metadata::TYPE_METADATA_KEYS`] and opaque storage layouts.
+fn clear_metadata(schema: Schema) -> Schema {
     let fields = schema
         .fields()
         .iter()
-        .map(|field| Arc::new(clear_field_metadata(field.as_ref(), has_spark_schema)))
+        .map(|field| Arc::new(clear_field_metadata(field.as_ref())))
         .collect::<Fields>();
     Schema::new(fields)
 }
 
-fn clear_field_metadata(field: &Field, has_spark_schema: bool) -> Field {
-    let preserve_type_meta = has_spark_schema || field_has_type_metadata(field);
-    let data_type = match field.data_type() {
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Arc::new(clear_field_metadata(f.as_ref(), has_spark_schema)))
-                .collect(),
-        ),
-        DataType::List(item) => DataType::List(Arc::new(clear_field_metadata(
-            item.as_ref(),
-            has_spark_schema,
-        ))),
-        DataType::LargeList(item) => DataType::LargeList(Arc::new(clear_field_metadata(
-            item.as_ref(),
-            has_spark_schema,
-        ))),
-        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(
-            Arc::new(clear_field_metadata(item.as_ref(), has_spark_schema)),
-            *size,
-        ),
-        DataType::ListView(item) => DataType::ListView(Arc::new(clear_field_metadata(
-            item.as_ref(),
-            has_spark_schema,
-        ))),
-        DataType::LargeListView(item) => DataType::LargeListView(Arc::new(clear_field_metadata(
-            item.as_ref(),
-            has_spark_schema,
-        ))),
-        DataType::Map(entries, sorted) => DataType::Map(
-            Arc::new(clear_field_metadata(entries.as_ref(), has_spark_schema)),
-            *sorted,
-        ),
-        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
-            Arc::clone(run_ends),
-            Arc::new(clear_field_metadata(values.as_ref(), has_spark_schema)),
-        ),
-        other => other.clone(),
-    };
-    let metadata = if preserve_type_meta {
-        type_metadata(&FieldMetadata::from(field)).to_hashmap()
+fn clear_field_metadata(field: &Field) -> Field {
+    let data_type = if sail_common_datafusion::schema::is_opaque_storage_field(field) {
+        field.data_type().clone()
     } else {
-        Default::default()
+        clear_data_type_metadata(field.data_type())
     };
+    let metadata = type_metadata(&FieldMetadata::from(field)).to_hashmap();
     field
         .clone()
         .with_data_type(data_type)
         .with_metadata(metadata)
+}
+
+fn clear_data_type_metadata(data_type: &DataType) -> DataType {
+    if sail_common_datafusion::variant::is_marked_variant_storage_type(data_type) {
+        return data_type.clone();
+    }
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(clear_field_metadata(f.as_ref())))
+                .collect(),
+        ),
+        DataType::List(item) => DataType::List(Arc::new(clear_field_metadata(item.as_ref()))),
+        DataType::LargeList(item) => {
+            DataType::LargeList(Arc::new(clear_field_metadata(item.as_ref())))
+        }
+        DataType::FixedSizeList(item, size) => {
+            DataType::FixedSizeList(Arc::new(clear_field_metadata(item.as_ref())), *size)
+        }
+        DataType::ListView(item) => {
+            DataType::ListView(Arc::new(clear_field_metadata(item.as_ref())))
+        }
+        DataType::LargeListView(item) => {
+            DataType::LargeListView(Arc::new(clear_field_metadata(item.as_ref())))
+        }
+        DataType::Map(entries, sorted) => {
+            DataType::Map(Arc::new(clear_field_metadata(entries.as_ref())), *sorted)
+        }
+        DataType::Dictionary(key_type, val_type) => DataType::Dictionary(
+            key_type.clone(),
+            Box::new(clear_data_type_metadata(val_type.as_ref())),
+        ),
+        DataType::Union(fields, mode) => {
+            let (type_ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
+                .iter()
+                .map(|(id, f)| (id, Arc::new(clear_field_metadata(f.as_ref()))))
+                .unzip();
+            UnionFields::try_new(type_ids, new_fields)
+                .map(|uf| DataType::Union(uf, *mode))
+                .unwrap_or_else(|_| data_type.clone())
+        }
+        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
+            Arc::clone(run_ends),
+            Arc::new(clear_field_metadata(values.as_ref())),
+        ),
+        other => other.clone(),
+    }
 }
 // SPDX-SnippetEnd
 

@@ -8,7 +8,6 @@ use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, is_not_null, is_null};
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
-use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::conditional_expressions::CaseBuilder;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -21,6 +20,7 @@ use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerced_type_field, widest_interval_metadata,
 };
+use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
@@ -63,13 +63,31 @@ impl ScalarUDFImpl for CoalesceFunc {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         // If any of the arguments in coalesce is non-null, the result is non-null
         let nullable = args.arg_fields.iter().all(|f| f.is_nullable());
-        let Some(return_type) = args
+        let non_null_types = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .filter(|d| !d.is_null())
+            .collect::<Vec<_>>();
+        let return_type = if non_null_types.len() > 1
+            && let Ok(resolved) = try_type_union_resolution(&non_null_types)
+            && let Some(common) = resolved.into_iter().next()
+        {
+            if common.is_nested() {
+                let sources = non_null_types.iter().collect::<Vec<_>>();
+                coerce_nested_type(common, &sources)?
+            } else {
+                common
+            }
+        } else if let Some(dt) = args
             .arg_fields
             .iter()
             .map(|f| f.data_type())
             .find_or_first(|d| !d.is_null())
             .cloned()
-        else {
+        {
+            dt
+        } else {
             return plan_err!("coalesce must have at least one argument");
         };
         let sources = args
@@ -531,7 +549,7 @@ mod tests {
         ] {
             assert_eq!(
                 function.coerce_types(&types).map_err(|e| e.to_string()),
-                datafusion_expr::binary::try_type_union_resolution(&types)
+                sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution(&types)
                     .map_err(|e| e.to_string())
             );
         }

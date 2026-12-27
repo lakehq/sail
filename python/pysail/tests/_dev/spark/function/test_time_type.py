@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
@@ -396,6 +397,248 @@ def test_external_pyarrow_parquet_time64_inference_and_explicit_schema(spark, tm
     ]
     assert df_narrow_multi.where("t_us = TIME '12:34:56.98'").count() == 1
 
+    # Nested struct sub-field projection (`df.select("s.tu")` and `df.where("s.tu = ...")`)
+    # must truncate sub-precision digits identically to `df.select("s")`.
+    nested_ext_path = tmp_path / "external_nested_time64.parquet"
+    nested_struct = pa.StructArray.from_arrays(
+        [
+            pa.array([s_ticks * 1_000_000 + 987_654, s2_ticks * 1_000_000 + 456_789], type=pa.time64("us")),
+            pa.array(
+                [s_ticks * 1_000_000_000 + 987_654_321, s2_ticks * 1_000_000_000 + 456_789_123],
+                type=pa.time64("ns"),
+            ),
+        ],
+        names=["tu", "tn"],
+    )
+    pq.write_table(pa.table({"id": pa.array([1, 2], type=pa.int32()), "s": nested_struct}), nested_ext_path)
+    df_nested_narrow = spark.read.schema("id INT, s STRUCT<tu: TIME(2), tn: TIME(7)>").parquet(str(nested_ext_path))
+    proj_sub = [
+        (r.id, r.u, r.n)
+        for r in df_nested_narrow.selectExpr("id", "CAST(s.tu AS STRING) AS u", "CAST(s.tn AS STRING) AS n")
+        .orderBy("id")
+        .collect()
+    ]
+    proj_whole = [
+        (r.id, r.u, r.n)
+        for r in df_nested_narrow.select("id", "s")
+        .selectExpr("id", "CAST(s.tu AS STRING) AS u", "CAST(s.tn AS STRING) AS n")
+        .orderBy("id")
+        .collect()
+    ]
+    assert proj_sub == [(1, "12:34:56.98", "12:34:56.9876543"), (2, "01:02:03.45", "01:02:03.4567891")]
+    assert proj_sub == proj_whole
+    assert df_nested_narrow.where("s.tu = TIME '12:34:56.98'").count() == 1
+    assert df_nested_narrow.where("s.tn = TIME '01:02:03.4567891'").count() == 1
+
+
+def test_hive_partition_time_precision_truncation(spark, tmp_path):
+    base_dir = tmp_path / "hive_time_part"
+    part_dir = base_dir / "pt2=12%3A34%3A56.987654" / "pt7=12%3A34%3A56.987654321"
+    part_dir.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), part_dir / "part-0.parquet")
+
+    df = spark.read.schema("id INT, pt2 TIME(2), pt7 TIME(7)").parquet(str(base_dir))
+    assert df.schema == T.StructType(
+        [
+            T.StructField("id", T.IntegerType(), True),
+            T.StructField("pt2", T.TimeType(2), True),
+            T.StructField("pt7", T.TimeType(7), True),
+        ]
+    )
+    row = df.selectExpr(
+        "id",
+        "typeof(pt2) AS ty2",
+        "CAST(pt2 AS STRING) AS s2",
+        "typeof(pt7) AS ty7",
+        "CAST(pt7 AS STRING) AS s7",
+    ).collect()[0]
+    assert (row.id, row.ty2, row.s2, row.ty7, row.s7) == (
+        1,
+        "time(2)",
+        "12:34:56.98",
+        "time(7)",
+        "12:34:56.9876543",
+    )
+
+
+def test_union_by_name_allow_missing_nested_struct_time_precision(spark):
+    df1 = spark.sql("SELECT 1 AS id, named_struct('a', 10, 't2', CAST(TIME '12:34:56.98' AS TIME(2))) AS s")
+    df2 = spark.sql("SELECT 2 AS id, named_struct('a', 20) AS s")
+    unioned = df1.unionByName(df2, allowMissingColumns=True)
+    assert unioned.schema == T.StructType(
+        [
+            T.StructField("id", T.IntegerType(), False),
+            T.StructField(
+                "s",
+                T.StructType(
+                    [
+                        T.StructField("a", T.IntegerType(), False),
+                        T.StructField("t2", T.TimeType(2), True),
+                    ]
+                ),
+                False,
+            ),
+        ]
+    )
+    rows = [
+        (r.id, r.ty, r.a, r.t2)
+        for r in unioned.selectExpr(
+            "id",
+            "typeof(s) AS ty",
+            "s.a AS a",
+            "CAST(s.t2 AS STRING) AS t2",
+        )
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows == [
+        (1, "struct<a:int,t2:time(2)>", 10, "12:34:56.98"),
+        (2, "struct<a:int,t2:time(2)>", 20, None),
+    ]
+
+
+def test_parquet_struct_with_narrowed_time_and_variant_sibling(spark, tmp_path):
+    pq_dir = tmp_path / "struct_time_and_variant.parquet"
+    spark.sql(
+        "SELECT 1 AS id, named_struct('t', TIME '12:34:56.987654', 'v', parse_json('{\"k\":42}')) AS s "
+        "UNION ALL "
+        "SELECT 2 AS id, named_struct('t', TIME '01:02:03.456789', 'v', parse_json('{\"k\":99}')) AS s"
+    ).write.parquet(str(pq_dir))
+
+    df_narrow = spark.read.schema("id INT, s STRUCT<t: TIME(2), v: VARIANT>").parquet(str(pq_dir))
+    rows = [
+        (r.id, r.ty, r.t, r.v)
+        for r in df_narrow.selectExpr(
+            "id",
+            "typeof(s) AS ty",
+            "CAST(s.t AS STRING) AS t",
+            "to_json(s.v) AS v",
+        )
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows == [
+        (1, "struct<t:time(2),v:variant>", "12:34:56.98", '{"k":42}'),
+        (2, "struct<t:time(2),v:variant>", "01:02:03.45", '{"k":99}'),
+    ]
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="External Arrow extension shredded Variant Parquet layout is a Sail feature",
+)
+def test_parquet_struct_with_time_evolution_and_shredded_variant_sibling(spark, tmp_path):
+    amount_type = pa.struct(
+        [
+            pa.field("value", pa.binary(), nullable=True),
+            pa.field("typed_value", pa.decimal128(9, 2), nullable=True),
+        ]
+    )
+    description_type = pa.struct([pa.field("amount", amount_type, nullable=True)])
+    description_variant_type = pa.struct(
+        [
+            pa.field("value", pa.binary(), nullable=True),
+            pa.field("typed_value", description_type, nullable=True),
+        ]
+    )
+    typed_value_type = pa.struct([pa.field("true", description_variant_type, nullable=True)])
+    payload_type = pa.struct(
+        [
+            pa.field("metadata", pa.binary(), nullable=False, metadata={"variant": "true"}),
+            pa.field("value", pa.binary(), nullable=True),
+            pa.field("typed_value", typed_value_type, nullable=True),
+        ]
+    )
+    amounts = [Decimal("1.23"), Decimal("4.56")]
+    payload = pa.array(
+        [
+            {
+                "metadata": b"\x01\x02\x00\x06\x0aamounttrue",
+                "value": None,
+                "typed_value": {
+                    "true": {
+                        "value": None,
+                        "typed_value": {"amount": {"value": None, "typed_value": amt}},
+                    }
+                },
+            }
+            for amt in amounts
+        ],
+        type=payload_type,
+    )
+    s_ticks = (12 * 3600 + 34 * 60 + 56) * 1_000_000 + 987_654
+    s2_ticks = (1 * 3600 + 2 * 60 + 3) * 1_000_000 + 456_789
+    t_arr = pa.array([s_ticks, s2_ticks], type=pa.time64("us"))
+    variant_field = pa.field(
+        "v",
+        payload_type,
+        nullable=True,
+        metadata={"ARROW:extension:name": "arrow.parquet.variant", "ARROW:extension:metadata": "{}"},
+    )
+    s_type = pa.struct([pa.field("t", pa.time64("us"), nullable=True), variant_field])
+    s_arr = pa.StructArray.from_arrays([t_arr, payload], fields=list(s_type))
+
+    shredded_path = tmp_path / "shredded_struct.parquet"
+    pq.write_table(
+        pa.Table.from_arrays([pa.array([1, 2], type=pa.int32()), s_arr], names=["id", "s"]),
+        shredded_path,
+    )
+
+    df_narrow = spark.read.schema("id INT, s STRUCT<t: TIME(2), v: VARIANT>").parquet(str(shredded_path))
+    rows_narrow = [
+        (r.id, r.ty, r.t, r.amt)
+        for r in df_narrow.selectExpr(
+            "id",
+            "typeof(s) AS ty",
+            "CAST(s.t AS STRING) AS t",
+            "variant_get(s.v, '$.true.amount', 'decimal(9, 2)') AS amt",
+        )
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows_narrow == [
+        (1, "struct<t:time(2),v:variant>", "12:34:56.98", Decimal("1.23")),
+        (2, "struct<t:time(2),v:variant>", "01:02:03.45", Decimal("4.56")),
+    ]
+
+    merged_dir = tmp_path / "merged_shredded_struct"
+    merged_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_arrays([pa.array([1], type=pa.int32()), s_arr.slice(0, 1)], names=["id", "s"]),
+        merged_dir / "part-0.parquet",
+    )
+    s_type_ns = pa.struct(
+        [
+            pa.field("t", pa.time64("ns"), nullable=True, metadata={"SPARK::time::precision": "8"}),
+            variant_field,
+        ]
+    )
+    s_arr_ns = pa.StructArray.from_arrays(
+        [pa.array([s2_ticks * 1_000 + 120], type=pa.time64("ns")), payload.slice(1, 1)],
+        fields=list(s_type_ns),
+    )
+    pq.write_table(
+        pa.Table.from_arrays([pa.array([2], type=pa.int32()), s_arr_ns], names=["id", "s"]),
+        merged_dir / "part-1.parquet",
+    )
+
+    df_merged = spark.read.option("mergeSchema", "true").parquet(str(merged_dir))
+    rows_merged = [
+        (r.id, r.ty, r.t, r.amt)
+        for r in df_merged.selectExpr(
+            "id",
+            "typeof(s) AS ty",
+            "CAST(s.t AS STRING) AS t",
+            "variant_get(s.v, '$.true.amount', 'decimal(9, 2)') AS amt",
+        )
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows_merged == [
+        (1, "struct<t:time(8),v:variant>", "12:34:56.987654", Decimal("1.23")),
+        (2, "struct<t:time(8),v:variant>", "01:02:03.45678912", Decimal("4.56")),
+    ]
+
 
 @pytest.mark.spark(
     skip_if_jvm=True,
@@ -544,6 +787,12 @@ def test_timestamp_to_time_in_non_arrow_session_time_zones(spark, tmp_path):
             (1, "time(2)", "22:05:41.78"),
             (2, "time(2)", "22:05:41.78"),
         ]
+
+        spark.sql("SET TIME ZONE 'SystemV/EST5EDT'")
+        variant_json = spark.sql(
+            "SELECT CAST(to_variant_object(named_struct('ts', TIMESTAMP '2024-07-15 16:34:56Z')) AS STRING) AS s"
+        ).collect()[0][0]
+        assert variant_json == '{"ts":"2024-07-15 12:34:56-04:00"}'
     finally:
         spark.sql("DROP TABLE IF EXISTS tz_time_dst_systemv")
         spark.sql("DROP TABLE IF EXISTS tz_time_dst_submin")

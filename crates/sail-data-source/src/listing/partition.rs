@@ -633,6 +633,16 @@ impl PartitionDiscovery {
     }
 }
 
+fn truncate_time_nanos_for_field(nanos: i64, field: &Field) -> i64 {
+    match sail_common_datafusion::metadata::field_time_precision(field) {
+        Some(p) if p < 9 => 10_i64
+            .checked_pow(u32::from(9 - p))
+            .and_then(|scale| nanos.checked_div(scale).and_then(|q| q.checked_mul(scale)))
+            .unwrap_or(nanos),
+        _ => nanos,
+    }
+}
+
 /// Cast a raw catalog value without interpreting file-path escapes.
 pub fn cast_catalog_partition_value(
     value: String,
@@ -640,6 +650,23 @@ pub fn cast_catalog_partition_value(
     ansi: bool,
     session_timezone: &str,
 ) -> Result<ScalarValue> {
+    cast_catalog_partition_value_for_field(
+        value,
+        &Field::new("", ty.clone(), true),
+        ansi,
+        session_timezone,
+    )
+}
+
+/// Cast a raw catalog value according to `field` (preserving `TIME(p)` fractional-second
+/// truncation) without interpreting file-path escapes.
+pub fn cast_catalog_partition_value_for_field(
+    value: String,
+    field: &Field,
+    ansi: bool,
+    session_timezone: &str,
+) -> Result<ScalarValue> {
+    let ty = field.data_type();
     if value == DEFAULT_PARTITION_NAME {
         return ScalarValue::try_from(ty);
     }
@@ -673,7 +700,10 @@ pub fn cast_catalog_partition_value(
         }
         DataType::Time32(_) | DataType::Time64(_) => parse_time_nanoseconds(&value)
             .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))
-            .and_then(|nanos| ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)),
+            .and_then(|nanos| {
+                let nanos = truncate_time_nanos_for_field(nanos, field);
+                ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
+            }),
         ty if ty.is_signed_integer() && !ansi => match parse_spark_legacy_string_to_i64(&value) {
             Some(integer) => narrow_signed_int(integer),
             None => ScalarValue::try_from(ty),
@@ -949,7 +979,12 @@ pub fn parse_partition_value(
             return Ok(ScalarValue::Dictionary(key.clone(), Box::new(value)));
         }
         DataType::RunEndEncoded(ends, values) => {
-            let inner = field.clone().with_data_type(values.data_type().clone());
+            let mut inner = field.clone().with_data_type(values.data_type().clone());
+            for (k, v) in values.metadata() {
+                if !inner.metadata().contains_key(k) {
+                    inner.metadata_mut().insert(k.clone(), v.clone());
+                }
+            }
             let value = parse_partition_value(value, &inner, time_zone)?;
             return Ok(ScalarValue::RunEndEncoded(
                 Arc::clone(ends),
@@ -1038,6 +1073,7 @@ fn parse_text_partition_value(
         DataType::Time32(_) | DataType::Time64(_) => {
             let nanos = parse_time_nanoseconds(value)
                 .ok_or_else(|| plan_datafusion_err!("invalid time partition value: {value}"))?;
+            let nanos = truncate_time_nanos_for_field(nanos, field);
             ScalarValue::Time64Nanosecond(Some(nanos)).cast_to(ty)
         }
         ty if ty.is_string() => ScalarValue::Utf8(Some(decoded.into_owned())).cast_to(ty),

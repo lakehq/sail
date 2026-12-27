@@ -2889,19 +2889,13 @@ impl PlanResolver<'_> {
                 session_wall_clock(expr, data_type, &self.config.session_timezone)
             }
             (DataType::Timestamp(unit, Some(_)), DataType::Time32(_) | DataType::Time64(_)) => {
-                let wall_unit = match unit {
-                    arrow::datatypes::TimeUnit::Nanosecond => {
-                        arrow::datatypes::TimeUnit::Nanosecond
-                    }
-                    _ => arrow::datatypes::TimeUnit::Microsecond,
-                };
-                sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_ntz_with_unit(
+                sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_time(
                     expr,
-                    wall_unit,
+                    *unit,
+                    data_type.clone(),
                     &self.config.session_timezone,
                     false,
                 )
-                .cast_to(data_type, schema)?
             }
             _ => expr.cast_to(data_type, schema)?,
         };

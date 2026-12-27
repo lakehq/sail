@@ -92,6 +92,9 @@ fn replace_encoded_leaf_time_type(dt: &DataType, target_leaf: DataType) -> DataT
 }
 
 fn normalize_local_relation_field(field: &Field) -> Field {
+    if crate::schema::is_opaque_storage_field(field) {
+        return field.clone();
+    }
     let leaf = crate::data_type::unwrap_encoded_field(field);
     let raw_p = leaf
         .metadata()
@@ -122,6 +125,9 @@ fn normalize_local_relation_field(field: &Field) -> Field {
 }
 
 fn normalize_local_relation_data_type(data_type: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(data_type) {
+        return data_type.clone();
+    }
     match data_type {
         DataType::Struct(fields) => DataType::Struct(
             fields

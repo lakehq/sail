@@ -22,7 +22,7 @@ use sail_function::scalar::datetime::interval::{
 };
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ltz_to_ntz_with_unit, cast_timestamp_ntz_to_ltz,
+    cast_timestamp_ltz_to_ntz, cast_timestamp_ltz_to_time, cast_timestamp_ntz_to_ltz,
 };
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
@@ -231,23 +231,7 @@ impl PlanResolver<'_> {
                 DataType::Timestamp(unit, Some(_)),
                 to @ (DataType::Time32(_) | DataType::Time64(_)),
                 is_try,
-            ) => {
-                let wall_unit = match unit {
-                    TimeUnit::Nanosecond => TimeUnit::Nanosecond,
-                    _ => TimeUnit::Microsecond,
-                };
-                let local = cast_timestamp_ltz_to_ntz_with_unit(
-                    expr,
-                    wall_unit,
-                    &self.config.session_timezone,
-                    is_try,
-                );
-                if is_try {
-                    try_cast(local, to)
-                } else {
-                    cast(local, to)
-                }
-            }
+            ) => cast_timestamp_ltz_to_time(expr, unit, to, &self.config.session_timezone, is_try),
             // Spark takes the date in the session time zone, whatever zone labels the values. The
             // analyzer converts a cast, and unwraps it in a comparison with a DATE constant, but
             // not a `try_cast`.
@@ -261,11 +245,11 @@ impl PlanResolver<'_> {
             (_, to, is_try) if expr_is_variant => {
                 let service = self.ctx.extension::<PlanService>()?;
                 let data_type_string = service.plan_formatter().data_type_to_simple_string(&to)?;
-                ScalarUDF::new_from_impl(VariantGet::new(is_try, session_timezone)).call(vec![
-                    expr,
-                    lit("$"),
-                    lit(data_type_string),
-                ])
+                ScalarUDF::new_from_impl(VariantGet::new(
+                    is_try,
+                    Arc::clone(&self.config.session_timezone),
+                ))
+                .call(vec![expr, lit("$"), lit(data_type_string)])
             }
             (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Int32, false)
                 if !self.config.ansi_mode =>
@@ -412,16 +396,36 @@ impl PlanResolver<'_> {
                 precision.clone(),
             ));
         }
-        Ok(if !target_metadata.is_empty() {
+        let current_field = expr.to_field(schema)?.1;
+        let type_metadata_differs = sail_common_datafusion::metadata::TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| current_field.metadata().get(key) != target.metadata().get(key));
+        let expr = if !target_metadata.is_empty() || type_metadata_differs {
             // Nested expressions consume the Expr without its NamedExpr metadata.
-            // Keep the target qualifier or time precision on the cast field as well as the projection.
-            let field = expr.to_field(schema)?.1;
-            let mut field_metadata = field.metadata().clone();
+            // Synchronize TYPE_METADATA_KEYS (including stripping stale time precision when
+            // widening to TIME(6)/TIME(9) or casting to non-TIME types) and use a non-empty
+            // target field name so DataFusion never treats the cast as `is_type_only`.
+            let mut field_metadata = sail_common_datafusion::metadata::sync_top_level_type_metadata(
+                current_field.metadata(),
+                target.metadata(),
+            );
             for (key, value) in &target_metadata {
                 field_metadata.insert(key.clone(), value.clone());
             }
-            let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
-            let expr = match expr {
+            let field_name = if current_field.name().is_empty() {
+                "cast"
+            } else {
+                current_field.name().as_str()
+            };
+            let field = Arc::new(
+                Field::new(
+                    field_name,
+                    current_field.data_type().clone(),
+                    current_field.is_nullable(),
+                )
+                .with_metadata(field_metadata),
+            );
+            match expr {
                 expr::Expr::Cast(cast) => {
                     expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
                 }
@@ -429,7 +433,11 @@ impl PlanResolver<'_> {
                     expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
                 }
                 expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
-            };
+            }
+        } else {
+            expr
+        };
+        Ok(if !target_metadata.is_empty() {
             NamedExpr::new(name, expr).with_metadata(target_metadata)
         } else {
             NamedExpr::new(name, expr)

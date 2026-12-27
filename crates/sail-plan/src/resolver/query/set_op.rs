@@ -17,8 +17,10 @@ use datafusion_expr::{
 use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    cast_expr_to_field, coerce_nested_type, coerced_type_field, overlay_type_metadata,
+    TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerce_nested_type,
+    coerced_type_field, overlay_type_metadata,
 };
+use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -60,6 +62,20 @@ impl PlanResolver<'_> {
         let field_expr = |expr: &Expr, name: &str| {
             datafusion_functions::core::get_field().call(vec![expr.clone(), lit(name.to_string())])
         };
+        let null_for_field = |field: &Field| -> PlanResult<Expr> {
+            let null_lit = lit(ScalarValue::try_from(field.data_type())?);
+            if TYPE_METADATA_KEYS
+                .iter()
+                .any(|&key| field.metadata().contains_key(key))
+            {
+                Ok(cast_with_type_metadata(
+                    null_lit,
+                    &field.clone().with_nullable(true),
+                ))
+            } else {
+                Ok(null_lit)
+            }
+        };
         for field in left_fields {
             names.push(field.name().clone());
             let l = field_expr(&left, field.name());
@@ -78,7 +94,7 @@ impl PlanResolver<'_> {
                 right_values.push(r);
             } else {
                 left_values.push(l);
-                right_values.push(lit(ScalarValue::try_from(field.data_type())?));
+                right_values.push(null_for_field(field.as_ref())?);
             }
         }
         for field in right_fields {
@@ -87,7 +103,7 @@ impl PlanResolver<'_> {
                 .any(|l| self.merge_name_key(l.name()) == self.merge_name_key(field.name()))
             {
                 names.push(field.name().clone());
-                left_values.push(lit(ScalarValue::try_from(field.data_type())?));
+                left_values.push(null_for_field(field.as_ref())?);
                 right_values.push(field_expr(&right, field.name()));
             }
         }
@@ -298,6 +314,11 @@ impl PlanResolver<'_> {
                             let (_, casted_field) = value.to_field(plan.schema())?;
                             let value =
                                 cast_expr_to_field(value, casted_field.as_ref(), target_field);
+                            let value = truncate_time_expr_if_needed(
+                                value,
+                                Some(source_field.as_ref()),
+                                target_field,
+                            );
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;

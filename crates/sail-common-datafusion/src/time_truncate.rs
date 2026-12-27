@@ -90,6 +90,12 @@ pub fn field_needs_time_truncation(src_field: Option<&Field>, target_field: &Fie
         return true;
     }
 
+    if crate::schema::is_opaque_storage_field(target_field)
+        || crate::schema::is_opaque_storage_field(&target_leaf)
+    {
+        return false;
+    }
+
     match target_leaf.data_type() {
         DataType::Struct(target_fields) => {
             let src_fields = match src_leaf.as_ref().map(Field::data_type) {
@@ -144,6 +150,9 @@ fn filter_only_type_metadata(field: &Field) -> HashMap<String, String> {
 }
 
 fn merged_child_type(source_dt: Option<&DataType>, target_dt: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(target_dt) {
+        return target_dt.clone();
+    }
     match target_dt {
         DataType::Struct(target_fields) => {
             let src_fields = match source_dt {
@@ -237,7 +246,11 @@ fn merged_child_type(source_dt: Option<&DataType>, target_dt: &DataType) -> Data
 
 fn merged_child_field(source: Option<&Field>, target: &Field) -> Field {
     let nullable = target.is_nullable() || source.is_some_and(Field::is_nullable);
-    let data_type = merged_child_type(source.map(Field::data_type), target.data_type());
+    let data_type = if crate::schema::is_opaque_storage_field(target) {
+        target.data_type().clone()
+    } else {
+        merged_child_type(source.map(Field::data_type), target.data_type())
+    };
     let metadata = filter_only_type_metadata(target);
     let field = Field::new(target.name(), data_type, nullable);
     if metadata.is_empty() {
@@ -248,7 +261,11 @@ fn merged_child_field(source: Option<&Field>, target: &Field) -> Field {
 }
 
 fn time_truncate_output_field(source: &Field, target: &Field) -> Field {
-    let data_type = merged_child_type(Some(source.data_type()), target.data_type());
+    let data_type = if crate::schema::is_opaque_storage_field(target) {
+        target.data_type().clone()
+    } else {
+        merged_child_type(Some(source.data_type()), target.data_type())
+    };
     let metadata = filter_only_type_metadata(target);
     let field = Field::new(target.name(), data_type, source.is_nullable());
     if metadata.is_empty() {
@@ -263,6 +280,7 @@ fn time_truncate_output_field(source: &Field, target: &Field) -> Field {
 /// to `target_field`'s [`SPARK_TIME_PRECISION_METADATA_KEY`] at top level and any nested child.
 pub fn truncate_array_time_to_field(array: &ArrayRef, target_field: &Field) -> Result<ArrayRef> {
     if array.data_type().is_null()
+        || crate::schema::is_opaque_storage_field(target_field)
         || (array.data_type() == target_field.data_type()
             && !field_needs_time_truncation(None, target_field))
     {
@@ -482,7 +500,11 @@ pub fn truncate_array_time_to_field(array: &ArrayRef, target_field: &Field) -> R
             }
         }
         (DataType::Union(src_fields, src_mode), DataType::Union(tgt_fields, tgt_mode))
-            if src_mode == tgt_mode && src_fields.len() == tgt_fields.len() =>
+            if src_mode == tgt_mode
+                && src_fields.len() == tgt_fields.len()
+                && tgt_fields
+                    .iter()
+                    .all(|(tid, _)| src_fields.iter().any(|(sid, _)| sid == tid)) =>
         {
             let union_array = array.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
                 DataFusionError::Internal("Failed to downcast array to UnionArray".to_string())
@@ -588,6 +610,24 @@ impl ScalarUDFImpl for TimeTruncate {
     }
 }
 
+fn is_already_time_truncated_to(expr: &Expr, clean_target: &Field) -> bool {
+    match expr {
+        Expr::ScalarFunction(func) => func
+            .func
+            .inner()
+            .downcast_ref::<TimeTruncate>()
+            .is_some_and(|tt| {
+                tt.target().data_type() == clean_target.data_type()
+                    && tt.target().metadata() == clean_target.metadata()
+            }),
+        Expr::Cast(cast) if cast.field.data_type() == clean_target.data_type() => {
+            is_already_time_truncated_to(&cast.expr, clean_target)
+        }
+        Expr::Alias(alias) => is_already_time_truncated_to(&alias.expr, clean_target),
+        _ => false,
+    }
+}
+
 /// Wraps `expr` (whose physical Arrow type already matches `target_field.data_type()`) in
 /// [`TimeTruncate`] whenever sub-precision `TIME(p)` truncation from `src_field` to `target_field`
 /// is required.
@@ -598,7 +638,11 @@ pub fn truncate_time_expr_if_needed(
 ) -> Expr {
     if field_needs_time_truncation(src_field, target_field) {
         let clean_target = Arc::new(merged_child_field(None, target_field));
-        ScalarUDF::from(TimeTruncate::new(clean_target)).call(vec![expr])
+        if is_already_time_truncated_to(&expr, &clean_target) {
+            expr
+        } else {
+            ScalarUDF::from(TimeTruncate::new(clean_target)).call(vec![expr])
+        }
     } else {
         expr
     }

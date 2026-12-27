@@ -178,6 +178,8 @@ impl ScalarUDFImpl for ArrayFromValues {
                         DataType::FixedSizeBinary(16)
                             | DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth)
                             | DataType::Duration(arrow::datatypes::TimeUnit::Microsecond)
+                            | DataType::Time32(_)
+                            | DataType::Time64(_)
                     )
                 {
                     DataType::Null

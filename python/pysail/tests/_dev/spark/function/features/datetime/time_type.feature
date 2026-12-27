@@ -404,11 +404,69 @@ Feature: TIME data type support
         | s_type                       | s_t2        | s_t8              | a_type         | a0         | m_type              | mk               |
         | struct<t2:time(2),t8:time(8)> | 12:34:56.98 | 12:34:56.98765432 | array<time(1)> | 12:34:56.9 | map<string,time(7)> | 12:34:56.9876543 |
 
+    @spark-4.1
+    Scenario: Widening CAST and TRY_CAST to TIME(6), TIME(9), and non-TIME types clears stale precision metadata
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(CAST(TIME '12:34:56.12345678' AS TIME)) AS t8_to_def,
+          CAST(CAST(TIME '12:34:56.12345678' AS TIME) AS STRING) AS t8_to_def_val,
+          typeof(TRY_CAST(TIME '12:34:56.12345678' AS TIME)) AS try_t8_to_def,
+          typeof(CAST(CAST(TIME '12:34:56' AS TIME(0)) AS TIME(6))) AS t0_to_t6,
+          typeof(CAST(CAST(TIME '12:34:56' AS TIME(0)) AS TIME(9))) AS t0_to_t9,
+          typeof(TRY_CAST(CAST(TIME '12:34:56' AS TIME(0)) AS TIME(6))) AS try_t0_to_t6,
+          typeof(TRY_CAST(CAST(TIME '12:34:56' AS TIME(0)) AS TIME(9))) AS try_t0_to_t9,
+          typeof(CAST(CAST(TIME '12:34:56' AS TIME(0)) AS STRING)) AS t0_to_str,
+          typeof(CAST(named_struct('t', CAST(TIME '12:34:56' AS TIME(0))) AS STRUCT<t: TIME(6)>)) AS st_t6,
+          typeof(CAST(named_struct('t', CAST(TIME '12:34:56.12345678' AS TIME(8))) AS STRUCT<t: TIME>)) AS st_t8_to_def,
+          typeof(CAST(named_struct('a', CAST(TIME '12:34:56' AS TIME(0))) AS STRUCT<b: TIME(9)>)) AS st_rename_t9,
+          typeof(CAST(array(CAST(TIME '12:34:56' AS TIME(0))) AS ARRAY<TIME(6)>)) AS arr_t6,
+          typeof(TRY_CAST(map('k', CAST(TIME '12:34:56' AS TIME(0))) AS MAP<STRING, TIME(9)>)) AS map_t9
+        """
+      Then query result
+        | t8_to_def | t8_to_def_val   | try_t8_to_def | t0_to_t6 | t0_to_t9 | try_t0_to_t6 | try_t0_to_t9 | t0_to_str | st_t6             | st_t8_to_def      | st_rename_t9      | arr_t6         | map_t9              |
+        | time(6)   | 12:34:56.123456 | time(6)       | time(6)  | time(9)  | time(6)      | time(9)      | string    | struct<t:time(6)> | struct<t:time(6)> | struct<b:time(9)> | array<time(6)> | map<string,time(9)> |
+
+    @spark-4.1
+    Scenario: Cross-unit TIME(0..6) vs TIME(7..9) comparisons and ANSI string promotion truncation
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          CAST('12:34:56.98' AS TIME(2)) = CAST('12:34:56.98000000' AS TIME(8)) AS eq_cross,
+          CAST('12:34:56.98' AS TIME(2)) != CAST('12:34:56.98000001' AS TIME(8)) AS neq_cross,
+          CAST('12:34:56.98' AS TIME(2)) < CAST('12:34:56.98000001' AS TIME(8)) AS lt_cross,
+          CAST('12:34:56.98' AS TIME(2)) <= CAST('12:34:56.98000000' AS TIME(8)) AS lte_cross,
+          CAST('12:34:56.98000001' AS TIME(8)) > CAST('12:34:56.98' AS TIME(2)) AS gt_cross,
+          CAST('12:34:56.98000000' AS TIME(8)) >= CAST('12:34:56.98' AS TIME(2)) AS gte_cross,
+          CAST('12:34:56.98' AS TIME(2)) <=> CAST('12:34:56.98000000' AS TIME(8)) AS ns_eq_cross,
+          CAST(NULL AS TIME(2)) <=> CAST(NULL AS TIME(8)) AS ns_null_cross,
+          CAST('12:34:56.98000001' AS TIME(8)) BETWEEN CAST('12:34:56.98' AS TIME(2)) AND CAST('12:34:56.99' AS TIME(2)) AS btw_cross,
+          named_struct('t', CAST('12:34:56.98' AS TIME(2))) = named_struct('t', CAST('12:34:56.98000000' AS TIME(8))) AS struct_eq_cross
+        """
+      Then query result
+        | eq_cross | neq_cross | lt_cross | lte_cross | gt_cross | gte_cross | ns_eq_cross | ns_null_cross | btw_cross | struct_eq_cross |
+        | true     | true      | true     | true      | true     | true      | true        | true          | true      | true            |
+      When query
+        """
+        SELECT
+          CAST(TIME '12:34:56.987654' AS TIME(2)) = '12:34:56.987654' AS eq_str_r,
+          '12:34:56.987654' = CAST(TIME '12:34:56.987654' AS TIME(2)) AS eq_str_l,
+          CAST(TIME '12:34:56.987654' AS TIME(2)) <=> '12:34:56.987654' AS ns_eq_str,
+          CAST(TIME '12:34:56.987654' AS TIME(2)) BETWEEN '12:34:56.980001' AND '12:34:56.989999' AS btw_str,
+          CAST(TIME '12:34:56.987654' AS TIME(2)) IN ('12:34:56.987654') AS in_str
+        """
+      Then query result
+        | eq_str_r | eq_str_l | ns_eq_str | btw_str | in_str |
+        | true     | true     | true      | true    | true   |
+
   Rule: INSERT INTO TIME(0..9) Parquet tables truncates values and preserves precision
 
     @spark-4.1
     Scenario: INSERT INTO Parquet table with TIME(0..9) and nested containers preserves types and truncated values
       Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.storeAssignmentPolicy = LEGACY
       Given final statement
         """
         DROP TABLE IF EXISTS time_parquet_roundtrip
@@ -571,11 +629,74 @@ Feature: TIME data type support
           typeof(IF(true, CAST(TIME '01:02:03.1' AS TIME(1)), CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS ty_if_1_8,
           typeof(COALESCE(CAST(NULL AS TIME(2)), CAST(TIME '01:02:03.1234' AS TIME(4)))) AS ty_coal_2_4,
           typeof(COALESCE(CAST(NULL AS TIME(3)), CAST(TIME '01:02:03.12345678' AS TIME(8)))) AS ty_coal_3_8,
-          typeof(CASE WHEN true THEN named_struct('t', CAST(TIME '01:02:03.1' AS TIME(1))) ELSE named_struct('t', CAST(TIME '01:02:03.1234' AS TIME(4))) END) AS ty_nested
+          typeof(CASE WHEN true THEN named_struct('t', CAST(TIME '01:02:03.1' AS TIME(1))) ELSE named_struct('t', CAST(TIME '01:02:03.1234' AS TIME(4))) END) AS ty_nested,
+          typeof(COALESCE(CAST(NULL AS STRUCT<t: TIME(2)>), named_struct('t', CAST(TIME '01:02:03.1234567' AS TIME(7))))) AS ty_coal_nested,
+          CAST(COALESCE(CAST(NULL AS STRUCT<t: TIME(2)>), named_struct('t', CAST(TIME '01:02:03.1234567' AS TIME(7)))).t AS STRING) AS val_coal_nested
         """
       Then query result
-        | ty_case_2_5 | ty_case_7_8 | ty_if_1_8 | ty_coal_2_4 | ty_coal_3_8 | ty_nested         |
-        | time(5)     | time(8)     | time(8)   | time(4)     | time(8)     | struct<t:time(4)> |
+        | ty_case_2_5 | ty_case_7_8 | ty_if_1_8 | ty_coal_2_4 | ty_coal_3_8 | ty_nested         | ty_coal_nested    | val_coal_nested  |
+        | time(5)     | time(8)     | time(8)   | time(4)     | time(8)     | struct<t:time(4)> | struct<t:time(7)> | 01:02:03.1234567 |
+
+    @spark-4.1
+    Scenario: ANSI string promotion to TIME(p) across UNION, INTERSECT, CASE, IF, and COALESCE truncates sub-precision digits
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT typeof(c) AS ty, CAST(c AS STRING) AS val FROM (
+          SELECT CAST(TIME '12:34:56.987654' AS TIME(2)) AS c
+          UNION
+          SELECT '12:34:56.987654' AS c
+        )
+        """
+      Then query result
+        | ty      | val         |
+        | time(2) | 12:34:56.98 |
+      When query
+        """
+        SELECT typeof(s) AS ty, CAST(s.t AS STRING) AS val FROM (
+          SELECT named_struct('t', CAST(TIME '12:34:56.987654' AS TIME(2))) AS s
+          INTERSECT
+          SELECT named_struct('t', '12:34:56.987654') AS s
+        )
+        """
+      Then query result
+        | ty                | val         |
+        | struct<t:time(2)> | 12:34:56.98 |
+      When query
+        """
+        SELECT
+          typeof(CASE WHEN false THEN CAST(TIME '01:02:03.12' AS TIME(2)) ELSE '12:34:56.987654' END) AS case_ty,
+          CAST(CASE WHEN false THEN CAST(TIME '01:02:03.12' AS TIME(2)) ELSE '12:34:56.987654' END AS STRING) AS case_val,
+          typeof(IF(false, CAST(TIME '01:02:03.12' AS TIME(2)), '12:34:56.987654')) AS if_ty,
+          CAST(IF(false, CAST(TIME '01:02:03.12' AS TIME(2)), '12:34:56.987654') AS STRING) AS if_val,
+          typeof(COALESCE(CAST(NULL AS TIME(2)), '12:34:56.987654')) AS coal_ty,
+          CAST(COALESCE(CAST(NULL AS TIME(2)), '12:34:56.987654') AS STRING) AS coal_val
+        """
+      Then query result
+        | case_ty | case_val    | if_ty   | if_val      | coal_ty | coal_val    |
+        | time(2) | 12:34:56.98 | time(2) | 12:34:56.98 | time(2) | 12:34:56.98 |
+
+    @spark-4.1
+    Scenario: ARRAY, MAP, NULLIF, GREATEST, and LEAST preserve TIME(p) precision with NULL and cross-unit operands
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(ARRAY(NULL, CAST('12:34:56.98' AS TIME(2)))) AS arr_ty,
+          typeof(MAP('k1', NULL, 'k2', CAST('12:34:56.98' AS TIME(2)))) AS map_ty,
+          typeof(NULLIF(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '04:05:06.12345' AS TIME(5)))) AS nullif_same_ty,
+          CAST(NULLIF(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '04:05:06.12345' AS TIME(5))) AS STRING) AS nullif_same_val,
+          typeof(NULLIF(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '01:02:03.12000000' AS TIME(8)))) AS nullif_cross_ty,
+          NULLIF(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '01:02:03.12000000' AS TIME(8))) IS NULL AS nullif_cross_null,
+          typeof(GREATEST(CAST(TIME '01:02:03' AS TIME(0)), NULL)) AS gr_null_ty,
+          typeof(GREATEST(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '01:02:04.12345678' AS TIME(8)))) AS gr_cross_ty,
+          CAST(GREATEST(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '01:02:04.12345678' AS TIME(8))) AS STRING) AS gr_cross_val,
+          typeof(LEAST(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '01:02:04.12345678' AS TIME(8)))) AS ls_cross_ty,
+          CAST(LEAST(CAST(TIME '01:02:03.12' AS TIME(2)), CAST(TIME '01:02:04.12345678' AS TIME(8))) AS STRING) AS ls_cross_val
+        """
+      Then query result
+        | arr_ty         | map_ty              | nullif_same_ty | nullif_same_val | nullif_cross_ty | nullif_cross_null | gr_null_ty | gr_cross_ty | gr_cross_val      | ls_cross_ty | ls_cross_val |
+        | array<time(2)> | map<string,time(2)> | time(2)        | 01:02:03.12     | time(2)         | true              | time(0)    | time(8)     | 01:02:04.12345678 | time(8)     | 01:02:03.12  |
 
   Rule: ALTER TABLE ALTER COLUMN TYPE updates and clears TIME(p) metadata
 

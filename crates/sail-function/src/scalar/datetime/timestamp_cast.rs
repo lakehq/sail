@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion_expr::{Expr, ScalarUDF, cast, lit};
+use datafusion_expr::{Expr, ScalarUDF, cast, lit, try_cast};
 use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
 
 use crate::scalar::datetime::convert_tz::ConvertTz;
@@ -61,5 +61,27 @@ pub fn session_wall_clock(expr: Expr, data_type: &DataType, timezone: &str) -> E
         wall
     } else {
         cast(wall, data_type.clone())
+    }
+}
+
+/// Spark's cast of TIMESTAMP (at `source_unit`) to a `Time32`/`Time64` `target_type`, which
+/// extracts the wall-clock time in `timezone` while preserving sub-microsecond precision when
+/// `source_unit` is [`TimeUnit::Nanosecond`].
+pub fn cast_timestamp_ltz_to_time(
+    expression: Expr,
+    source_unit: TimeUnit,
+    target_type: DataType,
+    timezone: &str,
+    is_try: bool,
+) -> Expr {
+    let wall_unit = match source_unit {
+        TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+        _ => TimeUnit::Microsecond,
+    };
+    let local = cast_timestamp_ltz_to_ntz_with_unit(expression, wall_unit, timezone, is_try);
+    if is_try {
+        try_cast(local, target_type)
+    } else {
+        cast(local, target_type)
     }
 }
