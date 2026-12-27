@@ -16,6 +16,7 @@ use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use regex_syntax::hir::Look;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -475,10 +476,12 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (value, format) = arguments
         .two()
         .map_err(|_| PlanError::invalid("to_char requires 2 arguments"))?;
-    match value.get_type(function_context.schema)? {
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
-            date_format(value, format, &function_context)
-        }
+    match unwrap_dictionary_and_ree(&value.get_type(function_context.schema)?) {
+        DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _)
+        | DataType::Time32(_)
+        | DataType::Time64(_) => date_format(value, format, &function_context),
         DataType::Binary
         | DataType::LargeBinary
         | DataType::BinaryView

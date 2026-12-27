@@ -656,7 +656,7 @@
         }
       },
       "output": {
-        "failure": "error in DataFusion: Execution error: spark_date_format: expected timestamp scalar, got Time64Microsecond(\"52245000000\")"
+        "success": "ok"
       }
     },
     {
