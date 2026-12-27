@@ -33,20 +33,8 @@ namespace sail_plan_analyzer
 @[reducible]
 def analysis.type_check.PropagateTypes := Unit
 
-/-- [sail_plan_analyzer::analysis::type_check::HofKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 702:0-710:1 -/
-@[discriminant isize]
-inductive analysis.type_check.HofKind where
-| TransformOrFilter : analysis.type_check.HofKind
-| ExistsOrForall : analysis.type_check.HofKind
-| ArraySort : analysis.type_check.HofKind
-| ZipWith : analysis.type_check.HofKind
-| Aggregate : analysis.type_check.HofKind
-| MapKv : analysis.type_check.HofKind
-| MapZipWith : analysis.type_check.HofKind
-
 /-- [sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 589:0-598:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 646:0-657:1 -/
 structure analysis.type_check.TypeCheckRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   int64_type : sail_plan_core.graph.id.DataTypeId
@@ -55,20 +43,22 @@ structure analysis.type_check.TypeCheckRelationRewriter where
   strict : Bool
   mapped_rels : alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.id.RelationId)
+  rel_has_pending : alloc.vec.Vec Bool
+  defer_current_relation : Bool
   known_attributes : alloc.vec.Vec (core.option.Option
     sail_plan_core.graph.data_type.Field)
   known_lambda_params : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
     sail_plan_core.graph.data_type.Field)
 
 /-- [sail_plan_analyzer::analysis::type_check::FieldTemplate]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4292:0-4296:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4430:0-4434:1 -/
 structure analysis.type_check.FieldTemplate where
   «name» : sail_plan_core.graph.id.SymbolId
   nullable : Bool
   metadata : sail_plan_core.graph.metadata.Metadata
 
 /-- [sail_plan_analyzer::analysis::type_check::WidenTask]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4298:0-4318:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4436:0-4456:1 -/
 @[discriminant isize]
 inductive analysis.type_check.WidenTask where
 | TypePair :
@@ -92,7 +82,7 @@ inductive analysis.type_check.WidenTask where
   analysis.type_check.WidenTask
 
 /-- [sail_plan_analyzer::analysis::type_check::StringBinaryKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4533:0-4541:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4672:0-4680:1 -/
 @[discriminant isize]
 inductive analysis.type_check.StringBinaryKind where
 | Utf8 : analysis.type_check.StringBinaryKind
@@ -104,7 +94,7 @@ inductive analysis.type_check.StringBinaryKind where
 | Other : analysis.type_check.StringBinaryKind
 
 /-- [sail_plan_analyzer::analysis::type_check::FieldLookupResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3486:0-3490:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3640:0-3644:1 -/
 @[discriminant isize]
 inductive analysis.type_check.FieldLookupResult where
 | NotFound : analysis.type_check.FieldLookupResult
@@ -114,7 +104,7 @@ inductive analysis.type_check.FieldLookupResult where
   analysis.type_check.FieldLookupResult
 
 /-- [sail_plan_analyzer::analysis::type_check::ListStructFieldResult]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3492:0-3497:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 3646:0-3651:1 -/
 @[discriminant isize]
 inductive analysis.type_check.ListStructFieldResult where
 | NotStructField : analysis.type_check.ListStructFieldResult
@@ -125,13 +115,13 @@ inductive analysis.type_check.ListStructFieldResult where
   analysis.type_check.ListStructFieldResult
 
 /-- [sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 1927:0-1930:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 2031:0-2034:1 -/
 structure analysis.type_check.TypeCheckExpressionRewriter where
   input_schema : sail_plan_core.graph.data_type.RelationSchema
   types : analysis.type_check.TypeCheckRelationRewriter
 
 /-- [sail_plan_analyzer::analysis::type_check::TypeCheckDmlExprRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 109:0-114:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 163:0-168:1 -/
 structure analysis.type_check.TypeCheckDmlExprRewriter where
   rel_rewriter : analysis.type_check.TypeCheckRelationRewriter
   target_schema : sail_plan_core.graph.data_type.RelationSchema
@@ -140,7 +130,7 @@ structure analysis.type_check.TypeCheckDmlExprRewriter where
   combined_schema : sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_analyzer::analysis::type_check::CheckTypes]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 562:0-562:22
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 617:0-617:22
     Visibility: public -/
 @[reducible]
 def analysis.type_check.CheckTypes := Unit

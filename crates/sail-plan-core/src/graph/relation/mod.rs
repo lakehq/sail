@@ -20,7 +20,7 @@ use crate::graph::expression::{SelectItem, push_window_spec_children};
 use crate::graph::id::{ExpressionId, FragmentInputId, RelationId, SymbolId};
 use crate::graph::origin::Origin;
 pub use crate::graph::relation::aggregate::{
-    Aggregate, AggregateMode, AggregateSlotMapping, Distinct,
+    Aggregate, AggregateMode, AggregateOutputSlot, AggregateSlotMapping, Distinct,
 };
 pub use crate::graph::relation::exchange::{
     ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite,

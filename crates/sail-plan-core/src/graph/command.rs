@@ -222,7 +222,6 @@ pub enum CommandKind {
         payload_id: u32,
         inputs: Vec<RelationId>,
         declared_effect: CommandEffect,
-        declared_placement: TaskPlacement,
     },
     Dml(DmlCommand),
 }
@@ -235,6 +234,7 @@ pub struct Command {
     pub schema: Deferred<Schema>,
     pub effect: Deferred<CommandEffect>,
     pub placement: Deferred<TaskPlacement>,
+    pub requires_driver_handle: bool,
     pub origin: Origin,
 }
 
@@ -245,6 +245,7 @@ impl Command {
             schema: Deferred::pending(),
             effect: Deferred::pending(),
             placement: Deferred::pending(),
+            requires_driver_handle: false,
             origin,
         }
     }

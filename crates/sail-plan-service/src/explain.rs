@@ -13,7 +13,9 @@ use sail_plan_backend::datafusion::{
     build_execution_plan_for_optimization, finalize_execution_plan_output,
 };
 use sail_plan_backend::registry::FunctionKernels;
-use sail_plan_core::graph::{Deferred, PlanGraph, PlanRoot, RelationId, RelationKind};
+use sail_plan_core::graph::{
+    CommandKind, Deferred, DmlCommand, PlanGraph, PlanRoot, RelationId, RelationKind,
+};
 
 use crate::compile::{
     ExplainObservationOptions, PlanningMetrics, compile_spec_observed_with_operation,
@@ -193,9 +195,53 @@ pub(crate) fn format_graph_tree(graph: &PlanGraph) -> String {
     let mut output = String::new();
     match graph.root() {
         PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut output),
-        PlanRoot::Command(command_id) => {
-            let _ = writeln!(output, "Command({})", command_id.0);
-        }
+        PlanRoot::Command(command_id) => match graph.command(command_id) {
+            Some(command) => match &command.kind {
+                CommandKind::Dml(DmlCommand::Delete {
+                    target, condition, ..
+                }) => {
+                    let _ = writeln!(output, "DmlDelete[cond={condition:?}]");
+                    format_relation(graph, *target, 1, &mut output);
+                }
+                CommandKind::Dml(DmlCommand::Update {
+                    target,
+                    condition,
+                    assignments,
+                    ..
+                }) => {
+                    let _ = writeln!(
+                        output,
+                        "DmlUpdate[cond={condition:?}, assignments={}]",
+                        assignments.len()
+                    );
+                    format_relation(graph, *target, 1, &mut output);
+                }
+                CommandKind::Dml(DmlCommand::Merge {
+                    target,
+                    source,
+                    clauses,
+                    ..
+                }) => {
+                    let _ = writeln!(output, "DmlMerge[clauses={}]", clauses.len());
+                    format_relation(graph, *target, 1, &mut output);
+                    format_relation(graph, *source, 1, &mut output);
+                }
+                CommandKind::Action { kind, inputs, .. } => {
+                    let label =
+                        require_symbol(graph.symbols(), *kind).unwrap_or_else(|_| "?".to_string());
+                    let _ = writeln!(output, "CommandAction[{label}]");
+                    for &input in inputs {
+                        format_relation(graph, input, 1, &mut output);
+                    }
+                }
+                _ => {
+                    let _ = writeln!(output, "Command({})", command_id.0);
+                }
+            },
+            None => {
+                let _ = writeln!(output, "Command({})", command_id.0);
+            }
+        },
     }
     output
 }

@@ -4,17 +4,18 @@ use sail_common::spec;
 use sail_plan_core::graph::{
     Aggregate, AggregateMode, AliasSyntax, BetweenSyntax, BinaryOperator, CallArgument,
     CaseExpression, CastNaming, ColumnReference, Command, CommandEffect, CommandKind, DataType,
-    DataTypeId, Deferred, Empty, Expression, ExpressionId, ExpressionKind, Field, Filter,
-    GroupingSetExpr, Hint, InListExpression, IntervalUnit, Join, JoinCriteriaSyntax, JoinDataType,
-    JoinKind, LambdaExpression, LambdaId, LambdaParam, LateralJoin, LikeExpression, Limit,
-    LocalRelation, Metadata, MetadataEntry, MultiAliasSyntax, NamedWindows, Origin, PivotSyntax,
+    DataTypeId, Deferred, DmlAssignment, DmlCommand, Empty, Expression, ExpressionId,
+    ExpressionKind, Field, Filter, GroupingSetExpr, Hint, InListExpression, IntervalUnit, Join,
+    JoinCriteriaSyntax, JoinDataType, JoinKind, LambdaExpression, LambdaId, LambdaParam,
+    LateralJoin, LikeExpression, Limit, LocalRelation, MergeActionKind, MergeClause,
+    MergeClauseKind, Metadata, MetadataEntry, MultiAliasSyntax, NamedWindows, Origin, PivotSyntax,
     PivotValueSyntax, PlanContext, PlanGraph, PlanIdScope, PlanRoot, Project, Range, Relation,
     RelationExtension, RelationId, RelationKind, Repartition, RepartitionKind, Sample,
     SampleFraction, Scan, Schema, SelectItem, SetOpKind, SetOperation, SnapshotSelector, Sort,
     SortOrderExpr, SourceOption, SourceSyntax, SubqueryAlias, SubqueryRefKind, SurfaceRelationOp,
-    SymbolId, TableSampleMethod, Tail, TaskPlacement, TemporalLiteralKind, TimeUnit, TimestampZone,
-    TypedValue, UnaryOperator, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn, UpdateFields,
-    Value, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn, WindowExpression,
+    SymbolId, TableSampleMethod, Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue,
+    UnaryOperator, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn, UpdateFields, Value,
+    ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn, WindowExpression,
     WindowFrame, WindowFrameBoundary, WindowFrameKind, WindowSpec, WithCtes, WithParameters,
     WithRelations,
 };
@@ -303,10 +304,232 @@ impl SpecTranslator<'_> {
                             CommandKind::Action { inputs, .. } => {
                                 *inputs = wrapped;
                             }
+                            CommandKind::Dml(dml) => match dml {
+                                DmlCommand::Delete { target, .. }
+                                | DmlCommand::Update { target, .. } => {
+                                    if let Some(&w) = wrapped.first() {
+                                        *target = w;
+                                    }
+                                }
+                                DmlCommand::Merge { target, source, .. } => {
+                                    if let Some(&t) = wrapped.first() {
+                                        *target = t;
+                                    }
+                                    if let Some(&s) = wrapped.get(1) {
+                                        *source = s;
+                                    }
+                                }
+                                DmlCommand::ScopedExpressions { .. } => {}
+                            },
                             _ => {}
                         }
                     }
                 }
+            }
+            spec::CommandNode::Delete {
+                table,
+                table_alias,
+                condition,
+            } => {
+                let origin = self.origins.record("Delete", plan_id);
+                let target = self.translate_dml_named_table(table, table_alias.as_ref(), origin)?;
+                let condition = condition
+                    .as_ref()
+                    .map(|c| self.translate_expression(&c.expr, plan_id))
+                    .transpose()?;
+                let site = self.alloc_site()?;
+                let payload_id = self
+                    .catalog_state
+                    .register_command_payload(command.node.clone());
+                let cmd_id = self
+                    .graph
+                    .add_command(Command::new(
+                        CommandKind::Dml(DmlCommand::Delete {
+                            site,
+                            payload_id,
+                            target,
+                            condition,
+                        }),
+                        origin,
+                    ))
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
+                self.graph
+                    .set_command_root(cmd_id)
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
+            }
+            spec::CommandNode::Update {
+                table,
+                table_alias,
+                assignments,
+                condition,
+            } => {
+                let origin = self.origins.record("Update", plan_id);
+                let target = self.translate_dml_named_table(table, table_alias.as_ref(), origin)?;
+                let condition = condition
+                    .as_ref()
+                    .map(|c| self.translate_expression(&c.expr, plan_id))
+                    .transpose()?;
+                let dml_assignments = self.translate_dml_assignments(assignments, plan_id)?;
+                let site = self.alloc_site()?;
+                let payload_id = self
+                    .catalog_state
+                    .register_command_payload(command.node.clone());
+                let cmd_id = self
+                    .graph
+                    .add_command(Command::new(
+                        CommandKind::Dml(DmlCommand::Update {
+                            site,
+                            payload_id,
+                            target,
+                            condition,
+                            assignments: dml_assignments,
+                        }),
+                        origin,
+                    ))
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
+                self.graph
+                    .set_command_root(cmd_id)
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
+            }
+            spec::CommandNode::MergeInto(merge) => {
+                let origin = self.origins.record("MergeInto", plan_id);
+                let target = self.translate_dml_named_table(
+                    &merge.target,
+                    merge.target_alias.as_ref(),
+                    origin,
+                )?;
+                let source = match &merge.source {
+                    spec::MergeSource::Table { name, alias } => {
+                        self.translate_dml_named_table(name, alias.as_ref(), origin)?
+                    }
+                    spec::MergeSource::Query { input, alias } => {
+                        let q = self.translate_query(input)?;
+                        if let Some(alias_id) = alias {
+                            let alias_sym = self.intern(alias_id.as_ref())?;
+                            self.add_relation(Relation::new(
+                                RelationKind::SubqueryAlias(SubqueryAlias {
+                                    input: q,
+                                    alias: alias_sym,
+                                    qualifier: Vec::new(),
+                                    columns: Vec::new(),
+                                }),
+                                origin,
+                            ))?
+                        } else {
+                            q
+                        }
+                    }
+                };
+                let match_condition =
+                    self.translate_expression(&merge.on_condition.expr, plan_id)?;
+                let mut clauses = Vec::with_capacity(merge.clauses.len());
+                for clause in &merge.clauses {
+                    let translated = match clause {
+                        spec::MergeClause::Matched(c) => {
+                            let cond = c
+                                .condition
+                                .as_ref()
+                                .map(|cond| self.translate_expression(&cond.expr, plan_id))
+                                .transpose()?;
+                            let action = match &c.action {
+                                spec::MergeMatchedAction::Delete => MergeActionKind::Delete,
+                                spec::MergeMatchedAction::UpdateAll => MergeActionKind::UpdateAll,
+                                spec::MergeMatchedAction::UpdateSet(assignments) => {
+                                    MergeActionKind::UpdateSet(
+                                        self.translate_dml_assignments(assignments, plan_id)?,
+                                    )
+                                }
+                            };
+                            MergeClause {
+                                kind: MergeClauseKind::Matched,
+                                condition: cond,
+                                action,
+                            }
+                        }
+                        spec::MergeClause::NotMatchedByTarget(c) => {
+                            let cond = c
+                                .condition
+                                .as_ref()
+                                .map(|cond| self.translate_expression(&cond.expr, plan_id))
+                                .transpose()?;
+                            let action = match &c.action {
+                                spec::MergeNotMatchedByTargetAction::InsertAll => {
+                                    MergeActionKind::InsertAll
+                                }
+                                spec::MergeNotMatchedByTargetAction::InsertColumns {
+                                    columns,
+                                    values,
+                                } => {
+                                    let mut col_syms = Vec::with_capacity(columns.len());
+                                    for col in columns {
+                                        let mut parts = Vec::with_capacity(col.parts().len());
+                                        for part in col.parts() {
+                                            parts.push(self.intern(part.as_ref())?);
+                                        }
+                                        col_syms.push(parts);
+                                    }
+                                    let mut val_exprs = Vec::with_capacity(values.len());
+                                    for val in values {
+                                        val_exprs.push(self.translate_expression(val, plan_id)?);
+                                    }
+                                    MergeActionKind::InsertColumns {
+                                        columns: col_syms,
+                                        values: val_exprs,
+                                    }
+                                }
+                            };
+                            MergeClause {
+                                kind: MergeClauseKind::NotMatchedByTarget,
+                                condition: cond,
+                                action,
+                            }
+                        }
+                        spec::MergeClause::NotMatchedBySource(c) => {
+                            let cond = c
+                                .condition
+                                .as_ref()
+                                .map(|cond| self.translate_expression(&cond.expr, plan_id))
+                                .transpose()?;
+                            let action = match &c.action {
+                                spec::MergeNotMatchedBySourceAction::Delete => {
+                                    MergeActionKind::Delete
+                                }
+                                spec::MergeNotMatchedBySourceAction::UpdateSet(assignments) => {
+                                    MergeActionKind::UpdateSet(
+                                        self.translate_dml_assignments(assignments, plan_id)?,
+                                    )
+                                }
+                            };
+                            MergeClause {
+                                kind: MergeClauseKind::NotMatchedBySource,
+                                condition: cond,
+                                action,
+                            }
+                        }
+                    };
+                    clauses.push(translated);
+                }
+                let site = self.alloc_site()?;
+                let payload_id = self
+                    .catalog_state
+                    .register_command_payload(command.node.clone());
+                let cmd_id = self
+                    .graph
+                    .add_command(Command::new(
+                        CommandKind::Dml(DmlCommand::Merge {
+                            site,
+                            payload_id,
+                            target,
+                            source,
+                            match_condition,
+                            clauses,
+                        }),
+                        origin,
+                    ))
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
+                self.graph
+                    .set_command_root(cmd_id)
+                    .map_err(|e| PlanServiceError::from_plan_error(e, &self.origins))?;
             }
             other => {
                 let kind_label = command_kind_label(other);
@@ -314,20 +537,6 @@ impl SpecTranslator<'_> {
                 let mut inputs = Vec::new();
                 for child_query in command_input_queries(other) {
                     inputs.push(self.translate_query(child_query)?);
-                }
-                if let spec::CommandNode::MergeInto(merge) = other
-                    && let spec::MergeSource::Table { name, .. } = &merge.source
-                {
-                    let read_plan = spec::QueryPlan::new(spec::QueryNode::Read {
-                        read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
-                            name: name.clone(),
-                            temporal: None,
-                            sample: None,
-                            options: Vec::new(),
-                        })),
-                        is_streaming: false,
-                    });
-                    inputs.push(self.translate_query(&read_plan)?);
                 }
                 let site = self.alloc_site()?;
                 let kind_sym = self.intern(kind_label)?;
@@ -341,7 +550,6 @@ impl SpecTranslator<'_> {
                             payload_id,
                             inputs,
                             declared_effect: command_declared_effect(other),
-                            declared_placement: command_declared_placement(other),
                         },
                         origin,
                     ))
@@ -352,6 +560,58 @@ impl SpecTranslator<'_> {
             }
         }
         Ok(())
+    }
+
+    fn translate_dml_named_table(
+        &mut self,
+        table: &spec::ObjectName,
+        alias: Option<&spec::Identifier>,
+        origin: Origin,
+    ) -> PlanServiceResult<RelationId> {
+        let read_plan = spec::QueryPlan::new(spec::QueryNode::Read {
+            read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                name: table.clone(),
+                temporal: None,
+                sample: None,
+                options: Vec::new(),
+            })),
+            is_streaming: false,
+        });
+        let rel = self.translate_query(&read_plan)?;
+        if let Some(alias_id) = alias {
+            let alias_sym = self.intern(alias_id.as_ref())?;
+            self.add_relation(Relation::new(
+                RelationKind::SubqueryAlias(SubqueryAlias {
+                    input: rel,
+                    alias: alias_sym,
+                    qualifier: Vec::new(),
+                    columns: Vec::new(),
+                }),
+                origin,
+            ))
+        } else {
+            Ok(rel)
+        }
+    }
+
+    fn translate_dml_assignments(
+        &mut self,
+        assignments: &[(spec::ObjectName, spec::Expr)],
+        plan_id: Option<i64>,
+    ) -> PlanServiceResult<Vec<DmlAssignment>> {
+        let mut out = Vec::with_capacity(assignments.len());
+        for (col, expr) in assignments {
+            let mut target_column = Vec::with_capacity(col.parts().len());
+            for part in col.parts() {
+                target_column.push(self.intern(part.as_ref())?);
+            }
+            let value = self.translate_expression(expr, plan_id)?;
+            out.push(DmlAssignment {
+                target_column,
+                value,
+            });
+        }
+        Ok(out)
     }
 
     fn translate_query(&mut self, query: &spec::QueryPlan) -> PlanServiceResult<RelationId> {
@@ -3639,22 +3899,6 @@ fn command_declared_effect(node: &spec::CommandNode) -> CommandEffect {
         | spec::CommandNode::InsertOverwriteDirectory { .. }
         | spec::CommandNode::CreateTableAsSelect { .. } => CommandEffect::DataPublication,
         _ => CommandEffect::CatalogMetadata,
-    }
-}
-
-fn command_declared_placement(node: &spec::CommandNode) -> TaskPlacement {
-    match node {
-        spec::CommandNode::CreateTemporaryView { .. }
-        | spec::CommandNode::CreateTableLike { .. }
-        | spec::CommandNode::ShowTableProperties { .. }
-        | spec::CommandNode::CreateTableAsSelect { .. }
-        | spec::CommandNode::InsertInto { .. }
-        | spec::CommandNode::InsertOverwriteDirectory { .. }
-        | spec::CommandNode::Write(_)
-        | spec::CommandNode::WriteTo(_)
-        | spec::CommandNode::SetVariable { .. }
-        | spec::CommandNode::ResetVariable { .. } => TaskPlacement::Driver,
-        _ => TaskPlacement::Worker,
     }
 }
 

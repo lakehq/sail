@@ -146,6 +146,12 @@ pub fn build_aggregate_execution_plan(
             )));
         }
         let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
+        if definition.primitive.version != sail_plan_core::builtin::BUILTIN_PRIMITIVE_VERSION {
+            return Err(PlanBackendError::MissingKernel {
+                name: primitive_name,
+                version: definition.primitive.version,
+            });
+        }
         if primitive_name == "spark.agg.grouping" || primitive_name == "spark.agg.grouping_id" {
             let is_grouping_id = primitive_name == "spark.agg.grouping_id";
             if !has_grouping_sets {
@@ -197,11 +203,17 @@ pub fn build_aggregate_execution_plan(
                 "missing ready field on aggregate expression".to_string(),
             ));
         };
-        let out_slot = (if agg.with_grouping_expressions {
-            num_groups
-        } else {
-            0
-        }) + idx;
+        let out_slot = slot_mapping
+            .output_slots
+            .iter()
+            .position(|slot| {
+                matches!(
+                    slot,
+                    sail_plan_core::graph::AggregateOutputSlot::AggregateExpr(a)
+                        if *a as usize == idx
+                )
+            })
+            .unwrap_or(idx);
         let agg_internal_name = expected_schema
             .fields()
             .get(out_slot)
@@ -385,60 +397,58 @@ pub fn build_aggregate_execution_plan(
             )?);
 
             let agg_schema = agg_exec.schema();
-            let mut proj_exprs = Vec::with_capacity(expected_schema.fields().len());
-            let mut out_i = 0usize;
-            if agg.with_grouping_expressions {
-                for g in 0..num_groups {
-                    let expected_field = expected_schema.field(out_i);
-                    let phys: Arc<dyn PhysicalExpr> = match active_indices[g] {
-                        Some(active_pos) => {
-                            let src_field = agg_schema.field(active_pos);
-                            Arc::new(Column::new(src_field.name(), active_pos))
-                        }
-                        None => Arc::clone(&null_expr[g].0),
-                    };
-                    proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
-                    out_i += 1;
-                }
-            }
-            for slot in &output_slots {
+            let mut proj_exprs = Vec::with_capacity(slot_mapping.output_slots.len());
+            for (out_i, out_slot) in slot_mapping.output_slots.iter().enumerate() {
                 let expected_field = expected_schema.field(out_i);
-                let phys = match slot {
-                    AggOutputSlot::Aggregate { agg_idx, post_expr } => {
-                        let col_idx = active_num_groups + *agg_idx;
-                        let src_field = agg_schema.field(col_idx);
-                        let col: Arc<dyn PhysicalExpr> =
-                            Arc::new(Column::new(src_field.name(), col_idx));
-                        match post_expr {
-                            Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
-                            None => col,
+                let phys: Arc<dyn PhysicalExpr> = match *out_slot {
+                    sail_plan_core::graph::AggregateOutputSlot::GroupingExpr(g) => {
+                        let g = g as usize;
+                        match active_indices[g] {
+                            Some(active_pos) => {
+                                let src_field = agg_schema.field(active_pos);
+                                Arc::new(Column::new(src_field.name(), active_pos))
+                            }
+                            None => Arc::clone(&null_expr[g].0),
                         }
                     }
-                    AggOutputSlot::Constant(expr) => Arc::clone(expr),
-                    AggOutputSlot::Grouping {
-                        arg_positions,
-                        is_grouping_id,
-                        ..
-                    } => {
-                        let val: u64 = if !is_grouping_id {
-                            u64::from(mask[arg_positions[0]])
-                        } else if arg_positions.is_empty() {
-                            mask.iter()
-                                .fold(0u64, |acc, &b| (acc.wrapping_shl(1)) | u64::from(b))
-                        } else {
-                            arg_positions.iter().fold(0u64, |acc, &pos| {
-                                (acc.wrapping_shl(1)) | u64::from(mask[pos])
-                            })
-                        };
-                        Arc::new(CastExpr::new(
-                            Arc::new(Literal::new(ScalarValue::UInt64(Some(val)))),
-                            expected_field.data_type().clone(),
-                            None,
-                        ))
+                    sail_plan_core::graph::AggregateOutputSlot::AggregateExpr(a) => {
+                        match &output_slots[a as usize] {
+                            AggOutputSlot::Aggregate { agg_idx, post_expr } => {
+                                let col_idx = active_num_groups + *agg_idx;
+                                let src_field = agg_schema.field(col_idx);
+                                let col: Arc<dyn PhysicalExpr> =
+                                    Arc::new(Column::new(src_field.name(), col_idx));
+                                match post_expr {
+                                    Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
+                                    None => col,
+                                }
+                            }
+                            AggOutputSlot::Constant(expr) => Arc::clone(expr),
+                            AggOutputSlot::Grouping {
+                                arg_positions,
+                                is_grouping_id,
+                                ..
+                            } => {
+                                let val: u64 = if !is_grouping_id {
+                                    u64::from(mask[arg_positions[0]])
+                                } else if arg_positions.is_empty() {
+                                    mask.iter()
+                                        .fold(0u64, |acc, &b| (acc.wrapping_shl(1)) | u64::from(b))
+                                } else {
+                                    arg_positions.iter().fold(0u64, |acc, &pos| {
+                                        (acc.wrapping_shl(1)) | u64::from(mask[pos])
+                                    })
+                                };
+                                Arc::new(CastExpr::new(
+                                    Arc::new(Literal::new(ScalarValue::UInt64(Some(val)))),
+                                    expected_field.data_type().clone(),
+                                    None,
+                                ))
+                            }
+                        }
                     }
                 };
                 proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
-                out_i += 1;
             }
             let proj = ProjectionExec::try_new_with_schema_metadata(
                 proj_exprs,
@@ -463,49 +473,47 @@ pub fn build_aggregate_execution_plan(
             Arc::clone(&input_schema),
         )?);
 
-        // Project to exact expected schema (handling `!with_grouping_expressions`, naming, and post-expr).
+        // Project to exact expected schema directly from portable `slot_mapping.output_slots`.
         let agg_schema = agg_exec.schema();
-        let mut proj_exprs = Vec::with_capacity(expected_schema.fields().len());
-        let mut out_i = 0usize;
-        if agg.with_grouping_expressions {
-            for g in 0..num_groups {
-                let expected_field = expected_schema.field(out_i);
-                let src_field = agg_schema.field(g);
-                let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), g));
-                proj_exprs.push(ProjectionExpr::new(col, expected_field.name().clone()));
-                out_i += 1;
-            }
-        }
-        for slot in &output_slots {
+        let mut proj_exprs = Vec::with_capacity(slot_mapping.output_slots.len());
+        for (out_i, out_slot) in slot_mapping.output_slots.iter().enumerate() {
             let expected_field = expected_schema.field(out_i);
-            let phys = match slot {
-                AggOutputSlot::Aggregate { agg_idx, post_expr } => {
-                    let agg_col_idx = agg_col_base + *agg_idx;
-                    let src_field = agg_schema.field(agg_col_idx);
-                    let col: Arc<dyn PhysicalExpr> =
-                        Arc::new(Column::new(src_field.name(), agg_col_idx));
-                    match post_expr {
-                        Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
-                        None => col,
+            let phys: Arc<dyn PhysicalExpr> = match *out_slot {
+                sail_plan_core::graph::AggregateOutputSlot::GroupingExpr(g) => {
+                    let g = g as usize;
+                    let src_field = agg_schema.field(g);
+                    Arc::new(Column::new(src_field.name(), g))
+                }
+                sail_plan_core::graph::AggregateOutputSlot::AggregateExpr(a) => {
+                    match &output_slots[a as usize] {
+                        AggOutputSlot::Aggregate { agg_idx, post_expr } => {
+                            let agg_col_idx = agg_col_base + *agg_idx;
+                            let src_field = agg_schema.field(agg_col_idx);
+                            let col: Arc<dyn PhysicalExpr> =
+                                Arc::new(Column::new(src_field.name(), agg_col_idx));
+                            match post_expr {
+                                Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
+                                None => col,
+                            }
+                        }
+                        AggOutputSlot::Constant(expr) => Arc::clone(expr),
+                        AggOutputSlot::Grouping {
+                            arg_positions,
+                            is_grouping_id,
+                            num_groups,
+                            duplicate_sets,
+                        } => build_grouping_bitmask_expr(
+                            &agg_schema,
+                            *num_groups,
+                            arg_positions,
+                            *is_grouping_id,
+                            *duplicate_sets,
+                            expected_field.data_type(),
+                        )?,
                     }
                 }
-                AggOutputSlot::Constant(expr) => Arc::clone(expr),
-                AggOutputSlot::Grouping {
-                    arg_positions,
-                    is_grouping_id,
-                    num_groups,
-                    duplicate_sets,
-                } => build_grouping_bitmask_expr(
-                    &agg_schema,
-                    *num_groups,
-                    arg_positions,
-                    *is_grouping_id,
-                    *duplicate_sets,
-                    expected_field.data_type(),
-                )?,
             };
             proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
-            out_i += 1;
         }
         let proj =
             ProjectionExec::try_new_with_schema_metadata(proj_exprs, agg_exec, expected_schema)?;

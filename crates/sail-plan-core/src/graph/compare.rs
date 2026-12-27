@@ -457,7 +457,15 @@ fn compare_function_targets(
                     && sa.is_internal == sb.is_internal
                     && symbol_slices_match(graph, sa.name.as_slice(), sb.name.as_slice(), false)
             }
-            ExprComparePolicy::BoundStructure => sa == sb,
+            ExprComparePolicy::BoundStructure => {
+                sa.is_distinct == sb.is_distinct
+                    && sa.ignore_nulls == sb.ignore_nulls
+                    && sa.inline_id == sb.inline_id
+                    && sa.inline_is_aggregate == sb.inline_is_aggregate
+                    && sa.is_user_defined == sb.is_user_defined
+                    && sa.is_internal == sb.is_internal
+                    && symbol_slices_match(graph, sa.name.as_slice(), sb.name.as_slice(), false)
+            }
         },
         _ => false,
     }

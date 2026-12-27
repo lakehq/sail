@@ -86,20 +86,64 @@ impl CompiledPlan {
     }
 }
 
-/// Runs the analysis-only schedule inside an existing `PlanningOperation`, retaining pinned
-/// resources inside `op.registry`.
-pub async fn analyze_spec_with_operation(
+/// Prepares a `spec::Plan` once inside `op` (write target qualification, INSERT default
+/// substitution, and translation into `PlanGraph`) so both analysis and compilation share one
+/// entry path.
+async fn prepare_spec_for_operation(
     op: &mut PlanningOperation,
     plan: &spec::Plan,
-) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
+) -> PlanServiceResult<(PlanGraph, OriginMap)> {
     let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
     let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
     let resolved_plan =
         resolve_insert_defaults_in_plan(&op.context, &op.config, &op.eval_context, effective_plan)
             .await?;
     let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
-    let (graph, origins) =
-        translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)?;
+    translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)
+}
+
+/// Finalizes a `Compile` output into a `CompiledPlan` through one shared resource-collection,
+/// lease-transfer, and output-schema computation path.
+async fn finalize_compiled_plan(
+    mut op: PlanningOperation,
+    origins: OriginMap,
+    output: PlanningOutput,
+) -> PlanServiceResult<CompiledPlan> {
+    let plan: PhysicalPlan = match output {
+        PlanningOutput::Physical(plan) => plan,
+        PlanningOutput::Analyzed(_) => {
+            return Err(PlanServiceError::InvalidInput(
+                "expected physical plan output from Compile schedule".to_string(),
+            ));
+        }
+    };
+    if let PlanRoot::Command(command_id) = plan.graph().root()
+        && let Some(command) = plan.graph().command(command_id)
+        && let CommandKind::Dml(
+            DmlCommand::Delete { .. } | DmlCommand::Update { .. } | DmlCommand::Merge { .. },
+        ) = &command.kind
+    {
+        crate::services::dml::finalize_native_dml_builder(&mut op, &plan, command_id).await?;
+    }
+    let reachable = collect_reachable_resources(plan.graph())?;
+    let lease = op.registry.into_execution_lease(&reachable)?;
+    let output_schema = compute_plan_output_schema(&plan, &lease)?;
+    Ok(CompiledPlan {
+        plan,
+        lease,
+        kernels: op.kernels,
+        output_schema,
+        origins,
+    })
+}
+
+/// Runs the analysis-only schedule inside an existing `PlanningOperation`, retaining pinned
+/// resources inside `op.registry`.
+pub async fn analyze_spec_with_operation(
+    op: &mut PlanningOperation,
+    plan: &spec::Plan,
+) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
+    let (graph, origins) = prepare_spec_for_operation(op, plan).await?;
     let output = drive_schedule(op, &origins, ScheduleMode::Analyze, graph).await?;
     match output {
         PlanningOutput::Analyzed(analyzed) => Ok((analyzed, origins)),
@@ -114,8 +158,28 @@ pub(crate) async fn analyze_graph_with_operation(
     op: &mut PlanningOperation,
     graph: PlanGraph,
 ) -> PlanServiceResult<AnalyzedPlan> {
+    let mut metrics = PlanningMetrics::default();
+    analyze_graph_with_operation_metrics(op, graph, &mut metrics).await
+}
+
+/// Runs the analysis-only schedule on an already-constructed portable `PlanGraph` inside `op`,
+/// accumulating external request metrics into `metrics`.
+pub(crate) async fn analyze_graph_with_operation_metrics(
+    op: &mut PlanningOperation,
+    graph: PlanGraph,
+    metrics: &mut PlanningMetrics,
+) -> PlanServiceResult<AnalyzedPlan> {
     let origins = OriginMap::new();
-    let output = drive_schedule(op, &origins, ScheduleMode::Analyze, graph).await?;
+    let output = drive_schedule_observed(
+        op,
+        &origins,
+        ScheduleMode::Analyze,
+        false,
+        graph,
+        metrics,
+        &mut |_, _| {},
+    )
+    .await?;
     match output {
         PlanningOutput::Analyzed(analyzed) => Ok(analyzed),
         PlanningOutput::Physical(_) => Err(PlanServiceError::InvalidInput(
@@ -179,14 +243,7 @@ pub async fn compile_spec_observed_with_operation<F>(
 where
     F: FnMut(&PlanGraph) -> String + Send,
 {
-    let qualified_plan = qualify_write_target_in_plan(&op.context, &op.eval_context, plan).await;
-    let effective_plan = qualified_plan.as_ref().unwrap_or(plan);
-    let resolved_plan =
-        resolve_insert_defaults_in_plan(&op.context, &op.config, &op.eval_context, effective_plan)
-            .await?;
-    let effective_plan = resolved_plan.as_ref().unwrap_or(effective_plan);
-    let (graph, origins) =
-        translate_plan_for_operation(effective_plan, op.plan_context(), &mut op.catalog_state)?;
+    let (graph, origins) = prepare_spec_for_operation(&mut op, plan).await?;
     let input_graph = options.capture_input.then(|| render_graph(&graph));
     let observable = options.capture_analyzed || options.record_steps;
     let mut analyzed_graph: Option<String> = None;
@@ -209,25 +266,9 @@ where
         },
     )
     .await?;
-    let plan: PhysicalPlan = match output {
-        PlanningOutput::Physical(plan) => plan,
-        PlanningOutput::Analyzed(_) => {
-            return Err(PlanServiceError::InvalidInput(
-                "expected physical plan output from Compile schedule".to_string(),
-            ));
-        }
-    };
-    let reachable = collect_reachable_resources(plan.graph())?;
-    let lease = op.registry.into_execution_lease(&reachable)?;
-    let output_schema = compute_plan_output_schema(&plan, &lease)?;
+    let compiled = finalize_compiled_plan(op, origins, output).await?;
     Ok(ObservedCompiledPlan {
-        compiled: CompiledPlan {
-            plan,
-            lease,
-            kernels: op.kernels,
-            output_schema,
-            origins,
-        },
+        compiled,
         input_graph,
         analyzed_graph,
         steps,
@@ -237,29 +278,33 @@ where
 
 /// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`.
 pub(crate) async fn compile_graph_with_operation(
-    mut op: PlanningOperation,
+    op: PlanningOperation,
     origins: OriginMap,
     graph: PlanGraph,
 ) -> PlanServiceResult<CompiledPlan> {
-    let output = drive_schedule(&mut op, &origins, ScheduleMode::Compile, graph).await?;
-    let plan: PhysicalPlan = match output {
-        PlanningOutput::Physical(plan) => plan,
-        PlanningOutput::Analyzed(_) => {
-            return Err(PlanServiceError::InvalidInput(
-                "expected physical plan output from Compile schedule".to_string(),
-            ));
-        }
-    };
-    let reachable = collect_reachable_resources(plan.graph())?;
-    let lease = op.registry.into_execution_lease(&reachable)?;
-    let output_schema = compute_plan_output_schema(&plan, &lease)?;
-    Ok(CompiledPlan {
-        plan,
-        lease,
-        kernels: op.kernels,
-        output_schema,
-        origins,
-    })
+    let mut metrics = PlanningMetrics::default();
+    compile_graph_with_operation_metrics(op, origins, graph, &mut metrics).await
+}
+
+/// Runs the full compilation schedule on an already-constructed portable `PlanGraph` inside `op`,
+/// accumulating external request metrics into `metrics`.
+pub(crate) async fn compile_graph_with_operation_metrics(
+    mut op: PlanningOperation,
+    origins: OriginMap,
+    graph: PlanGraph,
+    metrics: &mut PlanningMetrics,
+) -> PlanServiceResult<CompiledPlan> {
+    let output = drive_schedule_observed(
+        &mut op,
+        &origins,
+        ScheduleMode::Compile,
+        false,
+        graph,
+        metrics,
+        &mut |_, _| {},
+    )
+    .await?;
+    finalize_compiled_plan(op, origins, output).await
 }
 
 /// Runs the full compilation schedule on `plan` and returns both the compiled plan and external
@@ -366,8 +411,20 @@ async fn fulfill_requests(
     requests: Vec<Request>,
     metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<Vec<Response>> {
-    let mut responses = Vec::with_capacity(requests.len());
-    for request in requests {
+    // Validate native DML targets and policy before resolving target/source scan relations in the
+    // same batch so invalid DML targets (e.g., views or disallowed store assignment policy) report
+    // their expected diagnostics immediately.
+    let mut order: Vec<usize> = (0..requests.len()).collect();
+    order.sort_by_key(|&idx| {
+        !matches!(
+            &requests[idx].payload,
+            RequestPayload::ResolveSource(req)
+                if matches!(req.syntax, sail_plan_engine::runtime::SourceLookupSyntax::DmlCommand { .. })
+        )
+    });
+    let mut ordered_responses: Vec<Option<Response>> = (0..requests.len()).map(|_| None).collect();
+    for idx in order {
+        let request = &requests[idx];
         let payload = match &request.payload {
             RequestPayload::ResolveSource(source_request) => {
                 metrics.source_requests += 1;
@@ -389,14 +446,14 @@ async fn fulfill_requests(
                 let capabilities = discover_function_request(
                     &op.context,
                     op.kernels.as_ref(),
-                    &op.catalog_state,
+                    &mut op.catalog_state,
                     discover_request,
                 )?;
                 ResponsePayload::FunctionDiscovered(capabilities)
             }
             RequestPayload::ResolvePivot(pivot_request) => {
                 metrics.pivot_requests += 1;
-                let resolved = resolve_pivot_request(op, pivot_request).await?;
+                let resolved = resolve_pivot_request(op, pivot_request, metrics).await?;
                 ResponsePayload::PivotResolved(resolved)
             }
             RequestPayload::BindFunction(function_request) => {
@@ -420,7 +477,7 @@ async fn fulfill_requests(
                 ResponsePayload::ScanReadPlanned(planned)
             }
         };
-        responses.push(Response {
+        ordered_responses[idx] = Some(Response {
             id: request.id,
             operation_id: request.operation_id,
             scope: request.scope,
@@ -428,12 +485,10 @@ async fn fulfill_requests(
             payload,
         });
     }
-    Ok(responses)
+    Ok(ordered_responses.into_iter().flatten().collect())
 }
 
-pub(crate) fn collect_reachable_resources(
-    graph: &PlanGraph,
-) -> PlanServiceResult<ReachableResources> {
+pub fn collect_reachable_resources(graph: &PlanGraph) -> PlanServiceResult<ReachableResources> {
     let mut reachable = ReachableResources::default();
     let scoped_dml_placeholders: (Option<RelationId>, Option<RelationId>) =
         if let PlanRoot::Command(cmd_id) = graph.root()
@@ -479,9 +534,20 @@ pub(crate) fn collect_reachable_resources(
     }
     if let PlanRoot::Command(command_id) = graph.root()
         && let Some(command) = graph.command(command_id)
-        && let CommandKind::Action { site, .. } = &command.kind
     {
-        reachable.site_builders.insert(site.0);
+        match &command.kind {
+            CommandKind::Action { site, .. } => {
+                reachable.site_builders.insert(site.0);
+            }
+            CommandKind::Dml(
+                DmlCommand::Delete { site, .. }
+                | DmlCommand::Update { site, .. }
+                | DmlCommand::Merge { site, .. },
+            ) => {
+                reachable.site_builders.insert(site.0);
+            }
+            _ => {}
+        }
     }
     for (i, is_reachable) in graph.reachable_expressions().into_iter().enumerate() {
         if !is_reachable {

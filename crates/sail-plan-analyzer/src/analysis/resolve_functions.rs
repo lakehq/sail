@@ -164,8 +164,8 @@ pub struct BoundFunctionEntry {
     pub binding: ExternalFunctionBinding,
 }
 
-/// Returns `true` if any reachable expression in `graph` still contains a pending `FunctionCall`.
-pub fn has_any_pending_function(graph: &PlanGraph) -> bool {
+/// Returns the origin of the first reachable pending `FunctionCall` if any remains unresolved.
+pub fn first_pending_function_origin(graph: &PlanGraph) -> Option<Origin> {
     let reachable_exprs = graph.reachable_expressions();
     let expressions = graph.expressions();
     let mut i = 0usize;
@@ -175,11 +175,351 @@ pub fn has_any_pending_function(graph: &PlanGraph) -> bool {
             && let ExpressionKind::FunctionCall(call) = &expressions[i].kind
             && call.function.is_pending()
         {
-            return true;
+            return Some(expressions[i].origin);
         }
         i += 1;
     }
-    false
+    None
+}
+
+/// Returns `true` if any reachable expression in `graph` still contains a pending `FunctionCall`.
+pub fn has_any_pending_function(graph: &PlanGraph) -> bool {
+    first_pending_function_origin(graph).is_some()
+}
+
+/// Dependency-ordered local work queue for expression-level function binding chains.
+/// Tracks direct expression consumers of pending calls so binding a leaf call wakes its parent
+/// calls locally in O(1) without rescanning the graph or re-running global type propagation.
+pub struct FunctionBindingQueue {
+    expr_count: usize,
+    parent_calls: Vec<Vec<ExpressionId>>,
+    unmet_deps: Vec<u32>,
+    is_pending_call: Vec<bool>,
+    is_window_expr: Vec<bool>,
+    is_generator_expr: Vec<bool>,
+    ready_queue: Vec<ExpressionId>,
+    remaining_pending: usize,
+}
+
+impl FunctionBindingQueue {
+    /// Builds a fresh dependency queue from `graph` by indexing reachable pending calls whose
+    /// enclosing relations are not blocked by upstream pending relations.
+    pub fn build(graph: &PlanGraph) -> PlanResult<Self> {
+        if !graph.is_valid_storage() {
+            return Err(PlanError::InvalidStorage {
+                origin: Origin::none(),
+            });
+        }
+        let expr_count = graph.expressions().len();
+        let is_window_expr = build_window_expr_flags(graph);
+        let is_generator_expr = build_generator_expr_flags(graph);
+
+        let reachable_rels = graph.reachable_relations();
+        let relations = graph.relations();
+        let mut rel_has_pending = vec![false; relations.len()];
+        let mut rel_blocked = vec![false; relations.len()];
+        let mut state = QueueIndexState {
+            visited: vec![false; expr_count],
+            parent_calls: vec![Vec::new(); expr_count],
+            unmet_deps: vec![0u32; expr_count],
+            is_pending_call: vec![false; expr_count],
+            ready_queue: Vec::new(),
+            remaining_pending: 0,
+        };
+
+        let mut i = 0usize;
+        while i < relations.len() {
+            index_relation_step(
+                graph,
+                i,
+                reachable_rels.as_slice(),
+                &mut rel_has_pending,
+                &mut rel_blocked,
+                &mut state,
+            );
+            i += 1;
+        }
+        if let PlanRoot::Command(cmd_id) = graph.root()
+            && let Some(cmd) = graph.command(cmd_id)
+        {
+            let mut inputs = Vec::new();
+            cmd.push_input_relations(&mut inputs);
+            let mut cmd_blocked = false;
+            for input in inputs {
+                let idx = input.0 as usize;
+                if idx < rel_has_pending.len() && (rel_has_pending[idx] || rel_blocked[idx]) {
+                    cmd_blocked = true;
+                }
+            }
+            if !cmd_blocked {
+                let mut exprs = Vec::new();
+                cmd.push_expressions(&mut exprs);
+                if !exprs.is_empty()
+                    && !any_expr_stack_subquery_blocked(
+                        graph,
+                        exprs.clone(),
+                        &rel_has_pending,
+                        &rel_blocked,
+                    )
+                {
+                    index_pending_expr_stack(graph, exprs, &mut state);
+                }
+            }
+        }
+
+        Ok(Self {
+            expr_count,
+            parent_calls: state.parent_calls,
+            unmet_deps: state.unmet_deps,
+            is_pending_call: state.is_pending_call,
+            is_window_expr,
+            is_generator_expr,
+            ready_queue: state.ready_queue,
+            remaining_pending: state.remaining_pending,
+        })
+    }
+
+    pub fn is_window(&self, id: ExpressionId) -> bool {
+        let idx = id.0 as usize;
+        idx < self.is_window_expr.len() && self.is_window_expr[idx]
+    }
+
+    pub fn is_generator(&self, id: ExpressionId) -> bool {
+        let idx = id.0 as usize;
+        idx < self.is_generator_expr.len() && self.is_generator_expr[idx]
+    }
+
+    pub fn remaining_pending(&self) -> usize {
+        self.remaining_pending
+    }
+
+    /// Drains all currently ready pending calls from the local queue.
+    pub fn take_ready_items(&mut self, graph: &PlanGraph) -> Vec<PendingFunctionItem> {
+        let mut items = Vec::with_capacity(self.ready_queue.len());
+        let mut i = 0usize;
+        while i < self.ready_queue.len() {
+            let id = self.ready_queue[i];
+            if let Some(expr) = graph.expression(id)
+                && let Some(item) = pending_function_from_expression(graph, id, expr)
+            {
+                items.push(item);
+            }
+            i += 1;
+        }
+        self.ready_queue.clear();
+        items
+    }
+
+    /// Records completion of `bound_ids` and wakes any direct parent calls whose last unmet
+    /// dependency just became ready. Returns `true` if local propagation produced at least one
+    /// ready call without needing a full-graph propagation pass.
+    pub fn wake_after_bound(&mut self, graph: &PlanGraph, bound_ids: &[ExpressionId]) -> bool {
+        if graph.expressions().len() != self.expr_count {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < bound_ids.len() {
+            let id = bound_ids[i];
+            let idx = id.0 as usize;
+            if idx < self.is_pending_call.len() && self.is_pending_call[idx] {
+                self.is_pending_call[idx] = false;
+                self.remaining_pending = self.remaining_pending.saturating_sub(1);
+            }
+            if idx < self.parent_calls.len() {
+                let mut p = 0usize;
+                while p < self.parent_calls[idx].len() {
+                    let parent = self.parent_calls[idx][p];
+                    let p_idx = parent.0 as usize;
+                    if p_idx < self.unmet_deps.len() && self.unmet_deps[p_idx] > 0 {
+                        self.unmet_deps[p_idx] -= 1;
+                        if self.unmet_deps[p_idx] == 0
+                            && self.is_pending_call[p_idx]
+                            && let Some(p_expr) = graph.expression(parent)
+                            && pending_function_from_expression(graph, parent, p_expr).is_some()
+                        {
+                            self.ready_queue.push(parent);
+                        }
+                    }
+                    p += 1;
+                }
+            }
+            i += 1;
+        }
+        !self.ready_queue.is_empty()
+    }
+}
+
+fn build_window_expr_flags(graph: &PlanGraph) -> Vec<bool> {
+    let mut flags = vec![false; graph.expressions().len()];
+    for expr in graph.expressions() {
+        if let ExpressionKind::Window(win) = &expr.kind {
+            let idx = win.function.0 as usize;
+            if idx < flags.len() {
+                flags[idx] = true;
+            }
+        }
+    }
+    flags
+}
+
+fn build_generator_expr_flags(graph: &PlanGraph) -> Vec<bool> {
+    let mut flags = vec![false; graph.expressions().len()];
+    for rel in graph.relations() {
+        if let sail_plan_core::graph::RelationKind::Generate(gen_node) = &rel.kind {
+            let idx = gen_node.generator.0 as usize;
+            if idx < flags.len() {
+                flags[idx] = true;
+            }
+        }
+    }
+    flags
+}
+
+struct QueueIndexState {
+    visited: Vec<bool>,
+    parent_calls: Vec<Vec<ExpressionId>>,
+    unmet_deps: Vec<u32>,
+    is_pending_call: Vec<bool>,
+    ready_queue: Vec<ExpressionId>,
+    remaining_pending: usize,
+}
+
+fn index_relation_step(
+    graph: &PlanGraph,
+    i: usize,
+    reachable_rels: &[bool],
+    rel_has_pending: &mut Vec<bool>,
+    rel_blocked: &mut Vec<bool>,
+    state: &mut QueueIndexState,
+) {
+    if i >= reachable_rels.len() || !reachable_rels[i] {
+        return;
+    }
+    let Some(rel) = graph.relation(sail_plan_core::graph::RelationId(i as u32)) else {
+        return;
+    };
+    let kind = &rel.kind;
+    let blocked = any_child_blocked(
+        graph,
+        kind,
+        rel_has_pending.as_slice(),
+        rel_blocked.as_slice(),
+    );
+    rel_blocked[i] = blocked;
+    if !blocked {
+        let has_any = relation_has_pending_function(graph, kind);
+        rel_has_pending[i] = has_any;
+        if has_any {
+            let mut stack = Vec::new();
+            kind.push_root_expressions(&mut stack);
+            index_pending_expr_stack(graph, stack, state);
+        }
+    }
+}
+
+fn index_pending_expr_stack(
+    graph: &PlanGraph,
+    mut stack: Vec<ExpressionId>,
+    state: &mut QueueIndexState,
+) {
+    while let Some(id) = stack.pop() {
+        index_one_pending_expr(graph, id, &mut stack, state);
+    }
+}
+
+fn register_one_pending_call(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    idx: usize,
+    state: &mut QueueIndexState,
+) {
+    let Some(expr) = graph.expression(id) else {
+        return;
+    };
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return;
+    };
+    if !call.function.is_pending() {
+        return;
+    }
+    state.is_pending_call[idx] = true;
+    state.remaining_pending += 1;
+    let unmet = register_call_prerequisites(graph, id, call, &mut state.parent_calls);
+    state.unmet_deps[idx] = unmet;
+    if unmet == 0 {
+        state.ready_queue.push(id);
+    }
+}
+
+fn index_one_pending_expr(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    stack: &mut Vec<ExpressionId>,
+    state: &mut QueueIndexState,
+) {
+    let idx = id.0 as usize;
+    if idx >= state.visited.len() || state.visited[idx] {
+        return;
+    }
+    state.visited[idx] = true;
+    if let Some(expr) = graph.expression(id) {
+        expr.push_children(stack);
+    }
+    register_one_pending_call(graph, id, idx, state);
+}
+
+#[expect(clippy::ptr_arg)]
+fn register_call_prerequisites(
+    graph: &PlanGraph,
+    call_id: ExpressionId,
+    call: &sail_plan_core::graph::FunctionCall,
+    parent_calls: &mut Vec<Vec<ExpressionId>>,
+) -> u32 {
+    let mut unmet = 0u32;
+    let mut i = 0usize;
+    while i < call.arguments.len() {
+        let arg_id = call.arguments[i].expression;
+        if !is_prereq_ready(graph, arg_id, true) {
+            unmet += 1;
+            let a_idx = arg_id.0 as usize;
+            if a_idx < parent_calls.len() {
+                parent_calls[a_idx].push(call_id);
+            }
+        }
+        i += 1;
+    }
+    let mut o = 0usize;
+    while o < call.order_by.len() {
+        let ord_id = call.order_by[o].expression;
+        if !is_prereq_ready(graph, ord_id, false) {
+            unmet += 1;
+            let o_idx = ord_id.0 as usize;
+            if o_idx < parent_calls.len() {
+                parent_calls[o_idx].push(call_id);
+            }
+        }
+        o += 1;
+    }
+    if let Some(filter_id) = call.filter
+        && !is_prereq_ready(graph, filter_id, false)
+    {
+        unmet += 1;
+        let f_idx = filter_id.0 as usize;
+        if f_idx < parent_calls.len() {
+            parent_calls[f_idx].push(call_id);
+        }
+    }
+    unmet
+}
+
+fn is_prereq_ready(graph: &PlanGraph, expr_id: ExpressionId, allow_wildcard: bool) -> bool {
+    let Some(expr) = graph.expression(expr_id) else {
+        return false;
+    };
+    if allow_wildcard && matches!(expr.kind, ExpressionKind::Wildcard { .. }) {
+        return true;
+    }
+    expr.field.is_ready()
 }
 
 /// Collects reachable pending function calls whose argument fields are ready for binding,
@@ -425,7 +765,7 @@ fn pending_function_from_expression(
     let Deferred::Pending(syntax) = &call.function else {
         return None;
     };
-    if !are_call_argument_types_ready(graph, call.arguments.as_slice()) {
+    if !are_call_prerequisites_ready(graph, call) {
         return None;
     }
     Some(PendingFunctionItem {
@@ -440,19 +780,31 @@ fn pending_function_from_expression(
     })
 }
 
-fn are_call_argument_types_ready(graph: &PlanGraph, arguments: &[CallArgument]) -> bool {
-    for arg in arguments {
-        let Some(expr) = graph.expression(arg.expression) else {
-            return false;
-        };
-        if matches!(expr.kind, ExpressionKind::Wildcard { .. }) {
-            continue;
+fn are_call_prerequisites_ready(
+    graph: &PlanGraph,
+    call: &sail_plan_core::graph::FunctionCall,
+) -> bool {
+    let mut ready = true;
+    let mut i = 0usize;
+    while i < call.arguments.len() {
+        if !is_prereq_ready(graph, call.arguments[i].expression, true) {
+            ready = false;
         }
-        if !expr.field.is_ready() {
-            return false;
-        }
+        i += 1;
     }
-    true
+    let mut o = 0usize;
+    while o < call.order_by.len() {
+        if !is_prereq_ready(graph, call.order_by[o].expression, false) {
+            ready = false;
+        }
+        o += 1;
+    }
+    if let Some(filter_id) = call.filter
+        && !is_prereq_ready(graph, filter_id, false)
+    {
+        ready = false;
+    }
+    ready
 }
 
 /// Imports validated function contract bindings into a `PlanGraph`.
@@ -545,6 +897,7 @@ fn import_bound_function(
             return_field,
             symbol_map.as_slice(),
             type_map.as_slice(),
+            replacements,
         ),
     }
 }
@@ -577,6 +930,13 @@ fn import_expanded_fragment(
         default_name,
         origin,
     )?;
+    let combined_props = combine_call_properties(
+        graph,
+        entry.binding.properties,
+        coerced_args.as_slice(),
+        call.order_by.as_slice(),
+        call.filter,
+    );
     let arg_ids = collect_call_arg_expr_ids(coerced_args.as_slice());
     let roots = graph.import_expression_fragment(expansion, arg_ids.as_slice(), Some(origin))?;
     if roots.len() != 1 {
@@ -585,7 +945,7 @@ fn import_expanded_fragment(
     let root = roots[0];
     if let Some(expr) = graph.expression_mut(root) {
         expr.field = Deferred::Ready(return_field);
-        expr.properties = Deferred::Ready(entry.binding.properties);
+        expr.properties = Deferred::Ready(combined_props);
     }
     Ok(root)
 }
@@ -612,11 +972,12 @@ fn import_folded_literal(
 fn import_bound_call(
     graph: &mut PlanGraph,
     entry: &BoundFunctionEntry,
-    call: FunctionCall,
+    mut call: FunctionCall,
     origin: Origin,
     return_field: Field,
     symbol_map: &[SymbolId],
     type_map: &[DataTypeId],
+    replacements: &mut Vec<(ExpressionId, ExpressionId)>,
 ) -> PlanResult<()> {
     let binding = &entry.binding;
     let key_name = require_mapped_symbol(binding.key_name, symbol_map)?;
@@ -644,16 +1005,98 @@ fn import_bound_call(
         default_name,
         origin,
     )?;
-
-    apply_bound_call_to_expr(
+    let any_coerced = arguments_changed(call.arguments.as_slice(), new_arguments.as_slice());
+    let combined_props = combine_call_properties(
         graph,
-        entry.expression,
-        function_id,
-        new_arguments,
-        return_field,
         binding.properties,
+        new_arguments.as_slice(),
+        call.order_by.as_slice(),
+        call.filter,
     );
+
+    if any_coerced {
+        copy_pending_call_modifiers(&mut call);
+        call.function = Deferred::Ready(function_id);
+        call.arguments = new_arguments;
+        let replacement = graph.add_expression(Expression {
+            kind: ExpressionKind::FunctionCall(call),
+            field: Deferred::Ready(return_field),
+            properties: Deferred::Ready(combined_props),
+            origin,
+        })?;
+        replacements.push((entry.expression, replacement));
+    } else {
+        apply_bound_call_to_expr(
+            graph,
+            entry.expression,
+            function_id,
+            new_arguments,
+            return_field,
+            combined_props,
+        );
+    }
     Ok(())
+}
+
+fn arguments_changed(before: &[CallArgument], after: &[CallArgument]) -> bool {
+    if before.len() != after.len() {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < before.len() {
+        if before[i].expression != after[i].expression {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn combine_call_properties(
+    graph: &PlanGraph,
+    base: ExpressionProperties,
+    arguments: &[CallArgument],
+    order_by: &[sail_plan_core::graph::SortOrderExpr],
+    filter: Option<ExpressionId>,
+) -> ExpressionProperties {
+    let mut volatile = base.volatile;
+    let mut fallible = base.fallible;
+    let mut constant = base.constant && !base.volatile;
+    let mut i = 0usize;
+    while i < arguments.len() {
+        if let Some(expr) = graph.expression(arguments[i].expression)
+            && let Deferred::Ready(p) = expr.properties
+        {
+            volatile = volatile || p.volatile;
+            fallible = fallible || p.fallible;
+            constant = constant && p.constant;
+        }
+        i += 1;
+    }
+    let mut o = 0usize;
+    while o < order_by.len() {
+        if let Some(expr) = graph.expression(order_by[o].expression)
+            && let Deferred::Ready(p) = expr.properties
+        {
+            volatile = volatile || p.volatile;
+            fallible = fallible || p.fallible;
+            constant = constant && p.constant;
+        }
+        o += 1;
+    }
+    if let Some(f_id) = filter
+        && let Some(expr) = graph.expression(f_id)
+        && let Deferred::Ready(p) = expr.properties
+    {
+        volatile = volatile || p.volatile;
+        fallible = fallible || p.fallible;
+        constant = constant && p.constant;
+    }
+    ExpressionProperties {
+        volatile,
+        fallible,
+        constant: constant && !volatile,
+    }
 }
 
 fn copy_pending_call_modifiers(call_mut: &mut FunctionCall) {
@@ -759,7 +1202,9 @@ fn coerce_single_call_argument(
     }
     let (child_field, child_props) =
         graph.require_expression_field_and_properties(expr_id, origin)?;
+    let child_name = child_field.name;
     let child_nullable = child_field.nullable;
+    let _ = default_name;
     graph.add_expression(Expression {
         kind: ExpressionKind::Cast(CastExpression {
             expression: expr_id,
@@ -768,7 +1213,7 @@ fn coerce_single_call_argument(
             is_try: false,
         }),
         field: Deferred::Ready(Field {
-            name: default_name,
+            name: child_name,
             data_type: target_type,
             nullable: child_nullable,
             metadata: Metadata::empty(),

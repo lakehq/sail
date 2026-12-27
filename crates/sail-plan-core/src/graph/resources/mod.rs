@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::data_type::{Field, Schema};
+use crate::graph::expression::GeneratorOutputShape;
 use crate::graph::id::{DataTypeId, FunctionId, SnapshotId, SourceId, SymbolId};
 use crate::graph::origin::Origin;
 use crate::graph::value::TypedValue;
@@ -92,6 +93,7 @@ pub struct FunctionOptions {
     pub deterministic: bool,
     pub strict: bool,
     pub fallible: bool,
+    pub generator_shape: GeneratorOutputShape,
 }
 
 impl FunctionOptions {
@@ -100,6 +102,7 @@ impl FunctionOptions {
             deterministic: true,
             strict: true,
             fallible: false,
+            generator_shape: GeneratorOutputShape::None,
         }
     }
 }

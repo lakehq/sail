@@ -20,6 +20,7 @@ use crate::context::FunctionContext;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
 use crate::kernel::{AggregatePlan, BoundExpr, WindowPlan, binary, call_udf, cast, lit};
 
+#[derive(Clone, Copy)]
 pub(crate) struct FunctionContextInput<'a> {
     pub argument_display_names: &'a [String],
     pub plan_config: &'a Arc<FunctionContext>,

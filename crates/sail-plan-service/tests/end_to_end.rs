@@ -969,9 +969,10 @@ async fn test_rust_alias_discovery_public_listing_and_system_namespace_isolation
         &session.state(),
     )
     .await?;
-    let batches: Vec<RecordBatch> = execute_stream(exec, session.task_ctx())?
-        .try_collect()
-        .await?;
+    let batches: Vec<RecordBatch> =
+        datafusion::physical_plan::execute_stream(exec, session.task_ctx())?
+            .try_collect()
+            .await?;
     let total = batches[0]
         .column(0)
         .as_any()
@@ -1027,7 +1028,6 @@ async fn test_rust_alias_discovery_public_listing_and_system_namespace_isolation
 async fn test_portable_expansion_metadata_and_safe_explain()
 -> Result<(), Box<dyn std::error::Error>> {
     use arrow::array::BooleanArray;
-    use datafusion::physical_plan::execute_stream;
     use datafusion_expr::ScalarUDF;
     use sail_plan_backend::datafusion::build_execution_plan;
     use sail_plan_core::graph::{BinaryOperator, ExpressionKind, UnaryOperator};
@@ -1098,9 +1098,10 @@ async fn test_portable_expansion_metadata_and_safe_explain()
         &session.state(),
     )
     .await?;
-    let batches: Vec<RecordBatch> = execute_stream(exec, session.task_ctx())?
-        .try_collect()
-        .await?;
+    let batches: Vec<RecordBatch> =
+        datafusion::physical_plan::execute_stream(exec, session.task_ctx())?
+            .try_collect()
+            .await?;
     let n1 = batches[0]
         .column(0)
         .as_any()
@@ -1837,25 +1838,28 @@ async fn generated_coalesce_ignores_user_registration() -> Result<(), Box<dyn st
     let catalog = session.extension::<CatalogManager>()?;
     catalog.register_function(ScalarUDF::from(SentinelCoalesceUdf::new()))?;
 
+    let collect_i32 = |batches: &[RecordBatch]| -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+        let mut out = Vec::new();
+        for b in batches {
+            let arr = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or("expected int32 array")?;
+            for v in arr.iter() {
+                out.push(v.ok_or("expected non-null int32")?);
+            }
+        }
+        Ok(out)
+    };
+
     // 1. Control: a direct user call to `coalesce` must invoke the registered sentinel UDF.
     let direct_plan = parse_sql("SELECT coalesce(1, 2) AS v")?;
     let direct_batches = execute_plan(&session, &config, Arc::clone(&kernels), &direct_plan)
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let direct_vals: Vec<i32> = direct_batches
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("int32")
-                .iter()
-                .map(|v| v.expect("non-null"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(direct_vals, vec![999]);
+    assert_eq!(collect_i32(&direct_batches)?, vec![999]);
 
     // 2. Full outer USING join generates internal `coalesce` and must return keys 1 and 2.
     let join_plan = parse_sql(
@@ -1865,19 +1869,7 @@ async fn generated_coalesce_ignores_user_registration() -> Result<(), Box<dyn st
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let join_keys: Vec<i32> = join_batches
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("int32")
-                .iter()
-                .map(|v| v.expect("non-null"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(join_keys, vec![1, 2]);
+    assert_eq!(collect_i32(&join_batches)?, vec![1, 2]);
 
     // 3. `FillNa` generates internal `coalesce` and must fill NULL with 7, not 999.
     let input_query = spec::QueryPlan::new(spec::QueryNode::Values(vec![
@@ -1897,19 +1889,7 @@ async fn generated_coalesce_ignores_user_registration() -> Result<(), Box<dyn st
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let filled_vals: Vec<i32> = fill_batches
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("int32")
-                .iter()
-                .map(|v| v.expect("non-null"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(filled_vals, vec![1, 7]);
+    assert_eq!(collect_i32(&fill_batches)?, vec![1, 7]);
 
     // 4. Qualified built-in generator and `range` honor namespace policy, and unknown qualifiers fail.
     let explode_plan = parse_sql("SELECT * FROM system.builtin.explode(array(10, 20))")?;
@@ -1917,19 +1897,7 @@ async fn generated_coalesce_ignores_user_registration() -> Result<(), Box<dyn st
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let exploded: Vec<i32> = explode_batches
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("int32")
-                .iter()
-                .map(|v| v.expect("non-null"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(exploded, vec![10, 20]);
+    assert_eq!(collect_i32(&explode_batches)?, vec![10, 20]);
 
     let unknown_qual = parse_sql("SELECT * FROM unknown_ns.explode(array(10, 20))")?;
     assert!(
@@ -1944,18 +1912,17 @@ async fn generated_coalesce_ignores_user_registration() -> Result<(), Box<dyn st
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    let ranged: Vec<i64> = range_batches
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::Int64Array>()
-                .expect("int64")
-                .iter()
-                .map(|v| v.expect("non-null"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut ranged = Vec::new();
+    for b in &range_batches {
+        let arr = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("expected int64 array")?;
+        for v in arr.iter() {
+            ranged.push(v.ok_or("expected non-null int64")?);
+        }
+    }
     assert_eq!(ranged, vec![0, 1, 2]);
 
     Ok(())
@@ -1979,22 +1946,24 @@ async fn deep_nested_container_type_widening_and_incompatibility()
     let (analyzed5, _) = analyze_spec(&session, &config, Arc::clone(&kernels), &plan5).await?;
     let graph5 = analyzed5.graph();
     let sail_plan_core::graph::PlanRoot::Relation(root5) = graph5.root() else {
-        panic!("expected relation root");
+        return Err("expected relation root".into());
     };
-    let schema5 = graph5.relation_schema(root5).expect("ready schema");
+    let schema5 = graph5.relation_schema(root5).ok_or("ready schema")?;
     let mut dt = graph5
         .data_type(schema5.attributes[0].field.data_type)
-        .expect("list");
+        .ok_or("list")?;
     // Unwrap List -> Struct('a') -> Map -> List -> Struct('v') -> Int64.
-    let list1 = dt.as_list_item().expect("level 1 list");
-    dt = graph5.data_type(list1.data_type).expect("level 2 struct");
-    let struct1 = dt.as_struct_fields().expect("level 2 struct");
-    dt = graph5.data_type(struct1[0].data_type).expect("level 3 map");
-    let (_, _, map_val, _) = dt.as_map().expect("level 3 map");
-    dt = graph5.data_type(map_val.data_type).expect("level 4 list");
-    let list2 = dt.as_list_item().expect("level 4 list");
-    dt = graph5.data_type(list2.data_type).expect("level 5 struct");
-    let struct2 = dt.as_struct_fields().expect("level 5 struct");
+    let list1 = dt.as_list_item().ok_or("level 1 list")?;
+    dt = graph5.data_type(list1.data_type).ok_or("level 2 struct")?;
+    let struct1 = dt.as_struct_fields().ok_or("level 2 struct")?;
+    dt = graph5
+        .data_type(struct1[0].data_type)
+        .ok_or("level 3 map")?;
+    let (_, _, map_val, _) = dt.as_map().ok_or("level 3 map")?;
+    dt = graph5.data_type(map_val.data_type).ok_or("level 4 list")?;
+    let list2 = dt.as_list_item().ok_or("level 4 list")?;
+    dt = graph5.data_type(list2.data_type).ok_or("level 5 struct")?;
+    let struct2 = dt.as_struct_fields().ok_or("level 5 struct")?;
     assert_eq!(
         graph5.data_type(struct2[0].data_type),
         Some(&sail_plan_core::graph::DataType::Int64),
@@ -2011,17 +1980,17 @@ async fn deep_nested_container_type_widening_and_incompatibility()
     let (analyzed8, _) = analyze_spec(&session, &config, Arc::clone(&kernels), &plan8).await?;
     let graph8 = analyzed8.graph();
     let sail_plan_core::graph::PlanRoot::Relation(root8) = graph8.root() else {
-        panic!("expected relation root");
+        return Err("expected relation root".into());
     };
-    let mut cur_dt_id = graph8.relation_schema(root8).expect("schema").attributes[0]
+    let mut cur_dt_id = graph8.relation_schema(root8).ok_or("schema")?.attributes[0]
         .field
         .data_type;
     for _ in 0..8 {
         let item = graph8
             .data_type(cur_dt_id)
-            .expect("dt")
+            .ok_or("dt")?
             .as_list_item()
-            .expect("list");
+            .ok_or("list")?;
         cur_dt_id = item.data_type;
     }
     assert_eq!(
@@ -2054,6 +2023,878 @@ async fn deep_nested_container_type_widening_and_incompatibility()
             .await
             .is_err(),
         "incompatible nested container leaves must be rejected"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn lease_provenance_and_primitive_version_checks_reject_tampering()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use sail_catalog::manager::CatalogManager;
+    use sail_common_datafusion::extension::SessionExtensionAccessor;
+    use sail_plan_backend::datafusion::{build_execution_plan, compute_plan_output_schema};
+    use sail_plan_engine::schedule::PhysicalPlan;
+    use sail_plan_service::compile::{compile_spec, compile_spec_with_metrics};
+    use sail_plan_service::explain::explain_plan_with_metrics;
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ConstUdf {
+        val: i32,
+        signature: Signature,
+    }
+
+    impl ConstUdf {
+        fn new(val: i32) -> Self {
+            Self {
+                val,
+                signature: Signature::any(1, Volatility::Immutable),
+            }
+        }
+    }
+
+    impl ScalarUDFImpl for ConstUdf {
+        fn name(&self) -> &str {
+            "my_const_udf"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(
+            &self,
+            _arg_types: &[arrow_schema::DataType],
+        ) -> datafusion_common::Result<arrow_schema::DataType> {
+            Ok(arrow_schema::DataType::Int32)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion::logical_expr::ScalarFunctionArgs,
+        ) -> datafusion_common::Result<ColumnarValue> {
+            let arr: ArrayRef = Arc::new(Int32Array::from(vec![self.val; args.number_rows]));
+            Ok(ColumnarValue::Array(arr))
+        }
+    }
+
+    let s1 = create_test_context()?;
+    let s2 = create_test_context()?;
+    s1.extension::<CatalogManager>()?
+        .register_function(ScalarUDF::from(ConstUdf::new(11)))?;
+    s2.extension::<CatalogManager>()?
+        .register_function(ScalarUDF::from(ConstUdf::new(22)))?;
+
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+    let plan = parse_sql("SELECT my_const_udf(1) AS v")?;
+
+    let compiled1 = compile_spec(&s1, &config, Arc::clone(&kernels), &plan).await?;
+    let compiled2 = compile_spec(&s2, &config, Arc::clone(&kernels), &plan).await?;
+    assert!(compiled1.lease().bound_function_count() > 0);
+    assert!(compiled2.lease().bound_function_count() > 0);
+
+    // 1. Pairing compiled1's PhysicalPlan with compiled2's ExecutionLease must fail provenance.
+    let err = compute_plan_output_schema(&compiled1.plan, compiled2.lease());
+    assert!(
+        err.is_err(),
+        "swapped execution lease must be rejected by output schema computation"
+    );
+    let build_err = build_execution_plan(
+        &compiled1.plan,
+        compiled2.lease(),
+        compiled1.kernels(),
+        &s1.state(),
+    )
+    .await;
+    assert!(
+        build_err.is_err(),
+        "swapped execution lease must be rejected by backend construction"
+    );
+
+    // 2. Tampering with a leased dynamic UDF's primitive version must be rejected.
+    let mut tampered_udf_graph = compiled1.plan.graph().clone();
+    tampered_udf_graph
+        .resources_mut()
+        .functions
+        .iter_mut()
+        .for_each(|f| f.primitive.version = 999);
+    let tampered_udf_plan =
+        PhysicalPlan::try_from_imported_graph(tampered_udf_graph).map_err(|e| format!("{e:?}"))?;
+    let udf_ver_err = build_execution_plan(
+        &tampered_udf_plan,
+        compiled1.lease(),
+        compiled1.kernels(),
+        &s1.state(),
+    )
+    .await;
+    assert!(
+        udf_ver_err.is_err(),
+        "tampered leased UDF primitive version must be rejected"
+    );
+
+    // 3. Tampering with a `grouping_id` aggregate's primitive version must be rejected.
+    let grouping_sql = parse_sql(
+        "SELECT a, grouping_id(a) AS gid FROM VALUES (1), (2) AS t(a) GROUP BY GROUPING SETS ((a), ())",
+    )?;
+    let compiled_grp = compile_spec(&s1, &config, Arc::clone(&kernels), &grouping_sql).await?;
+    let mut tampered_grp_graph = compiled_grp.plan.graph().clone();
+    tampered_grp_graph
+        .resources_mut()
+        .functions
+        .iter_mut()
+        .for_each(|f| f.primitive.version = 999);
+    let tampered_grp_plan =
+        PhysicalPlan::try_from_imported_graph(tampered_grp_graph).map_err(|e| format!("{e:?}"))?;
+    let grp_ver_err = build_execution_plan(
+        &tampered_grp_plan,
+        compiled_grp.lease(),
+        compiled_grp.kernels(),
+        &s1.state(),
+    )
+    .await;
+    assert!(
+        grp_ver_err.is_err(),
+        "tampered grouping_id primitive version must be rejected"
+    );
+
+    // 4. Pivot EXPLAIN VERBOSE must observe nonzero child scope, BindColumns, and child metrics.
+    let pivot_sql = parse_sql(
+        "SELECT * FROM (SELECT k, v FROM VALUES ('a', 1), ('b', 2) AS t(k, v)) \
+         PIVOT (sum(v) FOR k IN ('a', 'b'))",
+    )?;
+    let (_base_compiled, base_metrics) =
+        compile_spec_with_metrics(&s1, &config, Arc::clone(&kernels), &pivot_sql).await?;
+    let (verbose_out, verbose_metrics) = explain_plan_with_metrics(
+        &s1,
+        &config,
+        Arc::clone(&kernels),
+        &pivot_sql,
+        spec::ExplainMode::Verbose,
+    )
+    .await?;
+    assert_eq!(base_metrics, verbose_metrics);
+    assert!(base_metrics.pivot_requests > 0);
+    assert!(base_metrics.function_bind_requests > 0);
+    assert!(
+        verbose_out.contains("-- ImportResolvedPivots (scope=1)"),
+        "expected nonzero child scope on ImportResolvedPivots in EXPLAIN VERBOSE:\n{verbose_out}"
+    );
+    assert!(
+        verbose_out.contains("-- BindColumns (scope=0)"),
+        "expected BindColumns step in EXPLAIN VERBOSE:\n{verbose_out}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_discovery_survives_reregistration_during_suspension_and_aliases_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use sail_catalog::manager::CatalogManager;
+    use sail_common_datafusion::extension::SessionExtensionAccessor;
+    use sail_plan_engine::runtime::{RequestPayload, Response, ResponsePayload};
+    use sail_plan_engine::schedule::{
+        PlanningOutput, PlanningProgress, ScheduleMode, resume, start,
+    };
+    use sail_plan_service::migration::translate_plan_for_operation;
+    use sail_plan_service::operation::PlanningOperation;
+    use sail_plan_service::services::{bind_function_request, discover_function_request};
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TaggedUdf {
+        val: i32,
+        signature: Signature,
+    }
+
+    impl TaggedUdf {
+        fn new(val: i32) -> Self {
+            Self {
+                val,
+                signature: Signature::any(1, Volatility::Immutable),
+            }
+        }
+    }
+
+    impl ScalarUDFImpl for TaggedUdf {
+        fn name(&self) -> &str {
+            "hot_swap_udf"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(
+            &self,
+            _arg_types: &[arrow_schema::DataType],
+        ) -> datafusion_common::Result<arrow_schema::DataType> {
+            Ok(arrow_schema::DataType::Int32)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion::logical_expr::ScalarFunctionArgs,
+        ) -> datafusion_common::Result<ColumnarValue> {
+            let arr: ArrayRef = Arc::new(Int32Array::from(vec![self.val; args.number_rows]));
+            Ok(ColumnarValue::Array(arr))
+        }
+    }
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let mut registry_kernels = FunctionPrimitiveRegistry::with_builtins();
+    registry_kernels.register_alias("custom_posexplode_alias", "posexplode", true)?;
+    registry_kernels.register_alias("custom_transform_alias", "transform", true)?;
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(registry_kernels);
+
+    // 1. Pin v1 at discovery, swap catalog registration to v2 during suspension, then finish bind.
+    let catalog = session.extension::<CatalogManager>()?;
+    catalog.register_function(ScalarUDF::from(TaggedUdf::new(101)))?;
+    let plan = parse_sql("SELECT hot_swap_udf(1) AS v")?;
+    let mut op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
+    let (graph, _origins) =
+        translate_plan_for_operation(&plan, op.plan_context(), &mut op.catalog_state)?;
+    let mut progress = start(ScheduleMode::Compile, graph);
+    let mut swapped = false;
+    let compiled_physical = loop {
+        match progress {
+            PlanningProgress::Suspended {
+                state, requests, ..
+            } => {
+                let mut responses = Vec::with_capacity(requests.len());
+                for req in requests {
+                    let payload = match &req.payload {
+                        RequestPayload::DiscoverFunction(dreq) => {
+                            let caps = discover_function_request(
+                                &op.context,
+                                op.kernels.as_ref(),
+                                &mut op.catalog_state,
+                                dreq,
+                            )?;
+                            assert!(caps.target_handle.is_some());
+                            // Mutate catalog registration AFTER discovery and BEFORE binding!
+                            if !swapped {
+                                catalog.register_function(ScalarUDF::from(TaggedUdf::new(202)))?;
+                                swapped = true;
+                            }
+                            ResponsePayload::FunctionDiscovered(caps)
+                        }
+                        RequestPayload::BindFunction(breq) => {
+                            let bound = bind_function_request(
+                                &op.context,
+                                &op.config,
+                                &op.eval_context,
+                                op.kernels.as_ref(),
+                                &op.catalog_state,
+                                &mut op.registry,
+                                req.scope.0,
+                                breq,
+                            )?;
+                            ResponsePayload::FunctionBound(bound)
+                        }
+                        other => return Err(format!("unexpected request: {other:?}").into()),
+                    };
+                    responses.push(Response {
+                        id: req.id,
+                        operation_id: req.operation_id,
+                        scope: req.scope,
+                        kind: req.kind,
+                        payload,
+                    });
+                }
+                progress = resume(state, responses);
+            }
+            PlanningProgress::Complete(PlanningOutput::Physical(physical)) => break physical,
+            PlanningProgress::Failed(err) => return Err(format!("planning failed: {err:?}").into()),
+            _ => return Err("unexpected progress state".into()),
+        }
+    };
+    assert!(swapped);
+    let reachable =
+        sail_plan_service::compile::collect_reachable_resources(compiled_physical.graph())?;
+    let lease = op.registry.into_execution_lease(&reachable)?;
+    let exec = sail_plan_backend::datafusion::build_execution_plan(
+        &compiled_physical,
+        &lease,
+        op.kernels.as_ref(),
+        &session.state(),
+    )
+    .await?;
+    let batches: Vec<RecordBatch> =
+        datafusion::physical_plan::execute_stream(exec, session.task_ctx())?
+            .try_collect()
+            .await?;
+    let v1_val = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("int32")?
+        .value(0);
+    assert_eq!(
+        v1_val, 101,
+        "in-flight operation must keep the UDF pinned at discovery even after catalog swap"
+    );
+
+    // A fresh operation started after the swap must see v2 (202).
+    let fresh_batches = execute_plan(&session, &config, Arc::clone(&kernels), &plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let v2_val = fresh_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or("int32")?
+        .value(0);
+    assert_eq!(v2_val, 202, "new operation must observe replacement UDF");
+
+    // 2. Generator and higher-order aliases work via discovered typed facts without analyzer lists.
+    let gen_alias_plan = parse_sql("SELECT custom_posexplode_alias(array(10, 20))")?;
+    let gen_batches = execute_plan(&session, &config, Arc::clone(&kernels), &gen_alias_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(gen_batches[0].num_columns(), 2);
+    assert_eq!(gen_batches[0].num_rows(), 2);
+
+    let hof_alias_plan = parse_sql("SELECT custom_transform_alias(array(1, 2), x -> x + 10)")?;
+    let hof_batches = execute_plan(&session, &config, Arc::clone(&kernels), &hof_alias_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(hof_batches[0].num_rows(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordered_aggregate_prerequisites_and_deep_nested_lambdas()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::arrow::array::Float64Array;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Ordered aggregate whose ORDER BY expression contains a pending function call must wait
+    //    until `abs(v)` is bound before binding `percentile_cont`.
+    let pct_plan = parse_sql(
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(v)) AS p \
+         FROM VALUES (-10), (-20), (-30) AS t(v)",
+    )?;
+    let pct_batches = execute_plan(&session, &config, Arc::clone(&kernels), &pct_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let p_val = pct_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or("float64")?
+        .value(0);
+    assert!(
+        (p_val - 20.0).abs() < 1e-9,
+        "expected median 20.0, got {p_val}"
+    );
+
+    // 2. 4-level nested higher-order lambda inference (exceeds former fixed 3-pass limit).
+    let deep_lambda_plan = parse_sql(
+        "SELECT transform(array(array(array(array(1, 2)))), \
+         a -> transform(a, b -> transform(b, c -> transform(c, d -> d + 10)))) AS res",
+    )?;
+    let deep_batches = execute_plan(&session, &config, Arc::clone(&kernels), &deep_lambda_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(deep_batches[0].num_rows(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_coercions_child_volatility_constant_errors_and_bound_optimizer_steps()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_core::graph::{ExpressionKind, PlanRoot, RelationKind, SelectItem};
+    use sail_plan_service::compile::{
+        ExplainObservationOptions, analyze_spec, compile_spec_observed_with_operation,
+    };
+    use sail_plan_service::operation::PlanningOperation;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 1. Mixed numeric `coalesce(a, b)` materializes an explicit native `Cast` node in the
+    //    analyzed PlanGraph (instead of hiding coercion inside DataFusion kernel construction).
+    let coal_plan = parse_sql("SELECT coalesce(a, b) AS c FROM VALUES (1, 2.5D) AS t(a, b)")?;
+    let (analyzed_coal, _) =
+        analyze_spec(&session, &config, Arc::clone(&kernels), &coal_plan).await?;
+    let g_coal = analyzed_coal.graph();
+    let has_explicit_cast = g_coal
+        .expressions()
+        .iter()
+        .any(|e| matches!(e.kind, ExpressionKind::Cast(_)));
+    assert!(
+        has_explicit_cast,
+        "mixed-type coalesce must materialize an explicit Cast node in the analyzed PlanGraph"
+    );
+    let coal_batches = execute_plan(&session, &config, Arc::clone(&kernels), &coal_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let c_val = coal_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .ok_or("float64")?
+        .value(0);
+    assert!((c_val - 1.0).abs() < 1e-9);
+
+    // 2. Child volatility propagates through wrappers: `abs(rand())` must be volatile and
+    //    non-constant in the analyzed PlanGraph.
+    let volatile_plan = parse_sql("SELECT abs(rand()) AS r")?;
+    let (analyzed_vol, _) =
+        analyze_spec(&session, &config, Arc::clone(&kernels), &volatile_plan).await?;
+    let g_vol = analyzed_vol.graph();
+    let PlanRoot::Relation(vol_root) = g_vol.root() else {
+        return Err("expected relation root".into());
+    };
+    let RelationKind::Project(proj) = &g_vol.relation(vol_root).ok_or("proj")?.kind else {
+        return Err("expected project root".into());
+    };
+    let SelectItem::Expression { expression, .. } = proj.items[0] else {
+        return Err("expected expression item".into());
+    };
+    let props = g_vol
+        .expression(expression)
+        .ok_or("expr")?
+        .properties
+        .as_ready()
+        .ok_or("ready props")?;
+    assert!(
+        props.volatile,
+        "abs(rand()) must inherit volatile = true from child"
+    );
+    assert!(!props.constant, "abs(rand()) must have constant = false");
+
+    // 3. A failing ANSI cast inside a required explicit pivot value must propagate the actual
+    //    cast error rather than a generic failure message.
+    let ansi_config = ServicePlanConfig {
+        ansi_mode: true,
+        ..Default::default()
+    };
+    let bad_pivot = parse_sql(
+        "SELECT * FROM (SELECT k, v FROM VALUES (1, 10) AS t(k, v)) \
+         PIVOT (sum(v) FOR k IN (CAST('not_a_number' AS INT)))",
+    )?;
+    let err_msg = match analyze_spec(&session, &ansi_config, Arc::clone(&kernels), &bad_pivot).await
+    {
+        Ok(_) => return Err("invalid ANSI cast in explicit pivot value must fail".into()),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        !err_msg.contains("failed to evaluate pivot value expression"),
+        "expected original ANSI cast error instead of generic message, got: {err_msg}"
+    );
+
+    // 4. Observable optimizer steps for a correlated subquery must NEVER expose pending calls.
+    let corr_plan = parse_sql(
+        "SELECT a FROM VALUES (1), (2) AS t1(a) \
+         WHERE EXISTS (SELECT 1 FROM VALUES (1) AS t2(b) WHERE t2.b = t1.a)",
+    )?;
+    let op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
+    let mut saw_rewrite_subqueries = false;
+    let observed = compile_spec_observed_with_operation(
+        op,
+        &corr_plan,
+        ExplainObservationOptions {
+            capture_input: false,
+            capture_analyzed: true,
+            record_steps: true,
+        },
+        |graph| {
+            if sail_plan_analyzer::analysis::has_any_pending_function(graph) {
+                "PENDING".to_string()
+            } else {
+                "BOUND".to_string()
+            }
+        },
+    )
+    .await?;
+    let mut after_check_types = false;
+    for (step, status) in &observed.steps {
+        if step.rule == "CheckTypes" {
+            after_check_types = true;
+        }
+        if after_check_types {
+            assert_eq!(
+                status, "BOUND",
+                "observable optimizer step {} must never contain pending function calls",
+                step.rule
+            );
+        }
+        if step.rule == "RewriteSubqueries" {
+            saw_rewrite_subqueries = true;
+        }
+    }
+    assert!(saw_rewrite_subqueries);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_dml_commands_plan_and_execute_in_one_operation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Mutex;
+
+    use datafusion::physical_plan::empty::EmptyExec;
+    use sail_common_datafusion::lakesource::{
+        LakeSource, PhysicalDeleteRequest, PhysicalMergeRequest, PhysicalUpdateRequest,
+    };
+    use sail_plan_core::graph::{CommandKind, DmlCommand, PlanRoot, TaskPlacement};
+    use sail_plan_service::compile::analyze_spec;
+    use sail_plan_service::execute::build_physical_plan_with_placement;
+    use sail_plan_service::operation::PlanningOperation;
+
+    struct RecordingLakeSource {
+        name: String,
+        provider: Arc<dyn TableProvider>,
+        deletes: Arc<Mutex<Vec<PhysicalDeleteRequest>>>,
+        updates: Arc<Mutex<Vec<PhysicalUpdateRequest>>>,
+        merges: Arc<Mutex<Vec<PhysicalMergeRequest>>>,
+    }
+
+    #[async_trait]
+    impl DataSource for RecordingLakeSource {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn create_source(
+            &self,
+            _ctx: &dyn Session,
+            _info: SourceInfo,
+        ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+            Ok(provider_as_source(Arc::clone(&self.provider)))
+        }
+
+        fn as_lake_source(self: Arc<Self>) -> Option<Arc<dyn LakeSource>> {
+            Some(self)
+        }
+
+        async fn create_writer(
+            &self,
+            _ctx: &dyn Session,
+            _info: SinkInfo,
+        ) -> datafusion_common::Result<LogicalPlan> {
+            plan_err!("test lake source does not support create_writer")
+        }
+    }
+
+    #[async_trait]
+    impl LakeSource for RecordingLakeSource {
+        async fn plan_physical_delete(
+            &self,
+            _ctx: &dyn Session,
+            request: PhysicalDeleteRequest,
+        ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+            self.deletes
+                .lock()
+                .map_err(|_| datafusion_common::DataFusionError::Internal("lock".to_string()))?
+                .push(request);
+            Ok(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))))
+        }
+
+        async fn plan_physical_update(
+            &self,
+            _ctx: &dyn Session,
+            request: PhysicalUpdateRequest,
+        ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+            self.updates
+                .lock()
+                .map_err(|_| datafusion_common::DataFusionError::Internal("lock".to_string()))?
+                .push(request);
+            Ok(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))))
+        }
+
+        async fn plan_physical_merge(
+            &self,
+            _ctx: &dyn Session,
+            request: PhysicalMergeRequest,
+        ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+            self.merges
+                .lock()
+                .map_err(|_| datafusion_common::DataFusionError::Internal("lock".to_string()))?
+                .push(request);
+            Ok(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))))
+        }
+    }
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, true),
+    ]));
+    let target_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )?;
+    let source_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![2, 4])),
+            Arc::new(Int64Array::from(vec![200, 400])),
+        ],
+    )?;
+    let target_provider: Arc<dyn TableProvider> = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![target_batch]],
+    )?);
+    let source_provider: Arc<dyn TableProvider> = Arc::new(MemTable::try_new(
+        Arc::clone(&schema),
+        vec![vec![source_batch]],
+    )?);
+
+    let deletes = Arc::new(Mutex::new(Vec::new()));
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let merges = Arc::new(Mutex::new(Vec::new()));
+    let lake_source = Arc::new(RecordingLakeSource {
+        name: "test_lake".to_string(),
+        provider: Arc::clone(&target_provider),
+        deletes: Arc::clone(&deletes),
+        updates: Arc::clone(&updates),
+        merges: Arc::clone(&merges),
+    });
+    session
+        .extension::<DataSourceRegistry>()?
+        .register_data_source(lake_source)?;
+
+    let columns: Vec<CreateTableColumnOptions> = schema
+        .fields()
+        .iter()
+        .map(|f| CreateTableColumnOptions {
+            name: f.name().clone(),
+            data_type: f.data_type().clone(),
+            nullable: f.is_nullable(),
+            comment: None,
+            default: None,
+            generated_always_as: None,
+            identity: None,
+            metadata: Default::default(),
+        })
+        .collect();
+    session
+        .extension::<CatalogManager>()?
+        .create_table(
+            &["dml_target".to_string()],
+            CreateTableOptions {
+                columns,
+                comment: None,
+                constraints: Vec::new(),
+                location: Some("/tmp/test_dml_target".to_string()),
+                format: "test_lake".to_string(),
+                partition_by: Vec::new(),
+                sort_by: Vec::new(),
+                bucket_by: None,
+                cluster_by: None,
+                mode: CreateTableMode::Create,
+                properties: Vec::new(),
+                is_external: true,
+                is_write_precondition: false,
+            },
+        )
+        .await?;
+    register_catalog_table(&session, "dml_source", "test_dml_source", source_provider).await?;
+
+    // 1. Real SQL DELETE translates directly to native CommandKind::Dml(Delete) and executes.
+    let del_sql = parse_sql("DELETE FROM dml_target WHERE id > 1")?;
+    let del_op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
+    let del_op_id = del_op.eval_context.operation_id;
+    let del_compiled =
+        sail_plan_service::compile::compile_spec_with_operation(del_op, &del_sql).await?;
+    assert_eq!(del_compiled.graph().context().operation_id, del_op_id);
+    match del_compiled.graph().root() {
+        PlanRoot::Command(cmd_id) => {
+            let cmd = del_compiled.graph().command(cmd_id).ok_or("command")?;
+            assert!(
+                matches!(cmd.kind, CommandKind::Dml(DmlCommand::Delete { .. })),
+                "expected native DmlCommand::Delete root"
+            );
+            assert_eq!(cmd.placement.as_ready(), Some(&TaskPlacement::Worker));
+        }
+        other => return Err(format!("expected command root, got {other:?}").into()),
+    }
+    let del_built =
+        build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &del_sql)
+            .await?;
+    assert_eq!(del_built.placement, TaskPlacement::Worker);
+    {
+        let recorded = deletes.lock().map_err(|_| "lock")?;
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].condition.is_some());
+    }
+
+    // 2. Real SQL UPDATE with correlated subquery predicate uses native CommandKind::Dml(Update)
+    //    inside one enclosing PlanningOperation.
+    let upd_sql = parse_sql(
+        "UPDATE dml_target AS t SET val = val + 1 \
+         WHERE EXISTS (SELECT 1 FROM dml_source s WHERE s.id = t.id)",
+    )?;
+    let upd_op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
+    let upd_op_id = upd_op.eval_context.operation_id;
+    let upd_compiled =
+        sail_plan_service::compile::compile_spec_with_operation(upd_op, &upd_sql).await?;
+    assert_eq!(upd_compiled.graph().context().operation_id, upd_op_id);
+    match upd_compiled.graph().root() {
+        PlanRoot::Command(cmd_id) => {
+            let cmd = upd_compiled.graph().command(cmd_id).ok_or("command")?;
+            assert!(
+                matches!(cmd.kind, CommandKind::Dml(DmlCommand::Update { .. })),
+                "expected native DmlCommand::Update root"
+            );
+        }
+        other => return Err(format!("expected command root, got {other:?}").into()),
+    }
+    let upd_built =
+        build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &upd_sql)
+            .await?;
+    assert_eq!(upd_built.placement, TaskPlacement::Worker);
+    {
+        let recorded = updates.lock().map_err(|_| "lock")?;
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].condition.is_some());
+        assert_eq!(recorded[0].assignments.len(), 1);
+    }
+
+    // 3. Real SQL multi-clause MERGE uses native CommandKind::Dml(Merge) in one operation,
+    //    and backend supplies the compiled source ExecutionPlan directly.
+    let merge_sql = parse_sql(
+        "MERGE INTO dml_target AS t \
+         USING (SELECT id, val FROM dml_source) AS s \
+         ON t.id = s.id \
+         WHEN MATCHED AND t.val > 0 THEN UPDATE SET t.val = s.val + 1 \
+         WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val) \
+         WHEN NOT MATCHED BY SOURCE THEN DELETE",
+    )?;
+    let merge_op = PlanningOperation::new(&session, &config, Arc::clone(&kernels));
+    let merge_op_id = merge_op.eval_context.operation_id;
+    let merge_compiled =
+        sail_plan_service::compile::compile_spec_with_operation(merge_op, &merge_sql).await?;
+    assert_eq!(merge_compiled.graph().context().operation_id, merge_op_id);
+    match merge_compiled.graph().root() {
+        PlanRoot::Command(cmd_id) => {
+            let cmd = merge_compiled.graph().command(cmd_id).ok_or("command")?;
+            assert!(
+                matches!(cmd.kind, CommandKind::Dml(DmlCommand::Merge { .. })),
+                "expected native DmlCommand::Merge root"
+            );
+        }
+        other => return Err(format!("expected command root, got {other:?}").into()),
+    }
+    let merge_built =
+        build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &merge_sql)
+            .await?;
+    assert_eq!(merge_built.placement, TaskPlacement::Worker);
+    {
+        let recorded = merges.lock().map_err(|_| "lock")?;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].matched_clauses.len(), 1);
+        assert_eq!(recorded[0].not_matched_by_target_clauses.len(), 1);
+        assert_eq!(recorded[0].not_matched_by_source_clauses.len(), 1);
+    }
+
+    // 4. Forbidden target reference inside NOT MATCHED BY TARGET is rejected by portable scope
+    //    rules during analysis.
+    let bad_merge = parse_sql(
+        "MERGE INTO dml_target AS t \
+         USING dml_source AS s \
+         ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, val) VALUES (t.id, s.val)",
+    )?;
+    assert!(
+        analyze_spec(&session, &config, Arc::clone(&kernels), &bad_merge)
+            .await
+            .is_err(),
+        "NOT MATCHED BY TARGET must forbid target column references"
+    );
+
+    // 5. EXPLAIN on native DML renders DmlDelete / DmlUpdate / DmlMerge without executing.
+    let explain_out = explain_plan(
+        &session,
+        &config,
+        Arc::clone(&kernels),
+        &merge_sql,
+        spec::ExplainMode::Simple,
+    )
+    .await?;
+    assert!(
+        explain_out.contains("DmlMerge"),
+        "EXPLAIN on MERGE should render native DmlMerge, got:\n{explain_out}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn date_arithmetic_keeps_internal_cast_private_while_coalesce_hoists_coercion()
+-> Result<(), Box<dyn std::error::Error>> {
+    use arrow_schema::DataType;
+    use datafusion::physical_plan::collect;
+    use sail_plan_core::graph::ExpressionKind;
+    use sail_plan_service::compile::analyze_spec;
+    use sail_plan_service::execute::build_physical_plan_with_placement;
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // Date32 + Int32 uses an internal Arrow Date32 -> Int32 representation cast inside the
+    // arithmetic kernel and must not hoist that cast into the analyzed graph.
+    let date_query = parse_sql(
+        "SELECT DATE '2000-01-10' > DATE '2000-01-01' + 5 AS gt, DATE '2000-01-01' + 5 AS d",
+    )?;
+    let built =
+        build_physical_plan_with_placement(&session, &config, Arc::clone(&kernels), &date_query)
+            .await?;
+    let batches = collect(built.plan, session.task_ctx()).await?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].schema().field(0).data_type(), &DataType::Boolean);
+    assert_eq!(batches[0].schema().field(1).data_type(), &DataType::Date32);
+    let gt = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::BooleanArray>()
+        .ok_or("expected boolean")?;
+    assert!(gt.value(0));
+
+    // Mixed-type coalesce must still hoist its semantic argument coercion into an explicit Cast
+    // node in the analyzed graph.
+    let coalesce_query = parse_sql("SELECT coalesce(CAST(1 AS INT), CAST(2 AS BIGINT)) AS c")?;
+    let (analyzed, _) =
+        analyze_spec(&session, &config, Arc::clone(&kernels), &coalesce_query).await?;
+    let has_hoisted_cast = analyzed
+        .graph()
+        .expressions()
+        .iter()
+        .any(|e| matches!(e.kind, ExpressionKind::Cast(_)));
+    assert!(
+        has_hoisted_cast,
+        "expected mixed-type coalesce to materialize a semantic Cast node in the analyzed graph"
     );
 
     Ok(())

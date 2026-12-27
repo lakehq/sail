@@ -5231,7 +5231,7 @@ def analysis.bind_scopes.apply_bound_command_inputs
                     i1)
             })
         ok (core.result.Result.Ok (), graph1)
-    | sail_plan_core.graph.command.CommandKind.Action si si1 i _ ce tp =>
+    | sail_plan_core.graph.command.CommandKind.Action si si1 i _ ce =>
       let inputs ←
         alloc.slice.Slice.to_vec
           sail_plan_core.graph.id.RelationId.Insts.CoreCloneClone bound
@@ -5246,8 +5246,7 @@ def analysis.bind_scopes.apply_bound_command_inputs
                   si1
                   i
                   inputs
-                  ce
-                  tp)
+                  ce)
           })
       ok (core.result.Result.Ok (), graph1)
     | sail_plan_core.graph.command.CommandKind.Dml dml =>

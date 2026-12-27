@@ -13,6 +13,16 @@ pub enum AggregateMode {
     Final,
 }
 
+/// Explicit output column slot produced by an `Aggregate` operator.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
+pub enum AggregateOutputSlot {
+    /// Output column comes from physical grouping expression at index `group_index`.
+    GroupingExpr(u32),
+    /// Output column comes from aggregate expression at index `agg_index`.
+    AggregateExpr(u32),
+}
+
 /// Explicit grouping layout and aggregate slot mappings computed during portable column binding
 /// so the backend consumes slot indices directly without semantic expression matching.
 #[derive(Clone)]
@@ -27,6 +37,8 @@ pub struct AggregateSlotMapping {
     /// Explicit grouping argument slot positions for each aggregate expression that is a
     /// `grouping(...)` or `grouping_id(...)` call (indexed parallel to `Aggregate::aggregates`).
     pub grouping_fn_arg_slots: Vec<Option<Vec<u32>>>,
+    /// Ordered output column slots emitted by this aggregate operator.
+    pub output_slots: Vec<AggregateOutputSlot>,
 }
 
 /// Aggregate relation operator.

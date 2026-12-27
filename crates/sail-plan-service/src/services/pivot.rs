@@ -14,12 +14,12 @@ use sail_plan_core::graph::{
 };
 use sail_plan_engine::runtime::PivotLookupRequest;
 
-use crate::compile::analyze_graph_with_operation;
+use crate::compile::{PlanningMetrics, analyze_graph_with_operation_metrics};
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::execute::execute_graph_with_operation;
+use crate::execute::execute_graph_with_operation_metrics;
 use crate::operation::PlanningOperation;
 use crate::services::function::{
-    expression_is_foldable_constant, try_evaluate_constant_expression,
+    ConstantEvalOutcome, evaluate_constant_expression, expression_is_foldable_constant,
 };
 
 /// Resolves a pending `PivotSyntax` node from its self-contained portable subgraph in a dedicated
@@ -32,6 +32,7 @@ use crate::services::function::{
 pub async fn resolve_pivot_request(
     op: &PlanningOperation,
     request: &PivotLookupRequest,
+    metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<ExternalPivotResolution> {
     let fragment = request.pivot_fragment.as_ref();
     let PlanRoot::Relation(root_id) = fragment.root() else {
@@ -61,7 +62,8 @@ pub async fn resolve_pivot_request(
     // 1. Analyze pivot column types against `pivot.input`.
     let pivot_col_graph = build_project_subgraph(fragment, pivot.input, &pivot.columns)?;
     let mut col_op = op.child_with_pinned_resources();
-    let pivot_col_analyzed = analyze_graph_with_operation(&mut col_op, pivot_col_graph).await?;
+    let pivot_col_analyzed =
+        analyze_graph_with_operation_metrics(&mut col_op, pivot_col_graph, metrics).await?;
     let pivot_col_schema = analyzed_relation_arrow_schema(pivot_col_analyzed.graph())?;
     drop(col_op);
 
@@ -80,7 +82,8 @@ pub async fn resolve_pivot_request(
     //    multi-aggregate column naming).
     let agg_graph = build_aggregate_subgraph(fragment, pivot.input, &[], &pivot.aggregate, false)?;
     let mut agg_op = op.child_with_pinned_resources();
-    let agg_analyzed = analyze_graph_with_operation(&mut agg_op, agg_graph).await?;
+    let agg_analyzed =
+        analyze_graph_with_operation_metrics(&mut agg_op, agg_graph, metrics).await?;
     let agg_schema = analyzed_relation_arrow_schema(agg_analyzed.graph())?;
     drop(agg_op);
 
@@ -105,11 +108,19 @@ pub async fn resolve_pivot_request(
             &pivot.columns,
             &pivot_col_types,
             &pivot_col_display_name,
+            metrics,
         )
         .await?
     } else {
-        evaluate_explicit_pivot_values(op, fragment, &pivot.values, &pivot_col_types, column_arity)
-            .await?
+        evaluate_explicit_pivot_values(
+            op,
+            fragment,
+            &pivot.values,
+            &pivot_col_types,
+            column_arity,
+            metrics,
+        )
+        .await?
     };
 
     // 4. Pack resolved types, aggregate names, and typed scalar values into a self-contained
@@ -287,6 +298,7 @@ async fn discover_distinct_pivot_values(
     columns: &[ExpressionId],
     pivot_col_types: &[arrow_schema::DataType],
     pivot_col_display_name: &str,
+    metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<Vec<(Vec<ScalarValue>, String)>> {
     let max_values = op.config.pivot_max_values;
     let column_arity = columns.len();
@@ -296,8 +308,12 @@ async fn discover_distinct_pivot_values(
         columns,
         max_values.saturating_add(1) as i64,
     )?;
-    let mut stream =
-        execute_graph_with_operation(op.child_with_pinned_resources(), distinct_graph).await?;
+    let mut stream = execute_graph_with_operation_metrics(
+        op.child_with_pinned_resources(),
+        distinct_graph,
+        metrics,
+    )
+    .await?;
     let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
     while let Some(batch) = stream.try_next().await? {
         if batch.num_columns() >= column_arity {
@@ -344,6 +360,7 @@ async fn evaluate_explicit_pivot_values(
     values: &[sail_plan_core::graph::PivotValueSyntax],
     pivot_col_types: &[arrow_schema::DataType],
     column_arity: usize,
+    metrics: &mut PlanningMetrics,
 ) -> PlanServiceResult<Vec<(Vec<ScalarValue>, String)>> {
     let mut flat_exprs = Vec::with_capacity(values.len() * column_arity);
     let mut explicit_aliases = Vec::with_capacity(values.len());
@@ -396,7 +413,7 @@ async fn evaluate_explicit_pivot_values(
     let eval_graph = eval_graph.compact().map_err(PlanBackendError::from)?;
 
     let mut eval_op = op.child_with_pinned_resources();
-    let analyzed = analyze_graph_with_operation(&mut eval_op, eval_graph).await?;
+    let analyzed = analyze_graph_with_operation_metrics(&mut eval_op, eval_graph, metrics).await?;
     let analyzed_graph = analyzed.graph();
     let PlanRoot::Relation(analyzed_root) = analyzed_graph.root() else {
         return Err(PlanServiceError::InvalidInput(
@@ -424,15 +441,20 @@ async fn evaluate_explicit_pivot_values(
                 "pivot value must be a foldable constant expression".to_string(),
             ));
         }
-        let scalar = try_evaluate_constant_expression(
+        let scalar = match evaluate_constant_expression(
             analyzed_graph,
             *expression,
             eval_op.kernels.as_ref(),
             &eval_op.registry,
-        )
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput("failed to evaluate pivot value expression".to_string())
-        })?;
+        ) {
+            ConstantEvalOutcome::Value(s) => s,
+            ConstantEvalOutcome::Error(err) => return Err(err),
+            ConstantEvalOutcome::NotFoldable => {
+                return Err(PlanServiceError::InvalidInput(
+                    "pivot value must be a foldable constant expression".to_string(),
+                ));
+            }
+        };
         flat_scalars.push(scalar);
     }
     drop(eval_op);

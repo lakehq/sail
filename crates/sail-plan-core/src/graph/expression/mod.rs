@@ -217,9 +217,25 @@ pub enum GeneratorOutputShape {
     None,
     SingleColumn,
     PosExplode,
+    Inline,
     VariantExplode,
+    Stack,
     TimeWindow,
     JsonTuple,
+}
+
+/// Higher-order lambda parameter inference signature discovered before type checking.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
+pub enum HigherOrderSignature {
+    None,
+    TransformOrFilter,
+    ExistsOrForall,
+    ArraySort,
+    ZipWith,
+    Aggregate,
+    MapKv,
+    MapZipWith,
 }
 
 /// Invocation capabilities discovered for a pending function call before desugaring.
@@ -233,7 +249,9 @@ pub struct FunctionInvocationCapabilities {
     pub is_generator: bool,
     pub is_outer_generator: bool,
     pub generator_shape: GeneratorOutputShape,
+    pub higher_order_signature: HigherOrderSignature,
     pub is_volatile: bool,
+    pub target_handle: Option<u32>,
 }
 
 impl FunctionInvocationCapabilities {
@@ -246,7 +264,9 @@ impl FunctionInvocationCapabilities {
             is_generator: false,
             is_outer_generator: false,
             generator_shape: GeneratorOutputShape::None,
+            higher_order_signature: HigherOrderSignature::None,
             is_volatile: false,
+            target_handle: None,
         }
     }
 }
@@ -776,7 +796,6 @@ impl Expression {
                 | ExpressionKind::SubqueryRef { .. }
                 | ExpressionKind::UnresolvedRegex { .. }
                 | ExpressionKind::Placeholder { .. }
-                | ExpressionKind::DefaultColumnValue
                 | ExpressionKind::IdentifierClause { .. }
                 | ExpressionKind::UnresolvedTemporal { .. }
                 | ExpressionKind::SortOrder(_)

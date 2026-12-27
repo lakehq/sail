@@ -2510,11 +2510,7 @@ fn build_physical_cast_with_interval_meta(
     if is_try || !ansi_mode {
         Ok(Arc::new(TryCastExpr::new(child, target_type)))
     } else {
-        let options = CastOptions {
-            safe: false,
-            ..CastOptions::default()
-        };
-        Ok(Arc::new(CastExpr::new(child, target_type, Some(options))))
+        Ok(Arc::new(CastExpr::new(child, target_type, None)))
     }
 }
 
@@ -2539,11 +2535,7 @@ fn cast_struct_positionally_physical(
     } else if is_try || !ansi_mode {
         Arc::new(TryCastExpr::new(renamed, target.clone()))
     } else {
-        let options = CastOptions {
-            safe: false,
-            ..CastOptions::default()
-        };
-        Arc::new(CastExpr::new(renamed, target.clone(), Some(options)))
+        Arc::new(CastExpr::new(renamed, target.clone(), None))
     };
     if &target != to {
         wrap_struct_rename(converted, to.clone(), schema)

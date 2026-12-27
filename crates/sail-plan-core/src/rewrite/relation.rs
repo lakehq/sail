@@ -4,7 +4,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::{CommandKind, DmlCommand, Origin, PlanGraph, PlanRoot, Relation, RelationId};
+use crate::graph::{
+    CommandKind, DmlAssignment, DmlCommand, ExpressionId, ExpressionKind, Origin, PlanGraph,
+    PlanRoot, Relation, RelationId,
+};
 use crate::rewrite::expression::WalkControl;
 
 /// Statically dispatched pre-order visitor over relation nodes.
@@ -108,7 +111,7 @@ pub fn set_mapped_relation_root(
             graph.set_relation_root(mapped_root)?;
         }
         PlanRoot::Command(command_id) => {
-            let Some(command) = graph.command(command_id) else {
+            let Some(command) = graph.command(command_id).cloned() else {
                 return Err(PlanError::InvalidIndex {
                     origin: Origin::none(),
                 });
@@ -155,17 +158,17 @@ pub fn set_mapped_relation_root(
                     payload_id,
                     inputs,
                     declared_effect,
-                    declared_placement,
                 } => CommandKind::Action {
                     site: *site,
                     kind: *kind,
                     payload_id: *payload_id,
                     inputs: remap_command_inputs(inputs.as_slice(), mapped, command.origin)?,
                     declared_effect: *declared_effect,
-                    declared_placement: *declared_placement,
                 },
                 CommandKind::Dml(dml) => {
-                    CommandKind::Dml(remap_dml_command_relations(dml, mapped, command.origin)?)
+                    let remapped_dml =
+                        remap_dml_command_relations(graph, dml, mapped, command.origin)?;
+                    CommandKind::Dml(remapped_dml)
                 }
             };
             if let Some(slot) = graph.command_mut(command_id) {
@@ -189,6 +192,7 @@ fn remap_command_inputs(
 }
 
 fn remap_dml_command_relations(
+    graph: &mut PlanGraph,
     dml: &DmlCommand,
     mapped: &[Option<RelationId>],
     origin: Origin,
@@ -199,25 +203,36 @@ fn remap_dml_command_relations(
             payload_id,
             target,
             condition,
-        } => Ok(DmlCommand::Delete {
-            site: *site,
-            payload_id: *payload_id,
-            target: require_mapped_relation(mapped, *target, origin)?,
-            condition: *condition,
-        }),
+        } => {
+            if let Some(cond) = condition {
+                remap_subquery_relations_in_expr_tree(graph, *cond, mapped);
+            }
+            Ok(DmlCommand::Delete {
+                site: *site,
+                payload_id: *payload_id,
+                target: require_mapped_relation(mapped, *target, origin)?,
+                condition: *condition,
+            })
+        }
         DmlCommand::Update {
             site,
             payload_id,
             target,
             condition,
             assignments,
-        } => Ok(DmlCommand::Update {
-            site: *site,
-            payload_id: *payload_id,
-            target: require_mapped_relation(mapped, *target, origin)?,
-            condition: *condition,
-            assignments: assignments.clone(),
-        }),
+        } => {
+            if let Some(cond) = condition {
+                remap_subquery_relations_in_expr_tree(graph, *cond, mapped);
+            }
+            remap_subquery_relations_in_assignments(graph, assignments.as_slice(), mapped);
+            Ok(DmlCommand::Update {
+                site: *site,
+                payload_id: *payload_id,
+                target: require_mapped_relation(mapped, *target, origin)?,
+                condition: *condition,
+                assignments: assignments.clone(),
+            })
+        }
         DmlCommand::Merge {
             site,
             payload_id,
@@ -247,6 +262,59 @@ fn remap_dml_command_relations(
                 source: mapped_source,
                 items: items.clone(),
             })
+        }
+    }
+}
+
+fn remap_subquery_relations_in_assignments(
+    graph: &mut PlanGraph,
+    assignments: &[DmlAssignment],
+    mapped: &[Option<RelationId>],
+) {
+    let mut i = 0usize;
+    while i < assignments.len() {
+        remap_subquery_relations_in_expr_tree(graph, assignments[i].value, mapped);
+        i += 1;
+    }
+}
+
+fn lookup_mapped_relation(mapped: &[Option<RelationId>], rel: RelationId) -> RelationId {
+    match mapped.get(rel.0 as usize) {
+        Some(&Some(remapped)) => remapped,
+        _ => rel,
+    }
+}
+
+fn remap_subquery_relations_in_expr_tree(
+    graph: &mut PlanGraph,
+    root: ExpressionId,
+    mapped: &[Option<RelationId>],
+) {
+    let expr_count = graph.expressions().len();
+    let mut visited = vec![false; expr_count];
+    let mut stack = vec![root];
+    while let Some(expr_id) = stack.pop() {
+        let idx = expr_id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        if let Some(expr) = graph.expression(expr_id) {
+            expr.push_children(&mut stack);
+        }
+        if let Some(expr_mut) = graph.expression_mut(expr_id) {
+            match &mut expr_mut.kind {
+                ExpressionKind::ScalarSubquery { subquery } => {
+                    *subquery = lookup_mapped_relation(mapped, *subquery);
+                }
+                ExpressionKind::Exists { subquery, .. } => {
+                    *subquery = lookup_mapped_relation(mapped, *subquery);
+                }
+                ExpressionKind::InSubquery { subquery, .. } => {
+                    *subquery = lookup_mapped_relation(mapped, *subquery);
+                }
+                _ => {}
+            }
         }
     }
 }

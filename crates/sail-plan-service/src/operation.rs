@@ -77,6 +77,30 @@ impl EvaluationContext {
     }
 }
 
+/// Stable function definition or overload set selected during discovery so a registration change
+/// during suspension cannot swap implementations or alter scalar vs aggregate classification
+/// before binding.
+#[derive(Clone)]
+pub enum DiscoveredFunctionTarget {
+    Inline(u32),
+    Builtin {
+        canonical_name: String,
+        is_system: bool,
+    },
+    CatalogUdf {
+        raw_name: String,
+        udf: Arc<datafusion_expr::ScalarUDF>,
+    },
+    SessionUdaf {
+        raw_name: String,
+        udaf: Arc<datafusion_expr::AggregateUDF>,
+    },
+    SessionUdf {
+        raw_name: String,
+        udf: Arc<datafusion_expr::ScalarUDF>,
+    },
+}
+
 /// Operation-scoped catalog lookup cache, scoped creating-session catalog providers, and
 /// operation-wide opaque payload registrations.
 #[derive(Default, Clone)]
@@ -87,6 +111,8 @@ pub struct CatalogLookupState {
     session_catalog_scopes: HashMap<u32, HashSet<String>>,
     inline_udfs: HashMap<u32, spec::CommonInlineUserDefinedFunction>,
     next_inline_udf_id: u32,
+    discovered_functions: HashMap<u32, DiscoveredFunctionTarget>,
+    next_discovered_function_id: u32,
     local_relations: HashMap<String, LocalRelationPayload>,
     next_local_relation_id: u64,
     commands: HashMap<u32, spec::CommandNode>,
@@ -95,6 +121,8 @@ pub struct CatalogLookupState {
     next_extension_payload_id: u32,
     table_functions: HashMap<u32, spec::ReadUdtf>,
     next_table_function_payload_id: u32,
+    dml_targets: HashMap<u32, Arc<crate::services::dml::ResolvedRowLevelTarget>>,
+    dml_evolved_target_schema: Option<(Vec<String>, Arc<arrow_schema::Schema>)>,
 }
 
 impl std::fmt::Debug for CatalogLookupState {
@@ -173,6 +201,18 @@ impl CatalogLookupState {
         self.inline_udfs.get(&id)
     }
 
+    /// Pins a discovered function target under a stable operation-wide handle for later binding.
+    pub fn register_discovered_function(&mut self, target: DiscoveredFunctionTarget) -> u32 {
+        let id = self.next_discovered_function_id;
+        self.next_discovered_function_id = self.next_discovered_function_id.saturating_add(1);
+        self.discovered_functions.insert(id, target);
+        id
+    }
+
+    pub fn discovered_function(&self, id: u32) -> Option<&DiscoveredFunctionTarget> {
+        self.discovered_functions.get(&id)
+    }
+
     /// Registers an inline Arrow IPC or explicit-schema `LocalRelation` under a unique
     /// operation-wide binding key so nested views never collide.
     pub fn register_local_relation(
@@ -227,6 +267,46 @@ impl CatalogLookupState {
         self.table_functions.get(&id)
     }
 
+    /// Pins resolved row-level target metadata for a native DML command site within this operation.
+    pub(crate) fn pin_dml_target(
+        &mut self,
+        site: u32,
+        target: Arc<crate::services::dml::ResolvedRowLevelTarget>,
+    ) {
+        self.dml_targets.insert(site, target);
+    }
+
+    pub(crate) fn dml_target(
+        &self,
+        site: u32,
+    ) -> Option<&Arc<crate::services::dml::ResolvedRowLevelTarget>> {
+        self.dml_targets.get(&site)
+    }
+
+    pub(crate) fn pin_dml_evolved_target_schema(
+        &mut self,
+        table_parts: Vec<String>,
+        schema: Arc<arrow_schema::Schema>,
+    ) {
+        self.dml_evolved_target_schema = Some((table_parts, schema));
+    }
+
+    pub(crate) fn take_dml_evolved_target_schema(
+        &mut self,
+        name: &[String],
+    ) -> Option<Arc<arrow_schema::Schema>> {
+        if let Some((ref parts, _)) = self.dml_evolved_target_schema
+            && parts.len() == name.len()
+            && parts
+                .iter()
+                .zip(name.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return self.dml_evolved_target_schema.take().map(|(_, s)| s);
+        }
+        None
+    }
+
     pub fn retire_scope(&mut self, scope_id: u32) {
         let Some(removed) = self.session_catalog_scopes.remove(&scope_id) else {
             return;
@@ -266,12 +346,13 @@ impl PlanningOperation {
         let mut pinned_config = config.clone();
         pinned_config.operation_timestamp_microseconds =
             Some(eval_context.operation_timestamp_microseconds);
+        let operation_id = eval_context.operation_id;
         Self {
             context: context.clone(),
             config: pinned_config,
             eval_context,
             kernels,
-            registry: ResourceRegistry::new(),
+            registry: ResourceRegistry::for_operation(operation_id),
             catalog_state: CatalogLookupState::new(),
         }
     }
@@ -308,12 +389,13 @@ impl PlanningOperation {
         let mut pinned_config = config.clone();
         pinned_config.operation_timestamp_microseconds =
             Some(eval_context.operation_timestamp_microseconds);
+        let operation_id = eval_context.operation_id;
         Self {
             context: context.clone(),
             config: pinned_config,
             eval_context,
             kernels,
-            registry: ResourceRegistry::new(),
+            registry: ResourceRegistry::for_operation(operation_id),
             catalog_state,
         }
     }

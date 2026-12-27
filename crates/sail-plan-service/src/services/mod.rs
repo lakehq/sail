@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod command;
-mod dml;
+pub(crate) mod dml;
 mod function;
 mod pivot;
 mod procedure;

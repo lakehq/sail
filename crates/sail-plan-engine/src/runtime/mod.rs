@@ -66,6 +66,7 @@ pub enum SourceLookupSyntax {
     },
     TableFunction {
         name: Vec<String>,
+        arguments: Option<Box<ExpressionFragment>>,
         options: Vec<DecodedSourceOption>,
         relation: RelationId,
         payload_id: Option<u32>,
@@ -84,6 +85,10 @@ pub enum SourceLookupSyntax {
     },
     CommandAction {
         kind: String,
+        command: CommandId,
+        payload_id: u32,
+    },
+    DmlCommand {
         command: CommandId,
         payload_id: u32,
     },
@@ -160,6 +165,7 @@ pub struct FunctionBindLookupRequest {
     pub origin: Origin,
     pub name: Vec<String>,
     pub inline_id: Option<u32>,
+    pub discovered_target_handle: Option<u32>,
     pub is_distinct: bool,
     pub is_user_defined: bool,
     pub is_internal: Option<bool>,
@@ -311,12 +317,20 @@ impl PlanningRuntime {
         let scope = ScopeId(self.next_scope_id);
         self.next_scope_id = next;
         self.active_scopes.push(scope);
+        self.current_scope = scope;
         Ok(scope)
     }
 
     pub(crate) fn retire_scope(&mut self, scope: ScopeId) {
         remove_active_scope(&mut self.active_scopes, scope);
         self.retired_scopes.push(scope);
+        if self.current_scope.0 == scope.0 {
+            self.current_scope = if self.active_scopes.is_empty() {
+                ScopeId(0)
+            } else {
+                self.active_scopes[self.active_scopes.len() - 1]
+            };
+        }
     }
 
     pub(crate) fn cancel(&mut self) -> Vec<ScopeId> {

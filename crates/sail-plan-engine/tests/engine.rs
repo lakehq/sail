@@ -898,7 +898,10 @@ fn test_deep_function_binding_chain_exceeds_former_256_round_cap() -> Result<(),
                                 is_generator: false,
                                 is_outer_generator: false,
                                 generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+                                higher_order_signature:
+                                    sail_plan_core::graph::HigherOrderSignature::None,
                                 is_volatile: false,
+                                target_handle: None,
                             })
                         }
                         RequestKind::BindFunction => {
@@ -1106,7 +1109,13 @@ fn test_push_down_filter_reports_changes_accurately() -> Result<(), PlanError> {
     // 1. Merging adjacent filters must report changed = true, then changed = false on re-run.
     let mut g_merge = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
     let (scan_id, attr_a, int64_ty) = build_ready_scan(&mut g_merge)?;
-    let scan_schema = g_merge.relation_schema(scan_id).cloned().expect("schema");
+    let scan_schema =
+        g_merge
+            .relation_schema(scan_id)
+            .cloned()
+            .ok_or(PlanError::InvalidStorage {
+                origin: Origin::none(),
+            })?;
     let p1 = make_gt_lit(&mut g_merge, attr_a, int64_ty, 1)?;
     let p2 = make_gt_lit(&mut g_merge, attr_a, int64_ty, 2)?;
     let f1 = g_merge.add_relation_detached(Relation {
@@ -1428,21 +1437,31 @@ fn test_push_down_filter_through_two_passthrough_projections_and_disabled_rule()
     assert!(pushed_rules.iter().any(|r| r == "PushDownFilter"));
     // Root must be Project -> Project -> Filter -> Scan.
     let sail_plan_core::graph::PlanRoot::Relation(root_id) = pushed_fast.root() else {
-        panic!("expected relation root");
+        return Err(invalid());
     };
-    let RelationKind::Project(outer_p) = &pushed_fast.relation(root_id).expect("root").kind else {
-        panic!("expected outer Project at root after pushing filter below both projections");
-    };
-    let RelationKind::Project(inner_p) = &pushed_fast.relation(outer_p.input).expect("inner").kind
+    let RelationKind::Project(outer_p) = &pushed_fast.relation(root_id).ok_or_else(invalid)?.kind
     else {
-        panic!("expected inner Project below outer Project");
+        return Err(invalid());
     };
-    let RelationKind::Filter(pushed_f) = &pushed_fast.relation(inner_p.input).expect("filter").kind
+    let RelationKind::Project(inner_p) = &pushed_fast
+        .relation(outer_p.input)
+        .ok_or_else(invalid)?
+        .kind
     else {
-        panic!("expected Filter pushed below both passthrough projections");
+        return Err(invalid());
+    };
+    let RelationKind::Filter(pushed_f) = &pushed_fast
+        .relation(inner_p.input)
+        .ok_or_else(invalid)?
+        .kind
+    else {
+        return Err(invalid());
     };
     assert!(matches!(
-        pushed_fast.relation(pushed_f.input).expect("scan").kind,
+        pushed_fast
+            .relation(pushed_f.input)
+            .ok_or_else(invalid)?
+            .kind,
         RelationKind::Scan(_)
     ));
 
@@ -1452,10 +1471,10 @@ fn test_push_down_filter_through_two_passthrough_projections_and_disabled_rule()
     assert_eq!(disabled_fast, disabled_obs);
     assert!(!disabled_rules.iter().any(|r| r == "PushDownFilter"));
     let sail_plan_core::graph::PlanRoot::Relation(d_root) = disabled_fast.root() else {
-        panic!("expected relation root");
+        return Err(invalid());
     };
     assert!(matches!(
-        disabled_fast.relation(d_root).expect("root").kind,
+        disabled_fast.relation(d_root).ok_or_else(invalid)?.kind,
         RelationKind::Filter(_)
     ));
     Ok(())

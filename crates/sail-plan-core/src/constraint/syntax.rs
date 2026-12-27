@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::graph::{
-    ColumnReference, Deferred, Expression, ExpressionKind, PlanGraph, PlanRoot, Relation,
-    RelationKind, SelectItem, WindowSpec,
+    ColumnReference, CommandKind, Deferred, DmlCommand, Expression, ExpressionId, ExpressionKind,
+    PlanGraph, PlanRoot, Relation, RelationId, RelationKind, SelectItem, WindowSpec,
 };
 use crate::rule::Constraint;
 
@@ -100,7 +103,24 @@ fn are_relations_decorrelated(graph: &PlanGraph) -> bool {
     true
 }
 
+fn dml_delete_or_update_target(graph: &PlanGraph) -> Option<RelationId> {
+    match graph.root() {
+        PlanRoot::Command(command_id) => match graph.command(command_id) {
+            Some(command) => match &command.kind {
+                CommandKind::Dml(DmlCommand::Delete { target, .. })
+                | CommandKind::Dml(DmlCommand::Update { target, .. }) => Some(*target),
+                _ => None,
+            },
+            None => None,
+        },
+        PlanRoot::Relation(_) => None,
+    }
+}
+
 fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {
+    if let Some(target) = dml_delete_or_update_target(graph) {
+        return are_relation_subtree_expressions_decorrelated(graph, target);
+    }
     let reachable_expressions = graph.reachable_expressions();
     for (i, expression) in graph.expressions().iter().enumerate() {
         if i < reachable_expressions.len()
@@ -108,6 +128,38 @@ fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {
             && expression.kind.is_correlated_or_subquery()
         {
             return false;
+        }
+    }
+    true
+}
+
+fn are_relation_subtree_expressions_decorrelated(graph: &PlanGraph, root: RelationId) -> bool {
+    let mut visited_rels = vec![false; graph.relations().len()];
+    let mut visited_exprs = vec![false; graph.expressions().len()];
+    let mut rel_stack = vec![root];
+    let mut expr_stack: Vec<ExpressionId> = Vec::new();
+    while let Some(rel_id) = rel_stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx >= visited_rels.len() || visited_rels[idx] {
+            continue;
+        }
+        visited_rels[idx] = true;
+        if let Some(rel) = graph.relation(rel_id) {
+            rel.kind.push_inputs(&mut rel_stack);
+            rel.kind.push_root_expressions(&mut expr_stack);
+        }
+    }
+    while let Some(expr_id) = expr_stack.pop() {
+        let idx = expr_id.0 as usize;
+        if idx >= visited_exprs.len() || visited_exprs[idx] {
+            continue;
+        }
+        visited_exprs[idx] = true;
+        if let Some(expr) = graph.expression(expr_id) {
+            if expr.kind.is_correlated_or_subquery() {
+                return false;
+            }
+            expr.push_children(&mut expr_stack);
         }
     }
     true

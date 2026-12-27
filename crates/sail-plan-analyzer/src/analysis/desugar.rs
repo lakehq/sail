@@ -13,14 +13,14 @@ use sail_plan_core::graph::{
     JoinCriteriaSyntax, JoinKeyPair, JoinKind, LateralJoin, Limit, Metadata, Origin, PivotSyntax,
     PlanGraph, Project, Relation, RelationExtension, RelationId, RelationKind, Repartition,
     RepartitionKind, ResolvedPivotData, ResolvedPivotValue, Sample, Schema, SelectItem,
-    SetOperation, Sort, SortOrderExpr, SurfaceRelationOp, SymbolId, TableSampleMethod, Tail,
-    TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax,
+    SetOperation, Sort, SortOrderExpr, SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod,
+    Tail, TemporalLiteralKind, TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnpivotSyntax,
     UnresolvedColumn, Value, Values, WildcardOptions, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
-    ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
-    rewrite_expression, rewrite_relations, rewrite_relations_without_compact,
-    set_mapped_relation_root,
+    ExpressionRewriter, ExpressionVisitor, RelationRewriter, WalkControl,
+    require_mapped_expression, require_mapped_relation, rewrite_expression, rewrite_relations,
+    rewrite_relations_without_compact, set_mapped_relation_root, walk_expression_unique,
 };
 use sail_plan_macro::rule;
 
@@ -107,6 +107,155 @@ struct DesugarDmlExprRewriter<'a> {
     combined_scope: ScopeInfo,
 }
 
+fn scope_has_any_plan_ids(scope: &ScopeInfo) -> bool {
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        if !scope.columns[i].plan_ids.is_empty() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_unique_column_index_in_scope(
+    symbols: &SymbolTable,
+    scope: &ScopeInfo,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> Option<u32> {
+    let mut found: Option<u32> = None;
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        if !scope.columns[i].hidden_metadata
+            && !scope.columns[i].hidden_using_key
+            && symbols.matches(scope.columns[i].name, name, case_sensitive)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i as u32);
+        }
+        i += 1;
+    }
+    found
+}
+
+fn scope_contains_visible_column(
+    symbols: &SymbolTable,
+    scope: &ScopeInfo,
+    name: SymbolId,
+    case_sensitive: bool,
+) -> bool {
+    let mut i = 0usize;
+    while i < scope.columns.len() {
+        if !scope.columns[i].hidden_metadata
+            && !scope.columns[i].hidden_using_key
+            && symbols.matches(scope.columns[i].name, name, case_sensitive)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn inspect_spark_connect_merge_expr(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    target_scope: &ScopeInfo,
+    source_scope: &ScopeInfo,
+    target_len: u32,
+    case_sensitive: bool,
+    stack: &mut Vec<ExpressionId>,
+) -> Option<usize> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::Lambda(_) => None,
+        ExpressionKind::Column(ColumnReference::Unresolved(u))
+            if u.qualifier.is_empty()
+                && u.plan_id.is_none()
+                && !u.is_metadata_column
+                && u.resolved_index.is_none() =>
+        {
+            if let Some(t_idx) = find_unique_column_index_in_scope(
+                graph.symbols(),
+                target_scope,
+                u.name,
+                case_sensitive,
+            ) {
+                Some(t_idx as usize)
+            } else if !scope_contains_visible_column(
+                graph.symbols(),
+                target_scope,
+                u.name,
+                case_sensitive,
+            ) {
+                #[expect(clippy::manual_map)]
+                match find_unique_column_index_in_scope(
+                    graph.symbols(),
+                    source_scope,
+                    u.name,
+                    case_sensitive,
+                ) {
+                    Some(s_idx) => Some((target_len + s_idx) as usize),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => {
+            expr.push_children(stack);
+            None
+        }
+    }
+}
+
+fn set_unresolved_column_index(graph: &mut PlanGraph, expr_id: ExpressionId, slot_idx: usize) {
+    if let Some(expr_mut) = graph.expression_mut(expr_id)
+        && let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &mut expr_mut.kind
+    {
+        u.resolved_index = Some(slot_idx);
+    }
+}
+
+fn disambiguate_spark_connect_merge_columns(
+    graph: &mut PlanGraph,
+    root: ExpressionId,
+    target_scope: &ScopeInfo,
+    source_scope_opt: &Option<ScopeInfo>,
+    case_sensitive: bool,
+) {
+    let Some(source_scope) = source_scope_opt else {
+        return;
+    };
+    if scope_has_any_plan_ids(target_scope) || !scope_has_any_plan_ids(source_scope) {
+        return;
+    }
+    let expr_count = graph.expressions().len();
+    let mut visited = vec![false; expr_count];
+    let mut stack = vec![root];
+    let target_len = target_scope.columns.len() as u32;
+    while let Some(expr_id) = stack.pop() {
+        let idx = expr_id.0 as usize;
+        if idx < visited.len() && !visited[idx] {
+            visited[idx] = true;
+            if let Some(slot_idx) = inspect_spark_connect_merge_expr(
+                graph,
+                expr_id,
+                target_scope,
+                source_scope,
+                target_len,
+                case_sensitive,
+                &mut stack,
+            ) {
+                set_unresolved_column_index(graph, expr_id, slot_idx);
+            }
+        }
+    }
+}
+
 impl DesugarDmlExprRewriter<'_> {
     fn rewrite_for_scope(
         &self,
@@ -127,6 +276,13 @@ impl DesugarDmlExprRewriter<'_> {
                     .desugar_expression(graph, expr, &self.target_scope)
             }
             DmlExprScope::TargetAndSource => {
+                disambiguate_spark_connect_merge_columns(
+                    graph,
+                    expr,
+                    &self.target_scope,
+                    &self.source_scope,
+                    self.rel_rewriter.case_sensitive,
+                );
                 self.rel_rewriter
                     .desugar_expression(graph, expr, &self.combined_scope)
             }
@@ -140,6 +296,7 @@ impl DmlExprRewriter for DesugarDmlExprRewriter<'_> {
         graph: &mut PlanGraph,
         expr: ExpressionId,
         scope: DmlExprScope,
+        _allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         self.rewrite_for_scope(graph, expr, scope)
     }
@@ -5222,7 +5379,9 @@ fn build_pivot_row_present_expr(
             is_generator: false,
             is_outer_generator: false,
             generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+            higher_order_signature: sail_plan_core::graph::HigherOrderSignature::None,
             is_volatile: false,
+            target_handle: None,
         },
         origin,
     )?;
@@ -5432,7 +5591,9 @@ fn inject_pivot_filter_expr(
                 is_generator: false,
                 is_outer_generator: false,
                 generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+                higher_order_signature: sail_plan_core::graph::HigherOrderSignature::None,
                 is_volatile: false,
+                target_handle: None,
             },
             origin,
         );
@@ -5707,25 +5868,37 @@ fn is_outer_generator_call(graph: &PlanGraph, id: ExpressionId) -> bool {
 }
 
 fn generator_column_kind(graph: &PlanGraph, id: ExpressionId) -> u8 {
-    let Some(expr) = graph.expression(id) else {
-        return 0;
-    };
-    let ExpressionKind::FunctionCall(call) = &expr.kind else {
-        return 0;
-    };
-    let Deferred::Pending(syntax) = &call.function else {
-        return 0;
-    };
-    let Deferred::Ready(caps) = syntax.capabilities else {
-        return 0;
-    };
-    match caps.generator_shape {
+    match generator_output_shape(graph, id) {
         sail_plan_core::graph::GeneratorOutputShape::PosExplode => 1,
         sail_plan_core::graph::GeneratorOutputShape::VariantExplode => 2,
         sail_plan_core::graph::GeneratorOutputShape::TimeWindow => 3,
         sail_plan_core::graph::GeneratorOutputShape::JsonTuple => 4,
         sail_plan_core::graph::GeneratorOutputShape::None
-        | sail_plan_core::graph::GeneratorOutputShape::SingleColumn => 0,
+        | sail_plan_core::graph::GeneratorOutputShape::SingleColumn
+        | sail_plan_core::graph::GeneratorOutputShape::Inline
+        | sail_plan_core::graph::GeneratorOutputShape::Stack => 0,
+    }
+}
+
+fn generator_output_shape(
+    graph: &PlanGraph,
+    id: ExpressionId,
+) -> sail_plan_core::graph::GeneratorOutputShape {
+    let Some(expr) = graph.expression(id) else {
+        return sail_plan_core::graph::GeneratorOutputShape::None;
+    };
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return sail_plan_core::graph::GeneratorOutputShape::None;
+    };
+    match &call.function {
+        Deferred::Pending(syntax) => match syntax.capabilities {
+            Deferred::Ready(caps) => caps.generator_shape,
+            Deferred::Pending(_) => sail_plan_core::graph::GeneratorOutputShape::None,
+        },
+        Deferred::Ready(fn_id) => match graph.resources().function(*fn_id) {
+            Some(def) => def.options.generator_shape,
+            None => sail_plan_core::graph::GeneratorOutputShape::None,
+        },
     }
 }
 
@@ -6066,31 +6239,15 @@ fn infer_generator_output_names(
 }
 
 fn generator_function_kind(graph: &PlanGraph, id: ExpressionId) -> u8 {
-    let Some(expr) = graph.expression(id) else {
-        return 0;
-    };
-    let ExpressionKind::FunctionCall(call) = &expr.kind else {
-        return 0;
-    };
-    let Deferred::Pending(syntax) = &call.function else {
-        return 0;
-    };
-    if syntax.name.len() != 1 {
-        return 0;
-    }
-    let Some(name) = graph.symbols().get(syntax.name[0]) else {
-        return 0;
-    };
-    if name.eq_ignore_ascii_case("posexplode") || name.eq_ignore_ascii_case("posexplode_outer") {
-        1
-    } else if name.eq_ignore_ascii_case("variant_explode")
-        || name.eq_ignore_ascii_case("variant_explode_outer")
-    {
-        2
-    } else if name.eq_ignore_ascii_case("inline") || name.eq_ignore_ascii_case("inline_outer") {
-        3
-    } else {
-        0
+    match generator_output_shape(graph, id) {
+        sail_plan_core::graph::GeneratorOutputShape::PosExplode => 1,
+        sail_plan_core::graph::GeneratorOutputShape::VariantExplode => 2,
+        sail_plan_core::graph::GeneratorOutputShape::Inline => 3,
+        sail_plan_core::graph::GeneratorOutputShape::None
+        | sail_plan_core::graph::GeneratorOutputShape::SingleColumn
+        | sail_plan_core::graph::GeneratorOutputShape::Stack
+        | sail_plan_core::graph::GeneratorOutputShape::TimeWindow
+        | sail_plan_core::graph::GeneratorOutputShape::JsonTuple => 0,
     }
 }
 
@@ -7662,33 +7819,41 @@ fn expression_references_alias_list(
     if aliases.is_empty() {
         return false;
     }
-    let mut stack = vec![root];
-    let mut visits = 0usize;
-    let mut found = false;
-    while !found && visits < 512 {
-        match stack.pop() {
-            Some(id) => {
-                visits += 1;
-                if let Some(expr) = graph.expression(id) {
-                    if unresolved_matches_alias_list(
-                        graph,
-                        expr,
-                        aliases,
-                        input_scope,
-                        case_sensitive,
-                    ) {
-                        found = true;
-                    } else {
-                        expr.push_children(&mut stack);
-                    }
-                }
-            }
-            None => {
-                visits = 512;
+    struct AliasRefVisitor<'a> {
+        aliases: &'a [SymbolId],
+        input_scope: &'a ScopeInfo,
+        case_sensitive: bool,
+        found: bool,
+    }
+    impl ExpressionVisitor for AliasRefVisitor<'_> {
+        fn visit(
+            &mut self,
+            graph: &PlanGraph,
+            _id: ExpressionId,
+            expr: &Expression,
+        ) -> PlanResult<WalkControl> {
+            if unresolved_matches_alias_list(
+                graph,
+                expr,
+                self.aliases,
+                self.input_scope,
+                self.case_sensitive,
+            ) {
+                self.found = true;
+                Ok(WalkControl::Stop)
+            } else {
+                Ok(WalkControl::Continue)
             }
         }
     }
-    found
+    let mut visitor = AliasRefVisitor {
+        aliases,
+        input_scope,
+        case_sensitive,
+        found: false,
+    };
+    let _ = walk_expression_unique(graph, root, &mut visitor);
+    visitor.found
 }
 
 fn push_optional_alias(alias: Option<SymbolId>, out: &mut Vec<SymbolId>) {

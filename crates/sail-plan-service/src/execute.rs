@@ -20,9 +20,7 @@ use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{CommandKind, Deferred, PlanGraph, PlanRoot, TaskPlacement};
 
-use crate::compile::{
-    analyze_spec_with_operation, compile_graph_with_operation, compile_spec_with_operation,
-};
+use crate::compile::{analyze_spec_with_operation, compile_spec_with_operation};
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
@@ -243,14 +241,27 @@ pub async fn execute_built_plan(
     }
 }
 
-/// Compiles and executes an already-constructed portable `PlanGraph` inside `op` (used by
-/// scoped host requests such as distinct pivot-value discovery).
+/// Compiles and executes an already-constructed portable `PlanGraph` inside `op`.
 pub(crate) async fn execute_graph_with_operation(
     op: PlanningOperation,
     graph: PlanGraph,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
+    let mut metrics = crate::compile::PlanningMetrics::default();
+    execute_graph_with_operation_metrics(op, graph, &mut metrics).await
+}
+
+/// Compiles and executes an already-constructed portable `PlanGraph` inside `op` (used by
+/// scoped host requests such as distinct pivot-value discovery), accumulating external request
+/// metrics into `metrics`.
+pub(crate) async fn execute_graph_with_operation_metrics(
+    op: PlanningOperation,
+    graph: PlanGraph,
+    metrics: &mut crate::compile::PlanningMetrics,
+) -> PlanServiceResult<SendableRecordBatchStream> {
     let context = op.context.clone();
-    let compiled = compile_graph_with_operation(op, OriginMap::new(), graph).await?;
+    let compiled =
+        crate::compile::compile_graph_with_operation_metrics(op, OriginMap::new(), graph, metrics)
+            .await?;
     let placement = compiled.plan.root_placement();
     let state = context.state();
     let (execution_plan, exit_schema) = build_execution_plan_for_optimization(

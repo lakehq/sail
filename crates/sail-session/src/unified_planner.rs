@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::SessionContext;
 pub use sail_catalog::error::CatalogError;
 use sail_common::config::PlannerMode;
@@ -16,6 +16,7 @@ pub use sail_plan_service::config::{ServicePlanConfig, StoreAssignmentPolicy};
 pub use sail_plan_service::error::{PlanServiceError, PlanServiceResult};
 use sail_plan_service::execute::{
     BuiltExecutionPlan, analyze_schema, build_physical_plan, build_physical_plan_with_placement,
+    execute_built_plan,
 };
 use sail_plan_service::explain::explain_plan;
 
@@ -87,6 +88,14 @@ impl UnifiedPlanner {
             plan,
         )
         .await
+    }
+
+    pub async fn execute_built_plan(
+        &self,
+        context: &SessionContext,
+        built: BuiltExecutionPlan,
+    ) -> PlanServiceResult<SendableRecordBatchStream> {
+        execute_built_plan(context, built).await
     }
 
     pub async fn analyze_schema(

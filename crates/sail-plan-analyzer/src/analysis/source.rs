@@ -19,10 +19,10 @@ use sail_plan_core::graph::{
     SnapshotKey, SnapshotMetadata, SnapshotSelector, Sort, SortOrderExpr, SourceCapabilities,
     SourceDefinition, SourceId, SourceKey, SourceOption, SourceSyntax, SparkPartitionId,
     SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod, Tail,
-    TaskPlacement, TimestampZone, TypedValue, UnionField, UnpivotSyntax, UnpivotValueSyntax,
-    UnresolvedColumn, UpdateFields, Value, ValueId, ValueReplacement, Values, WildcardOptions,
-    WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem,
-    WindowRelation, WindowSpec, WithCtes, WithParameters, WithRelations,
+    TimestampZone, TypedValue, UnionField, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn,
+    UpdateFields, Value, ValueId, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn,
+    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
+    WithCtes, WithParameters, WithRelations,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -60,6 +60,11 @@ pub enum PendingSourceItem {
         kind: SymbolId,
         payload_id: u32,
     },
+    DmlCommand {
+        command: CommandId,
+        site: SiteId,
+        payload_id: u32,
+    },
 }
 
 /// Self-contained portable description returned by the service for a resolved table source.
@@ -94,7 +99,7 @@ pub struct ExternalSchemaDescription {
     pub data_types: Vec<DataType>,
     pub schema: Schema,
     pub effect: CommandEffect,
-    pub placement: TaskPlacement,
+    pub requires_driver_handle: bool,
 }
 
 /// Resolved payload for one pending source or metadata request.
@@ -250,19 +255,41 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
     if let PlanRoot::Command(command_id) = graph.root()
         && let Some(command) = graph.command(command_id)
         && !command.schema.is_ready()
-        && let CommandKind::Action {
-            site,
-            kind,
-            payload_id,
-            ..
-        } = &command.kind
     {
-        pending.push(PendingSourceItem::CommandAction {
-            command: command_id,
-            site: *site,
-            kind: *kind,
-            payload_id: *payload_id,
-        });
+        match &command.kind {
+            CommandKind::Action {
+                site,
+                kind,
+                payload_id,
+                ..
+            } => {
+                pending.push(PendingSourceItem::CommandAction {
+                    command: command_id,
+                    site: *site,
+                    kind: *kind,
+                    payload_id: *payload_id,
+                });
+            }
+            CommandKind::Dml(dml) => match dml {
+                sail_plan_core::graph::DmlCommand::Delete {
+                    site, payload_id, ..
+                }
+                | sail_plan_core::graph::DmlCommand::Update {
+                    site, payload_id, ..
+                }
+                | sail_plan_core::graph::DmlCommand::Merge {
+                    site, payload_id, ..
+                } => {
+                    pending.push(PendingSourceItem::DmlCommand {
+                        command: command_id,
+                        site: *site,
+                        payload_id: *payload_id,
+                    });
+                }
+                sail_plan_core::graph::DmlCommand::ScopedExpressions { .. } => {}
+            },
+            _ => {}
+        }
     }
     Ok(pending)
 }
@@ -444,7 +471,7 @@ fn import_resolved_source(
                 };
                 command.schema = Deferred::Ready(schema);
                 command.effect = Deferred::Ready(description.effect);
-                command.placement = Deferred::Ready(description.placement);
+                command.requires_driver_handle = description.requires_driver_handle;
                 Ok(())
             } else {
                 Err(PlanError::InvalidResponse {
@@ -591,6 +618,7 @@ impl DmlExprRewriter for RemapViewDmlExprRewriter<'_> {
         graph: &mut PlanGraph,
         expr: ExpressionId,
         _scope: sail_plan_core::graph::DmlExprScope,
+        _allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         remap_view_subquery_expr(graph, expr, self.mapped_rels)
     }

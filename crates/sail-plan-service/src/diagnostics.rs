@@ -50,7 +50,7 @@ pub fn format_plan_error(error: &PlanError, origins: &OriginMap) -> String {
         PlanError::UnresolvedSource { .. } => "table or data source not found",
         PlanError::UnresolvedSnapshot { .. } => "unable to resolve table snapshot",
         PlanError::UnresolvedColumn { .. } => "unresolved column reference",
-        PlanError::AmbiguousColumn { .. } => "ambiguous column reference",
+        PlanError::AmbiguousColumn { .. } => "ambiguous attribute reference",
         PlanError::UnresolvedFunction { .. } => "unresolved function reference",
         PlanError::InvalidArity { .. } => "invalid number of function arguments",
         PlanError::TypeMismatch { .. } => "expression data type mismatch",

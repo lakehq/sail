@@ -113,7 +113,11 @@ impl crate::rewrite::expression::ExpressionVisitor for PureTotalVisitor {
             self.pure_total = false;
             return Ok(crate::rewrite::expression::WalkControl::Stop);
         };
-        if properties.volatile || properties.fallible || expression.is_surface_syntax() {
+        if properties.volatile
+            || properties.fallible
+            || expression.is_surface_syntax()
+            || expression.kind.is_correlated_or_subquery()
+        {
             self.pure_total = false;
             return Ok(crate::rewrite::expression::WalkControl::Stop);
         }

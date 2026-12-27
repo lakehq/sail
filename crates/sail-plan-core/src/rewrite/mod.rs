@@ -14,6 +14,7 @@ pub trait DmlExprRewriter {
         graph: &mut PlanGraph,
         expr: ExpressionId,
         scope: DmlExprScope,
+        allow_default: bool,
     ) -> PlanResult<ExpressionId>;
 }
 

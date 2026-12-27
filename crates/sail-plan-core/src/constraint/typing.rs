@@ -447,6 +447,7 @@ fn is_expression_well_typed(graph: &PlanGraph, expression: &Expression) -> bool 
         | ExpressionKind::Exists { .. }
         | ExpressionKind::InSubquery { .. }
         | ExpressionKind::Wildcard { .. }
+        | ExpressionKind::DefaultColumnValue
         | ExpressionKind::TableArgument { .. } => true,
         ExpressionKind::Unary {
             operator,

@@ -184,7 +184,7 @@ def physical.bind_columns.BindColumns.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_optimizer::physical::bind_columns::find_last_bound_expr_pos]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1076:4-1083:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1101:4-1108:1 -/
 @[rust_loop_body]
 def physical.bind_columns.find_last_bound_expr_pos_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -203,7 +203,7 @@ def physical.bind_columns.find_last_bound_expr_pos_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::physical::bind_columns::find_last_bound_expr_pos]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1076:4-1083:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1101:4-1108:1 -/
 @[rust_loop]
 def physical.bind_columns.find_last_bound_expr_pos_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -217,7 +217,7 @@ def physical.bind_columns.find_last_bound_expr_pos_loop
     i
 
 /-- [sail_plan_optimizer::physical::bind_columns::find_last_bound_expr_pos]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1070:0-1083:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1095:0-1108:1 -/
 def physical.bind_columns.find_last_bound_expr_pos
   (graph1 : sail_plan_core.graph.PlanGraph)
   (haystack : Slice sail_plan_core.graph.id.ExpressionId)
@@ -228,7 +228,7 @@ def physical.bind_columns.find_last_bound_expr_pos
   physical.bind_columns.find_last_bound_expr_pos_loop graph1 haystack needle i
 
 /-- [sail_plan_optimizer::physical::bind_columns::resolve_arg_ids_to_group_slots]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1199:4-1205:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1224:4-1230:1 -/
 @[rust_loop_body]
 def physical.bind_columns.resolve_arg_ids_to_group_slots_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -259,7 +259,7 @@ def physical.bind_columns.resolve_arg_ids_to_group_slots_loop.body
   else ok (done (core.option.Option.Some slots))
 
 /-- [sail_plan_optimizer::physical::bind_columns::resolve_arg_ids_to_group_slots]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1199:4-1205:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1224:4-1230:1 -/
 @[rust_loop]
 def physical.bind_columns.resolve_arg_ids_to_group_slots_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -275,7 +275,7 @@ def physical.bind_columns.resolve_arg_ids_to_group_slots_loop
     (slots, j)
 
 /-- [sail_plan_optimizer::physical::bind_columns::resolve_arg_ids_to_group_slots]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1192:0-1205:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1217:0-1230:1 -/
 def physical.bind_columns.resolve_arg_ids_to_group_slots
   (graph1 : sail_plan_core.graph.PlanGraph)
   (arg_ids : Slice sail_plan_core.graph.id.ExpressionId)
@@ -288,7 +288,7 @@ def physical.bind_columns.resolve_arg_ids_to_group_slots
     flat_group_exprs slots 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::is_grouping_fn_id]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1179:0-1190:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1204:0-1215:1 -/
 def physical.bind_columns.is_grouping_fn_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_id : sail_plan_core.graph.id.FunctionId) :
@@ -320,7 +320,7 @@ def physical.bind_columns.is_grouping_fn_id
           core.Str.Insts.CoreCmpPartialEqStr.eq «name» (toStr "grouping_id")
 
 /-- [sail_plan_optimizer::physical::bind_columns::extract_ready_call_fn_and_args]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1172:4-1175:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1197:4-1200:5 -/
 @[rust_loop_body]
 def physical.bind_columns.extract_ready_call_fn_and_args_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -342,7 +342,7 @@ def physical.bind_columns.extract_ready_call_fn_and_args_loop.body
   else ok (done arg_ids)
 
 /-- [sail_plan_optimizer::physical::bind_columns::extract_ready_call_fn_and_args]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1172:4-1175:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1197:4-1200:5 -/
 @[rust_loop]
 def physical.bind_columns.extract_ready_call_fn_and_args_loop
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -357,7 +357,7 @@ def physical.bind_columns.extract_ready_call_fn_and_args_loop
     (arg_ids, j)
 
 /-- [sail_plan_optimizer::physical::bind_columns::extract_ready_call_fn_and_args]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1159:0-1177:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1184:0-1202:1 -/
 def physical.bind_columns.extract_ready_call_fn_and_args
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -451,7 +451,7 @@ def physical.bind_columns.extract_ready_call_fn_and_args
       sail_plan_core.graph.id.ExpressionId)) residual
 
 /-- [sail_plan_optimizer::physical::bind_columns::extract_grouping_fn_arg_ids]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1147:0-1157:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1172:0-1182:1 -/
 def physical.bind_columns.extract_grouping_fn_arg_ids
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -472,7 +472,7 @@ def physical.bind_columns.extract_grouping_fn_arg_ids
       (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) residual
 
 /-- [sail_plan_optimizer::physical::bind_columns::resolve_one_grouping_fn_slots]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1138:0-1145:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1163:0-1170:1 -/
 def physical.bind_columns.resolve_one_grouping_fn_slots
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -491,7 +491,7 @@ def physical.bind_columns.resolve_one_grouping_fn_slots
       (alloc.vec.Vec Std.U32) residual
 
 /-- [sail_plan_optimizer::physical::bind_columns::resolve_grouping_fn_arg_slots]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1126:4-1134:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1151:4-1159:5 -/
 @[rust_loop_body]
 def physical.bind_columns.resolve_grouping_fn_arg_slots_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -521,7 +521,7 @@ def physical.bind_columns.resolve_grouping_fn_arg_slots_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::physical::bind_columns::resolve_grouping_fn_arg_slots]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1126:4-1134:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1151:4-1159:5 -/
 @[rust_loop]
 def physical.bind_columns.resolve_grouping_fn_arg_slots_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -539,7 +539,7 @@ def physical.bind_columns.resolve_grouping_fn_arg_slots_loop
     (out, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::resolve_grouping_fn_arg_slots]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1118:0-1136:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1143:0-1161:1 -/
 def physical.bind_columns.resolve_grouping_fn_arg_slots
   (graph1 : sail_plan_core.graph.PlanGraph)
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -554,7 +554,7 @@ def physical.bind_columns.resolve_grouping_fn_arg_slots
     flat_group_exprs has_grouping_sets out 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::find_first_bound_expr_pos]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1061:4-1068:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1086:4-1093:1 -/
 @[rust_loop_body]
 def physical.bind_columns.find_first_bound_expr_pos_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -574,7 +574,7 @@ def physical.bind_columns.find_first_bound_expr_pos_loop.body
   else ok (done core.option.Option.None)
 
 /-- [sail_plan_optimizer::physical::bind_columns::find_first_bound_expr_pos]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1061:4-1068:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1086:4-1093:1 -/
 @[rust_loop]
 def physical.bind_columns.find_first_bound_expr_pos_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -588,7 +588,7 @@ def physical.bind_columns.find_first_bound_expr_pos_loop
     i
 
 /-- [sail_plan_optimizer::physical::bind_columns::find_first_bound_expr_pos]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1055:0-1068:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1080:0-1093:1 -/
 @[reducible]
 def physical.bind_columns.find_first_bound_expr_pos
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -600,7 +600,7 @@ def physical.bind_columns.find_first_bound_expr_pos
     0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_set_mask]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1109:4-1114:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1134:4-1139:5 -/
 @[rust_loop_body]
 def physical.bind_columns.build_set_mask_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -629,7 +629,7 @@ def physical.bind_columns.build_set_mask_loop.body
   else ok (done mask)
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_set_mask]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1109:4-1114:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1134:4-1139:5 -/
 @[rust_loop]
 def physical.bind_columns.build_set_mask_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -644,7 +644,7 @@ def physical.bind_columns.build_set_mask_loop
     (mask, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_set_mask]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1102:0-1116:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1127:0-1141:1 -/
 def physical.bind_columns.build_set_mask
   (graph1 : sail_plan_core.graph.PlanGraph)
   (unique_ids : Slice sail_plan_core.graph.id.ExpressionId)
@@ -656,7 +656,7 @@ def physical.bind_columns.build_set_mask
   physical.bind_columns.build_set_mask_loop graph1 unique_ids set mask 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::is_expr_volatile]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1045:0-1053:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1070:0-1078:1 -/
 def physical.bind_columns.is_expr_volatile
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -671,7 +671,7 @@ def physical.bind_columns.is_expr_volatile
     | sail_plan_core.graph.deferred.Deferred.Ready props => ok props.volatile
 
 /-- [sail_plan_optimizer::physical::bind_columns::collect_unique_grouping_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1091:4-1099:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1116:4-1124:5 -/
 @[rust_loop_body]
 def physical.bind_columns.collect_unique_grouping_exprs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -703,7 +703,7 @@ def physical.bind_columns.collect_unique_grouping_exprs_loop.body
   else ok (done unique_ids)
 
 /-- [sail_plan_optimizer::physical::bind_columns::collect_unique_grouping_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1091:4-1099:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1116:4-1124:5 -/
 @[rust_loop]
 def physical.bind_columns.collect_unique_grouping_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -719,7 +719,7 @@ def physical.bind_columns.collect_unique_grouping_exprs_loop
     (unique_ids, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::collect_unique_grouping_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1085:0-1100:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1110:0-1125:1 -/
 @[reducible]
 def physical.bind_columns.collect_unique_grouping_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -731,7 +731,7 @@ def physical.bind_columns.collect_unique_grouping_exprs
     unique_ids 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_cube_mask]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1038:4-1041:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1063:4-1066:5 -/
 @[rust_loop_body]
 def physical.bind_columns.build_cube_mask_loop.body
   (n : Std.Usize) (bits : Std.Usize) (mask : alloc.vec.Vec Bool)
@@ -748,7 +748,7 @@ def physical.bind_columns.build_cube_mask_loop.body
   else ok (done mask)
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_cube_mask]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1038:4-1041:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1063:4-1066:5 -/
 @[rust_loop]
 def physical.bind_columns.build_cube_mask_loop
   (n : Std.Usize) (bits : Std.Usize) (mask : alloc.vec.Vec Bool)
@@ -761,14 +761,14 @@ def physical.bind_columns.build_cube_mask_loop
     (mask, bit)
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_cube_mask]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1035:0-1043:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1060:0-1068:1 -/
 def physical.bind_columns.build_cube_mask
   (n : Std.Usize) (bits : Std.Usize) : RustM (alloc.vec.Vec Bool) := do
   let mask ← alloc.vec.Vec.with_capacity Bool n
   physical.bind_columns.build_cube_mask_loop n bits mask 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_prefix_mask]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1028:4-1031:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1053:4-1056:5 -/
 @[rust_loop_body]
 def physical.bind_columns.build_prefix_mask_loop.body
   (n : Std.Usize) (keep : Std.Usize) (mask : alloc.vec.Vec Bool)
@@ -789,7 +789,7 @@ def physical.bind_columns.build_prefix_mask_loop.body
   else ok (done mask)
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_prefix_mask]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1028:4-1031:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1053:4-1056:5 -/
 @[rust_loop]
 def physical.bind_columns.build_prefix_mask_loop
   (n : Std.Usize) (keep : Std.Usize) (mask : alloc.vec.Vec Bool)
@@ -802,14 +802,14 @@ def physical.bind_columns.build_prefix_mask_loop
     (mask, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_prefix_mask]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1025:0-1033:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1050:0-1058:1 -/
 def physical.bind_columns.build_prefix_mask
   (n : Std.Usize) (keep : Std.Usize) : RustM (alloc.vec.Vec Bool) := do
   let mask ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone true n
   physical.bind_columns.build_prefix_mask_loop n keep mask 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 985:12-989:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1010:12-1014:13 -/
 @[rust_loop_body]
 def physical.bind_columns.expand_grouping_set_masks_loop0.body
   (n : Std.Usize) (masks : alloc.vec.Vec (alloc.vec.Vec Bool))
@@ -827,7 +827,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop0.body
   else ok (done masks)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 985:12-989:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1010:12-1014:13 -/
 @[rust_loop]
 def physical.bind_columns.expand_grouping_set_masks_loop0
   (n : Std.Usize) (masks : alloc.vec.Vec (alloc.vec.Vec Bool))
@@ -841,7 +841,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop0
     (masks, step)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 997:12-1000:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1022:12-1025:13 -/
 @[rust_loop_body]
 def physical.bind_columns.expand_grouping_set_masks_loop1.body
   (n : Std.Usize) (total : Std.Usize)
@@ -858,7 +858,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop1.body
   else ok (done masks)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 997:12-1000:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1022:12-1025:13 -/
 @[rust_loop]
 def physical.bind_columns.expand_grouping_set_masks_loop1
   (n : Std.Usize) (total : Std.Usize)
@@ -872,7 +872,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop1
     (masks, bits)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1006:12-1009:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1031:12-1034:13 -/
 @[rust_loop_body]
 def physical.bind_columns.expand_grouping_set_masks_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -897,7 +897,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop2.body
   else ok (done unique_ids)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1006:12-1009:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1031:12-1034:13 -/
 @[rust_loop]
 def physical.bind_columns.expand_grouping_set_masks_loop2
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -913,7 +913,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop2
     (unique_ids, s)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1012:12-1019:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1037:12-1044:13 -/
 @[rust_loop_body]
 def physical.bind_columns.expand_grouping_set_masks_loop3.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -939,7 +939,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop3.body
   else ok (done masks)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1012:12-1019:13 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1037:12-1044:13 -/
 @[rust_loop]
 def physical.bind_columns.expand_grouping_set_masks_loop3
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -955,7 +955,7 @@ def physical.bind_columns.expand_grouping_set_masks_loop3
     (masks, m)
 
 /-- [sail_plan_optimizer::physical::bind_columns::expand_grouping_set_masks]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 976:0-1023:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 1001:0-1048:1 -/
 def physical.bind_columns.expand_grouping_set_masks
   (graph1 : sail_plan_core.graph.PlanGraph)
   (gs : sail_plan_core.graph.expression.GroupingSetExpr) :
@@ -997,7 +997,7 @@ def physical.bind_columns.expand_grouping_set_masks
     ok (unique_ids1, masks1)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_bools]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 970:4-973:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 995:4-998:5 -/
 @[rust_loop_body]
 def physical.bind_columns.append_bools_loop.body
   (src : Slice Bool) (dst : alloc.vec.Vec Bool) (i : Std.Usize) :
@@ -1013,7 +1013,7 @@ def physical.bind_columns.append_bools_loop.body
   else ok (done dst)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_bools]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 970:4-973:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 995:4-998:5 -/
 @[rust_loop]
 def physical.bind_columns.append_bools_loop
   (dst : alloc.vec.Vec Bool) (src : Slice Bool) (i : Std.Usize) :
@@ -1025,7 +1025,7 @@ def physical.bind_columns.append_bools_loop
     (dst, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_bools]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 968:0-974:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 993:0-999:1 -/
 @[reducible]
 def physical.bind_columns.append_bools
   (dst : alloc.vec.Vec Bool) (src : Slice Bool) :
@@ -1034,7 +1034,7 @@ def physical.bind_columns.append_bools
   physical.bind_columns.append_bools_loop dst src 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_combined_masks]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 959:4-965:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 984:4-990:5 -/
 @[rust_loop_body]
 def physical.bind_columns.append_combined_masks_loop.body
   (base : Slice Bool) (right : Slice (alloc.vec.Vec Bool))
@@ -1059,7 +1059,7 @@ def physical.bind_columns.append_combined_masks_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_combined_masks]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 959:4-965:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 984:4-990:5 -/
 @[rust_loop]
 def physical.bind_columns.append_combined_masks_loop
   (out : alloc.vec.Vec (alloc.vec.Vec Bool)) (base : Slice Bool)
@@ -1072,7 +1072,7 @@ def physical.bind_columns.append_combined_masks_loop
     (out, j)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_combined_masks]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 957:0-966:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 982:0-991:1 -/
 @[reducible]
 def physical.bind_columns.append_combined_masks
   (out : alloc.vec.Vec (alloc.vec.Vec Bool)) (base : Slice Bool)
@@ -1082,7 +1082,7 @@ def physical.bind_columns.append_combined_masks
   physical.bind_columns.append_combined_masks_loop out base right 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::cross_product_masks]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 950:4-953:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 975:4-978:5 -/
 @[rust_loop_body]
 def physical.bind_columns.cross_product_masks_loop.body
   (left : Slice (alloc.vec.Vec Bool)) (right : Slice (alloc.vec.Vec Bool))
@@ -1101,7 +1101,7 @@ def physical.bind_columns.cross_product_masks_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::physical::bind_columns::cross_product_masks]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 950:4-953:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 975:4-978:5 -/
 @[rust_loop]
 def physical.bind_columns.cross_product_masks_loop
   (left : Slice (alloc.vec.Vec Bool)) (right : Slice (alloc.vec.Vec Bool))
@@ -1114,7 +1114,7 @@ def physical.bind_columns.cross_product_masks_loop
     (out, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::cross_product_masks]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 947:0-955:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 972:0-980:1 -/
 def physical.bind_columns.cross_product_masks
   (left : Slice (alloc.vec.Vec Bool)) (right : Slice (alloc.vec.Vec Bool)) :
   RustM (alloc.vec.Vec (alloc.vec.Vec Bool))
@@ -1126,7 +1126,7 @@ def physical.bind_columns.cross_product_masks
   physical.bind_columns.cross_product_masks_loop left right out 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_false_to_masks]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 941:4-944:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 966:4-969:5 -/
 @[rust_loop_body]
 def physical.bind_columns.append_false_to_masks_loop.body
   (masks : Slice (alloc.vec.Vec Bool)) (i : Std.Usize) :
@@ -1144,7 +1144,7 @@ def physical.bind_columns.append_false_to_masks_loop.body
   else ok (done masks)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_false_to_masks]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 941:4-944:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 966:4-969:5 -/
 @[rust_loop]
 def physical.bind_columns.append_false_to_masks_loop
   (masks : Slice (alloc.vec.Vec Bool)) (i : Std.Usize) :
@@ -1156,7 +1156,7 @@ def physical.bind_columns.append_false_to_masks_loop
     (masks, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_false_to_masks]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 939:0-945:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 964:0-970:1 -/
 @[reducible]
 def physical.bind_columns.append_false_to_masks
   (masks : Slice (alloc.vec.Vec Bool)) :
@@ -1165,7 +1165,7 @@ def physical.bind_columns.append_false_to_masks
   physical.bind_columns.append_false_to_masks_loop masks 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_expr_ids]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 933:4-936:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 958:4-961:5 -/
 @[rust_loop_body]
 def physical.bind_columns.append_expr_ids_loop.body
   (src : Slice sail_plan_core.graph.id.ExpressionId)
@@ -1183,7 +1183,7 @@ def physical.bind_columns.append_expr_ids_loop.body
   else ok (done dst)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_expr_ids]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 933:4-936:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 958:4-961:5 -/
 @[rust_loop]
 def physical.bind_columns.append_expr_ids_loop
   (dst : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1196,7 +1196,7 @@ def physical.bind_columns.append_expr_ids_loop
     (dst, i)
 
 /-- [sail_plan_optimizer::physical::bind_columns::append_expr_ids]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 931:0-937:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 956:0-962:1 -/
 @[reducible]
 def physical.bind_columns.append_expr_ids
   (dst : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1206,7 +1206,7 @@ def physical.bind_columns.append_expr_ids
   physical.bind_columns.append_expr_ids_loop dst src 0#usize
 
 /-- [sail_plan_optimizer::physical::bind_columns::step_group_expr]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 908:0-929:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 933:0-954:1 -/
 def physical.bind_columns.step_group_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -1463,9 +1463,9 @@ def physical.bind_columns.step_group_expr
       ok (flat_group_exprs1, current_masks1, has_grouping_set_expr)
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 874:4-884:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 879:4-889:5 -/
 @[rust_loop_body]
-def physical.bind_columns.build_aggregate_slot_mapping_loop.body
+def physical.bind_columns.build_aggregate_slot_mapping_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
   (flat_group_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1488,9 +1488,9 @@ def physical.bind_columns.build_aggregate_slot_mapping_loop.body
   else ok (done (flat_group_exprs, current_masks, has_grouping_set_expr))
 
 /-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 874:4-884:5 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 879:4-889:5 -/
 @[rust_loop]
-def physical.bind_columns.build_aggregate_slot_mapping_loop
+def physical.bind_columns.build_aggregate_slot_mapping_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
   (flat_group_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1501,16 +1501,143 @@ def physical.bind_columns.build_aggregate_slot_mapping_loop
   := do
   loop
     (fun (flat_group_exprs1, current_masks1, has_grouping_set_expr1, i1) =>
-      physical.bind_columns.build_aggregate_slot_mapping_loop.body graph1
+      physical.bind_columns.build_aggregate_slot_mapping_loop0.body graph1
       grouping flat_group_exprs1 current_masks1 has_grouping_set_expr1 i1)
     (flat_group_exprs, current_masks, has_grouping_set_expr, i)
 
+/-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop body 1:
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 913:8-916:9 -/
+@[rust_loop_body]
+def physical.bind_columns.build_aggregate_slot_mapping_loop1.body
+  (flat_group_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (output_slots : alloc.vec.Vec
+  sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) (g : Std.Usize)
+  :
+  RustM (ControlFlow ((alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) × Std.Usize)
+    (alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot))
+  := do
+  let i ← alloc.vec.Vec.len flat_group_exprs
+  if g < i
+  then
+    let i1 ← lift (UScalar.cast .U32 g)
+    let output_slots1 ←
+      alloc.vec.Vec.push output_slots
+        (sail_plan_core.graph.relation.aggregate.AggregateOutputSlot.GroupingExpr
+        i1)
+    let g1 ← g + 1#usize
+    ok (cont (output_slots1, g1))
+  else ok (done output_slots)
+
+/-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop 1:
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 913:8-916:9 -/
+@[rust_loop]
+def physical.bind_columns.build_aggregate_slot_mapping_loop1
+  (flat_group_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (output_slots : alloc.vec.Vec
+  sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) (g : Std.Usize)
+  :
+  RustM (alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot)
+  := do
+  loop
+    (fun (output_slots1, g1) =>
+      physical.bind_columns.build_aggregate_slot_mapping_loop1.body
+      flat_group_exprs output_slots1 g1)
+    (output_slots, g)
+
+/-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop body 2:
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 919:4-922:5 -/
+@[rust_loop_body]
+def physical.bind_columns.build_aggregate_slot_mapping_loop2.body
+  (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
+  (output_slots : alloc.vec.Vec
+  sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) (a : Std.Usize)
+  :
+  RustM (ControlFlow ((alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) × Std.Usize)
+    (alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot))
+  := do
+  let i ← core.slice.Slice.len aggregates
+  if a < i
+  then
+    let i1 ← lift (UScalar.cast .U32 a)
+    let output_slots1 ←
+      alloc.vec.Vec.push output_slots
+        (sail_plan_core.graph.relation.aggregate.AggregateOutputSlot.AggregateExpr
+        i1)
+    let a1 ← a + 1#usize
+    ok (cont (output_slots1, a1))
+  else ok (done output_slots)
+
+/-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop 2:
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 919:4-922:5 -/
+@[rust_loop]
+def physical.bind_columns.build_aggregate_slot_mapping_loop2
+  (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
+  (output_slots : alloc.vec.Vec
+  sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) (a : Std.Usize)
+  :
+  RustM (alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot)
+  := do
+  loop
+    (fun (output_slots1, a1) =>
+      physical.bind_columns.build_aggregate_slot_mapping_loop2.body aggregates
+      output_slots1 a1)
+    (output_slots, a)
+
+/-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop body 3:
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 919:4-922:5 -/
+@[rust_loop_body]
+def physical.bind_columns.build_aggregate_slot_mapping_loop3.body
+  (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
+  (output_slots : alloc.vec.Vec
+  sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) (a : Std.Usize)
+  :
+  RustM (ControlFlow ((alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) × Std.Usize)
+    (alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot))
+  := do
+  let i ← core.slice.Slice.len aggregates
+  if a < i
+  then
+    let i1 ← lift (UScalar.cast .U32 a)
+    let output_slots1 ←
+      alloc.vec.Vec.push output_slots
+        (sail_plan_core.graph.relation.aggregate.AggregateOutputSlot.AggregateExpr
+        i1)
+    let a1 ← a + 1#usize
+    ok (cont (output_slots1, a1))
+  else ok (done output_slots)
+
+/-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]: loop 3:
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 919:4-922:5 -/
+@[rust_loop]
+def physical.bind_columns.build_aggregate_slot_mapping_loop3
+  (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
+  (output_slots : alloc.vec.Vec
+  sail_plan_core.graph.relation.aggregate.AggregateOutputSlot) (a : Std.Usize)
+  :
+  RustM (alloc.vec.Vec
+    sail_plan_core.graph.relation.aggregate.AggregateOutputSlot)
+  := do
+  loop
+    (fun (output_slots1, a1) =>
+      physical.bind_columns.build_aggregate_slot_mapping_loop3.body aggregates
+      output_slots1 a1)
+    (output_slots, a)
+
 /-- [sail_plan_optimizer::physical::bind_columns::build_aggregate_slot_mapping]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 864:0-906:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 868:0-931:1 -/
 def physical.bind_columns.build_aggregate_slot_mapping
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId)
-  (aggregates : Slice sail_plan_core.graph.id.ExpressionId) :
+  (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
+  (with_grouping_expressions : Bool) :
   RustM sail_plan_core.graph.relation.aggregate.AggregateSlotMapping
   := do
   let flat_group_exprs ←
@@ -1521,7 +1648,7 @@ def physical.bind_columns.build_aggregate_slot_mapping
       Bool) 1#usize))
   let ret ← alloc.slice.Slice.into_vec y
   let (flat_group_exprs1, current_masks, has_grouping_set_expr) ←
-    physical.bind_columns.build_aggregate_slot_mapping_loop graph1 grouping
+    physical.bind_columns.build_aggregate_slot_mapping_loop0 graph1 grouping
       flat_group_exprs ret false 0#usize
   let b ← alloc.vec.Vec.is_empty current_masks
   let current_masks1 ←
@@ -1533,24 +1660,54 @@ def physical.bind_columns.build_aggregate_slot_mapping
       alloc.vec.Vec.push current_masks v1
     else ok current_masks
   let i ← alloc.vec.Vec.len current_masks1
-  let has_grouping_sets ←
+  let has_grouping_set_expr1 ←
     if i > 1#usize
     then ok true
     else ok has_grouping_set_expr
   let s ← alloc.vec.Vec.as_slice flat_group_exprs1
   let grouping_fn_arg_slots ←
     physical.bind_columns.resolve_grouping_fn_arg_slots graph1 aggregates s
-      has_grouping_sets
-  ok
-    {
-      flat_group_exprs := flat_group_exprs1,
-      grouping_set_masks := current_masks1,
-      has_grouping_sets,
-      grouping_fn_arg_slots
-    }
+      has_grouping_set_expr1
+  let i1 ←
+    if with_grouping_expressions
+    then alloc.vec.Vec.len flat_group_exprs1
+    else ok 0#usize
+  let i2 ← core.slice.Slice.len aggregates
+  let i3 ← i1 + i2
+  let output_slots ←
+    alloc.vec.Vec.with_capacity
+      sail_plan_core.graph.relation.aggregate.AggregateOutputSlot i3
+  if with_grouping_expressions
+  then
+    let output_slots1 ←
+      physical.bind_columns.build_aggregate_slot_mapping_loop1
+        flat_group_exprs1 output_slots 0#usize
+    let output_slots2 ←
+      physical.bind_columns.build_aggregate_slot_mapping_loop2 aggregates
+        output_slots1 0#usize
+    ok
+      {
+        flat_group_exprs := flat_group_exprs1,
+        grouping_set_masks := current_masks1,
+        has_grouping_sets := has_grouping_set_expr1,
+        grouping_fn_arg_slots,
+        output_slots := output_slots2
+      }
+  else
+    let output_slots1 ←
+      physical.bind_columns.build_aggregate_slot_mapping_loop3 aggregates
+        output_slots 0#usize
+    ok
+      {
+        flat_group_exprs := flat_group_exprs1,
+        grouping_set_masks := current_masks1,
+        has_grouping_sets := has_grouping_set_expr1,
+        grouping_fn_arg_slots,
+        output_slots := output_slots1
+      }
 
 /-- [sail_plan_optimizer::physical::bind_columns::find_bound_slot]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 644:0-662:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 648:0-666:1 -/
 def physical.bind_columns.find_bound_slot
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
   (right_schema : core.option.Option
@@ -1629,7 +1786,7 @@ def physical.bind_columns.find_bound_slot
       ok (core.result.Result.Ok (0#u32, position, attr))
 
 /-- [sail_plan_optimizer::physical::bind_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 599:4-641:5
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 603:4-645:5
     Visibility: public -/
 def
   physical.bind_columns.BindColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -1912,7 +2069,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::physical::bind_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 598:0-642:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 602:0-646:1 -/
 @[reducible]
 def
   physical.bind_columns.BindColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -1923,7 +2080,7 @@ def
 }
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_expression_to_two_relations]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 801:0-812:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 805:0-816:1 -/
 def physical.bind_columns.bind_expression_to_two_relations
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -1940,7 +2097,7 @@ def physical.bind_columns.bind_expression_to_two_relations
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_expression_to_relation]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 789:0-799:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 793:0-803:1 -/
 def physical.bind_columns.bind_expression_to_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -1956,7 +2113,7 @@ def physical.bind_columns.bind_expression_to_relation
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_key_expressions]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 783:4-787:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 787:4-791:1 -/
 @[rust_loop_body]
 def physical.bind_columns.bind_key_expressions_loop.body
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -1990,7 +2147,7 @@ def physical.bind_columns.bind_key_expressions_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_key_expressions]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 783:4-787:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 787:4-791:1 -/
 @[rust_loop]
 def physical.bind_columns.bind_key_expressions_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -2008,7 +2165,7 @@ def physical.bind_columns.bind_key_expressions_loop
     (iter, graph1, bound_keys)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_key_expressions]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 777:0-787:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 781:0-791:1 -/
 def physical.bind_columns.bind_key_expressions
   (graph1 : sail_plan_core.graph.PlanGraph)
   (keys : Slice sail_plan_core.graph.id.ExpressionId)
@@ -2027,7 +2184,7 @@ def physical.bind_columns.bind_key_expressions
     bound_keys
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_value_rows]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 771:4-775:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 775:4-779:1 -/
 @[rust_loop_body]
 def physical.bind_columns.bind_value_rows_loop.body
   (empty_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2063,7 +2220,7 @@ def physical.bind_columns.bind_value_rows_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_value_rows]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 771:4-775:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 775:4-779:1 -/
 @[rust_loop]
 def physical.bind_columns.bind_value_rows_loop
   (iter : core.slice.iter.Iter (alloc.vec.Vec
@@ -2082,7 +2239,7 @@ def physical.bind_columns.bind_value_rows_loop
     (iter, graph1, out)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_value_rows]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 765:0-775:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 769:0-779:1 -/
 def physical.bind_columns.bind_value_rows
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rows : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -2101,7 +2258,7 @@ def physical.bind_columns.bind_value_rows
   physical.bind_columns.bind_value_rows_loop iter graph1 empty_schema out
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_sort_orders]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 753:4-763:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 757:4-767:1 -/
 @[rust_loop_body]
 def physical.bind_columns.bind_sort_orders_loop.body
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2136,7 +2293,7 @@ def physical.bind_columns.bind_sort_orders_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_sort_orders]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 753:4-763:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 757:4-767:1 -/
 @[rust_loop]
 def physical.bind_columns.bind_sort_orders_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SortOrderExpr)
@@ -2154,7 +2311,7 @@ def physical.bind_columns.bind_sort_orders_loop
     (iter, graph1, out)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_sort_orders]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 747:0-763:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 751:0-767:1 -/
 def physical.bind_columns.bind_sort_orders
   (graph1 : sail_plan_core.graph.PlanGraph)
   (orders : Slice sail_plan_core.graph.expression.SortOrderExpr)
@@ -2172,7 +2329,7 @@ def physical.bind_columns.bind_sort_orders
   physical.bind_columns.bind_sort_orders_loop iter graph1 child_schema out
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_window_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 738:4-745:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 742:4-749:1 -/
 @[rust_loop_body]
 def physical.bind_columns.bind_window_items_loop.body
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2207,7 +2364,7 @@ def physical.bind_columns.bind_window_items_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_window_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 738:4-745:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 742:4-749:1 -/
 @[rust_loop]
 def physical.bind_columns.bind_window_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.window.WindowItem)
@@ -2225,7 +2382,7 @@ def physical.bind_columns.bind_window_items_loop
     (iter, graph1, out)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_window_items]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 732:0-745:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 736:0-749:1 -/
 def physical.bind_columns.bind_window_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.relation.window.WindowItem)
@@ -2244,7 +2401,7 @@ def physical.bind_columns.bind_window_items
   physical.bind_columns.bind_window_items_loop iter graph1 child_schema out
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 722:4-730:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 726:4-734:1 -/
 @[rust_loop_body]
 def physical.bind_columns.bind_join_keys_loop.body
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2293,7 +2450,7 @@ def physical.bind_columns.bind_join_keys_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_join_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 722:4-730:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 726:4-734:1 -/
 @[rust_loop]
 def physical.bind_columns.bind_join_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -2312,7 +2469,7 @@ def physical.bind_columns.bind_join_keys_loop
     (iter, graph1, out)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_join_keys]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 715:0-730:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 719:0-734:1 -/
 def physical.bind_columns.bind_join_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (keys : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -2333,7 +2490,7 @@ def physical.bind_columns.bind_join_keys
     right_schema out
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_project_item]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 693:0-713:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 697:0-717:1 -/
 def physical.bind_columns.bind_project_item
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -2371,7 +2528,7 @@ def physical.bind_columns.bind_project_item
       (sail_plan_core.error.PlanError.InvalidProjection origin), graph1)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_project_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 687:4-691:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 691:4-695:1 -/
 @[rust_loop_body]
 def physical.bind_columns.bind_project_items_loop.body
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2407,7 +2564,7 @@ def physical.bind_columns.bind_project_items_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_project_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 687:4-691:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 691:4-695:1 -/
 @[rust_loop]
 def physical.bind_columns.bind_project_items_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.SelectItem)
@@ -2426,7 +2583,7 @@ def physical.bind_columns.bind_project_items_loop
     (iter, graph1, bound_items)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_project_items]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 680:0-691:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 684:0-695:1 -/
 def physical.bind_columns.bind_project_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -2446,7 +2603,7 @@ def physical.bind_columns.bind_project_items
     bound_items
 
 /-- [sail_plan_optimizer::physical::bind_columns::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor<'_0>}::visit]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 819:4-851:5
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 823:4-855:5
     Visibility: public -/
 def
   physical.bind_columns.VerifySourceBoundVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
@@ -2624,7 +2781,7 @@ def
         sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
 /-- Trait implementation: [sail_plan_optimizer::physical::bind_columns::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 818:0-852:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 822:0-856:1 -/
 @[reducible]
 def
   physical.bind_columns.VerifySourceBoundVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
@@ -2635,7 +2792,7 @@ def
 }
 
 /-- [sail_plan_optimizer::physical::bind_columns::verify_source_bound_expression]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 854:0-862:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 858:0-866:1 -/
 def physical.bind_columns.verify_source_bound_expression
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -2657,7 +2814,7 @@ def physical.bind_columns.verify_source_bound_expression
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_pushed_filters]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 670:4-678:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 674:4-682:1 -/
 @[rust_loop_body]
 def physical.bind_columns.bind_pushed_filters_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2691,7 +2848,7 @@ def physical.bind_columns.bind_pushed_filters_loop.body
       ok (done r1)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_pushed_filters]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 670:4-678:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 674:4-682:1 -/
 @[rust_loop]
 def physical.bind_columns.bind_pushed_filters_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.scan.PushedFilter)
@@ -2708,7 +2865,7 @@ def physical.bind_columns.bind_pushed_filters_loop
     (iter, bound)
 
 /-- [sail_plan_optimizer::physical::bind_columns::bind_pushed_filters]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 664:0-678:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 668:0-682:1 -/
 def physical.bind_columns.bind_pushed_filters
   (graph1 : sail_plan_core.graph.PlanGraph)
   (pushed : Slice sail_plan_core.graph.relation.scan.PushedFilter)
@@ -2728,7 +2885,7 @@ def physical.bind_columns.bind_pushed_filters
     bound
 
 /-- [sail_plan_optimizer::physical::bind_columns::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 326:4-590:5
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 326:4-594:5
     Visibility: public -/
 def
   physical.bind_columns.BindColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite
@@ -3070,6 +3227,7 @@ def
             let s3 ← alloc.vec.Vec.as_slice val3
             let slot_mapping ←
               physical.bind_columns.build_aggregate_slot_mapping graph3 s2 s3
+                agg.with_grouping_expressions
             let (r4, graph4) ←
               sail_plan_core.graph.builder.PlanGraph.add_relation_detached
                 graph3
@@ -3658,7 +3816,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::physical::bind_columns::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 325:0-591:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 325:0-595:1 -/
 @[reducible]
 def
   physical.bind_columns.BindColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
@@ -4207,7 +4365,7 @@ def physical.bind_columns.bind_dml_command_columns
       ok (core.result.Result.Ok (), graph1)
     | sail_plan_core.graph.command.CommandKind.HtmlString _ _ _ =>
       ok (core.result.Result.Ok (), graph1)
-    | sail_plan_core.graph.command.CommandKind.Action _ _ _ _ _ _ =>
+    | sail_plan_core.graph.command.CommandKind.Action _ _ _ _ _ =>
       ok (core.result.Result.Ok (), graph1)
     | sail_plan_core.graph.command.CommandKind.Dml dml =>
       match dml with
@@ -4543,8 +4701,7 @@ def physical.bind_columns.root_dml_command_id
         | sail_plan_core.graph.command.CommandKind.ShowString _ _ _ _ =>
           ok false
         | sail_plan_core.graph.command.CommandKind.HtmlString _ _ _ => ok false
-        | sail_plan_core.graph.command.CommandKind.Action _ _ _ _ _ _ =>
-          ok false
+        | sail_plan_core.graph.command.CommandKind.Action _ _ _ _ _ => ok false
         | sail_plan_core.graph.command.CommandKind.Dml _ => ok true
       if b
       then ok (core.option.Option.Some cmd_id)
@@ -4904,7 +5061,7 @@ def physical.effects.PlanEffects.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_optimizer::physical::effects::build_single_utf8_schema]:
-    Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 162:0-166:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 179:0-183:1 -/
 def physical.effects.build_single_utf8_schema
   (graph1 : sail_plan_core.graph.PlanGraph) (col_name : Str) :
   RustM ((core.result.Result sail_plan_core.graph.data_type.Schema
@@ -4982,13 +5139,14 @@ def physical.effects.resolve_deferred_effect
   | sail_plan_core.graph.deferred.Deferred.Ready existing => ok existing
 
 /-- [sail_plan_optimizer::physical::effects::inspect_command_kind]:
-    Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 101:0-146:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 101:0-162:1 -/
 def physical.effects.inspect_command_kind
   (kind : sail_plan_core.graph.command.CommandKind) (needs_schema : Bool)
   (current_effect : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.command.CommandEffect Unit)
   (current_placement : sail_plan_core.graph.deferred.Deferred
-  sail_plan_core.graph.relation.exchange.TaskPlacement Unit) :
+  sail_plan_core.graph.relation.exchange.TaskPlacement Unit)
+  (requires_driver_handle : Bool) :
   RustM (Std.U8 × sail_plan_core.graph.command.CommandEffect ×
     sail_plan_core.graph.relation.exchange.TaskPlacement)
   := do
@@ -5025,13 +5183,16 @@ def physical.effects.inspect_command_kind
     else
       ok (0#u8, sail_plan_core.graph.command.CommandEffect.ReadOnly,
         sail_plan_core.graph.relation.exchange.TaskPlacement.Worker)
-  | sail_plan_core.graph.command.CommandKind.Action _ _ _ _ declared_effect
-    declared_placement =>
+  | sail_plan_core.graph.command.CommandKind.Action _ _ _ _ declared_effect =>
     let eff ←
       physical.effects.resolve_deferred_effect current_effect declared_effect
+    let default_place ←
+      if requires_driver_handle
+      then ok sail_plan_core.graph.relation.exchange.TaskPlacement.Driver
+      else ok sail_plan_core.graph.relation.exchange.TaskPlacement.Worker
     let place ←
       physical.effects.resolve_deferred_placement current_placement
-        declared_placement
+        default_place
     if needs_schema
     then ok (4#u8, eff, place)
     else ok (0#u8, eff, place)
@@ -5039,15 +5200,31 @@ def physical.effects.inspect_command_kind
     let default_eff ← physical.effects.dml_default_effect dml
     let eff ←
       physical.effects.resolve_deferred_effect current_effect default_eff
+    let default_place ←
+      match dml with
+      | sail_plan_core.graph.command.DmlCommand.Delete _ _ _ _ =>
+        if requires_driver_handle
+        then ok sail_plan_core.graph.relation.exchange.TaskPlacement.Driver
+        else ok sail_plan_core.graph.relation.exchange.TaskPlacement.Worker
+      | sail_plan_core.graph.command.DmlCommand.Update _ _ _ _ _ =>
+        if requires_driver_handle
+        then ok sail_plan_core.graph.relation.exchange.TaskPlacement.Driver
+        else ok sail_plan_core.graph.relation.exchange.TaskPlacement.Worker
+      | sail_plan_core.graph.command.DmlCommand.Merge _ _ _ _ _ _ =>
+        if requires_driver_handle
+        then ok sail_plan_core.graph.relation.exchange.TaskPlacement.Driver
+        else ok sail_plan_core.graph.relation.exchange.TaskPlacement.Worker
+      | sail_plan_core.graph.command.DmlCommand.ScopedExpressions _ _ _ =>
+        ok sail_plan_core.graph.relation.exchange.TaskPlacement.Driver
     let place ←
       physical.effects.resolve_deferred_placement current_placement
-        sail_plan_core.graph.relation.exchange.TaskPlacement.Driver
+        default_place
     if needs_schema
     then ok (4#u8, eff, place)
     else ok (0#u8, eff, place)
 
 /-- [sail_plan_optimizer::physical::effects::inspect_command_plan]:
-    Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 148:0-160:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 164:0-177:1 -/
 def physical.effects.inspect_command_plan
   (graph1 : sail_plan_core.graph.PlanGraph)
   (command_id : sail_plan_core.graph.id.CommandId) :
@@ -5063,7 +5240,7 @@ def physical.effects.inspect_command_plan
       sail_plan_core.graph.deferred.Deferred.is_pending val.schema
     let t ←
       physical.effects.inspect_command_kind val.kind needs_schema val.effect
-        val.placement
+        val.placement val.requires_driver_handle
     ok (core.option.Option.Some t)
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
@@ -9060,8 +9237,7 @@ def physical.reads.seed_root_demand_loop0.body
                 physical.reads.seed_relation_demand graph1 input demanded
               let visited_commands1 := index_mut_back true
               ok (cont (demanded1, current, visited_commands1, true))
-            | sail_plan_core.graph.command.CommandKind.Action _ _ _ inputs _ _
-              =>
+            | sail_plan_core.graph.command.CommandKind.Action _ _ _ inputs _ =>
               let iter ←
                 alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
                   inputs

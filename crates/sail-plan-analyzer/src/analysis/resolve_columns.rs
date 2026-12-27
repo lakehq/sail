@@ -117,16 +117,66 @@ struct ResolveColumnsDmlExprRewriter<'a> {
     combined_schema: RelationSchema,
 }
 
+fn is_unshadowed_dml_default_expr(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    active_schema: &RelationSchema,
+    case_sensitive: bool,
+) -> Option<Origin> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind else {
+        return None;
+    };
+    if !u.qualifier.is_empty()
+        || u.plan_id.is_some()
+        || u.is_metadata_column
+        || u.resolved_index.is_some()
+    {
+        return None;
+    }
+    let name_str = graph.symbols().get(u.name)?;
+    if !name_str.eq_ignore_ascii_case("DEFAULT") {
+        return None;
+    }
+    let mut shadowed = false;
+    let mut i = 0usize;
+    while i < active_schema.attributes.len() {
+        let attr_name = active_schema.attributes[i].field.name;
+        if graph.symbols().matches(attr_name, u.name, case_sensitive) {
+            shadowed = true;
+        }
+        i += 1;
+    }
+    if shadowed { None } else { Some(expr.origin) }
+}
+
 impl ResolveColumnsDmlExprRewriter<'_> {
     fn resolve_with_schema(
         &self,
         graph: &mut PlanGraph,
         expr: ExpressionId,
         active_schema: &RelationSchema,
+        allow_default: bool,
     ) -> PlanResult<ExpressionId> {
-        let resolved = self
-            .rel_rewriter
-            .resolve_expression(graph, expr, active_schema, None)?;
+        if allow_default
+            && let Some(origin) = is_unshadowed_dml_default_expr(
+                graph,
+                expr,
+                active_schema,
+                self.rel_rewriter.case_sensitive,
+            )
+        {
+            return graph
+                .add_expression(Expression::new(ExpressionKind::DefaultColumnValue, origin));
+        }
+        let resolved = self.rel_rewriter.resolve_expression_with_dml_options(
+            graph,
+            expr,
+            active_schema,
+            None,
+            true,
+            allow_default,
+        )?;
         if self.rel_rewriter.allow_deferred_outer {
             bind_outer_refs_in_expression_subqueries(
                 graph,
@@ -138,22 +188,26 @@ impl ResolveColumnsDmlExprRewriter<'_> {
         }
         Ok(resolved)
     }
+
     fn rewrite_for_scope(
         &self,
         graph: &mut PlanGraph,
         expr: ExpressionId,
         scope: DmlExprScope,
+        allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         match scope {
-            DmlExprScope::Target => self.resolve_with_schema(graph, expr, &self.target_schema),
+            DmlExprScope::Target => {
+                self.resolve_with_schema(graph, expr, &self.target_schema, allow_default)
+            }
             DmlExprScope::Source => {
                 if let Some(src) = &self.source_schema {
-                    return self.resolve_with_schema(graph, expr, src);
+                    return self.resolve_with_schema(graph, expr, src, allow_default);
                 }
-                self.resolve_with_schema(graph, expr, &self.target_schema)
+                self.resolve_with_schema(graph, expr, &self.target_schema, allow_default)
             }
             DmlExprScope::TargetAndSource => {
-                self.resolve_with_schema(graph, expr, &self.combined_schema)
+                self.resolve_with_schema(graph, expr, &self.combined_schema, allow_default)
             }
         }
     }
@@ -165,8 +219,9 @@ impl DmlExprRewriter for ResolveColumnsDmlExprRewriter<'_> {
         graph: &mut PlanGraph,
         expr: ExpressionId,
         scope: DmlExprScope,
+        allow_default: bool,
     ) -> PlanResult<ExpressionId> {
-        self.rewrite_for_scope(graph, expr, scope)
+        self.rewrite_for_scope(graph, expr, scope, allow_default)
     }
 }
 
@@ -1914,12 +1969,33 @@ impl ResolveColumnsRelationRewriter {
         input_schema: &RelationSchema,
         lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
     ) -> PlanResult<ExpressionId> {
+        self.resolve_expression_with_dml_options(
+            graph,
+            root,
+            input_schema,
+            lateral_aliases,
+            false,
+            false,
+        )
+    }
+
+    fn resolve_expression_with_dml_options(
+        &self,
+        graph: &mut PlanGraph,
+        root: ExpressionId,
+        input_schema: &RelationSchema,
+        lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
+        strict_qualifiers: bool,
+        allow_dml_default: bool,
+    ) -> PlanResult<ExpressionId> {
         let mut rewriter = ResolveColumnsExpressionRewriter {
             input_schema,
             lateral_aliases,
             mapped_rels: self.mapped_rels.as_slice(),
             case_sensitive: self.case_sensitive,
             allow_deferred_outer: self.allow_deferred_outer,
+            strict_qualifiers,
+            allow_dml_default,
         };
         rewrite_expression(graph, root, false, &mut rewriter)
     }
@@ -1931,6 +2007,8 @@ struct ResolveColumnsExpressionRewriter<'a> {
     mapped_rels: &'a [Option<RelationId>],
     case_sensitive: bool,
     allow_deferred_outer: bool,
+    strict_qualifiers: bool,
+    allow_dml_default: bool,
 }
 
 fn resolve_unqualified_column(
@@ -1939,6 +2017,7 @@ fn resolve_unqualified_column(
     lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
     case_sensitive: bool,
     allow_deferred_outer: bool,
+    allow_dml_default: bool,
     unresolved: sail_plan_core::graph::UnresolvedColumn,
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
@@ -1969,6 +2048,17 @@ fn resolve_unqualified_column(
     }
     if let Some(func_expr) = try_resolve_literal_function(graph, unresolved.name, origin)? {
         return Ok(func_expr);
+    }
+    if allow_dml_default
+        && unresolved.qualifier.is_empty()
+        && unresolved.plan_id.is_none()
+        && !unresolved.is_metadata_column
+        && graph
+            .symbols()
+            .get(unresolved.name)
+            .is_some_and(|s| s.eq_ignore_ascii_case("DEFAULT"))
+    {
+        return graph.add_expression(Expression::new(ExpressionKind::DefaultColumnValue, origin));
     }
     if allow_deferred_outer {
         return graph.add_expression(Expression::new(
@@ -2072,6 +2162,7 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                             self.lateral_aliases,
                             self.case_sensitive,
                             self.allow_deferred_outer,
+                            self.allow_dml_default,
                             unresolved,
                             origin,
                         );
@@ -2122,6 +2213,9 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                             ExpressionKind::Column(ColumnReference::Unresolved(unresolved)),
                             origin,
                         ));
+                    }
+                    if self.strict_qualifiers {
+                        return Err(PlanError::UnresolvedColumn { origin });
                     }
                     // Otherwise strip qualifier and try column name lookup.
                     if let Some(attr_id) = find_column_optional(
@@ -3212,6 +3306,25 @@ fn schema_has_visible_name(
     false
 }
 
+fn is_merge_evolved_target_key(graph: &PlanGraph, key: SymbolId) -> bool {
+    match graph.symbols().get(key) {
+        Some(k) => k == "__sail_merge_evolved_target",
+        None => false,
+    }
+}
+
+fn is_merge_evolved_target_field(graph: &PlanGraph, field: &Field) -> bool {
+    let mut i = 0usize;
+    while i < field.metadata.entries.len() {
+        let key = field.metadata.entries[i].key;
+        if is_merge_evolved_target_key(graph, key) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn find_visible_column_optional(
     graph: &PlanGraph,
     schema: &RelationSchema,
@@ -3219,20 +3332,39 @@ fn find_visible_column_optional(
     case_sensitive: bool,
     origin: Origin,
 ) -> PlanResult<Option<AttributeId>> {
-    let mut found = None;
+    let mut primary: Option<AttributeId> = None;
+    let mut primary_ambiguous = false;
+    let mut evolved: Option<AttributeId> = None;
+    let mut evolved_ambiguous = false;
     for attribute in &schema.attributes {
         if !is_hidden_metadata_field(graph, &attribute.field)
             && graph
                 .symbols()
                 .matches(attribute.field.name, name, case_sensitive)
         {
-            if found.is_some() {
-                return Err(PlanError::AmbiguousColumn { origin });
+            if is_merge_evolved_target_field(graph, &attribute.field) {
+                if evolved.is_some() {
+                    evolved_ambiguous = true;
+                } else {
+                    evolved = Some(attribute.id);
+                }
+            } else if primary.is_some() {
+                primary_ambiguous = true;
+            } else {
+                primary = Some(attribute.id);
             }
-            found = Some(attribute.id);
         }
     }
-    Ok(found)
+    if primary_ambiguous {
+        return Err(PlanError::AmbiguousColumn { origin });
+    }
+    if primary.is_some() {
+        return Ok(primary);
+    }
+    if evolved_ambiguous {
+        return Err(PlanError::AmbiguousColumn { origin });
+    }
+    Ok(evolved)
 }
 
 fn find_column_optional(
@@ -3242,19 +3374,38 @@ fn find_column_optional(
     case_sensitive: bool,
     origin: Origin,
 ) -> PlanResult<Option<AttributeId>> {
-    let mut found = None;
+    let mut primary: Option<AttributeId> = None;
+    let mut primary_ambiguous = false;
+    let mut evolved: Option<AttributeId> = None;
+    let mut evolved_ambiguous = false;
     for attribute in &schema.attributes {
         if graph
             .symbols()
             .matches(attribute.field.name, name, case_sensitive)
         {
-            if found.is_some() {
-                return Err(PlanError::AmbiguousColumn { origin });
+            if is_merge_evolved_target_field(graph, &attribute.field) {
+                if evolved.is_some() {
+                    evolved_ambiguous = true;
+                } else {
+                    evolved = Some(attribute.id);
+                }
+            } else if primary.is_some() {
+                primary_ambiguous = true;
+            } else {
+                primary = Some(attribute.id);
             }
-            found = Some(attribute.id);
         }
     }
-    Ok(found)
+    if primary_ambiguous {
+        return Err(PlanError::AmbiguousColumn { origin });
+    }
+    if primary.is_some() {
+        return Ok(primary);
+    }
+    if evolved_ambiguous {
+        return Err(PlanError::AmbiguousColumn { origin });
+    }
+    Ok(evolved)
 }
 
 fn find_column(

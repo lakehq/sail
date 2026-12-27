@@ -34,14 +34,14 @@ namespace sail_plan_optimizer
 def physical.bind_columns.BindColumns := Unit
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 593:0-596:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 597:0-600:1 -/
 structure physical.bind_columns.BindColumnsExpressionRewriter where
   left_schema : sail_plan_core.graph.data_type.RelationSchema
   right_schema : core.option.Option
     sail_plan_core.graph.data_type.RelationSchema
 
 /-- [sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 814:0-816:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 818:0-820:1 -/
 structure physical.bind_columns.VerifySourceBoundVisitor where
   source_schema : sail_plan_core.graph.data_type.Schema
 

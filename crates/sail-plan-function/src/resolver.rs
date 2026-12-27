@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use sail_common_datafusion::catalog::FunctionStatus;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{DiscoveredFunction, FunctionNamespace, FunctionStability};
-use sail_plan_core::graph::{FunctionInvocationCapabilities, GeneratorOutputShape};
+use sail_plan_core::graph::{
+    FunctionInvocationCapabilities, GeneratorOutputShape, HigherOrderSignature,
+};
 
 use crate::builtin::{
     BUILT_IN_GENERATOR_FUNCTIONS, BUILT_IN_SCALAR_FUNCTIONS,
@@ -93,11 +95,13 @@ impl FunctionResolver {
             entry.is_public = true;
         }
 
-        // Apply explicit stability, plan-time foldability, and visibility rules.
+        // Apply explicit stability, plan-time foldability, higher-order signature, and visibility.
         for (name, entry) in &mut resolver.entries {
             let stability = stability_for_builtin(name.as_str());
             entry.stability = stability;
             entry.capabilities.is_volatile = stability == FunctionStability::Volatile;
+            entry.capabilities.higher_order_signature =
+                higher_order_signature_for_name(name.as_str());
             entry.foldable_at_plan_time = is_foldable_builtin(name.as_str(), stability);
             if INTERNAL_HELPER_NAMES.contains(&name.as_str()) {
                 entry.is_public = false;
@@ -253,10 +257,25 @@ fn is_outer_generator_name(name: &str) -> bool {
 fn generator_shape_for_name(name: &str) -> GeneratorOutputShape {
     match name.to_ascii_lowercase().as_str() {
         "posexplode" | "posexplode_outer" => GeneratorOutputShape::PosExplode,
+        "inline" | "inline_outer" => GeneratorOutputShape::Inline,
         "variant_explode" | "variant_explode_outer" => GeneratorOutputShape::VariantExplode,
+        "stack" => GeneratorOutputShape::Stack,
         "window" => GeneratorOutputShape::TimeWindow,
         "json_tuple" => GeneratorOutputShape::JsonTuple,
         _ => GeneratorOutputShape::SingleColumn,
+    }
+}
+
+fn higher_order_signature_for_name(name: &str) -> HigherOrderSignature {
+    match name.to_ascii_lowercase().as_str() {
+        "transform" | "filter" => HigherOrderSignature::TransformOrFilter,
+        "exists" | "forall" => HigherOrderSignature::ExistsOrForall,
+        "array_sort" => HigherOrderSignature::ArraySort,
+        "zip_with" => HigherOrderSignature::ZipWith,
+        "aggregate" | "reduce" => HigherOrderSignature::Aggregate,
+        "transform_keys" | "transform_values" | "map_filter" => HigherOrderSignature::MapKv,
+        "map_zip_with" => HigherOrderSignature::MapZipWith,
+        _ => HigherOrderSignature::None,
     }
 }
 

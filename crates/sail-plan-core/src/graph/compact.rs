@@ -197,14 +197,12 @@ impl PlanGraph {
                         payload_id,
                         inputs,
                         declared_effect,
-                        declared_placement,
                     } => CommandKind::Action {
                         site: *site,
                         kind: *kind,
                         payload_id: *payload_id,
                         inputs: remap_relation_list(inputs.as_slice(), relation_map.as_slice())?,
                         declared_effect: *declared_effect,
-                        declared_placement: *declared_placement,
                     },
                     CommandKind::Dml(dml) => CommandKind::Dml(remap_dml_command(
                         dml,
@@ -218,6 +216,7 @@ impl PlanGraph {
                     schema: command.schema.clone(),
                     effect: command.effect,
                     placement: command.placement,
+                    requires_driver_handle: command.requires_driver_handle,
                     origin: command.origin,
                 });
                 PlanRoot::Command(CommandId(0))
@@ -726,6 +725,7 @@ fn remap_aggregate_slot_mapping(
             grouping_set_masks: m.grouping_set_masks.clone(),
             has_grouping_sets: m.has_grouping_sets,
             grouping_fn_arg_slots: m.grouping_fn_arg_slots.clone(),
+            output_slots: m.output_slots.clone(),
         })),
         None => Ok(None),
     }
@@ -1728,6 +1728,7 @@ fn remap_all_commands(
             schema: command.schema.clone(),
             effect: command.effect,
             placement: command.placement,
+            requires_driver_handle: command.requires_driver_handle,
             origin: command.origin,
         });
     }

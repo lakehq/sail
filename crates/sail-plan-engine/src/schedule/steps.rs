@@ -35,7 +35,8 @@ pub(crate) fn pending_source_target(
         PendingSourceItem::Scan { relation, site, .. }
         | PendingSourceItem::LocalRelation { relation, site, .. }
         | PendingSourceItem::Extension { relation, site, .. } => (Some(*relation), None, *site),
-        PendingSourceItem::CommandAction { command, site, .. } => (None, Some(*command), *site),
+        PendingSourceItem::CommandAction { command, site, .. }
+        | PendingSourceItem::DmlCommand { command, site, .. } => (None, Some(*command), *site),
     }
 }
 
@@ -138,15 +139,32 @@ fn build_source_lookup_syntax(
         }
         SourceSyntax::TableFunction {
             name,
+            arguments,
             options,
             payload_id,
-            ..
-        } => Ok(SourceLookupSyntax::TableFunction {
-            name: build_symbol_list(graph, name.as_slice())?,
-            options: build_options(graph, options.as_slice())?,
-            relation,
-            payload_id: *payload_id,
-        }),
+        } => {
+            let args_fragment = if arguments.is_empty() {
+                None
+            } else {
+                let mut root_ids = Vec::with_capacity(arguments.len());
+                let mut i = 0usize;
+                while i < arguments.len() {
+                    root_ids.push(arguments[i].expression);
+                    i += 1;
+                }
+                match graph.extract_expression_fragment(root_ids.as_slice(), None, Vec::new()) {
+                    Ok(fragment) => Some(Box::new(fragment)),
+                    Err(_) => None,
+                }
+            };
+            Ok(SourceLookupSyntax::TableFunction {
+                name: build_symbol_list(graph, name.as_slice())?,
+                arguments: args_fragment,
+                options: build_options(graph, options.as_slice())?,
+                relation,
+                payload_id: *payload_id,
+            })
+        }
         SourceSyntax::DynamicTable { options, .. } => Ok(SourceLookupSyntax::DynamicTable {
             options: build_options(graph, options.as_slice())?,
             relation,
@@ -255,6 +273,23 @@ fn build_source_request(
                 origin,
                 syntax: SourceLookupSyntax::CommandAction {
                     kind: graph.require_symbol_owned(*kind, origin)?,
+                    command: *command,
+                    payload_id: *payload_id,
+                },
+                selector: SnapshotLookupSelector::Latest,
+                metadata_references: Vec::new(),
+            })
+        }
+        PendingSourceItem::DmlCommand {
+            command,
+            site,
+            payload_id,
+        } => {
+            let origin = command_origin(graph, *command);
+            Ok(SourceLookupRequest {
+                site: *site,
+                origin,
+                syntax: SourceLookupSyntax::DmlCommand {
                     command: *command,
                     payload_id: *payload_id,
                 },
@@ -393,9 +428,29 @@ pub(crate) fn build_function_requests(
     graph: &PlanGraph,
     items: Vec<PendingFunctionItem>,
 ) -> PlanResult<Vec<(PendingFunctionItem, FunctionBindLookupRequest)>> {
+    let window_flags = build_expr_window_flags(graph);
+    let generator_flags = build_expr_generator_flags(graph);
     let mut requests = Vec::with_capacity(items.len());
     for item in items {
-        let request = build_function_request(graph, &item)?;
+        let idx = item.expression.0 as usize;
+        let is_window = idx < window_flags.len() && window_flags[idx];
+        let is_generator = idx < generator_flags.len() && generator_flags[idx];
+        let request = build_function_request(graph, &item, is_window, is_generator)?;
+        requests.push((item, request));
+    }
+    Ok(requests)
+}
+
+pub(crate) fn build_function_requests_with_queue(
+    graph: &PlanGraph,
+    queue: &sail_plan_analyzer::analysis::FunctionBindingQueue,
+    items: Vec<PendingFunctionItem>,
+) -> PlanResult<Vec<(PendingFunctionItem, FunctionBindLookupRequest)>> {
+    let mut requests = Vec::with_capacity(items.len());
+    for item in items {
+        let is_window = queue.is_window(item.expression);
+        let is_generator = queue.is_generator(item.expression);
+        let request = build_function_request(graph, &item, is_window, is_generator)?;
         requests.push((item, request));
     }
     Ok(requests)
@@ -422,31 +477,37 @@ fn extract_call_bind_tables(
     let mut tables = CompactTableBuilder::new(graph.data_types().len(), graph.values().len());
     let arguments =
         build_function_arg_descriptors(graph, &mut tables, call.arguments.as_slice(), origin)?;
-    let order_by_fields = collect_order_by_fields(graph, &mut tables, call.order_by.as_slice())?;
+    let order_by_fields =
+        collect_order_by_fields(graph, &mut tables, call.order_by.as_slice(), origin)?;
     Ok((origin, tables, arguments, order_by_fields))
 }
 
 fn build_function_request(
     graph: &PlanGraph,
     item: &PendingFunctionItem,
+    is_window: bool,
+    is_generator: bool,
 ) -> PlanResult<FunctionBindLookupRequest> {
     let (origin, tables, arguments, order_by_fields) =
         extract_call_bind_tables(graph, item.expression)?;
     let (symbols, data_types, values) = tables.into_parts();
     let name = build_symbol_list(graph, item.syntax.name.as_slice())?;
-    let is_window = is_expression_used_as_window(graph, item.expression);
-    let is_generator = is_expression_used_as_generator(graph, item.expression);
     let is_distinct = item.is_distinct || item.syntax.is_distinct;
     let ignore_nulls = item.ignore_nulls.or(item.syntax.ignore_nulls);
     let has_filter = item.has_filter || item.syntax.filter.is_some();
     #[expect(clippy::unnecessary_first_then_check)]
     let has_order_by = item.has_order_by || item.syntax.order_by.first().is_some();
+    let discovered_target_handle = match item.syntax.capabilities {
+        Deferred::Ready(caps) => caps.target_handle,
+        Deferred::Pending(_) => None,
+    };
     Ok(FunctionBindLookupRequest {
         site: item.site,
         expression: item.expression,
         origin,
         name,
         inline_id: item.syntax.inline_id,
+        discovered_target_handle,
         is_distinct,
         is_user_defined: item.syntax.is_user_defined,
         is_internal: item.syntax.is_internal,
@@ -484,15 +545,20 @@ fn collect_order_by_fields(
     graph: &PlanGraph,
     tables: &mut CompactTableBuilder,
     orders: &[sail_plan_core::graph::SortOrderExpr],
+    origin: Origin,
 ) -> PlanResult<Vec<sail_plan_core::graph::Field>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(orders.len());
     let mut i = 0usize;
     while i < orders.len() {
-        if let Some(sort_node) = graph.expression(orders[i].expression)
-            && let Deferred::Ready(f) = &sort_node.field
-        {
-            out.push(tables.copy_field(graph.symbols(), graph.data_types(), f)?);
-        }
+        let Some(sort_node) = graph.expression(orders[i].expression) else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        let Deferred::Ready(f) = &sort_node.field else {
+            return Err(PlanError::InvalidGraph {
+                origin: sort_node.origin,
+            });
+        };
+        out.push(tables.copy_field(graph.symbols(), graph.data_types(), f)?);
         i += 1;
     }
     Ok(out)
@@ -626,26 +692,30 @@ fn is_node_foldable_constant(expr: &sail_plan_core::graph::Expression) -> bool {
     }
 }
 
-fn is_expression_used_as_window(graph: &PlanGraph, target: ExpressionId) -> bool {
+fn build_expr_window_flags(graph: &PlanGraph) -> Vec<bool> {
+    let mut flags = vec![false; graph.expressions().len()];
     for expr in graph.expressions() {
-        if let ExpressionKind::Window(win) = &expr.kind
-            && win.function == target
-        {
-            return true;
+        if let ExpressionKind::Window(win) = &expr.kind {
+            let idx = win.function.0 as usize;
+            if idx < flags.len() {
+                flags[idx] = true;
+            }
         }
     }
-    false
+    flags
 }
 
-fn is_expression_used_as_generator(graph: &PlanGraph, target: ExpressionId) -> bool {
+fn build_expr_generator_flags(graph: &PlanGraph) -> Vec<bool> {
+    let mut flags = vec![false; graph.expressions().len()];
     for rel in graph.relations() {
-        if let RelationKind::Generate(gen_node) = &rel.kind
-            && gen_node.generator == target
-        {
-            return true;
+        if let RelationKind::Generate(gen_node) = &rel.kind {
+            let idx = gen_node.generator.0 as usize;
+            if idx < flags.len() {
+                flags[idx] = true;
+            }
         }
     }
-    false
+    flags
 }
 
 fn build_symbol_list(graph: &PlanGraph, symbols: &[SymbolId]) -> PlanResult<Vec<String>> {

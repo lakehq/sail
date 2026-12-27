@@ -1459,8 +1459,8 @@ def logical.helpers.rebuild_analyzed_expression_kind
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.ConstraintViolation origin))
   | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-    ok (core.result.Result.Err
-      (sail_plan_core.error.PlanError.ConstraintViolation origin))
+    ok (core.result.Result.Ok
+      sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue)
   | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.ConstraintViolation origin))

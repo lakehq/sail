@@ -16,7 +16,9 @@ use datafusion_common::{JoinSide, JoinType, NullEquality};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use sail_plan_core::boundary::check_dispatch_constraints;
-use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot, RelationId, RelationKind};
+use sail_plan_core::graph::{
+    CommandKind, Deferred, DmlCommand, PlanRoot, RelationId, RelationKind,
+};
 use sail_plan_engine::schedule::PhysicalPlan;
 
 use crate::arrow::{
@@ -44,6 +46,7 @@ pub fn compute_plan_output_schema(
     lease: &ExecutionLease,
 ) -> PlanBackendResult<Arc<arrow_schema::Schema>> {
     let graph = plan.graph();
+    lease.validate_provenance(graph)?;
     match graph.root() {
         PlanRoot::Relation(relation_id) => {
             let relation = graph.relation(relation_id).ok_or_else(|| {
@@ -88,7 +91,20 @@ pub fn compute_plan_output_schema(
                         Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
                     }
                 }
-                CommandKind::Explain { .. } | CommandKind::Noop | CommandKind::Dml(_) => {
+                CommandKind::Dml(dml) => {
+                    match dml {
+                        DmlCommand::Delete { site, .. }
+                        | DmlCommand::Update { site, .. }
+                        | DmlCommand::Merge { site, .. } => {
+                            if lease.site_builder(site.0).is_none() {
+                                return Err(PlanBackendError::MissingBinding(format!(
+                                    "DML command site builder {} missing from execution lease",
+                                    site.0
+                                )));
+                            }
+                        }
+                        DmlCommand::ScopedExpressions { .. } => {}
+                    }
                     match &command.schema {
                         Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
                             graph.symbols(),
@@ -98,6 +114,14 @@ pub fn compute_plan_output_schema(
                         Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
                     }
                 }
+                CommandKind::Explain { .. } | CommandKind::Noop => match &command.schema {
+                    Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
+                        graph.symbols(),
+                        graph.data_types(),
+                        schema,
+                    )?)),
+                    Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                },
             }
         }
     }
@@ -134,6 +158,7 @@ pub async fn build_execution_plan_for_optimization(
     state: &SessionState,
 ) -> PlanBackendResult<(Arc<dyn ExecutionPlan>, Option<Arc<arrow_schema::Schema>>)> {
     let graph = physical.graph();
+    lease.validate_provenance(graph)?;
     if !graph.is_valid_storage() {
         return Err(PlanBackendError::Admission(
             "graph storage invariants failed at backend construction".to_string(),
@@ -142,7 +167,31 @@ pub async fn build_execution_plan_for_optimization(
     check_dispatch_constraints(graph)?;
     let output_schema = compute_plan_output_schema(physical, lease)?;
     let relation_count = graph.relations().len();
-    let reachable_relations = graph.reachable_relations();
+    let reachable_relations = if let PlanRoot::Command(command_id) = graph.root()
+        && let Some(command) = graph.command(command_id)
+        && let CommandKind::Dml(dml) = &command.kind
+    {
+        match dml {
+            DmlCommand::Delete { .. } | DmlCommand::Update { .. } => vec![false; relation_count],
+            DmlCommand::Merge { source, .. } => {
+                let mut mask = vec![false; relation_count];
+                let mut stack = vec![*source];
+                while let Some(rel_id) = stack.pop() {
+                    let idx = rel_id.0 as usize;
+                    if idx < mask.len() && !mask[idx] {
+                        mask[idx] = true;
+                        if let Some(rel) = graph.relation(rel_id) {
+                            rel.kind.push_inputs(&mut stack);
+                        }
+                    }
+                }
+                mask
+            }
+            DmlCommand::ScopedExpressions { .. } => graph.reachable_relations(),
+        }
+    } else {
+        graph.reachable_relations()
+    };
     let mut built: Vec<Option<Arc<dyn ExecutionPlan>>> = vec![None; relation_count];
 
     for (i, &is_reachable) in reachable_relations.iter().enumerate() {
@@ -458,11 +507,41 @@ pub async fn build_execution_plan_for_optimization(
                         "Explain command should be handled by sail-plan-service".to_string(),
                     ));
                 }
-                CommandKind::Dml(_) => {
-                    return Err(PlanBackendError::Unsupported(
-                        "Dml command should be lowered by sail-plan-service".to_string(),
-                    ));
-                }
+                CommandKind::Dml(dml) => match dml {
+                    DmlCommand::Delete { site, .. } | DmlCommand::Update { site, .. } => {
+                        let builder = lease.site_builder(site.0).ok_or_else(|| {
+                            PlanBackendError::MissingBinding(format!(
+                                "missing pinned builder for DML command site {}",
+                                site.0
+                            ))
+                        })?;
+                        builder.build(Vec::new(), state).await?
+                    }
+                    DmlCommand::Merge { site, source, .. } => {
+                        let source_plan = built
+                            .get(source.0 as usize)
+                            .and_then(|p| p.clone())
+                            .ok_or_else(|| {
+                                PlanBackendError::Admission(format!(
+                                    "missing source relation {} for MERGE command",
+                                    source.0
+                                ))
+                            })?;
+                        let source_plan = restore_user_facing_schema(graph, *source, source_plan)?;
+                        let builder = lease.site_builder(site.0).ok_or_else(|| {
+                            PlanBackendError::MissingBinding(format!(
+                                "missing pinned builder for DML command site {}",
+                                site.0
+                            ))
+                        })?;
+                        builder.build(vec![source_plan], state).await?
+                    }
+                    DmlCommand::ScopedExpressions { .. } => {
+                        return Err(PlanBackendError::Unsupported(
+                            "ScopedExpressions cannot be executed directly".to_string(),
+                        ));
+                    }
+                },
             };
             (plan, None)
         }

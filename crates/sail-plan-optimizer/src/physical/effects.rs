@@ -103,6 +103,7 @@ fn inspect_command_kind(
     needs_schema: bool,
     current_effect: Deferred<CommandEffect>,
     current_placement: Deferred<TaskPlacement>,
+    requires_driver_handle: bool,
 ) -> (u8, CommandEffect, TaskPlacement) {
     match kind {
         CommandKind::ShowString { .. } => (
@@ -126,19 +127,34 @@ fn inspect_command_kind(
             TaskPlacement::Driver,
         ),
         CommandKind::Action {
-            declared_effect,
-            declared_placement,
-            ..
+            declared_effect, ..
         } => {
             let eff = resolve_deferred_effect(current_effect, *declared_effect);
-            let place = resolve_deferred_placement(current_placement, *declared_placement);
+            let default_place = if requires_driver_handle {
+                TaskPlacement::Driver
+            } else {
+                TaskPlacement::Worker
+            };
+            let place = resolve_deferred_placement(current_placement, default_place);
             let schema_kind = if needs_schema { 4 } else { 0 };
             (schema_kind, eff, place)
         }
         CommandKind::Dml(dml) => {
             let default_eff = dml_default_effect(dml);
             let eff = resolve_deferred_effect(current_effect, default_eff);
-            let place = resolve_deferred_placement(current_placement, TaskPlacement::Driver);
+            let default_place = match dml {
+                DmlCommand::ScopedExpressions { .. } => TaskPlacement::Driver,
+                DmlCommand::Delete { .. }
+                | DmlCommand::Update { .. }
+                | DmlCommand::Merge { .. } => {
+                    if requires_driver_handle {
+                        TaskPlacement::Driver
+                    } else {
+                        TaskPlacement::Worker
+                    }
+                }
+            };
+            let place = resolve_deferred_placement(current_placement, default_place);
             let schema_kind = if needs_schema { 4 } else { 0 };
             (schema_kind, eff, place)
         }
@@ -156,6 +172,7 @@ fn inspect_command_plan(
         needs_schema,
         command.effect,
         command.placement,
+        command.requires_driver_handle,
     ))
 }
 

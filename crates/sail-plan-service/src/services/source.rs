@@ -45,7 +45,7 @@ use sail_plan_backend::registry::{
     FunctionKernels, LogicalPlanScanAdapter, PinnedScanProvider, PinnedSource, ResourceBindingKey,
     ResourceRegistry, SnapshotAcquisitionKey, TableProviderScanAdapter,
 };
-use sail_plan_core::graph::{CommandEffect, SourceCapabilities, SymbolTable, TaskPlacement};
+use sail_plan_core::graph::{CommandEffect, SourceCapabilities, SymbolTable};
 use sail_plan_engine::runtime::{
     DecodedSourceOption, SnapshotLookupSelector, SourceLookupRequest, SourceLookupSyntax,
 };
@@ -190,9 +190,20 @@ pub async fn resolve_source_request(
                 }
             }
 
-            resolution
+            let evolved_target_override = catalog_state.take_dml_evolved_target_schema(name);
+            let mut payload = resolution
                 .resolve_named_table(registry, catalog_state, name.clone(), options, None)
-                .await
+                .await?;
+            if let Some(evolved_schema) = evolved_target_override
+                && let ResolvedSourcePayload::Table(ref mut desc) = payload
+            {
+                desc.schema = schema_from_arrow(
+                    &mut desc.symbols,
+                    &mut desc.data_types,
+                    evolved_schema.as_ref(),
+                )?;
+            }
+            Ok(payload)
         }
         SourceLookupSyntax::LocalRelation { binding_id } => {
             let payload = catalog_state.local_relation(binding_id).ok_or_else(|| {
@@ -212,7 +223,7 @@ pub async fn resolve_source_request(
                 data_types,
                 schema,
                 effect: CommandEffect::ReadOnly,
-                placement: TaskPlacement::Worker,
+                requires_driver_handle: false,
             }))
         }
         SourceLookupSyntax::CommandAction {
@@ -230,6 +241,22 @@ pub async fn resolve_source_request(
                 request.site.0,
                 *payload_id,
                 *command,
+            )
+            .await?;
+            Ok(ResolvedSourcePayload::Schema(desc))
+        }
+        SourceLookupSyntax::DmlCommand {
+            command: _,
+            payload_id,
+        } => {
+            let desc = crate::services::dml::resolve_dml_command_target(
+                context,
+                config,
+                eval_context,
+                kernels,
+                catalog_state,
+                request.site.0,
+                *payload_id,
             )
             .await?;
             Ok(ResolvedSourcePayload::Schema(desc))
@@ -314,7 +341,7 @@ async fn resolve_relation_extension(
                 data_types,
                 schema,
                 effect: CommandEffect::ReadOnly,
-                placement: TaskPlacement::Worker,
+                requires_driver_handle: false,
             }))
         }
         spec::QueryNode::CommonInlineUserDefinedTableFunction(udtf) => {
@@ -404,7 +431,7 @@ async fn resolve_relation_extension(
                 data_types,
                 schema,
                 effect: CommandEffect::ReadOnly,
-                placement: TaskPlacement::Worker,
+                requires_driver_handle: false,
             }))
         }
         _ => Err(PlanServiceError::Unsupported(format!(
@@ -865,7 +892,7 @@ async fn resolve_inline_udtf_extension(
         data_types,
         schema,
         effect: CommandEffect::ReadOnly,
-        placement: TaskPlacement::Worker,
+        requires_driver_handle: false,
     }))
 }
 

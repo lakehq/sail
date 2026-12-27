@@ -106,8 +106,12 @@ pub(crate) fn rewrite_dml_command_expressions<R: DmlExprRewriter>(
             match_condition,
             clauses,
         } => {
-            let match_condition =
-                rewriter.rewrite_expr(graph, match_condition, DmlExprScope::TargetAndSource)?;
+            let match_condition = rewriter.rewrite_expr(
+                graph,
+                match_condition,
+                DmlExprScope::TargetAndSource,
+                false,
+            )?;
             let clauses = rewrite_merge_clauses(graph, clauses.as_slice(), rewriter)?;
             DmlCommand::Merge {
                 site,
@@ -144,7 +148,7 @@ fn rewrite_opt_dml_expr<R: DmlExprRewriter>(
     rewriter: &mut R,
 ) -> PlanResult<Option<ExpressionId>> {
     match expr {
-        Some(e) => Ok(Some(rewriter.rewrite_expr(graph, e, scope)?)),
+        Some(e) => Ok(Some(rewriter.rewrite_expr(graph, e, scope, false)?)),
         None => Ok(None),
     }
 }
@@ -157,7 +161,7 @@ fn rewrite_dml_assignments<R: DmlExprRewriter>(
 ) -> PlanResult<Vec<DmlAssignment>> {
     let mut out = Vec::with_capacity(assignments.len());
     for assignment in assignments {
-        let value = rewriter.rewrite_expr(graph, assignment.value, scope)?;
+        let value = rewriter.rewrite_expr(graph, assignment.value, scope, true)?;
         out.push(DmlAssignment {
             target_column: assignment.target_column.clone(),
             value,
@@ -209,7 +213,7 @@ fn rewrite_merge_action<R: DmlExprRewriter>(
         MergeActionKind::InsertColumns { columns, values } => {
             let mut out_values = Vec::with_capacity(values.len());
             for &val in values {
-                out_values.push(rewriter.rewrite_expr(graph, val, scope)?);
+                out_values.push(rewriter.rewrite_expr(graph, val, scope, true)?);
             }
             Ok(MergeActionKind::InsertColumns {
                 columns: columns.clone(),
@@ -226,7 +230,7 @@ fn rewrite_scoped_dml_exprs<R: DmlExprRewriter>(
 ) -> PlanResult<Vec<ScopedDmlExpr>> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let expression = rewriter.rewrite_expr(graph, item.expression, item.scope)?;
+        let expression = rewriter.rewrite_expr(graph, item.expression, item.scope, false)?;
         out.push(ScopedDmlExpr {
             expression,
             scope: item.scope,

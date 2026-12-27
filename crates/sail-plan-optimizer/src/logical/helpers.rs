@@ -316,6 +316,7 @@ pub(crate) fn rebuild_analyzed_expression_kind(
         ExpressionKind::TableArgument { relation } => {
             Ok(ExpressionKind::TableArgument { relation })
         }
+        ExpressionKind::DefaultColumnValue => Ok(ExpressionKind::DefaultColumnValue),
         ExpressionKind::Wildcard { qualifier } => Ok(ExpressionKind::Wildcard { qualifier }),
         ExpressionKind::ArgumentSlot(_)
         | ExpressionKind::Alias(_)
@@ -324,7 +325,6 @@ pub(crate) fn rebuild_analyzed_expression_kind(
         | ExpressionKind::SubqueryRef { .. }
         | ExpressionKind::UnresolvedRegex { .. }
         | ExpressionKind::Placeholder { .. }
-        | ExpressionKind::DefaultColumnValue
         | ExpressionKind::IdentifierClause { .. }
         | ExpressionKind::UnresolvedTemporal { .. }
         | ExpressionKind::SortOrder(_) => Err(PlanError::ConstraintViolation { origin }),

@@ -256,12 +256,27 @@ impl PlanGraph {
                 Some(command) => match command.placement {
                     crate::graph::Deferred::Ready(placement) => placement,
                     crate::graph::Deferred::Pending(_) => match &command.kind {
-                        crate::graph::CommandKind::Action {
-                            declared_placement, ..
-                        } => *declared_placement,
+                        crate::graph::CommandKind::Action { .. } => {
+                            if command.requires_driver_handle {
+                                crate::graph::TaskPlacement::Driver
+                            } else {
+                                crate::graph::TaskPlacement::Worker
+                            }
+                        }
                         crate::graph::CommandKind::Explain { .. }
-                        | crate::graph::CommandKind::Noop
-                        | crate::graph::CommandKind::Dml(_) => crate::graph::TaskPlacement::Driver,
+                        | crate::graph::CommandKind::Noop => crate::graph::TaskPlacement::Driver,
+                        crate::graph::CommandKind::Dml(dml) => match dml {
+                            crate::graph::DmlCommand::ScopedExpressions { .. } => {
+                                crate::graph::TaskPlacement::Driver
+                            }
+                            _ => {
+                                if command.requires_driver_handle {
+                                    crate::graph::TaskPlacement::Driver
+                                } else {
+                                    crate::graph::TaskPlacement::Worker
+                                }
+                            }
+                        },
                         crate::graph::CommandKind::ShowString { .. }
                         | crate::graph::CommandKind::HtmlString { .. } => {
                             crate::graph::TaskPlacement::Worker

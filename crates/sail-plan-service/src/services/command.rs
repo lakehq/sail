@@ -63,7 +63,7 @@ use sail_plan_backend::arrow::schema_from_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::kernel::build_physical_cast;
 use sail_plan_backend::registry::{FunctionKernels, PinnedPlanBuilder, ResourceRegistry};
-use sail_plan_core::graph::{CommandEffect, CommandId, SymbolTable, TaskPlacement};
+use sail_plan_core::graph::{CommandEffect, CommandId, SymbolTable};
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::config::ServicePlanConfig;
@@ -86,26 +86,13 @@ pub async fn resolve_command_action(
     scope_id: u32,
     site: u32,
     payload_id: u32,
-    command_id: CommandId,
+    _command_id: CommandId,
 ) -> PlanServiceResult<ExternalSchemaDescription> {
     let command_node = catalog_state.command_payload(payload_id).ok_or_else(|| {
         PlanServiceError::InvalidInput(format!(
             "missing command payload {payload_id} for site {site}"
         ))
     })?;
-    let placement = match command_node {
-        spec::CommandNode::CreateTemporaryView { .. }
-        | spec::CommandNode::CreateTableLike { .. }
-        | spec::CommandNode::ShowTableProperties { .. }
-        | spec::CommandNode::CreateTableAsSelect { .. }
-        | spec::CommandNode::InsertInto { .. }
-        | spec::CommandNode::InsertOverwriteDirectory { .. }
-        | spec::CommandNode::Write(_)
-        | spec::CommandNode::WriteTo(_)
-        | spec::CommandNode::SetVariable { .. }
-        | spec::CommandNode::ResetVariable { .. } => TaskPlacement::Driver,
-        _ => TaskPlacement::Worker,
-    };
 
     let (arrow_schema, effect, builder): (
         Arc<arrow_schema::Schema>,
@@ -1082,48 +1069,6 @@ pub async fn resolve_command_action(
             });
             (schema, CommandEffect::DataPublication, builder)
         }
-        spec::CommandNode::Delete {
-            table,
-            table_alias,
-            condition,
-        } => {
-            crate::services::dml::resolve_delete(
-                context,
-                config,
-                Arc::clone(&kernels),
-                table,
-                table_alias.as_ref(),
-                condition.as_ref(),
-            )
-            .await?
-        }
-        spec::CommandNode::Update {
-            table,
-            table_alias,
-            assignments,
-            condition,
-        } => {
-            crate::services::dml::resolve_update(
-                context,
-                config,
-                Arc::clone(&kernels),
-                table,
-                table_alias.as_ref(),
-                assignments,
-                condition.as_ref(),
-            )
-            .await?
-        }
-        spec::CommandNode::MergeInto(merge) => {
-            crate::services::dml::resolve_merge(
-                context,
-                config,
-                Arc::clone(&kernels),
-                merge,
-                command_id,
-            )
-            .await?
-        }
         spec::CommandNode::CallProcedure {
             procedure,
             arguments,
@@ -1259,6 +1204,7 @@ pub async fn resolve_command_action(
         }
     };
 
+    let requires_driver_handle = builder.requires_driver_handle();
     registry.register_site_builder(scope_id, site, builder);
     let mut symbols = SymbolTable::new();
     let mut data_types = Vec::new();
@@ -1268,7 +1214,7 @@ pub async fn resolve_command_action(
         data_types,
         schema,
         effect,
-        placement,
+        requires_driver_handle,
     })
 }
 
@@ -2757,6 +2703,10 @@ struct CreateTempViewBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for CreateTempViewBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         inputs: Vec<Arc<dyn ExecutionPlan>>,
@@ -3332,6 +3282,10 @@ struct ShowTablePropertiesBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for ShowTablePropertiesBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
@@ -3573,6 +3527,10 @@ struct CreateTableLikeBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for CreateTableLikeBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         _inputs: Vec<Arc<dyn ExecutionPlan>>,
@@ -4077,6 +4035,10 @@ impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for DeferredWriteBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         inputs: Vec<Arc<dyn ExecutionPlan>>,
@@ -6396,52 +6358,21 @@ async fn prepare_physical_writer(
                         )
                         && !overwrite_schema
                     {
-                        let (pre_input, effective_cols) =
-                            if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
-                                let rm_ctx =
-                                    crate::services::replace_matching::ReplaceMatchingContext {
-                                        session_ctx,
-                                        state: &state,
-                                        config,
-                                        target_columns,
-                                        table_properties: &inferred_props,
-                                        partition_by: &inferred_parts,
-                                        columns,
-                                        by_name: true,
-                                        sql_insert: false,
-                                        merge_schema,
-                                    };
-                                crate::services::replace_matching::prepare_replace_matching_input(
-                                    &rm_ctx, input,
-                                )?
-                            } else {
-                                (input, target_columns.to_vec())
-                            };
-                        let (aligned, _) = align_delta_save_as_table_input(
+                        prepare_delta_selective_overwrite_input(
                             session_ctx,
+                            &state,
                             config,
                             Arc::clone(&kernels),
-                            pre_input,
-                            &effective_cols,
+                            input,
+                            target_columns,
+                            &inferred_props,
+                            &inferred_parts,
+                            &raw_input_schema,
+                            &mut sink_mode,
                             merge_schema,
-                            true,
                             &replace_on_originals,
                         )
-                        .await?;
-                        if let SinkMode::OverwriteUsing {
-                            columns,
-                            case_sensitive,
-                            source_keys,
-                        } = &mut sink_mode
-                        {
-                            *source_keys = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
-                                columns,
-                                raw_input_schema.as_ref(),
-                                aligned.schema().as_ref(),
-                                *case_sensitive,
-                            )?;
-                        }
-                        aligned
+                        .await?
                     } else if let Some(target_columns) = inferred_cols.as_deref()
                         && !overwrite_schema
                         && target_columns
@@ -7478,52 +7409,21 @@ async fn prepare_physical_writer(
                         )
                         && !overwrite_schema
                     {
-                        let (pre_input, effective_cols) =
-                            if let SinkMode::OverwriteUsing { columns, .. } = &sink_mode {
-                                let rm_ctx =
-                                    crate::services::replace_matching::ReplaceMatchingContext {
-                                        session_ctx,
-                                        state: &state,
-                                        config,
-                                        target_columns,
-                                        table_properties: &inferred_props,
-                                        partition_by: &inferred_parts,
-                                        columns,
-                                        by_name: true,
-                                        sql_insert: false,
-                                        merge_schema,
-                                    };
-                                crate::services::replace_matching::prepare_replace_matching_input(
-                                    &rm_ctx, input,
-                                )?
-                            } else {
-                                (input, target_columns.to_vec())
-                            };
-                        let (aligned, _) = align_delta_save_as_table_input(
+                        prepare_delta_selective_overwrite_input(
                             session_ctx,
+                            &state,
                             config,
                             Arc::clone(&kernels),
-                            pre_input,
-                            &effective_cols,
+                            input,
+                            target_columns,
+                            &inferred_props,
+                            &inferred_parts,
+                            &raw_input_schema,
+                            &mut sink_mode,
                             merge_schema,
-                            true,
                             &replace_on_originals,
                         )
-                        .await?;
-                        if let SinkMode::OverwriteUsing {
-                            columns,
-                            case_sensitive,
-                            source_keys,
-                        } = &mut sink_mode
-                        {
-                            *source_keys = crate::services::replace_matching::capture_replace_using_source_keys_aligned(
-                                columns,
-                                raw_input_schema.as_ref(),
-                                aligned.schema().as_ref(),
-                                *case_sensitive,
-                            )?;
-                        }
-                        aligned
+                        .await?
                     } else if let Some(target_columns) = inferred_cols.as_deref() {
                         align_delta_path_input_case_insensitive(
                             input,
@@ -10054,6 +9954,67 @@ async fn apply_generated_columns_if_needed(
     )?))
 }
 
+#[expect(clippy::too_many_arguments)]
+async fn prepare_delta_selective_overwrite_input(
+    session_ctx: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    input: Arc<dyn ExecutionPlan>,
+    target_columns: &[TableColumnStatus],
+    table_properties: &[(String, String)],
+    partition_by: &[CatalogPartitionField],
+    raw_input_schema: &Arc<arrow_schema::Schema>,
+    sink_mode: &mut SinkMode,
+    merge_schema: bool,
+    replace_on_originals: &[(usize, String)],
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let (pre_input, effective_cols) = if let SinkMode::OverwriteUsing { columns, .. } = &*sink_mode
+    {
+        let rm_ctx = crate::services::replace_matching::ReplaceMatchingContext {
+            session_ctx,
+            state,
+            config,
+            target_columns,
+            table_properties,
+            partition_by,
+            columns,
+            by_name: true,
+            sql_insert: false,
+            merge_schema,
+        };
+        crate::services::replace_matching::prepare_replace_matching_input(&rm_ctx, input)?
+    } else {
+        (input, target_columns.to_vec())
+    };
+    let (aligned, _) = align_delta_save_as_table_input(
+        session_ctx,
+        config,
+        kernels,
+        pre_input,
+        &effective_cols,
+        merge_schema,
+        true,
+        replace_on_originals,
+    )
+    .await?;
+    if let SinkMode::OverwriteUsing {
+        columns,
+        case_sensitive,
+        source_keys,
+    } = sink_mode
+    {
+        *source_keys =
+            crate::services::replace_matching::capture_replace_using_source_keys_aligned(
+                columns,
+                raw_input_schema.as_ref(),
+                aligned.schema().as_ref(),
+                *case_sensitive,
+            )?;
+    }
+    Ok(aligned)
+}
+
 async fn align_delta_save_as_table_input(
     session_ctx: &SessionContext,
     config: &ServicePlanConfig,
@@ -10640,6 +10601,10 @@ struct SetVariableBuilder {
 
 #[async_trait]
 impl PinnedPlanBuilder for SetVariableBuilder {
+    fn requires_driver_handle(&self) -> bool {
+        true
+    }
+
     async fn build(
         &self,
         _inputs: Vec<Arc<dyn ExecutionPlan>>,

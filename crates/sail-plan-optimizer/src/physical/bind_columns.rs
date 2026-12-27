@@ -5,14 +5,14 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Aggregate, AggregateSlotMapping, ColumnReference, CommandId, CommandKind, Deferred, Distinct,
-    DmlAssignment, DmlCommand, DmlExprScope, ExchangeDistribution, ExchangeRead, ExchangeWrite,
-    Expression, ExpressionId, ExpressionKind, Filter, FunctionKind, Generate, GroupingSetExpr,
-    InputIndex, InputSlot, Join, JoinCondition, JoinKeyPair, MergeActionKind, MergeClause,
-    MergeClauseKind, Origin, PlanGraph, PlanRoot, Project, PushedFilter, Relation, RelationId,
-    RelationKind, RelationSchema, Repartition, RepartitionKind, Scan, ScanRead, Schema,
-    ScopedDmlExpr, SelectItem, Sort, SortOrderExpr, Values, WindowItem, WindowRelation,
-    exprs_equal_bound,
+    Aggregate, AggregateOutputSlot, AggregateSlotMapping, ColumnReference, CommandId, CommandKind,
+    Deferred, Distinct, DmlAssignment, DmlCommand, DmlExprScope, ExchangeDistribution,
+    ExchangeRead, ExchangeWrite, Expression, ExpressionId, ExpressionKind, Filter, FunctionKind,
+    Generate, GroupingSetExpr, InputIndex, InputSlot, Join, JoinCondition, JoinKeyPair,
+    MergeActionKind, MergeClause, MergeClauseKind, Origin, PlanGraph, PlanRoot, Project,
+    PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
+    Scan, ScanRead, Schema, ScopedDmlExpr, SelectItem, Sort, SortOrderExpr, Values, WindowItem,
+    WindowRelation, exprs_equal_bound,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_relation, rewrite_expression,
@@ -431,8 +431,12 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                 let grouping = bind_key_expressions(graph, agg.grouping.as_slice(), &child_schema)?;
                 let aggregates =
                     bind_key_expressions(graph, agg.aggregates.as_slice(), &child_schema)?;
-                let slot_mapping =
-                    build_aggregate_slot_mapping(graph, grouping.as_slice(), aggregates.as_slice());
+                let slot_mapping = build_aggregate_slot_mapping(
+                    graph,
+                    grouping.as_slice(),
+                    aggregates.as_slice(),
+                    agg.with_grouping_expressions,
+                );
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Aggregate(Aggregate {
                         input: mapped_input,
@@ -865,6 +869,7 @@ fn build_aggregate_slot_mapping(
     graph: &PlanGraph,
     grouping: &[ExpressionId],
     aggregates: &[ExpressionId],
+    with_grouping_expressions: bool,
 ) -> AggregateSlotMapping {
     let mut flat_group_exprs: Vec<ExpressionId> = Vec::new();
     let mut current_masks: Vec<Vec<bool>> = vec![Vec::new()];
@@ -896,12 +901,32 @@ fn build_aggregate_slot_mapping(
         flat_group_exprs.as_slice(),
         has_grouping_sets,
     );
+    let mut output_slots = Vec::with_capacity(
+        (if with_grouping_expressions {
+            flat_group_exprs.len()
+        } else {
+            0
+        }) + aggregates.len(),
+    );
+    if with_grouping_expressions {
+        let mut g = 0usize;
+        while g < flat_group_exprs.len() {
+            output_slots.push(AggregateOutputSlot::GroupingExpr(g as u32));
+            g += 1;
+        }
+    }
+    let mut a = 0usize;
+    while a < aggregates.len() {
+        output_slots.push(AggregateOutputSlot::AggregateExpr(a as u32));
+        a += 1;
+    }
 
     AggregateSlotMapping {
         flat_group_exprs,
         grouping_set_masks: current_masks,
         has_grouping_sets,
         grouping_fn_arg_slots,
+        output_slots,
     }
 }
 

@@ -59,11 +59,52 @@ fn run_propagate_pass(
         default_name,
         strict: false,
         mapped_rels: vec![None; rel_count],
+        rel_has_pending: vec![false; rel_count],
+        defer_current_relation: false,
         known_attributes,
         known_lambda_params,
     };
     let graph = run_type_check_graph(graph, &mut rewriter)?;
     Ok((graph, inferred))
+}
+
+fn relation_subtree_has_pending_function(graph: &PlanGraph, root: RelationId) -> bool {
+    let mut visited_rels = vec![false; graph.relations().len()];
+    let mut visited_exprs = vec![false; graph.expressions().len()];
+    let mut rel_stack = vec![root];
+    let mut expr_stack: Vec<ExpressionId> = Vec::new();
+    while let Some(rel_id) = rel_stack.pop() {
+        let idx = rel_id.0 as usize;
+        if idx < visited_rels.len() && !visited_rels[idx] {
+            visited_rels[idx] = true;
+            if let Some(rel) = graph.relation(rel_id) {
+                rel.kind.push_inputs(&mut rel_stack);
+                rel.kind.push_root_expressions(&mut expr_stack);
+            }
+        }
+    }
+    let mut found = false;
+    while !found {
+        match expr_stack.pop() {
+            Some(expr_id) => {
+                let idx = expr_id.0 as usize;
+                if idx < visited_exprs.len() && !visited_exprs[idx] {
+                    visited_exprs[idx] = true;
+                    if let Some(expr) = graph.expression(expr_id) {
+                        if let ExpressionKind::FunctionCall(call) = &expr.kind
+                            && call.function.is_pending()
+                        {
+                            found = true;
+                        } else {
+                            expr.push_children(&mut expr_stack);
+                        }
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    found
 }
 
 fn run_type_check_graph(
@@ -74,31 +115,44 @@ fn run_type_check_graph(
         let mapped = rewrite_relations_without_compact(&mut graph, rewriter)?;
         let mapped_target =
             require_mapped_relation(mapped.as_slice(), orig_target, Origin::none())?;
-        let target_schema = graph
-            .require_relation_schema(mapped_target, Origin::none())?
-            .clone();
-        let source_schema = match orig_source {
-            Some(src) => {
-                let mapped_src = require_mapped_relation(mapped.as_slice(), src, Origin::none())?;
-                Some(
+        let mapped_source = match orig_source {
+            Some(src) => Some(require_mapped_relation(
+                mapped.as_slice(),
+                src,
+                Origin::none(),
+            )?),
+            None => None,
+        };
+        let inputs_have_pending_fn = !rewriter.strict
+            && (relation_subtree_has_pending_function(&graph, mapped_target)
+                || match mapped_source {
+                    Some(ms) => relation_subtree_has_pending_function(&graph, ms),
+                    None => false,
+                });
+        if !inputs_have_pending_fn {
+            let target_schema = graph
+                .require_relation_schema(mapped_target, Origin::none())?
+                .clone();
+            let source_schema = match mapped_source {
+                Some(mapped_src) => Some(
                     graph
                         .require_relation_schema(mapped_src, Origin::none())?
                         .clone(),
-                )
-            }
-            None => None,
-        };
-        let combined_schema = match &source_schema {
-            Some(src) => combine_relation_schemas(&target_schema, src),
-            None => target_schema.clone(),
-        };
-        let mut dml_rewriter = TypeCheckDmlExprRewriter {
-            rel_rewriter: rewriter,
-            target_schema,
-            source_schema,
-            combined_schema,
-        };
-        rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+                ),
+                None => None,
+            };
+            let combined_schema = match &source_schema {
+                Some(src) => combine_relation_schemas(&target_schema, src),
+                None => target_schema.clone(),
+            };
+            let mut dml_rewriter = TypeCheckDmlExprRewriter {
+                rel_rewriter: rewriter,
+                target_schema,
+                source_schema,
+                combined_schema,
+            };
+            rewrite_dml_command_expressions(&mut graph, cmd_id, &mut dml_rewriter)?;
+        }
         set_mapped_relation_root(&mut graph, mapped.as_slice())?;
         graph.compact()
     } else {
@@ -146,6 +200,7 @@ impl DmlExprRewriter for TypeCheckDmlExprRewriter<'_> {
         graph: &mut PlanGraph,
         expr: ExpressionId,
         scope: DmlExprScope,
+        _allow_default: bool,
     ) -> PlanResult<ExpressionId> {
         self.rewrite_for_scope(graph, expr, scope)
     }
@@ -170,10 +225,17 @@ impl PropagateTypes {
             utf8_type,
             default_name,
         )?;
-        let mut probe_lambdas = collect_known_lambda_params(&graph);
-        let inferred_2 = infer_lambda_parameter_fields(&mut graph, int32_type, &mut probe_lambdas);
-        if inferred_2 {
-            let (mut graph2, _) = run_propagate_pass(
+        let max_lambda_rounds = graph.expressions().len() + 1;
+        let mut lambda_round = 0usize;
+        while lambda_round < max_lambda_rounds {
+            lambda_round += 1;
+            let mut probe_lambdas = collect_known_lambda_params(&graph);
+            let inferred =
+                infer_lambda_parameter_fields(&mut graph, int32_type, &mut probe_lambdas);
+            if !inferred {
+                break;
+            }
+            let (next_graph, _) = run_propagate_pass(
                 graph,
                 boolean_type,
                 int32_type,
@@ -181,25 +243,9 @@ impl PropagateTypes {
                 utf8_type,
                 default_name,
             )?;
-            let mut probe_lambdas_3 = collect_known_lambda_params(&graph2);
-            let inferred_3 =
-                infer_lambda_parameter_fields(&mut graph2, int32_type, &mut probe_lambdas_3);
-            if inferred_3 {
-                let (graph3, _) = run_propagate_pass(
-                    graph2,
-                    boolean_type,
-                    int32_type,
-                    int64_type,
-                    utf8_type,
-                    default_name,
-                )?;
-                Ok(graph3)
-            } else {
-                Ok(graph2)
-            }
-        } else {
-            Ok(graph)
+            graph = next_graph;
         }
+        Ok(graph)
     }
 }
 
@@ -475,21 +521,29 @@ fn any_reachable_rel_needs_full_propagate(graph: &PlanGraph) -> bool {
     false
 }
 
-fn has_pending_lambda_param(params: &[LambdaParam]) -> bool {
+fn is_lambda_param_pending_or_null(graph: &PlanGraph, param: &LambdaParam) -> bool {
+    match &param.field {
+        Deferred::Pending(_) => true,
+        Deferred::Ready(field) => is_null_data_type(graph, field.data_type),
+    }
+}
+
+fn has_pending_lambda_param(graph: &PlanGraph, params: &[LambdaParam]) -> bool {
     let mut p = 0usize;
-    while p < params.len() {
-        if params[p].field.is_pending() {
-            return true;
+    let mut found = false;
+    while p < params.len() && !found {
+        if is_lambda_param_pending_or_null(graph, &params[p]) {
+            found = true;
         }
         p += 1;
     }
-    false
+    found
 }
 
 fn expr_needs_full_propagate(graph: &PlanGraph, expr: &Expression) -> bool {
     match &expr.kind {
         ExpressionKind::Lambda(lambda) => {
-            has_pending_lambda_param(lambda.parameters.as_slice()) || expr.field.is_pending()
+            has_pending_lambda_param(graph, lambda.parameters.as_slice()) || expr.field.is_pending()
         }
         ExpressionKind::FunctionCall(call) => {
             if call.function.is_pending() {
@@ -498,7 +552,8 @@ fn expr_needs_full_propagate(graph: &PlanGraph, expr: &Expression) -> bool {
                 expr.field.is_pending()
             }
         }
-        ExpressionKind::Column(_) | ExpressionKind::OuterReference { .. } => false,
+        ExpressionKind::Column(_) => expr.field.is_pending(),
+        ExpressionKind::OuterReference { .. } => false,
         ExpressionKind::Wildcard { .. } | ExpressionKind::UnresolvedRegex { .. } => false,
         _ => expr.field.is_pending() && all_expr_children_have_ready_field(graph, expr),
     }
@@ -579,6 +634,8 @@ impl CheckTypes {
             default_name,
             strict: true,
             mapped_rels: vec![None; rel_count],
+            rel_has_pending: vec![false; rel_count],
+            defer_current_relation: false,
             known_attributes,
             known_lambda_params,
         };
@@ -593,6 +650,8 @@ struct TypeCheckRelationRewriter {
     default_name: SymbolId,
     strict: bool,
     mapped_rels: Vec<Option<RelationId>>,
+    rel_has_pending: Vec<bool>,
+    defer_current_relation: bool,
     known_attributes: Vec<Option<Field>>,
     known_lambda_params: Vec<(LambdaId, Field)>,
 }
@@ -677,20 +736,6 @@ fn extract_map_kv_fields(graph: &PlanGraph, expr_id: ExpressionId) -> Option<(Fi
 }
 
 #[expect(clippy::manual_map)]
-fn extract_call_name_symbol(graph: &PlanGraph, call: &FunctionCall) -> Option<SymbolId> {
-    match &call.function {
-        Deferred::Pending(syntax) => match syntax.name.last() {
-            Some(&sym) => Some(sym),
-            None => None,
-        },
-        Deferred::Ready(fn_id) => match graph.resources().function(*fn_id) {
-            Some(def) => Some(def.key.name),
-            None => None,
-        },
-    }
-}
-
-#[expect(clippy::manual_map)]
 fn clone_opt_expr_field(graph: &PlanGraph, expr_id: ExpressionId) -> Option<Field> {
     match graph.expression_field(expr_id) {
         Some(f) => Some(f.clone()),
@@ -698,38 +743,13 @@ fn clone_opt_expr_field(graph: &PlanGraph, expr_id: ExpressionId) -> Option<Fiel
     }
 }
 
-#[derive(Clone, Copy)]
-enum HofKind {
-    TransformOrFilter,
-    ExistsOrForall,
-    ArraySort,
-    ZipWith,
-    Aggregate,
-    MapKv,
-    MapZipWith,
-}
-
-fn classify_hof_kind(raw_name: &str) -> Option<HofKind> {
-    if raw_name.eq_ignore_ascii_case("transform") || raw_name.eq_ignore_ascii_case("filter") {
-        Some(HofKind::TransformOrFilter)
-    } else if raw_name.eq_ignore_ascii_case("exists") || raw_name.eq_ignore_ascii_case("forall") {
-        Some(HofKind::ExistsOrForall)
-    } else if raw_name.eq_ignore_ascii_case("array_sort") {
-        Some(HofKind::ArraySort)
-    } else if raw_name.eq_ignore_ascii_case("zip_with") {
-        Some(HofKind::ZipWith)
-    } else if raw_name.eq_ignore_ascii_case("aggregate") || raw_name.eq_ignore_ascii_case("reduce")
-    {
-        Some(HofKind::Aggregate)
-    } else if raw_name.eq_ignore_ascii_case("transform_keys")
-        || raw_name.eq_ignore_ascii_case("transform_values")
-        || raw_name.eq_ignore_ascii_case("map_filter")
-    {
-        Some(HofKind::MapKv)
-    } else if raw_name.eq_ignore_ascii_case("map_zip_with") {
-        Some(HofKind::MapZipWith)
-    } else {
-        None
+fn call_higher_order_signature(call: &FunctionCall) -> sail_plan_core::graph::HigherOrderSignature {
+    match &call.function {
+        Deferred::Pending(syntax) => match syntax.capabilities {
+            Deferred::Ready(caps) => caps.higher_order_signature,
+            Deferred::Pending(_) => sail_plan_core::graph::HigherOrderSignature::None,
+        },
+        Deferred::Ready(_) => sail_plan_core::graph::HigherOrderSignature::None,
     }
 }
 
@@ -739,18 +759,10 @@ fn collect_hof_updates_for_call(
     int32_type: DataTypeId,
     updates: &mut Vec<(ExpressionId, Vec<Field>)>,
 ) {
-    let Some(sym) = extract_call_name_symbol(graph, call) else {
-        return;
-    };
-    let Some(raw_name) = graph.symbols().get(sym) else {
-        return;
-    };
-    let Some(kind) = classify_hof_kind(raw_name) else {
-        return;
-    };
     let args = call.arguments.as_slice();
-    match kind {
-        HofKind::TransformOrFilter => {
+    match call_higher_order_signature(call) {
+        sail_plan_core::graph::HigherOrderSignature::None => {}
+        sail_plan_core::graph::HigherOrderSignature::TransformOrFilter => {
             if args.len() == 2
                 && let Some(elem) = extract_list_element_field(graph, args[0].expression)
             {
@@ -758,21 +770,21 @@ fn collect_hof_updates_for_call(
                 updates.push((args[1].expression, vec![elem, idx_field]));
             }
         }
-        HofKind::ExistsOrForall => {
+        sail_plan_core::graph::HigherOrderSignature::ExistsOrForall => {
             if args.len() == 2
                 && let Some(elem) = extract_list_element_field(graph, args[0].expression)
             {
                 updates.push((args[1].expression, vec![elem]));
             }
         }
-        HofKind::ArraySort => {
+        sail_plan_core::graph::HigherOrderSignature::ArraySort => {
             if args.len() == 2
                 && let Some(elem) = extract_list_element_field(graph, args[0].expression)
             {
                 updates.push((args[1].expression, vec![elem.clone(), elem]));
             }
         }
-        HofKind::ZipWith => {
+        sail_plan_core::graph::HigherOrderSignature::ZipWith => {
             if args.len() == 3
                 && let Some(left_e) = extract_list_element_field(graph, args[0].expression)
                 && let Some(right_e) = extract_list_element_field(graph, args[1].expression)
@@ -780,7 +792,7 @@ fn collect_hof_updates_for_call(
                 updates.push((args[2].expression, vec![left_e, right_e]));
             }
         }
-        HofKind::Aggregate => {
+        sail_plan_core::graph::HigherOrderSignature::Aggregate => {
             if (args.len() == 3 || args.len() == 4)
                 && let Some(elem) = extract_list_element_field(graph, args[0].expression)
                 && let Some(init_field) = clone_opt_expr_field(graph, args[1].expression)
@@ -795,19 +807,36 @@ fn collect_hof_updates_for_call(
                 }
             }
         }
-        HofKind::MapKv => {
+        sail_plan_core::graph::HigherOrderSignature::MapKv => {
             if args.len() == 2
                 && let Some((k, v)) = extract_map_kv_fields(graph, args[0].expression)
             {
                 updates.push((args[1].expression, vec![k, v]));
             }
         }
-        HofKind::MapZipWith => {
+        sail_plan_core::graph::HigherOrderSignature::MapZipWith => {
             if args.len() == 3
                 && let Some((k1, v1)) = extract_map_kv_fields(graph, args[0].expression)
                 && let Some((_k2, v2)) = extract_map_kv_fields(graph, args[1].expression)
             {
                 updates.push((args[2].expression, vec![k1, v1, v2]));
+            }
+        }
+    }
+}
+
+fn lambda_field_changed(
+    current: &Deferred<Field>,
+    new_data_type: DataTypeId,
+    new_nullable: bool,
+) -> bool {
+    match current {
+        Deferred::Pending(_) => true,
+        Deferred::Ready(prev) => {
+            if prev.data_type.0 != new_data_type.0 {
+                true
+            } else {
+                prev.nullable != new_nullable
             }
         }
     }
@@ -829,10 +858,11 @@ fn apply_lambda_param_update(
             if let Some(&param_name) = lambda.parameters[p].name.last() {
                 f.name = param_name;
             }
-            let was_pending = lambda.parameters[p].field.is_pending();
+            let field_changed =
+                lambda_field_changed(&lambda.parameters[p].field, f.data_type, f.nullable);
             lambda.parameters[p].field = Deferred::Ready(f.clone());
             upsert_known_lambda_param(known, lambda.parameters[p].id, f);
-            if was_pending {
+            if field_changed {
                 changed = true;
             }
             p += 1;
@@ -922,6 +952,55 @@ fn lookup_known_attribute(known: &[Option<Field>], id: AttributeId) -> Option<Fi
     }
 }
 
+fn relation_inputs_have_pending(kind: &RelationKind, rel_has_pending: &[bool]) -> bool {
+    let mut inputs = Vec::new();
+    kind.push_inputs(&mut inputs);
+    let mut i = 0usize;
+    let mut found = false;
+    while i < inputs.len() && !found {
+        let idx = inputs[i].0 as usize;
+        if idx < rel_has_pending.len() && rel_has_pending[idx] {
+            found = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn relation_direct_has_pending_function(graph: &PlanGraph, rel_id: RelationId) -> bool {
+    let Some(rel) = graph.relation(rel_id) else {
+        return false;
+    };
+    let mut expr_stack = Vec::new();
+    rel.kind.push_root_expressions(&mut expr_stack);
+    if expr_stack.is_empty() {
+        return false;
+    }
+    let mut visited = vec![false; graph.expressions().len()];
+    let mut found = false;
+    while !found {
+        match expr_stack.pop() {
+            Some(expr_id) => {
+                let idx = expr_id.0 as usize;
+                if idx < visited.len() && !visited[idx] {
+                    visited[idx] = true;
+                    if let Some(expr) = graph.expression(expr_id) {
+                        if let ExpressionKind::FunctionCall(call) = &expr.kind
+                            && call.function.is_pending()
+                        {
+                            found = true;
+                        } else {
+                            expr.push_children(&mut expr_stack);
+                        }
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    found
+}
+
 impl RelationRewriter for TypeCheckRelationRewriter {
     fn rewrite(
         &mut self,
@@ -930,11 +1009,22 @@ impl RelationRewriter for TypeCheckRelationRewriter {
         relation: Relation,
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
+        let input_has_pending = !self.strict
+            && relation_inputs_have_pending(&relation.kind, self.rel_has_pending.as_slice());
+        self.defer_current_relation = input_has_pending;
         let rewritten = self.rewrite_relation(graph, id, relation, mapped)?;
-        record_relation_attributes(graph, rewritten, &mut self.known_attributes);
+        self.defer_current_relation = false;
+        let has_pending = !self.strict
+            && (input_has_pending || relation_direct_has_pending_function(graph, rewritten));
+        if !has_pending {
+            record_relation_attributes(graph, rewritten, &mut self.known_attributes);
+        }
         let idx = id.0 as usize;
         if idx < self.mapped_rels.len() {
             self.mapped_rels[idx] = Some(rewritten);
+        }
+        if idx < self.rel_has_pending.len() {
+            self.rel_has_pending[idx] = has_pending;
         }
         Ok(rewritten)
     }
@@ -1648,6 +1738,20 @@ impl TypeCheckRelationRewriter {
         let Deferred::Ready(existing) = existing_schema else {
             return Err(PlanError::InvalidStorage { origin });
         };
+        if self.defer_current_relation {
+            return graph.add_relation_detached(Relation {
+                kind: RelationKind::SetOperation(SetOperation {
+                    left,
+                    right,
+                    kind: op.kind,
+                    is_all: op.is_all,
+                    by_name: op.by_name,
+                    allow_missing_columns: op.allow_missing_columns,
+                }),
+                schema: Deferred::Ready(existing),
+                origin,
+            });
+        }
         if left_schema.attributes.len() != right_schema.attributes.len() {
             return Err(PlanError::InvalidProjection { origin });
         }
@@ -1957,6 +2061,12 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                 let Some(attribute) = self.input_schema.find_attribute(attribute_id) else {
                     return Err(PlanError::UnresolvedColumn { origin });
                 };
+                if types.defer_current_relation {
+                    return graph.add_expression(Expression::new(
+                        ExpressionKind::Column(ColumnReference::Resolved(attribute_id)),
+                        origin,
+                    ));
+                }
                 graph.add_expression(Expression {
                     kind: ExpressionKind::Column(ColumnReference::Resolved(attribute_id)),
                     field: Deferred::Ready(attribute.field.clone()),
@@ -2141,6 +2251,15 @@ impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
                     kind: ExpressionKind::ScalarSubquery { subquery },
                     field: Deferred::Ready(sub_field),
                     properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    origin,
+                })
+            }
+            ExpressionKind::DefaultColumnValue => {
+                let null_type = graph.add_data_type(DataType::Null)?;
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::DefaultColumnValue,
+                    field: Deferred::Ready(Field::new(types.default_name, null_type, true)),
+                    properties: Deferred::Ready(ExpressionProperties::constant_total()),
                     origin,
                 })
             }
@@ -3016,13 +3135,48 @@ impl TypeCheckRelationRewriter {
         };
 
         // Every bound function call carries its ready `Field` and `ExpressionProperties` from the
-        // unified function binder.
+        // unified function binder. Re-combine with mapped children so wrapped volatile/fallible
+        // arguments always propagate to the enclosing call.
         if let (Deferred::Ready(field), Deferred::Ready(props)) = (existing_field, existing_props) {
             if graph.resources().function(function_id).is_none() {
                 return Err(PlanError::UnresolvedFunction { origin });
             }
             let remapped_args =
                 remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
+            let mut volatile = props.volatile;
+            let mut fallible = props.fallible;
+            let mut constant = props.constant && !props.volatile;
+            for arg in &remapped_args {
+                if let Some(arg_expr) = graph.expression(arg.expression)
+                    && let Deferred::Ready(p) = arg_expr.properties
+                {
+                    volatile = volatile || p.volatile;
+                    fallible = fallible || p.fallible;
+                    constant = constant && p.constant;
+                }
+            }
+            for ord in &order_by {
+                if let Some(ord_expr) = graph.expression(ord.expression)
+                    && let Deferred::Ready(p) = ord_expr.properties
+                {
+                    volatile = volatile || p.volatile;
+                    fallible = fallible || p.fallible;
+                    constant = constant && p.constant;
+                }
+            }
+            if let Some(f_id) = filter
+                && let Some(f_expr) = graph.expression(f_id)
+                && let Deferred::Ready(p) = f_expr.properties
+            {
+                volatile = volatile || p.volatile;
+                fallible = fallible || p.fallible;
+                constant = constant && p.constant;
+            }
+            let combined_props = ExpressionProperties {
+                volatile,
+                fallible,
+                constant: constant && !volatile,
+            };
             return graph.add_expression(Expression {
                 kind: ExpressionKind::FunctionCall(FunctionCall {
                     site: call.site,
@@ -3034,7 +3188,7 @@ impl TypeCheckRelationRewriter {
                     order_by,
                 }),
                 field: Deferred::Ready(field),
-                properties: Deferred::Ready(props),
+                properties: Deferred::Ready(combined_props),
                 origin,
             });
         }
@@ -3887,57 +4041,37 @@ fn update_generate_schema(
     Ok(attrs)
 }
 
-#[expect(clippy::manual_unwrap_or_default)]
-fn generator_call_name<'a>(
-    graph: &'a PlanGraph,
+fn generator_call_shape(
+    graph: &PlanGraph,
     function: &Deferred<sail_plan_core::graph::FunctionId, sail_plan_core::graph::FunctionSyntax>,
-) -> &'a str {
+) -> sail_plan_core::graph::GeneratorOutputShape {
     match function {
-        Deferred::Pending(syntax) => {
-            if syntax.name.is_empty() {
-                ""
-            } else {
-                match graph.symbols().get(syntax.name[syntax.name.len() - 1]) {
-                    Some(s) => s,
-                    None => "",
-                }
-            }
-        }
+        Deferred::Pending(syntax) => match syntax.capabilities {
+            Deferred::Ready(caps) => caps.generator_shape,
+            Deferred::Pending(_) => sail_plan_core::graph::GeneratorOutputShape::None,
+        },
         Deferred::Ready(fn_id) => match graph.resources().function(*fn_id) {
-            Some(def) => match graph.symbols().get(def.key.name) {
-                Some(s) => s,
-                None => "",
-            },
-            None => "",
+            Some(def) => def.options.generator_shape,
+            None => sail_plan_core::graph::GeneratorOutputShape::None,
         },
     }
 }
 
-fn classify_generator_name(name: &str) -> u8 {
-    if name.eq_ignore_ascii_case("posexplode") || name.eq_ignore_ascii_case("posexplode_outer") {
-        1
-    } else if name.eq_ignore_ascii_case("inline") || name.eq_ignore_ascii_case("inline_outer") {
-        2
-    } else if name.eq_ignore_ascii_case("variant_explode")
-        || name.eq_ignore_ascii_case("variant_explode_outer")
-        || name.eq_ignore_ascii_case("stack")
-        || name.eq_ignore_ascii_case("json_tuple")
-    {
-        3
-    } else {
-        0
-    }
-}
-
 #[expect(clippy::manual_map)]
-fn generator_call_kind(graph: &PlanGraph, generator: ExpressionId) -> (u8, Option<DataTypeId>) {
+fn generator_call_kind(
+    graph: &PlanGraph,
+    generator: ExpressionId,
+) -> (
+    sail_plan_core::graph::GeneratorOutputShape,
+    Option<DataTypeId>,
+) {
     let Some(expr) = graph.expression(generator) else {
-        return (0, None);
+        return (sail_plan_core::graph::GeneratorOutputShape::None, None);
     };
     let ExpressionKind::FunctionCall(call) = &expr.kind else {
-        return (0, None);
+        return (sail_plan_core::graph::GeneratorOutputShape::None, None);
     };
-    let kind = classify_generator_name(generator_call_name(graph, &call.function));
+    let shape = generator_call_shape(graph, &call.function);
     let arg_dt = if call.arguments.is_empty() {
         None
     } else {
@@ -3946,7 +4080,7 @@ fn generator_call_kind(graph: &PlanGraph, generator: ExpressionId) -> (u8, Optio
             None => None,
         }
     };
-    (kind, arg_dt)
+    (shape, arg_dt)
 }
 
 fn extract_struct_generator_fields(
@@ -3983,9 +4117,13 @@ fn compute_generator_output_types(
     generator: ExpressionId,
     outer: bool,
 ) -> PlanResult<Vec<(DataTypeId, bool, Metadata)>> {
-    let (kind, arg_dt_opt) = generator_call_kind(graph, generator);
-    if kind == 3
-        && let Some(gen_field) = clone_expression_field(graph, generator)
+    let (shape, arg_dt_opt) = generator_call_kind(graph, generator);
+    if matches!(
+        shape,
+        sail_plan_core::graph::GeneratorOutputShape::VariantExplode
+            | sail_plan_core::graph::GeneratorOutputShape::Stack
+            | sail_plan_core::graph::GeneratorOutputShape::JsonTuple
+    ) && let Some(gen_field) = clone_expression_field(graph, generator)
         && let Some(out) = extract_struct_generator_fields(graph, gen_field.data_type, outer)
     {
         return Ok(out);
@@ -3999,12 +4137,12 @@ fn compute_generator_output_types(
     let int32_type = graph.add_data_type(DataType::Int32)?;
     let mut out = Vec::new();
     if let Some(item) = generator_arg_list_item(&arg_dt) {
-        if kind == 2
+        if shape == sail_plan_core::graph::GeneratorOutputShape::Inline
             && let Some(fields_out) = extract_struct_generator_fields(graph, item.data_type, true)
         {
             return Ok(fields_out);
         }
-        if kind == 1 {
+        if shape == sail_plan_core::graph::GeneratorOutputShape::PosExplode {
             out.push((int32_type, outer, Metadata::empty()));
         }
         let elem_null = item.nullable || outer;
@@ -4012,7 +4150,7 @@ fn compute_generator_output_types(
         return Ok(out);
     }
     if let Some((_, key, value, _)) = arg_dt.as_map() {
-        if kind == 1 {
+        if shape == sail_plan_core::graph::GeneratorOutputShape::PosExplode {
             out.push((int32_type, outer, Metadata::empty()));
         }
         let key_null = key.nullable || outer;
@@ -4411,6 +4549,7 @@ fn find_common_type_with_mode(
                 let start = results.len() - count;
                 let mut merged = Vec::with_capacity(count);
                 let mut i = 0usize;
+                #[expect(clippy::explicit_counter_loop)]
                 for tmpl in fields {
                     merged.push(Field {
                         name: tmpl.name,

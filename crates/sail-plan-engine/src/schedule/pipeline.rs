@@ -5,12 +5,12 @@ use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{
     BindScopes, BoundFunctionEntry, CheckTypes, DesugarPlan, DiscoveredFunctionEntry,
-    ImportBoundFunctions, ImportDiscoveredFunctions, ImportResolvedPivots, ImportResolvedSources,
-    PendingFunctionDiscoveryItem, PendingFunctionItem, PendingPivotItem, PendingSourceItem,
-    PropagateTypes, ResolveColumns, ResolveFunctions, ResolvedPivotEntry, ResolvedSourceEntry,
-    ResolvedSourcePayload, collect_pending_function_discoveries, collect_pending_functions,
-    collect_pending_pivots, collect_pending_sources, collect_reachable_scan_sites,
-    count_fragment_sites, has_any_pending_function,
+    FunctionBindingQueue, ImportBoundFunctions, ImportDiscoveredFunctions, ImportResolvedPivots,
+    ImportResolvedSources, PendingFunctionDiscoveryItem, PendingFunctionItem, PendingPivotItem,
+    PendingSourceItem, PropagateTypes, ResolveColumns, ResolveFunctions, ResolvedPivotEntry,
+    ResolvedSourceEntry, ResolvedSourcePayload, collect_pending_function_discoveries,
+    collect_pending_functions, collect_pending_pivots, collect_pending_sources,
+    collect_reachable_scan_sites, count_fragment_sites, first_pending_function_origin,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{Origin, PlanGraph, SiteId};
@@ -38,8 +38,8 @@ use crate::schedule::markers::{
     summarize_requirements_met, summarize_sources_prepared, summarize_strategies_selected,
 };
 use crate::schedule::steps::{
-    build_function_discovery_requests, build_function_requests, build_pivot_requests,
-    build_scan_read_requests, build_source_requests, pending_source_target,
+    build_function_discovery_requests, build_function_requests, build_function_requests_with_queue,
+    build_pivot_requests, build_scan_read_requests, build_source_requests, pending_source_target,
 };
 
 /// Fixed schedule requested by the service.
@@ -155,6 +155,10 @@ enum EngineStage {
         pivot_scope: ScopeId,
         waits: Vec<PendingPivotWait>,
     },
+    RetirePivotScope {
+        plan: Plan<InputValidatedMarker>,
+        pivot_scope: ScopeId,
+    },
     Desugar(Plan<InputValidatedMarker>),
     ResolveColumns(Plan<DesugaredMarker>),
     PropagateAndCollectFunctions {
@@ -162,9 +166,11 @@ enum EngineStage {
     },
     CollectReadyFunctions {
         plan: Plan<ColumnsResolvedMarker>,
+        queue: FunctionBindingQueue,
     },
     WaitFunctions {
         plan: Plan<ColumnsResolvedMarker>,
+        queue: FunctionBindingQueue,
         waits: Vec<PendingFunctionWait>,
     },
     ResolveFunctions(Plan<ColumnsResolvedMarker>),
@@ -203,6 +209,7 @@ enum EngineStage {
     EnforcePhysicalRequirements(Plan<StrategiesSelectedMarker>),
     ValidateExchanges(Plan<RequirementsMetMarker>),
     BindColumns(Plan<ExchangesValidMarker>),
+    FinalizePhysical(PhysicalPlan),
 }
 
 impl EngineStage {
@@ -215,10 +222,11 @@ impl EngineStage {
             | Self::WaitDiscoveries { plan: p, .. }
             | Self::CollectPivots(p)
             | Self::WaitPivots { plan: p, .. }
+            | Self::RetirePivotScope { plan: p, .. }
             | Self::Desugar(p) => p.graph(),
             Self::ResolveColumns(p) => p.graph(),
             Self::PropagateAndCollectFunctions { plan: p }
-            | Self::CollectReadyFunctions { plan: p }
+            | Self::CollectReadyFunctions { plan: p, .. }
             | Self::WaitFunctions { plan: p, .. }
             | Self::ResolveFunctions(p) => p.graph(),
             Self::CheckTypes(p) => p.graph(),
@@ -236,6 +244,7 @@ impl EngineStage {
             Self::EnforcePhysicalRequirements(p) => p.graph(),
             Self::ValidateExchanges(p) => p.graph(),
             Self::BindColumns(p) => p.graph(),
+            Self::FinalizePhysical(p) => p.graph(),
         }
     }
 }
@@ -440,19 +449,22 @@ fn step_collect_pivots(
 fn step_collect_ready_functions(
     mut head: StateHead,
     plan: Plan<ColumnsResolvedMarker>,
+    mut queue: FunctionBindingQueue,
 ) -> PlanResult<StepOutcome> {
-    let items = collect_pending_functions(plan.graph())?;
+    let items = queue.take_ready_items(plan.graph());
     if items.is_empty() {
-        let _stalled = has_any_pending_function(plan.graph());
+        if let Some(origin) = first_pending_function_origin(plan.graph()) {
+            return Err(PlanError::UnresolvedFunction { origin });
+        }
         Ok(StepOutcome::Continue(
             head.into_state(EngineStage::ResolveFunctions(plan)),
         ))
     } else {
-        let pairs = build_function_requests(plan.graph(), items)?;
+        let pairs = build_function_requests_with_queue(plan.graph(), &queue, items)?;
         let waits = enqueue_function_requests(&mut head.runtime, pairs)?;
-        Ok(StepOutcome::Suspended(
-            head.into_state(EngineStage::WaitFunctions { plan, waits }),
-        ))
+        Ok(StepOutcome::Suspended(head.into_state(
+            EngineStage::WaitFunctions { plan, queue, waits },
+        )))
     }
 }
 
@@ -470,10 +482,9 @@ fn step_finish_or_optimize(head: StateHead, plan: Plan<AnalyzedMarker>) -> PlanR
         }
         ScheduleMode::Compile => {
             let plan = summarize_decorrelated_pending(plan.apply(&RewriteSubqueries)?);
-            Ok(StepOutcome::Advanced {
-                state: head.into_state(EngineStage::CollectOptimizerFunctions { plan }),
-                rule: String::from("RewriteSubqueries"),
-            })
+            Ok(StepOutcome::Continue(head.into_state(
+                EngineStage::CollectOptimizerFunctions { plan },
+            )))
         }
     }
 }
@@ -495,7 +506,10 @@ fn step_collect_optimizer_functions(
                 rounds_remaining,
             }
         };
-        Ok(StepOutcome::Continue(head.into_state(next_stage)))
+        Ok(StepOutcome::Advanced {
+            state: head.into_state(next_stage),
+            rule: String::from("RewriteSubqueries"),
+        })
     } else {
         let pairs = build_function_requests(plan.graph(), items)?;
         let waits = enqueue_function_requests(&mut head.runtime, pairs)?;
@@ -631,9 +645,11 @@ fn step_bind_columns(head: StateHead, plan: Plan<ExchangesValidMarker>) -> PlanR
             origin: Origin::none(),
         });
     }
-    Ok(StepOutcome::Complete(PlanningOutput::Physical(
-        PhysicalPlan::from_plan(plan),
-    )))
+    let physical = PhysicalPlan::from_plan(plan);
+    Ok(StepOutcome::Advanced {
+        state: head.into_state(EngineStage::FinalizePhysical(physical)),
+        rule: String::from("BindColumns"),
+    })
 }
 
 fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
@@ -663,6 +679,13 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         }),
         EngineStage::CollectDiscoveries(plan) => step_collect_discoveries(head, plan),
         EngineStage::CollectPivots(plan) => step_collect_pivots(head, plan),
+        EngineStage::RetirePivotScope { plan, pivot_scope } => {
+            let mut head = head;
+            head.runtime.retire_scope(pivot_scope);
+            Ok(StepOutcome::Continue(
+                head.into_state(EngineStage::CollectPivots(plan)),
+            ))
+        }
         EngineStage::Desugar(plan) => {
             let plan = summarize_desugared(plan.apply(&DesugarPlan)?);
             Ok(StepOutcome::Advanced {
@@ -679,12 +702,15 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
         }
         EngineStage::PropagateAndCollectFunctions { plan } => {
             let plan = summarize_columns_resolved(plan.apply(&PropagateTypes)?);
+            let queue = FunctionBindingQueue::build(plan.graph())?;
             Ok(StepOutcome::Advanced {
-                state: head.into_state(EngineStage::CollectReadyFunctions { plan }),
+                state: head.into_state(EngineStage::CollectReadyFunctions { plan, queue }),
                 rule: String::from("PropagateTypes"),
             })
         }
-        EngineStage::CollectReadyFunctions { plan } => step_collect_ready_functions(head, plan),
+        EngineStage::CollectReadyFunctions { plan, queue } => {
+            step_collect_ready_functions(head, plan, queue)
+        }
         EngineStage::ResolveFunctions(plan) => {
             let plan = summarize_functions_resolved(plan.apply(&ResolveFunctions)?);
             Ok(StepOutcome::Advanced {
@@ -755,6 +781,9 @@ fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
             })
         }
         EngineStage::BindColumns(plan) => step_bind_columns(head, plan),
+        EngineStage::FinalizePhysical(physical) => {
+            Ok(StepOutcome::Complete(PlanningOutput::Physical(physical)))
+        }
     }
 }
 
@@ -797,18 +826,31 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             waits,
         } => {
             let resolved = decode_pivot_responses(waits, batch)?;
-            state.runtime.retire_scope(pivot_scope);
             let plan = summarize_input_validated(plan.apply(&ImportResolvedPivots { resolved })?);
-            state.stage = EngineStage::CollectPivots(plan);
+            state.stage = EngineStage::RetirePivotScope { plan, pivot_scope };
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("ImportResolvedPivots"),
             })
         }
-        EngineStage::WaitFunctions { plan, waits } => {
+        EngineStage::WaitFunctions {
+            plan,
+            mut queue,
+            waits,
+        } => {
             let bound = decode_function_responses(waits, batch)?;
+            let mut bound_ids = Vec::with_capacity(bound.len());
+            let mut i = 0usize;
+            while i < bound.len() {
+                bound_ids.push(bound[i].expression);
+                i += 1;
+            }
             let plan = summarize_columns_resolved(plan.apply(&ImportBoundFunctions { bound })?);
-            state.stage = EngineStage::PropagateAndCollectFunctions { plan };
+            if queue.wake_after_bound(plan.graph(), bound_ids.as_slice()) {
+                state.stage = EngineStage::CollectReadyFunctions { plan, queue };
+            } else {
+                state.stage = EngineStage::PropagateAndCollectFunctions { plan };
+            }
             Ok(StepOutcome::Advanced {
                 state,
                 rule: String::from("ImportBoundFunctions"),
@@ -818,10 +860,7 @@ fn apply_resume_batch(mut state: PlanningState, batch: &ResponseBatch) -> PlanRe
             let bound = decode_function_responses(waits, batch)?;
             let plan = summarize_decorrelated_pending(plan.apply(&ImportBoundFunctions { bound })?);
             state.stage = EngineStage::CollectOptimizerFunctions { plan };
-            Ok(StepOutcome::Advanced {
-                state,
-                rule: String::from("ImportBoundFunctions"),
-            })
+            Ok(StepOutcome::Continue(state))
         }
         EngineStage::WaitScanReads { plan, waits } => {
             let decisions = decode_scan_read_responses(waits, batch)?;

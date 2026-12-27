@@ -113,6 +113,12 @@ pub trait PinnedScanProvider: Send + Sync {
 /// actions (`CommandKind::Action`).
 #[async_trait]
 pub trait PinnedPlanBuilder: Send + Sync {
+    /// Returns true when the built plan holds a driver-local resource or non-serializable handle
+    /// that requires execution on the driver rather than dispatch to workers.
+    fn requires_driver_handle(&self) -> bool {
+        false
+    }
+
     async fn build(
         &self,
         inputs: Vec<Arc<dyn ExecutionPlan>>,
@@ -276,6 +282,7 @@ impl LakeSnapshotPins {
 /// bound dynamic function implementations, snapshot pins, and speculative scopes.
 #[derive(Clone)]
 pub struct ResourceRegistry {
+    operation_id: Option<u64>,
     pins: LakeSnapshotPins,
     bindings: HashMap<ResourceBindingKey, PinnedSource>,
     local_relations: HashMap<String, Arc<dyn ExecutionPlan>>,
@@ -291,6 +298,7 @@ pub struct ResourceRegistry {
 impl ResourceRegistry {
     pub fn new() -> Self {
         Self {
+            operation_id: None,
             pins: LakeSnapshotPins::new(),
             bindings: HashMap::new(),
             local_relations: HashMap::new(),
@@ -302,6 +310,18 @@ impl ResourceRegistry {
             site_builder_scopes: HashMap::new(),
             bound_function_scopes: HashMap::new(),
         }
+    }
+
+    /// Creates a resource registry bound to the originating `operation_id` so the resulting
+    /// `ExecutionLease` rejects mismatched plans at backend construction.
+    pub fn for_operation(operation_id: u64) -> Self {
+        let mut reg = Self::new();
+        reg.operation_id = Some(operation_id);
+        reg
+    }
+
+    pub fn operation_id(&self) -> Option<u64> {
+        self.operation_id
     }
 
     pub fn pins(&self) -> &LakeSnapshotPins {
@@ -499,6 +519,7 @@ impl ResourceRegistry {
         self.site_builder_scopes.clear();
         self.bound_function_scopes.clear();
         Ok(ExecutionLease {
+            operation_id: self.operation_id,
             bindings,
             local_relations,
             site_builders,
@@ -522,6 +543,7 @@ impl Default for ResourceRegistry {
 /// Immutable lease retaining only the pinned provider, local relation, site builder, and dynamic
 /// function bindings reachable by an admitted plan.
 pub struct ExecutionLease {
+    operation_id: Option<u64>,
     bindings: HashMap<ResourceBindingKey, PinnedSource>,
     local_relations: HashMap<String, Arc<dyn ExecutionPlan>>,
     site_builders: HashMap<u32, Arc<dyn PinnedPlanBuilder>>,
@@ -531,11 +553,40 @@ pub struct ExecutionLease {
 impl ExecutionLease {
     pub fn empty() -> Self {
         Self {
+            operation_id: None,
             bindings: HashMap::new(),
             local_relations: HashMap::new(),
             site_builders: HashMap::new(),
             bound_functions: HashMap::new(),
         }
+    }
+
+    pub fn operation_id(&self) -> Option<u64> {
+        self.operation_id
+    }
+
+    pub fn has_any_resources(&self) -> bool {
+        !self.bindings.is_empty()
+            || !self.local_relations.is_empty()
+            || !self.site_builders.is_empty()
+            || !self.bound_functions.is_empty()
+    }
+
+    /// Validates that this lease belongs to the same planning operation as `graph`.
+    pub fn validate_provenance(
+        &self,
+        graph: &sail_plan_core::graph::PlanGraph,
+    ) -> PlanBackendResult<()> {
+        if let Some(lease_op) = self.operation_id {
+            let plan_op = graph.context().operation_id;
+            if lease_op != plan_op {
+                return Err(PlanBackendError::Admission(format!(
+                    "execution lease provenance mismatch: lease belongs to operation {lease_op}, \
+                     plan belongs to operation {plan_op}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn source(&self, key: &ResourceBindingKey) -> Option<&PinnedSource> {

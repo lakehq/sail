@@ -297,6 +297,21 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     distinct: input.is_distinct,
                     function_context: func_ctx,
                 })?;
+                let coercions = extract_and_verify_argument_coercions(
+                    plan.physical_args.as_slice(),
+                    plan.return_field.as_ref(),
+                    input,
+                    &plan_config,
+                    |rebound_args, _| {
+                        let rebound = win_fn(WinFunctionInput {
+                            arguments: rebound_args,
+                            ignore_nulls: input.ignore_nulls,
+                            distinct: input.is_distinct,
+                            function_context: func_ctx,
+                        })?;
+                        Ok((rebound.physical_args, rebound.return_field.as_ref().clone()))
+                    },
+                );
                 return Ok(FunctionBindOutput {
                     key_name: canonical.clone(),
                     key_version: 3,
@@ -304,7 +319,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     primitive_version: BUILTIN_PRIMITIVE_VERSION,
                     kind: FunctionKind::Window,
                     options: FunctionOptions::pure_total(),
-                    coercions: vec![None; input.argument_fields.len()],
+                    coercions,
                     return_field: plan.return_field.as_ref().clone(),
                     properties: ExpressionProperties::pure_total(),
                     folded_literal: None,
@@ -328,14 +343,33 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 function_context: func_ctx,
             })?
             .into_value()?;
+            let coercions = extract_and_verify_argument_coercions(
+                std::slice::from_ref(&val.expr),
+                val.field.as_ref(),
+                input,
+                &plan_config,
+                |rebound_args, _| {
+                    let rebound = gen_fn(ScalarFunctionInput {
+                        arguments: rebound_args,
+                        function_context: func_ctx,
+                    })?
+                    .into_value()?;
+                    Ok((vec![rebound.expr], rebound.field.as_ref().clone()))
+                },
+            );
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: 4,
                 primitive_name: format!("{SPARK_GEN_PREFIX}{canonical}"),
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Generator,
-                options: FunctionOptions::pure_total(),
-                coercions: vec![None; input.argument_fields.len()],
+                options: FunctionOptions {
+                    deterministic: true,
+                    strict: true,
+                    fallible: false,
+                    generator_shape: discovered.capabilities.generator_shape,
+                },
+                coercions,
                 return_field: val.field.as_ref().clone(),
                 properties: ExpressionProperties::pure_total(),
                 folded_literal: None,
@@ -363,6 +397,28 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 plan.return_field.as_ref(),
                 &input.argument_fields,
             );
+            let coercions = extract_and_verify_argument_coercions(
+                plan.physical_args.as_slice(),
+                &return_field,
+                input,
+                &plan_config,
+                |rebound_args, rebound_order_by| {
+                    let rebound = agg_fn(AggFunctionInput {
+                        arguments: rebound_args,
+                        distinct: input.is_distinct,
+                        ignore_nulls: input.ignore_nulls,
+                        has_filter: input.has_filter,
+                        order_by_args: rebound_order_by,
+                        function_context: func_ctx,
+                    })?;
+                    let rebound_return = preserve_aggregate_type_metadata(
+                        &canonical,
+                        rebound.return_field.as_ref(),
+                        &input.argument_fields,
+                    );
+                    Ok((rebound.physical_args, rebound_return))
+                },
+            );
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
                 key_version: 2,
@@ -370,7 +426,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Aggregate,
                 options: FunctionOptions::pure_total(),
-                coercions: vec![None; input.argument_fields.len()],
+                coercions,
                 return_field,
                 properties: ExpressionProperties::pure_total(),
                 folded_literal: None,
@@ -402,6 +458,29 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             } else {
                 None
             };
+            let coercions = if folded_literal.is_some() || expansion.is_some() {
+                vec![None; input.argument_fields.len()]
+            } else {
+                extract_and_verify_argument_coercions(
+                    std::slice::from_ref(&val.expr),
+                    &return_field,
+                    input,
+                    &plan_config,
+                    |rebound_args, _| {
+                        let rebound = scalar_fn(ScalarFunctionInput {
+                            arguments: rebound_args,
+                            function_context: func_ctx,
+                        })?
+                        .into_value()?;
+                        let rebound_return = preserve_scalar_type_metadata(
+                            &canonical,
+                            rebound.field.as_ref(),
+                            &input.argument_fields,
+                        );
+                        Ok((vec![rebound.expr], rebound_return))
+                    },
+                )
+            };
             let (options, properties) = if folded_literal.is_some() {
                 (
                     FunctionOptions::pure_total(),
@@ -415,6 +494,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                     deterministic,
                     strict: false,
                     fallible: input.ansi_mode,
+                    generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
                 };
                 let properties = ExpressionProperties {
                     volatile: !deterministic,
@@ -430,7 +510,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Scalar,
                 options,
-                coercions: vec![None; input.argument_fields.len()],
+                coercions,
                 return_field,
                 properties,
                 folded_literal,
@@ -483,14 +563,16 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             default_database: None,
         };
 
-        let bound = if let Some(BoundFunctionImplementation::Scalar(udf)) = &context.bound_function
-        {
-            call_udf(Arc::clone(udf), arg_exprs)
-        } else if primitive_version != BUILTIN_PRIMITIVE_VERSION {
+        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
             return Err(PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
                 version: primitive_version,
             });
+        }
+
+        let bound = if let Some(BoundFunctionImplementation::Scalar(udf)) = &context.bound_function
+        {
+            call_udf(Arc::clone(udf), arg_exprs)
         } else if let Some(spark_name) = primitive_name.strip_prefix(SPARK_SCALAR_PREFIX) {
             let scalar_fn = BUILT_IN_SCALAR_FUNCTIONS.get(spark_name).ok_or_else(|| {
                 PlanBackendError::MissingKernel {
@@ -533,6 +615,12 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &AggregateFunctionKernelContext,
     ) -> PlanBackendResult<AggregateFunctionKernel> {
+        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
+            return Err(PlanBackendError::MissingKernel {
+                name: primitive_name.to_string(),
+                version: primitive_version,
+            });
+        }
         if let Some(BoundFunctionImplementation::Aggregate(udaf)) = &context.bound_function {
             let physical_args: Vec<Arc<dyn PhysicalExpr>> =
                 if context.argument_expressions.is_empty() {
@@ -554,12 +642,6 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 aggregate: Some(Arc::new(builder.build()?)),
                 filter: context.filter.clone(),
                 post_expr: None,
-            });
-        }
-        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
-            return Err(PlanBackendError::MissingKernel {
-                name: primitive_name.to_string(),
-                version: primitive_version,
             });
         }
         let Some(agg_name) = primitive_name.strip_prefix(SPARK_AGG_PREFIX) else {
@@ -672,6 +754,12 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         _definition: &FunctionDefinition,
         context: &WindowFunctionKernelContext,
     ) -> PlanBackendResult<WindowFunctionKernel> {
+        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
+            return Err(PlanBackendError::MissingKernel {
+                name: primitive_name.to_string(),
+                version: primitive_version,
+            });
+        }
         if let Some(BoundFunctionImplementation::Aggregate(udaf)) = &context.bound_function {
             let physical_args: Vec<Arc<dyn PhysicalExpr>> =
                 if context.argument_expressions.is_empty() {
@@ -694,12 +782,6 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             return Ok(WindowFunctionKernel {
                 window_expr: Some(window_expr),
                 post_expr: None,
-            });
-        }
-        if primitive_version != BUILTIN_PRIMITIVE_VERSION {
-            return Err(PlanBackendError::MissingKernel {
-                name: primitive_name.to_string(),
-                version: primitive_version,
             });
         }
         let Some(win_name) = primitive_name.strip_prefix(SPARK_WIN_PREFIX) else {
@@ -781,4 +863,264 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
     ) -> Vec<sail_common_datafusion::catalog::FunctionStatus> {
         self.resolver.list_public_function_statuses()
     }
+}
+
+/// Extracts argument coercions and verifies that hoisting them into the analyzer graph is
+/// semantically equivalent to kernel-internal casting. A cast around `Column(i)` that acts as an
+/// internal representation conversion (for example `Date32` to `Int32` inside date arithmetic)
+/// changes dispatch when re-bound and is therefore kept private to the kernel.
+fn extract_and_verify_argument_coercions<F>(
+    original_exprs: &[Arc<dyn PhysicalExpr>],
+    original_return_field: &arrow_schema::Field,
+    input: &FunctionBindInput<'_>,
+    plan_config: &Arc<FunctionContext>,
+    rebind: F,
+) -> Vec<Option<arrow_schema::DataType>>
+where
+    F: Fn(
+        Vec<BoundExpr>,
+        Vec<BoundExpr>,
+    ) -> PlanBackendResult<(Vec<Arc<dyn PhysicalExpr>>, arrow_schema::Field)>,
+{
+    let candidates = extract_argument_coercions(original_exprs, input.argument_fields.as_slice());
+    if candidates.iter().all(Option::is_none) {
+        return candidates;
+    }
+    if verify_coercion_subset(
+        original_exprs,
+        original_return_field,
+        &candidates,
+        input,
+        plan_config,
+        &rebind,
+    ) {
+        return candidates;
+    }
+
+    let candidate_count = candidates.iter().filter(|c| c.is_some()).count();
+    if candidate_count <= 1 {
+        return vec![None; input.argument_fields.len()];
+    }
+
+    let mut verified = vec![None; input.argument_fields.len()];
+    for (idx, maybe_dt) in candidates.into_iter().enumerate() {
+        let Some(dt) = maybe_dt else {
+            continue;
+        };
+        let mut single = vec![None; input.argument_fields.len()];
+        single[idx] = Some(dt.clone());
+        if verify_coercion_subset(
+            original_exprs,
+            original_return_field,
+            &single,
+            input,
+            plan_config,
+            &rebind,
+        ) {
+            verified[idx] = Some(dt);
+        }
+    }
+    if verified.iter().any(Option::is_some)
+        && verify_coercion_subset(
+            original_exprs,
+            original_return_field,
+            &verified,
+            input,
+            plan_config,
+            &rebind,
+        )
+    {
+        verified
+    } else {
+        vec![None; input.argument_fields.len()]
+    }
+}
+
+fn verify_coercion_subset<F>(
+    original_exprs: &[Arc<dyn PhysicalExpr>],
+    original_return_field: &arrow_schema::Field,
+    coercions: &[Option<arrow_schema::DataType>],
+    input: &FunctionBindInput<'_>,
+    plan_config: &Arc<FunctionContext>,
+    rebind: &F,
+) -> bool
+where
+    F: Fn(
+        Vec<BoundExpr>,
+        Vec<BoundExpr>,
+    ) -> PlanBackendResult<(Vec<Arc<dyn PhysicalExpr>>, arrow_schema::Field)>,
+{
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_physical_expr::expressions::{CastExpr, Column};
+
+    let arg_count = input.argument_fields.len();
+    let mut all_fields = Vec::with_capacity(arg_count + input.order_by_fields.len());
+    let mut all_constants = Vec::with_capacity(arg_count + input.order_by_fields.len());
+    let mut all_aliases = input.argument_aliases.clone();
+    let mut all_lambdas = input.argument_lambdas.clone();
+
+    for (idx, field) in input.argument_fields.iter().enumerate() {
+        let constant = input.argument_constants.get(idx).cloned().flatten();
+        if let Some(target_dt) = coercions.get(idx).and_then(|c| c.as_ref()) {
+            let coerced_field = Arc::new(
+                arrow_schema::Field::new(field.name(), target_dt.clone(), field.is_nullable())
+                    .with_metadata(field.metadata().clone()),
+            );
+            let coerced_const = constant.and_then(|sv| {
+                if sv.is_null() {
+                    ScalarValue::try_from(target_dt).ok()
+                } else {
+                    sv.cast_to(target_dt).ok()
+                }
+            });
+            all_fields.push(coerced_field);
+            all_constants.push(coerced_const);
+        } else {
+            all_fields.push(Arc::clone(field));
+            all_constants.push(constant);
+        }
+    }
+    for f in &input.order_by_fields {
+        all_fields.push(Arc::clone(f));
+        all_constants.push(None);
+        all_aliases.push(None);
+        all_lambdas.push(None);
+    }
+
+    let mut all_args = build_synthetic_arg_exprs(
+        &all_fields,
+        &all_constants,
+        &all_aliases,
+        &all_lambdas,
+        &plan_config.session_timezone,
+        input.operation_timestamp_microseconds,
+    );
+    let rebound_order_by = all_args.split_off(arg_count);
+    let rebound_args = all_args;
+
+    let Ok((rebound_exprs, rebound_return_field)) = rebind(rebound_args, rebound_order_by) else {
+        return false;
+    };
+    if rebound_return_field.data_type() != original_return_field.data_type()
+        || rebound_return_field.is_nullable() != original_return_field.is_nullable()
+        || rebound_exprs.len() != original_exprs.len()
+    {
+        return false;
+    }
+
+    for (orig, rebound) in original_exprs.iter().zip(rebound_exprs) {
+        let Ok(transformed) = rebound.transform_up(|node| {
+            if let Some(col) = node.downcast_ref::<Column>()
+                && let Some(Some(target_dt)) = coercions.get(col.index())
+            {
+                let wrapped: Arc<dyn PhysicalExpr> =
+                    Arc::new(CastExpr::new(Arc::clone(&node), target_dt.clone(), None));
+                return Ok(Transformed::yes(wrapped));
+            }
+            Ok(Transformed::no(node))
+        }) else {
+            return false;
+        };
+        if transformed.data.as_ref() != orig.as_ref() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts unambiguous semantic argument coercions from the synthetic physical expressions
+/// produced during built-in binding. Returns `Some(target_dt)` for argument `i` only when every
+/// reference to synthetic input `Column(i)` is wrapped in a `CastExpr` targeting the exact same
+/// Arrow type (different from the raw argument type) and that type is portable across the graph
+/// boundary.
+fn extract_argument_coercions(
+    phys_exprs: &[Arc<dyn PhysicalExpr>],
+    arg_fields: &[arrow_schema::FieldRef],
+) -> Vec<Option<arrow_schema::DataType>> {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_physical_expr::expressions::{CastExpr, Column, TryCastExpr};
+
+    #[derive(Clone)]
+    enum ArgCoercionState {
+        Unseen,
+        Coerced(arrow_schema::DataType),
+        UnchangedOrMixed,
+    }
+
+    let n = arg_fields.len();
+    let mut states = vec![ArgCoercionState::Unseen; n];
+
+    let is_safe_portable_coercion = |from: &arrow_schema::DataType,
+                                     to: &arrow_schema::DataType|
+     -> bool {
+        if from == to || matches!(to, arrow_schema::DataType::Null) {
+            return false;
+        }
+        // Arrow allows raw numeric casts on temporal and duration types that Spark SQL rejects
+        // or evaluates as NULL. Keep those internal representation conversions private to kernels.
+        if matches!(
+            from,
+            arrow_schema::DataType::Date32
+                | arrow_schema::DataType::Date64
+                | arrow_schema::DataType::Duration(_)
+                | arrow_schema::DataType::Interval(_)
+        ) && (to.is_numeric() || matches!(to, arrow_schema::DataType::Boolean))
+        {
+            return false;
+        }
+        // Only hoist coercions whose target type converts cleanly to the portable graph type
+        // system without losing Arrow representation details.
+        let mut syms = sail_plan_core::graph::SymbolTable::new();
+        let mut types = Vec::new();
+        let Ok(dt_id) = sail_plan_backend::arrow::data_type_from_arrow(&mut syms, &mut types, to)
+        else {
+            return false;
+        };
+        sail_plan_backend::arrow::data_type_to_arrow(&syms, &types, dt_id).is_ok_and(|rt| rt == *to)
+    };
+
+    for root in phys_exprs {
+        let _ = root.apply(|node| {
+            // Never hoist a `TryCastExpr` into a non-try `Cast`.
+            if node.is::<TryCastExpr>() {
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            if let Some(cast) = node.downcast_ref::<CastExpr>()
+                && let Some(col) = cast.expr().downcast_ref::<Column>()
+            {
+                let idx = col.index();
+                if idx < n {
+                    let target = cast.cast_type();
+                    if is_safe_portable_coercion(arg_fields[idx].data_type(), target) {
+                        states[idx] = match &states[idx] {
+                            ArgCoercionState::Unseen => ArgCoercionState::Coerced(target.clone()),
+                            ArgCoercionState::Coerced(prev) if prev == target => {
+                                ArgCoercionState::Coerced(prev.clone())
+                            }
+                            _ => ArgCoercionState::UnchangedOrMixed,
+                        };
+                    } else {
+                        states[idx] = ArgCoercionState::UnchangedOrMixed;
+                    }
+                }
+                // Skip visiting the inner `Column(idx)` so it isn't recorded as uncast.
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            if let Some(col) = node.downcast_ref::<Column>() {
+                let idx = col.index();
+                if idx < n {
+                    states[idx] = ArgCoercionState::UnchangedOrMixed;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+    }
+
+    states
+        .into_iter()
+        .map(|s| match s {
+            ArgCoercionState::Coerced(dt) => Some(dt),
+            ArgCoercionState::Unseen | ArgCoercionState::UnchangedOrMixed => None,
+        })
+        .collect()
 }

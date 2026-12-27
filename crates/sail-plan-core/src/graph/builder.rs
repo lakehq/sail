@@ -466,7 +466,6 @@ impl PlanGraph {
     }
 
     /// Builds an unresolved internal system-generated built-in call that bypasses user shadowing.
-    #[expect(clippy::too_many_arguments)]
     pub fn build_system_call(
         &mut self,
         name: SymbolId,
