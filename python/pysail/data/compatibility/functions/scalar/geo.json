@@ -17,11 +17,11 @@
   {
     "module": "pyspark.sql.functions",
     "function": "st_setsrid",
-    "status": "planned"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "st_srid",
-    "status": "planned"
+    "status": "supported"
   }
 ]
