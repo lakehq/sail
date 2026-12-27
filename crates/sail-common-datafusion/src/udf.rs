@@ -951,3 +951,171 @@ pub fn maybe_preserve_top_level_type_metadata(
         Ok(ScalarUDF::new_from_impl(PreserveTypeMetadataUdf::new(top_meta)).call(vec![expr]))
     }
 }
+
+/// Transient compile-time barrier UDF that prevents premature reordering, equijoin key
+/// extraction, scan/join pushdown, and common-subexpression hoisting of guarded fallible
+/// predicates before `PostFilterPushdown` unwraps it and lowers remaining compound `AND`/`OR`
+/// predicates to Spark 3-valued-logic (`SPARK-60315`) `CaseExpr` trees.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SailBarrier {
+    order: u32,
+    signature: Signature,
+}
+
+impl SailBarrier {
+    pub const NAME: &'static str = "__sail_barrier";
+
+    pub fn new(order: u32) -> Self {
+        Self {
+            order,
+            signature: Signature::any(1, Volatility::Volatile),
+        }
+    }
+
+    pub fn order(&self) -> u32 {
+        self.order
+    }
+}
+
+impl ScalarUDFImpl for SailBarrier {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        let [arg_type] = take_function_args(self.name(), arg_types)?;
+        Ok(arg_type.clone())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg_field] = take_function_args(self.name(), args.arg_fields)?;
+        Ok(Arc::clone(arg_field))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if args.args.len() != 1 {
+            return internal_err!(
+                "{} expects 1 argument, got {}",
+                self.name(),
+                args.args.len()
+            );
+        }
+        args.args
+            .into_iter()
+            .next()
+            .ok_or_else(|| internal_datafusion_err!("missing argument"))
+    }
+
+    fn short_circuits(&self) -> bool {
+        true
+    }
+
+    fn conditional_arguments<'a>(
+        &self,
+        args: &'a [Expr],
+    ) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
+        Some((Vec::new(), args.iter().collect()))
+    }
+}
+
+/// Wraps `expr` in [`SailBarrier`] with sequence number `order` (idempotent if already wrapped).
+pub fn wrap_sail_barrier(expr: Expr, order: u32) -> Expr {
+    if let Expr::ScalarFunction(ref sf) = expr
+        && sf.func.inner().is::<SailBarrier>()
+    {
+        return expr;
+    }
+    ScalarUDF::new_from_impl(SailBarrier::new(order)).call(vec![expr])
+}
+
+/// Returns `Some(order)` if `expr` is directly wrapped in [`SailBarrier`].
+pub fn sail_barrier_order_logical(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::ScalarFunction(sf) => sf
+            .func
+            .inner()
+            .downcast_ref::<SailBarrier>()
+            .map(SailBarrier::order),
+        Expr::Alias(alias) => sail_barrier_order_logical(&alias.expr),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `expr` contains a [`SailBarrier`] at any depth.
+pub fn contains_sail_barrier_logical(expr: &Expr) -> bool {
+    use datafusion_common::tree_node::TreeNode as _;
+
+    expr.exists(|node| {
+        Ok(matches!(
+            node,
+            Expr::ScalarFunction(sf) if sf.func.inner().is::<SailBarrier>()
+        ))
+    })
+    .unwrap_or(false)
+}
+
+/// Strips all [`SailBarrier`] wrappers inside a logical [`Expr`].
+pub fn strip_sail_barriers_logical(
+    expr: Expr,
+) -> Result<datafusion_common::tree_node::Transformed<Expr>> {
+    use datafusion_common::tree_node::{Transformed, TreeNode as _};
+
+    expr.transform_up(|node| match node {
+        Expr::ScalarFunction(mut sf) if sf.func.inner().is::<SailBarrier>() => {
+            if let Some(inner) = sf.args.drain(..).next() {
+                Ok(Transformed::yes(inner))
+            } else {
+                Ok(Transformed::no(Expr::ScalarFunction(sf)))
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    })
+}
+
+/// Returns `Some(order)` if physical `expr` is directly wrapped in [`SailBarrier`].
+pub fn sail_barrier_order_physical(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> Option<u32> {
+    let sf = expr.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>()?;
+    sf.fun()
+        .inner()
+        .downcast_ref::<SailBarrier>()
+        .map(SailBarrier::order)
+}
+
+/// Returns `true` if physical `expr` contains a [`SailBarrier`] at any depth.
+pub fn contains_sail_barrier_physical(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> bool {
+    use datafusion_common::tree_node::TreeNode as _;
+
+    expr.exists(|node| {
+        Ok(node
+            .downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>()
+            .is_some_and(|sf| sf.fun().inner().is::<SailBarrier>()))
+    })
+    .unwrap_or(false)
+}
+
+/// Strips all [`SailBarrier`] wrappers inside a physical [`datafusion::physical_expr::PhysicalExpr`].
+pub fn strip_sail_barriers_physical(
+    expr: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> Result<
+    datafusion_common::tree_node::Transformed<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+> {
+    use datafusion_common::tree_node::{Transformed, TreeNode as _};
+
+    expr.transform_up(|node| {
+        if let Some(sf) = node.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>()
+            && sf.fun().inner().is::<SailBarrier>()
+            && let Some(inner) = sf.args().first()
+        {
+            return Ok(Transformed::yes(Arc::clone(inner)));
+        }
+        Ok(Transformed::no(node))
+    })
+}

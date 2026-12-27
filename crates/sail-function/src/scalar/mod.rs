@@ -8,6 +8,7 @@ pub mod correlation_cast;
 pub mod csv;
 pub mod datetime;
 pub mod explode;
+pub mod fallibility;
 pub mod geo;
 pub mod hash;
 pub mod jev;

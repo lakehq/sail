@@ -412,7 +412,13 @@ message ExtendedAggregateUdf {
     LastValueUdaf last_value = 8;
     CountMinSketchUdaf count_min_sketch = 9;
     HllSketchAggUdaf hll_sketch_agg = 10;
+    FilteredUdaf filtered = 11;
   }
+}
+
+message FilteredUdaf {
+  string inner_name = 1;
+  bytes inner_definition = 2;
 }
 
 message PercentileDiscUdaf {
