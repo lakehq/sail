@@ -15,7 +15,9 @@ use datafusion::common::{
     Constraint, Constraints, JoinSide, Result, ScalarValue, Statistics, plan_datafusion_err,
     plan_err,
 };
+use datafusion::datasource::file_format::csv::CsvSink;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::file_format::json::JsonSink;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
@@ -124,12 +126,14 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
+use sail_common_datafusion::session::time_zone::{query_start, session_time_zone};
 use sail_common_datafusion::udf::StreamUDF;
 use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
-use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::csv::{CsvSource, SparkCsvSink};
+use sail_data_source::formats::json::{JsonSource as SailJsonSource, SparkJsonSink};
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -138,6 +142,7 @@ use sail_data_source::formats::python::{
 };
 use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
+use sail_data_source::formats::temporal::FileTemporalOptions;
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
 use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteMode};
@@ -772,16 +777,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::NdJson(r#gen::NdJsonExecNode {
                 base_config,
                 file_compression_type,
+                temporal_options,
+                newline_delimited,
             }) => {
                 let file_compression_type: FileCompressionType =
                     self.try_decode_file_compression_type(file_compression_type)?;
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let config_options = ctx.session_config().options();
+                let source = SailJsonSource::new(table_schema)
+                    .with_newline_delimited(newline_delimited.unwrap_or(true))
+                    .with_session_timezone(session_time_zone(config_options).map(Arc::<str>::from))
+                    .with_query_start(query_start(config_options))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(JsonSource::new(table_schema)),
+                    Arc::new(source),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)
@@ -792,6 +805,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 base_config,
                 options,
                 eq_filters,
+                temporal_options,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -810,9 +824,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         Ok((column_index, filter.value))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let config_options = ctx.session_config().options();
                 let source = CsvSource::new(table_schema)
                     .with_csv_options(csv_options)
-                    .with_eq_filters(eq_filters);
+                    .with_eq_filters(eq_filters)
+                    .with_session_timezone(session_time_zone(config_options).map(Arc::<str>::from))
+                    .with_query_start(query_start(config_options))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
@@ -1685,23 +1703,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
                 };
                 let sink = ArrowSink::try_new(config, options)?;
-                let sort_order = sort_order
-                    .map(|order| {
-                        let nodes = order
-                            .physical_sort_expr_nodes
-                            .iter()
-                            .map(|node| try_decode_message(node))
-                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
-                        parse_physical_sort_exprs(
-                            &nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &input.schema(),
-                            proto_converter,
-                        )
-                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
                 Ok(Arc::new(DataSinkExec::new(
                     Arc::clone(input),
                     Arc::new(sink),
@@ -1722,23 +1725,54 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     return plan_err!("Avro sink schema does not match its input");
                 }
                 let sink = AvroSink::try_new(config)?;
-                let sort_order = sort_order
-                    .map(|order| {
-                        let nodes = order
-                            .physical_sort_expr_nodes
-                            .iter()
-                            .map(|node| try_decode_message(node))
-                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
-                        parse_physical_sort_exprs(
-                            &nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &input.schema(),
-                            proto_converter,
-                        )
-                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode {
+                sink,
+                sort_order,
+                temporal_options,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark CSV sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::CsvSink = try_decode_message(&sink)?;
+                let inner = CsvSink::try_from(&proto_sink)?;
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                let sink = SparkCsvSink::new(Arc::new(inner))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode {
+                sink,
+                sort_order,
+                temporal_options,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark JSON sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::JsonSink = try_decode_message(&sink)?;
+                let inner = JsonSink::try_from(&proto_sink)?;
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                let sink = SparkJsonSink::new(Arc::new(inner))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 Ok(Arc::new(DataSinkExec::new(
                     Arc::clone(input),
                     Arc::new(sink),
@@ -1770,31 +1804,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let file_sink_config = FileSinkConfig::try_from(&file_sink_config)?;
                 let writer_options = TextWriterOptions::new(line_sep, compression_type_variant);
                 let data_sink = TextSink::new(file_sink_config, writer_options);
-                let physical_sort_expr_nodes = if let Some(sort_order) = sort_order {
-                    let physical_sort_expr_nodes: Vec<PhysicalSortExprNode> = sort_order
-                        .physical_sort_expr_nodes
-                        .iter()
-                        .map(|x| try_decode_message(x))
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(physical_sort_expr_nodes)
-                } else {
-                    None
-                };
-                let sort_order = physical_sort_expr_nodes
-                    .as_ref()
-                    .map(|physical_sort_expr_nodes| {
-                        parse_physical_sort_exprs(
-                            physical_sort_expr_nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &schema,
-                            proto_converter,
-                        )
-                        .map(|sort_exprs| {
-                            LexRequirement::new(sort_exprs.into_iter().map(Into::into))
-                        })
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &schema, ctx, proto_converter)?;
                 Ok(Arc::new(DataSinkExec::new(
                     input,
                     Arc::new(data_sink),
@@ -3349,6 +3360,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         options,
                         eq_filters,
+                        temporal_options: encode_file_temporal_options(
+                            csv_source.temporal_options(),
+                        ),
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
                     // The Parquet node carries the adapter configuration separately.
@@ -3427,6 +3441,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
+                } else if let Some(json_source) = file_source.downcast_ref::<SailJsonSource>() {
+                    let base_config = try_encode_message(serialize_file_scan_config(
+                        file_scan,
+                        self,
+                        proto_converter,
+                    )?)?;
+                    let file_compression_type =
+                        self.try_encode_file_compression_type(file_scan.file_compression_type)?;
+                    NodeKind::NdJson(r#gen::NdJsonExecNode {
+                        base_config,
+                        file_compression_type,
+                        temporal_options: encode_file_temporal_options(
+                            json_source.temporal_options(),
+                        ),
+                        newline_delimited: (!json_source.is_newline_delimited()).then_some(false),
+                    })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
@@ -3438,6 +3468,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::NdJson(r#gen::NdJsonExecNode {
                         base_config,
                         file_compression_type,
+                        temporal_options: None,
+                        newline_delimited: None,
                     })
                 } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -3826,6 +3858,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
                     )?,
                     sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkCsvSink>() {
+                NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::CsvSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
+                    sort_order,
+                    temporal_options: encode_file_temporal_options(sink.temporal_options()),
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkJsonSink>() {
+                NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::JsonSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
+                    sort_order,
+                    temporal_options: encode_file_temporal_options(sink.temporal_options()),
                 })
             } else if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
                 let input = try_encode_physical_plan_with_converter(
@@ -7659,6 +7707,32 @@ impl RemoteExecutionCodec {
         }
     }
 
+    fn decode_sink_sort_order(
+        &self,
+        sort_order: Option<r#gen::PhysicalSortExprNodeCollection>,
+        schema: &Schema,
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Option<LexRequirement>> {
+        sort_order
+            .map(|order| {
+                let nodes = order
+                    .physical_sort_expr_nodes
+                    .iter()
+                    .map(|node| try_decode_message(node))
+                    .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                parse_physical_sort_exprs(
+                    &nodes,
+                    &PhysicalPlanDecodeContext::new(ctx, self),
+                    schema,
+                    proto_converter,
+                )
+                .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
     fn try_encode_lex_ordering(
         &self,
         lex_ordering: &LexOrdering,
@@ -8363,6 +8437,30 @@ fn decode_range_sample_options(
         sample_size: options.sample_size,
         partition_sample_size: usize::try_from(options.partition_sample_size)
             .map_err(|e| plan_datafusion_err!("{e}"))?,
+    })
+}
+
+fn encode_file_temporal_options(
+    opts: &FileTemporalOptions,
+) -> Option<r#gen::FileTemporalOptionsNode> {
+    (!opts.is_empty()).then(|| r#gen::FileTemporalOptionsNode {
+        time_zone: opts.time_zone.clone(),
+        date_format: opts.date_format.clone(),
+        timestamp_format: opts.timestamp_format.clone(),
+        timestamp_ntz_format: opts.timestamp_ntz_format.clone(),
+        time_format: opts.time_format.clone(),
+    })
+}
+
+fn decode_file_temporal_options(
+    node: Option<r#gen::FileTemporalOptionsNode>,
+) -> FileTemporalOptions {
+    node.map_or_else(FileTemporalOptions::default, |n| FileTemporalOptions {
+        time_zone: n.time_zone,
+        date_format: n.date_format,
+        timestamp_format: n.timestamp_format,
+        timestamp_ntz_format: n.timestamp_ntz_format,
+        time_format: n.time_format,
     })
 }
 

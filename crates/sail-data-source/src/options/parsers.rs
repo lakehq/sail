@@ -100,6 +100,10 @@ pub fn parse_optional_string(_key: &str, value: &str) -> DataSourceResult<Option
     Ok(Some(value.to_string()))
 }
 
+pub fn parse_some_string(_key: &str, value: &str) -> DataSourceResult<Option<String>> {
+    Ok(Some(value.to_string()))
+}
+
 pub fn parse_non_zero_usize(key: &str, value: &str) -> DataSourceResult<std::num::NonZeroUsize> {
     let n = value
         .parse::<usize>()
