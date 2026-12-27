@@ -185,13 +185,13 @@ impl Rewriter<'_> {
                 ))
             }
             Expr::TryCast(TryCast { expr: value, field }) => {
-                if self.is_non_arrow_zone
+                let value_type = value.get_type(schema)?;
+                if self.converts
                     && let DataType::Timestamp(unit, Some(label)) = field.data_type()
                     && label.as_ref() == self.timezone
-                    && matches!(
-                        value.get_type(schema)?,
-                        DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
-                    )
+                    && (matches!(value_type, DataType::Timestamp(_, None))
+                        || (self.is_non_arrow_zone
+                            && matches!(value_type, DataType::Date32 | DataType::Date64)))
                 {
                     let instant = self.session_timestamp(
                         try_cast(*value, DataType::Timestamp(TimeUnit::Microsecond, None)),
@@ -199,6 +199,25 @@ impl Rewriter<'_> {
                         true,
                     );
                     Ok(Transformed::yes(if *unit == TimeUnit::Microsecond {
+                        instant
+                    } else {
+                        try_cast(instant, field.data_type().clone())
+                    }))
+                } else if self.converts
+                    && let Some(types) = nested_session_cast_types(
+                        &value_type,
+                        field.data_type(),
+                        self.timezone,
+                        self.is_non_arrow_zone,
+                    )
+                    && types.converted
+                {
+                    let instant = self.session_timestamp(
+                        try_cast(*value, types.timestamp_ntz),
+                        &Arc::from(self.timezone),
+                        true,
+                    );
+                    Ok(Transformed::yes(if types.timestamp_is_target {
                         instant
                     } else {
                         try_cast(instant, field.data_type().clone())

@@ -361,20 +361,27 @@ fn timestampadd_with_name(input: ScalarFunctionInput, function_name: &str) -> Pl
     if let DataType::Timestamp(_, None) = timestamp.get_type(input.function_context.schema)? {
         return Ok(timestamp + interval);
     }
-    let timezone = input.function_context.plan_config.session_timezone_label();
+    let session_timezone = &input.function_context.plan_config.session_timezone;
+    let label = input.function_context.plan_config.session_timezone_label();
     let timestamp = cast(
-        timestamp,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&timezone))),
+        session_timestamp(timestamp, &input.function_context)?,
+        DataType::Timestamp(TimeUnit::Microsecond, Some(label)),
     );
     // Spark adds days, weeks, months, quarters and years to the wall-clock time in the session
     // time zone, and shorter units to the instant (`DateTimeUtils.timestampAdd`).
-    let calendar_unit = matches!(
-        unit.trim().to_uppercase().as_str(),
-        "DAY" | "DAYOFYEAR" | "WEEK" | "MONTH" | "QUARTER" | "YEAR"
-    );
-    if calendar_unit && !has_constant_offset(&timezone) {
+    let normalized_unit = unit.trim().to_uppercase();
+    let day_unit = matches!(normalized_unit.as_str(), "DAY" | "DAYOFYEAR" | "WEEK");
+    let month_unit = matches!(normalized_unit.as_str(), "MONTH" | "QUARTER" | "YEAR");
+    if (day_unit && !has_constant_offset(session_timezone))
+        || (month_unit
+            && (!has_constant_offset(session_timezone)
+                || needs_wall_clock(&input.function_context)))
+    {
         return Ok(add_interval_in_session_timezone(
-            timestamp, interval, false, &timezone,
+            timestamp,
+            interval,
+            false,
+            session_timezone,
         ));
     }
     Ok(timestamp + interval)

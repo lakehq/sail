@@ -114,7 +114,7 @@ pub fn align_row_level_value(
     target_type: &DataType,
     case_sensitive: bool,
     alignment: StructFieldAlignment,
-    session_timezone_label: &str,
+    session_timezone: &str,
 ) -> Result<Expr> {
     let (aligned, _) = align_row_level_value_inner(
         value,
@@ -122,7 +122,7 @@ pub fn align_row_level_value(
         target_type,
         case_sensitive,
         alignment,
-        session_timezone_label,
+        session_timezone,
     )?;
     Ok(aligned)
 }
@@ -134,7 +134,7 @@ fn align_row_level_value_inner(
     target_type: &DataType,
     case_sensitive: bool,
     alignment: StructFieldAlignment,
-    session_timezone_label: &str,
+    session_timezone: &str,
 ) -> Result<(Expr, bool)> {
     let expand_null = alignment.expands_null_for(target_type);
     if source_type == target_type
@@ -178,7 +178,7 @@ fn align_row_level_value_inner(
                             target[0].data_type(),
                             case_sensitive,
                             StructFieldAlignment::Evolve,
-                            session_timezone_label,
+                            session_timezone,
                         )?;
                         let params = vec![key, "__sail_value".to_string()];
                         value = Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -212,7 +212,7 @@ fn align_row_level_value_inner(
             } else {
                 StructFieldAlignment::FillMissingWithNull
             },
-            session_timezone_label,
+            session_timezone,
         )?;
         let (function, params) = if is_map {
             (
@@ -241,7 +241,7 @@ fn align_row_level_value_inner(
             (source_type, target_type)
         {
             return Ok((
-                session_wall_clock(value, target_type, session_timezone_label),
+                session_wall_clock(value, target_type, session_timezone),
                 false,
             ));
         }
@@ -289,7 +289,7 @@ fn align_row_level_value_inner(
                 target_field.data_type(),
                 case_sensitive,
                 child_alignment,
-                session_timezone_label,
+                session_timezone,
             )?,
             None => match child_alignment {
                 StructFieldAlignment::FillMissingWithNull | StructFieldAlignment::Evolve => (

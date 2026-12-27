@@ -202,6 +202,12 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
         ("GMT-0", "GMT-0"),
         ("ROC", "GMT+08:00"),
         (":ROC", "GMT+08:00"),
+        ("posix/ROC", "GMT+08:00"),
+        (":posix/ROC", "GMT+08:00"),
+        ("right/ROC", "GMT+08:00"),
+        (":right/ROC", "GMT+08:00"),
+        ("posix/America/New_York", "America/New_York"),
+        ("right/America/New_York", "America/New_York"),
         ("SystemV/EST5EDT", "SystemV/EST5EDT"),
         ("America/New_York", "America/New_York"),
         ("EST5EDT", "EST5EDT"),
@@ -237,6 +243,8 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
     ("env_tz", "expected_tz"),
     [
         ("ROC", "GMT+08:00"),
+        ("posix/ROC", "GMT+08:00"),
+        ("right/ROC", "GMT+08:00"),
         ("GMT+0", "GMT+0"),
         ("GMT-0", "GMT-0"),
         ("Invalid/Zone", None),
@@ -368,6 +376,44 @@ def test_non_arrow_labelable_zones_end_to_end_collect_and_partition_io(
     spark.sql(f"CONVERT TO DELTA parquet.`{delta_dir}`").collect()
     delta_rows = spark.read.format("delta").load(str(delta_dir)).selectExpr("id", "unix_seconds(ts) AS ts_s").collect()
     assert delta_rows == [Row(id=1, ts_s=winter_epoch)]
+
+
+@pytest.mark.parametrize("zone", ["SystemV/EST5EDT", "+05:30:45"])
+@pytest.mark.usefixtures("restore_time_zone")
+def test_show_under_non_arrow_zones(spark, capsys, zone):
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    capsys.readouterr()
+    spark.sql("SELECT TIMESTAMP '2024-01-15 00:30:00' AS winter_ts, TIMESTAMP '2024-07-15 00:30:00' AS summer_ts").show(
+        truncate=False
+    )
+    shown = capsys.readouterr().out
+    assert "2024-01-15 00:30:00" in shown
+    assert "2024-07-15 00:30:00" in shown
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Delta Lake datasource is built into Sail")
+@pytest.mark.parametrize("zone", ["SystemV/EST5EDT", "+05:30:45"])
+@pytest.mark.usefixtures("restore_time_zone")
+def test_delta_row_level_wall_clock_under_non_arrow_zones(spark, tmp_path, zone):
+    spark.sql(f"SET TIME ZONE '{zone}'").collect()
+    delta_ntz_dir = tmp_path / "delta_ntz_update"
+    spark.sql(
+        "SELECT 1 AS id, TIMESTAMP_NTZ '2020-01-01 00:00:00' AS ntz, TIMESTAMP '2024-01-15 00:30:00' AS ts"
+    ).write.format("delta").save(str(delta_ntz_dir))
+    spark.sql(f"UPDATE delta.`{delta_ntz_dir}` SET ntz = ts WHERE id = 1").collect()  # noqa: S608
+    updated = spark.read.format("delta").load(str(delta_ntz_dir)).selectExpr("CAST(ntz AS STRING) AS ntz_str").collect()
+    assert updated == [Row(ntz_str="2024-01-15 00:30:00")]
+
+    spark.sql(
+        f"""
+        MERGE INTO delta.`{delta_ntz_dir}` AS t
+        USING (SELECT 1 AS id, TIMESTAMP '2024-07-15 00:30:00' AS ts) AS s
+        ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET t.ntz = s.ts
+        """
+    ).collect()
+    merged = spark.read.format("delta").load(str(delta_ntz_dir)).selectExpr("CAST(ntz AS STRING) AS ntz_str").collect()
+    assert merged == [Row(ntz_str="2024-07-15 00:30:00")]
 
 
 @pytest.mark.usefixtures("restore_time_zone")

@@ -47,6 +47,38 @@ Feature: INTERVAL DAY TO SECOND literal parsing and operations
         """
       Then query error hour 25 outside range \[0, 23\]
 
+    Scenario: nine-digit and point-prefixed fractional second literals
+      When query
+        """
+        SELECT
+          CAST(INTERVAL '1.123456789' SECOND AS INTERVAL DAY TO SECOND) AS s_quoted,
+          CAST(INTERVAL 1.123456789 SECOND AS INTERVAL DAY TO SECOND) AS s_unquoted,
+          CAST(INTERVAL '.5' SECOND AS INTERVAL DAY TO SECOND) AS point_quoted,
+          CAST(INTERVAL .5 SECOND AS INTERVAL DAY TO SECOND) AS point_unquoted
+        """
+      Then query result
+        | s_quoted                                    | s_unquoted                                  | point_quoted                              | point_unquoted                            |
+        | INTERVAL '0 00:00:01.123456' DAY TO SECOND  | INTERVAL '0 00:00:01.123456' DAY TO SECOND  | INTERVAL '0 00:00:00.5' DAY TO SECOND     | INTERVAL '0 00:00:00.5' DAY TO SECOND     |
+
+    @spark-4
+    Scenario Outline: Sub-nanosecond fractional second precision is rejected for <expr>
+      When query
+        """
+        SELECT <expr> AS result
+        """
+      Then query error INVALID_INTERVAL_FORMAT\.INVALID_PRECISION
+
+      Examples:
+        | expr                                         |
+        | INTERVAL '1.1234567891' SECOND               |
+        | INTERVAL 1.1234567891 SECOND                 |
+        | INTERVAL '-1.1234567891' SECOND              |
+        | INTERVAL -1.1234567891 SECOND                |
+        | INTERVAL '.1234567891' SECOND                |
+        | INTERVAL .1234567891 SECOND                  |
+        | INTERVAL 1 HOUR 2.1234567891 SECONDS         |
+        | INTERVAL 1 DAY '2.1234567891' SECOND         |
+
   Rule: Cast operations
 
     Scenario Outline: Cast: <case>

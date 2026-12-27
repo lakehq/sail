@@ -1607,7 +1607,7 @@ impl PlanResolver<'_> {
             }
             let service = self.ctx.extension::<PlanService>()?;
             let data_type_string = service.plan_formatter().data_type_to_simple_string(to)?;
-            let session_timezone = self.config.session_timezone_label();
+            let session_timezone = Arc::clone(zone);
             return Ok(Some(
                 ScalarUDF::new_from_impl(VariantGet::new(legacy, session_timezone)).call(vec![
                     value,

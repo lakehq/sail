@@ -1354,7 +1354,7 @@ impl PlanResolver<'_> {
                     field.data_type(),
                     self.config.case_sensitive,
                     StructFieldAlignment::FillMissingWithNull,
-                    &self.config.session_timezone_label(),
+                    &self.config.session_timezone,
                 )?
             } else {
                 lit(ScalarValue::try_new_null(field.data_type())?)
@@ -1893,7 +1893,7 @@ impl PlanResolver<'_> {
                 } else {
                     StructFieldAlignment::Exact
                 },
-                &self.config.session_timezone_label(),
+                &self.config.session_timezone,
             )?;
             Ok(())
         };

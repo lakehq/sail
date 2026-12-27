@@ -184,18 +184,7 @@ impl SparkZone {
         (i64::from(date.year()), date.month(), date.day())
     }
 
-    #[expect(clippy::too_many_arguments)]
-    pub fn to_utc_micros(
-        self,
-        _year: i64,
-        _month: u32,
-        _day: u32,
-        _hour: u32,
-        _minute: u32,
-        _second: u32,
-        _micros: u32,
-        local_micros: i128,
-    ) -> Result<i64> {
+    pub fn to_utc_micros(self, local_micros: i128) -> Result<i64> {
         self.as_spark_time_zone()
             .local_to_utc_micros_i128(local_micros)
             .ok_or_else(|| exec_datafusion_err!("timestamp is outside the microsecond range"))

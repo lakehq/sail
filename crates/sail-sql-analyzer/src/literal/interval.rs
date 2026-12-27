@@ -61,6 +61,9 @@ lazy_static! {
     static ref INTERVAL_SECOND_REGEX: Regex = create_regex(Regex::new(
         r"^\s*(?P<sign>[+-]?)(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
     ));
+    static ref DECIMAL_SECOND_REGEX: Regex = create_regex(Regex::new(
+        r"^\s*(?P<sign>[+-]?)(?:(?P<second>\d+)[.]?(?P<fraction>\d+)?|[.](?P<point_fraction>\d+))\s*$"
+    ));
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -268,9 +271,14 @@ impl FromStr for Signed<DecimalSecond> {
 
     fn from_str(s: &str) -> SqlResult<Self> {
         let error = || SqlError::invalid(format!("second: {s:?}"));
-        let captures = INTERVAL_SECOND_REGEX.captures(s).ok_or_else(error)?;
+        let captures = DECIMAL_SECOND_REGEX.captures(s).ok_or_else(error)?;
+        let fraction_group = if captures.name("point_fraction").is_some() {
+            "point_fraction"
+        } else {
+            "fraction"
+        };
         if captures
-            .name("fraction")
+            .name(fraction_group)
             .is_some_and(|m| m.as_str().len() > 9)
         {
             return Err(SqlError::invalid(format!(
@@ -281,7 +289,7 @@ impl FromStr for Signed<DecimalSecond> {
         let negated = captures.name("sign").map(|m| m.as_str()) == Some("-");
         let seconds: u64 = extract_match(&captures, "second", error)?.unwrap_or(0);
         let microseconds: u32 =
-            extract_fraction_match(&captures, "fraction", 6, error)?.unwrap_or(0);
+            extract_fraction_match(&captures, fraction_group, 6, error)?.unwrap_or(0);
         let value = DecimalSecond {
             seconds,
             microseconds,

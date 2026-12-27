@@ -313,7 +313,7 @@ impl TimestampParser {
         match self {
             TimestampParser::Ltz { .. } => effective_zone
                 .ok_or_else(|| exec_datafusion_err!("missing LTZ time zone"))?
-                .to_utc_micros(year, month, day, hour, minute, second, micros, local_micros),
+                .to_utc_micros(local_micros),
             TimestampParser::Ntz => i64::try_from(local_micros)
                 .map_err(|_| exec_datafusion_err!("timestamp is outside the microsecond range")),
         }

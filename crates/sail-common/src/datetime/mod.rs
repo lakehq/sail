@@ -55,11 +55,7 @@ fn normalize_os_timezone(value: &str) -> Option<&str> {
 // `TZ` is not a recognized zone entry.
 fn timezone_from_env_var(value: &str) -> Option<&str> {
     // The JVM and the C library both skip a single leading colon in `TZ`.
-    let value = value.trim_prefix(':');
-    if value == "ROC" {
-        return Some("GMT+08:00");
-    }
-    SparkTimeZone::parse(value).is_ok().then_some(value)
+    normalize_os_timezone(value.trim_prefix(':'))
 }
 
 fn fallback_local_offset_timezone() -> String {
