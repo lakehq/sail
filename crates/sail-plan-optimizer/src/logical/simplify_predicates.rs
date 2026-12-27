@@ -13,6 +13,7 @@ use sail_plan_core::rewrite::{
     require_mapped_expression, require_mapped_relation, rewrite_expression, rewrite_relations,
     split_conjuncts,
 };
+use sail_plan_core::rule::TrackedRule;
 use sail_plan_macro::rule;
 
 use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
@@ -35,7 +36,12 @@ use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_childr
 pub struct SimplifyPredicates;
 
 impl SimplifyPredicates {
-    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let (graph, _) = self.run_tracked(graph)?;
+        Ok(graph)
+    }
+
+    fn run_tracked(&self, mut graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
         let boolean_type = graph.add_data_type(DataType::Boolean)?;
         let and_name = graph.intern_symbol("and")?;
         let or_name = graph.intern_symbol("or")?;
@@ -43,8 +49,16 @@ impl SimplifyPredicates {
             boolean_type,
             and_name,
             or_name,
+            changed: false,
         };
-        rewrite_relations(graph, &mut rewriter)
+        let graph = rewrite_relations(graph, &mut rewriter)?;
+        Ok((graph, rewriter.changed))
+    }
+}
+
+impl TrackedRule for SimplifyPredicates {
+    fn apply_tracked(&self, graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
+        self.run_tracked(graph)
     }
 }
 
@@ -52,6 +66,7 @@ struct SimplifyPredicatesRelationRewriter {
     boolean_type: DataTypeId,
     and_name: SymbolId,
     or_name: SymbolId,
+    changed: bool,
 }
 
 impl RelationRewriter for SimplifyPredicatesRelationRewriter {
@@ -65,9 +80,14 @@ impl RelationRewriter for SimplifyPredicatesRelationRewriter {
         match relation.kind {
             RelationKind::Filter(filter) => {
                 let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
-                let predicate = self.simplify_expression(graph, filter.predicate)?;
+                let (predicate, expr_changed) =
+                    self.simplify_expression(graph, filter.predicate)?;
+                if expr_changed {
+                    self.changed = true;
+                }
                 // Drop a trivial `WHERE true` filter.
                 if boolean_literal_value(graph, predicate) == Some(true) {
+                    self.changed = true;
                     Ok(mapped_input)
                 } else {
                     graph.add_relation_detached(Relation {
@@ -99,7 +119,7 @@ impl RelationRewriter for SimplifyPredicatesRelationRewriter {
 
 impl SimplifyPredicatesRelationRewriter {
     fn simplify_project_items(
-        &self,
+        &mut self,
         graph: &mut PlanGraph,
         items: &[SelectItem],
     ) -> PlanResult<Vec<SelectItem>> {
@@ -111,7 +131,7 @@ impl SimplifyPredicatesRelationRewriter {
     }
 
     fn simplify_project_item(
-        &self,
+        &mut self,
         graph: &mut PlanGraph,
         item: &SelectItem,
     ) -> PlanResult<SelectItem> {
@@ -121,7 +141,7 @@ impl SimplifyPredicatesRelationRewriter {
                 alias,
                 metadata,
             } => {
-                let simplified = self.simplify_expression(graph, *expression)?;
+                let (simplified, expr_changed) = self.simplify_expression(graph, *expression)?;
                 // Keep simplified expression only if it preserves the exact output nullability
                 // so `WellTyped` on `Project` remains satisfied without altering public schema.
                 let original_field = graph.expression_field(*expression).cloned();
@@ -131,6 +151,9 @@ impl SimplifyPredicatesRelationRewriter {
                         if original_field.data_type == simplified_field.data_type
                             && original_field.nullable == simplified_field.nullable =>
                     {
+                        if expr_changed {
+                            self.changed = true;
+                        }
                         simplified
                     }
                     _ => *expression,
@@ -149,13 +172,15 @@ impl SimplifyPredicatesRelationRewriter {
         &self,
         graph: &mut PlanGraph,
         root: ExpressionId,
-    ) -> PlanResult<ExpressionId> {
+    ) -> PlanResult<(ExpressionId, bool)> {
         let mut rewriter = SimplifyPredicatesExpressionRewriter {
             boolean_type: self.boolean_type,
             and_name: self.and_name,
             or_name: self.or_name,
+            changed: false,
         };
-        rewrite_expression(graph, root, false, &mut rewriter)
+        let result = rewrite_expression(graph, root, false, &mut rewriter)?;
+        Ok((result, rewriter.changed))
     }
 }
 
@@ -163,6 +188,7 @@ struct SimplifyPredicatesExpressionRewriter {
     boolean_type: DataTypeId,
     and_name: SymbolId,
     or_name: SymbolId,
+    changed: bool,
 }
 
 impl ExpressionRewriter for SimplifyPredicatesExpressionRewriter {
@@ -219,7 +245,7 @@ impl ExpressionRewriter for SimplifyPredicatesExpressionRewriter {
 
 impl SimplifyPredicatesExpressionRewriter {
     fn simplify_unary(
-        &self,
+        &mut self,
         graph: &mut PlanGraph,
         operator: UnaryOperator,
         child: ExpressionId,
@@ -230,8 +256,10 @@ impl SimplifyPredicatesExpressionRewriter {
         match operator {
             UnaryOperator::Not => {
                 if let Some(boolean) = boolean_literal_value(graph, child) {
+                    self.changed = true;
                     self.add_boolean_literal(graph, !boolean, field, origin)
                 } else if let Some(grandchild) = inner_not_child(graph, child) {
+                    self.changed = true;
                     Ok(grandchild)
                 } else {
                     graph.add_expression(Expression {
@@ -247,8 +275,10 @@ impl SimplifyPredicatesExpressionRewriter {
             }
             UnaryOperator::IsNull => {
                 if is_null_literal(graph, child) {
+                    self.changed = true;
                     self.add_boolean_literal(graph, true, field, origin)
                 } else if is_non_null_pure_total(graph, child) {
+                    self.changed = true;
                     self.add_boolean_literal(graph, false, field, origin)
                 } else {
                     graph.add_expression(Expression {
@@ -264,8 +294,10 @@ impl SimplifyPredicatesExpressionRewriter {
             }
             UnaryOperator::IsNotNull => {
                 if is_null_literal(graph, child) {
+                    self.changed = true;
                     self.add_boolean_literal(graph, false, field, origin)
                 } else if is_non_null_pure_total(graph, child) {
+                    self.changed = true;
                     self.add_boolean_literal(graph, true, field, origin)
                 } else {
                     graph.add_expression(Expression {
@@ -292,7 +324,7 @@ impl SimplifyPredicatesExpressionRewriter {
     }
 
     fn simplify_binary(
-        &self,
+        &mut self,
         graph: &mut PlanGraph,
         operator: BinaryOperator,
         left: ExpressionId,
@@ -310,21 +342,25 @@ impl SimplifyPredicatesExpressionRewriter {
             let left_value = boolean_literal_value(graph, left);
             let right_value = boolean_literal_value(graph, right);
             if left_value == Some(identity) {
+                self.changed = true;
                 return Ok(right);
             }
             if right_value == Some(identity) {
+                self.changed = true;
                 return Ok(left);
             }
             // Only discard the other side of AND false or OR true if it is pure and total.
             if (left_value == Some(!identity) && is_pure_total_expression(graph, right))
                 || (right_value == Some(!identity) && is_pure_total_expression(graph, left))
             {
+                self.changed = true;
                 return self.add_boolean_literal(graph, !identity, field, origin);
             }
             if operator == BinaryOperator::Or
                 && let Some(factored) =
                     self.try_factor_or_common_conjuncts(graph, left, right, &field, origin)?
             {
+                self.changed = true;
                 return Ok(factored);
             }
         }

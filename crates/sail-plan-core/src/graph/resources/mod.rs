@@ -9,14 +9,16 @@ use crate::graph::origin::Origin;
 use crate::graph::value::TypedValue;
 
 /// Portable identity for an external source definition.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(PartialEq, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Eq, PartialOrd, Ord, Hash))]
 pub struct SourceKey {
     pub format: SymbolId,
     pub identifier: SymbolId,
 }
 
 /// Portable capabilities reported by a source provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct SourceCapabilities {
     pub supports_projection_pushdown: bool,
     pub supports_filter_pushdown: bool,
@@ -36,7 +38,8 @@ impl SourceCapabilities {
 }
 
 /// Immutable source description stored in `PlanResources`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SourceDefinition {
     pub key: SourceKey,
     pub schema: Schema,
@@ -44,19 +47,22 @@ pub struct SourceDefinition {
 }
 
 /// Portable identity for a pinned source snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(PartialEq, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Eq, PartialOrd, Ord, Hash))]
 pub struct SnapshotKey {
     pub version: SymbolId,
 }
 
 /// Portable metadata for a pinned snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct SnapshotMetadata {
     pub row_count_exact: Option<u64>,
 }
 
 /// Immutable snapshot description tied to one `SourceId`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SnapshotDefinition {
     pub source: SourceId,
     pub key: SnapshotKey,
@@ -64,21 +70,24 @@ pub struct SnapshotDefinition {
 }
 
 /// Versioned primitive key for an internal or built-in function implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq, PartialOrd, Ord, Hash))]
 pub struct FunctionPrimitiveKey {
     pub name: SymbolId,
     pub version: u32,
 }
 
 /// Portable identity for an external or built-in function definition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq, PartialOrd, Ord, Hash))]
 pub struct FunctionKey {
     pub name: SymbolId,
     pub version: u32,
 }
 
 /// Portable options retained on a resolved function definition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct FunctionOptions {
     pub deterministic: bool,
     pub strict: bool,
@@ -96,7 +105,8 @@ impl FunctionOptions {
 }
 
 /// Classification of a resolved function definition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum FunctionKind {
     Scalar,
     Aggregate,
@@ -106,7 +116,8 @@ pub enum FunctionKind {
 }
 
 /// Immutable function description stored in `PlanResources`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct FunctionDefinition {
     pub key: FunctionKey,
     pub primitive: FunctionPrimitiveKey,
@@ -115,21 +126,23 @@ pub struct FunctionDefinition {
 }
 
 /// Argument descriptor supplied to function contract resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct ArgumentDescriptor {
     pub field: Field,
     pub constant: Option<TypedValue>,
 }
 
 /// Coercion requested for one function argument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ArgumentCoercion {
     Identity,
     Cast(DataTypeId),
 }
 
 /// Semantic properties returned by scalar function binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct FunctionProperties {
     pub volatile: bool,
     pub fallible: bool,
@@ -137,7 +150,7 @@ pub struct FunctionProperties {
 }
 
 /// Result of binding a scalar function primitive contract for a call site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct ScalarFunctionBinding {
     pub coercions: Vec<ArgumentCoercion>,
     pub field: Field,
@@ -145,7 +158,8 @@ pub struct ScalarFunctionBinding {
 }
 
 /// Context passed to scalar function contract resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct FunctionContext {
     pub ansi_mode: bool,
     pub case_sensitive: bool,
@@ -158,7 +172,8 @@ enum LookupMatch<Id> {
 }
 
 /// Collection of immutable external descriptions owned by a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PlanResources {
     pub sources: Vec<SourceDefinition>,
     pub functions: Vec<FunctionDefinition>,

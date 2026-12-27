@@ -14,14 +14,16 @@ use crate::graph::origin::Origin;
 use crate::graph::value::TypedValue;
 
 /// Physical column slot identifying a child input and column position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct InputSlot {
     pub input: InputIndex,
     pub position: u32,
 }
 
 /// Unresolved column name syntax preserved until analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct UnresolvedColumn {
     pub qualifier: Vec<SymbolId>,
     pub name: SymbolId,
@@ -31,7 +33,8 @@ pub struct UnresolvedColumn {
 }
 
 /// Column reference lifecycle: unresolved syntax, resolved attribute identity, and bound physical slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum ColumnReference {
     Unresolved(UnresolvedColumn),
     Resolved(AttributeId),
@@ -42,7 +45,8 @@ pub enum ColumnReference {
 }
 
 /// Unary expression operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum UnaryOperator {
     Not,
     Negate,
@@ -58,7 +62,8 @@ pub enum UnaryOperator {
 }
 
 /// Binary expression operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum BinaryOperator {
     Equal,
     NotEqual,
@@ -86,7 +91,8 @@ pub enum BinaryOperator {
 }
 
 /// Groups binary operators by their operand and result type rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum BinaryOperatorKind {
     Logical,
     Comparison,
@@ -125,7 +131,8 @@ impl BinaryOperator {
 }
 
 /// Cast expression naming mode preserved independently of ANSI mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum CastNaming {
     Cast,
     SqlProjectionItem,
@@ -133,7 +140,8 @@ pub enum CastNaming {
 }
 
 /// Cast expression retaining target type, naming mode, and `is_try` flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct CastExpression {
     pub expression: ExpressionId,
     pub target_type: DataTypeId,
@@ -142,7 +150,8 @@ pub struct CastExpression {
 }
 
 /// Sort key expression with direction and null ordering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct SortOrderExpr {
     pub expression: ExpressionId,
     pub ascending: bool,
@@ -152,14 +161,16 @@ pub struct SortOrderExpr {
 }
 
 /// Window frame kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum WindowFrameKind {
     Rows,
     Range,
 }
 
 /// Window frame boundary specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum WindowFrameBoundary {
     UnboundedPreceding,
     CurrentRow,
@@ -170,7 +181,8 @@ pub enum WindowFrameBoundary {
 }
 
 /// Window frame specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct WindowFrame {
     pub kind: WindowFrameKind,
     pub lower: WindowFrameBoundary,
@@ -178,7 +190,8 @@ pub struct WindowFrame {
 }
 
 /// Window specification (either named reference or inline specification).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum WindowSpec {
     Named(SymbolId),
     Inline {
@@ -190,14 +203,16 @@ pub enum WindowSpec {
 }
 
 /// Window expression pairing a function expression with a window specification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct WindowExpression {
     pub function: ExpressionId,
     pub spec: WindowSpec,
 }
 
 /// Relational output shape discovered for generator functions before desugaring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum GeneratorOutputShape {
     None,
     SingleColumn,
@@ -208,7 +223,8 @@ pub enum GeneratorOutputShape {
 }
 
 /// Invocation capabilities discovered for a pending function call before desugaring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct FunctionInvocationCapabilities {
     pub is_scalar: bool,
     pub is_aggregate: bool,
@@ -236,7 +252,8 @@ impl FunctionInvocationCapabilities {
 }
 
 /// Unresolved function call syntax preserved until function resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct FunctionSyntax {
     pub name: Vec<SymbolId>,
     pub inline_id: Option<u32>,
@@ -268,14 +285,16 @@ impl FunctionSyntax {
 }
 
 /// Argument slot in a function call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct CallArgument {
     pub name: Option<SymbolId>,
     pub expression: ExpressionId,
 }
 
 /// Function call using one variant throughout resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct FunctionCall {
     pub site: SiteId,
     pub function: Deferred<FunctionId, FunctionSyntax>,
@@ -287,7 +306,8 @@ pub struct FunctionCall {
 }
 
 /// Surface alias syntax desugared during analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct AliasSyntax {
     pub expression: ExpressionId,
     pub name: SymbolId,
@@ -295,7 +315,8 @@ pub struct AliasSyntax {
 }
 
 /// Surface multi-alias syntax (`AS (a, b)`) desugared during analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct MultiAliasSyntax {
     pub expression: ExpressionId,
     pub names: Vec<SymbolId>,
@@ -303,7 +324,8 @@ pub struct MultiAliasSyntax {
 }
 
 /// Surface `BETWEEN` syntax rewritten to comparisons during desugaring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct BetweenSyntax {
     pub expression: ExpressionId,
     pub low: ExpressionId,
@@ -312,7 +334,8 @@ pub struct BetweenSyntax {
 }
 
 /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END` expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct CaseExpression {
     pub operand: Option<ExpressionId>,
     pub when_then: Vec<(ExpressionId, ExpressionId)>,
@@ -320,7 +343,8 @@ pub struct CaseExpression {
 }
 
 /// `expr [NOT] IN (e1, e2, ...)` list membership expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct InListExpression {
     pub expression: ExpressionId,
     pub list: Vec<ExpressionId>,
@@ -328,7 +352,8 @@ pub struct InListExpression {
 }
 
 /// Pattern matching expression (`LIKE`, `ILIKE`, `SIMILAR TO`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct LikeExpression {
     pub expression: ExpressionId,
     pub pattern: ExpressionId,
@@ -339,7 +364,8 @@ pub struct LikeExpression {
 }
 
 /// Resolved struct field access by position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct GetStructField {
     pub expression: ExpressionId,
     pub field_index: u32,
@@ -347,7 +373,8 @@ pub struct GetStructField {
 }
 
 /// Struct field update or drop (`withField` / `dropFields`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct UpdateFields {
     pub struct_expr: ExpressionId,
     pub field_path: Vec<SymbolId>,
@@ -355,7 +382,8 @@ pub struct UpdateFields {
 }
 
 /// Grouping set specification (`ROLLUP`, `CUBE`, `GROUPING SETS`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum GroupingSetExpr {
     Rollup(Vec<ExpressionId>),
     Cube(Vec<ExpressionId>),
@@ -363,7 +391,8 @@ pub enum GroupingSetExpr {
 }
 
 /// Lambda parameter declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct LambdaParam {
     pub name: Vec<SymbolId>,
     pub id: LambdaId,
@@ -371,14 +400,16 @@ pub struct LambdaParam {
 }
 
 /// Higher-order lambda expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct LambdaExpression {
     pub parameters: Vec<LambdaParam>,
     pub body: ExpressionId,
 }
 
 /// Kind of subquery reference inside `WithRelations`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum SubqueryRefKind {
     In,
     Scalar,
@@ -386,7 +417,8 @@ pub enum SubqueryRefKind {
 }
 
 /// Kind of unresolved temporal string literal (`DATE '...'`, `TIME '...'`, `TIMESTAMP '...'`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum TemporalLiteralKind {
     Date,
     Time,
@@ -396,7 +428,8 @@ pub enum TemporalLiteralKind {
 }
 
 /// Wildcard column replacement (`* REPLACE (expr AS col)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct WildcardReplaceColumn {
     pub expression: ExpressionId,
     pub column_name: SymbolId,
@@ -404,7 +437,8 @@ pub struct WildcardReplaceColumn {
 }
 
 /// Wildcard modifier options (`ILIKE`, `EXCLUDE`, `EXCEPT`, `REPLACE`, `RENAME`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, Default, PartialEq, Eq))]
 pub struct WildcardOptions {
     pub ilike_pattern: Option<SymbolId>,
     pub exclude_columns: Option<Vec<SymbolId>>,
@@ -414,7 +448,8 @@ pub struct WildcardOptions {
 }
 
 /// Projection item slot in a `Project` relation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum SelectItem {
     Expression {
         expression: ExpressionId,
@@ -433,7 +468,8 @@ pub enum SelectItem {
 }
 
 /// Expression properties tracked for safe optimization and pushdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExpressionProperties {
     pub volatile: bool,
     pub fallible: bool,
@@ -468,7 +504,8 @@ impl ExpressionProperties {
 }
 
 /// Closed set of expression forms in a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ExpressionKind {
     Literal(TypedValue),
     Column(ColumnReference),
@@ -549,8 +586,151 @@ pub enum ExpressionKind {
     SortOrder(SortOrderExpr),
 }
 
+impl ExpressionKind {
+    pub fn as_literal(&self) -> Option<TypedValue> {
+        match self {
+            Self::Literal(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub fn as_column(&self) -> Option<&ColumnReference> {
+        match self {
+            Self::Column(column) => Some(column),
+            _ => None,
+        }
+    }
+
+    pub fn as_unresolved_column(&self) -> Option<&UnresolvedColumn> {
+        match self {
+            Self::Column(ColumnReference::Unresolved(col)) => Some(col),
+            _ => None,
+        }
+    }
+
+    pub fn as_argument_slot(&self) -> Option<u32> {
+        match self {
+            Self::ArgumentSlot(slot) => Some(*slot),
+            _ => None,
+        }
+    }
+
+    pub fn as_unresolved_regex(&self) -> Option<(SymbolId, Option<i64>)> {
+        match self {
+            Self::UnresolvedRegex { pattern, plan_id } => Some((*pattern, *plan_id)),
+            _ => None,
+        }
+    }
+
+    pub fn as_alias(&self) -> Option<&AliasSyntax> {
+        match self {
+            Self::Alias(alias) => Some(alias),
+            _ => None,
+        }
+    }
+
+    pub fn as_function_call(&self) -> Option<&FunctionCall> {
+        match self {
+            Self::FunctionCall(call) => Some(call),
+            _ => None,
+        }
+    }
+
+    pub fn as_unary(&self) -> Option<(UnaryOperator, ExpressionId)> {
+        match self {
+            Self::Unary {
+                operator,
+                expression,
+            } => Some((*operator, *expression)),
+            _ => None,
+        }
+    }
+
+    pub fn as_binary(&self) -> Option<(BinaryOperator, ExpressionId, ExpressionId)> {
+        match self {
+            Self::Binary {
+                operator,
+                left,
+                right,
+            } => Some((*operator, *left, *right)),
+            _ => None,
+        }
+    }
+
+    pub fn as_cast(&self) -> Option<&CastExpression> {
+        match self {
+            Self::Cast(cast) => Some(cast),
+            _ => None,
+        }
+    }
+
+    pub fn as_case(&self) -> Option<&CaseExpression> {
+        match self {
+            Self::Case(case) => Some(case),
+            _ => None,
+        }
+    }
+
+    pub fn as_in_list(&self) -> Option<&InListExpression> {
+        match self {
+            Self::InList(in_list) => Some(in_list),
+            _ => None,
+        }
+    }
+
+    pub fn as_like(&self) -> Option<&LikeExpression> {
+        match self {
+            Self::Like(like) => Some(like),
+            _ => None,
+        }
+    }
+
+    pub fn as_get_struct_field(&self) -> Option<&GetStructField> {
+        match self {
+            Self::GetStructField(gsf) => Some(gsf),
+            _ => None,
+        }
+    }
+
+    pub fn as_extract_value(&self) -> Option<(ExpressionId, ExpressionId)> {
+        match self {
+            Self::ExtractValue { child, extraction } => Some((*child, *extraction)),
+            _ => None,
+        }
+    }
+
+    pub fn as_outer_reference(&self) -> Option<AttributeId> {
+        match self {
+            Self::OuterReference { attribute } => Some(*attribute),
+            _ => None,
+        }
+    }
+
+    pub fn as_in_subquery(&self) -> Option<(ExpressionId, RelationId, bool)> {
+        match self {
+            Self::InSubquery {
+                expression,
+                subquery,
+                negated,
+            } => Some((*expression, *subquery, *negated)),
+            _ => None,
+        }
+    }
+
+    pub fn is_correlated_or_subquery(&self) -> bool {
+        matches!(
+            self,
+            Self::OuterReference { .. }
+                | Self::ScalarSubquery { .. }
+                | Self::Exists { .. }
+                | Self::InSubquery { .. }
+        )
+    }
+}
+
 /// Expression arena entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Expression {
     pub kind: ExpressionKind,
     pub field: Deferred<Field>,

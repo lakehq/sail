@@ -8,14 +8,16 @@ use crate::graph::expression::CallArgument;
 use crate::graph::id::{ExpressionId, SiteId, SnapshotId, SourceId, SymbolId};
 
 /// Key-value read option captured on an unresolved scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct SourceOption {
     pub key: SymbolId,
     pub value: SymbolId,
 }
 
 /// Unresolved source syntax preserved until asynchronous catalog or provider lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum SourceSyntax {
     NamedTable {
         name: Vec<SymbolId>,
@@ -42,7 +44,8 @@ pub enum SourceSyntax {
 }
 
 /// Unresolved snapshot selector preserved until source resolution pins a snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum SnapshotSelector {
     Latest,
     Version(i64),
@@ -53,14 +56,16 @@ pub enum SnapshotSelector {
 }
 
 /// Single filter predicate pushed to a scan provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PushedFilter {
     pub expression: ExpressionId,
     pub exact: bool,
 }
 
 /// Resolved read decisions owned by an individual scan site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ScanRead {
     /// Selected column positions in `SourceDefinition.schema`. `None` reads all source columns.
     pub projection: Option<Vec<u32>>,
@@ -71,7 +76,8 @@ pub struct ScanRead {
 }
 
 /// Scan operator keeping source, snapshot, and read decisions independent per scan site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Scan {
     pub site: SiteId,
     pub source: Deferred<SourceId, SourceSyntax>,

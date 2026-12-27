@@ -23,11 +23,11 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::bind_scopes::{
-    remap_mapped_exprs, remap_mapped_opt_expr, remap_mapped_sort_orders, remap_mapped_window_frame,
-};
 use crate::analysis::dml::{
     DmlExprRewriter, combine_relation_schemas, rewrite_dml_command_expressions, root_dml_relations,
+};
+use crate::analysis::helpers::{
+    remap_mapped_exprs, remap_mapped_opt_expr, remap_mapped_sort_orders, remap_mapped_window_frame,
 };
 
 /// Best-effort bottom-up type propagation run before each function-binding wavefront so
@@ -113,9 +113,9 @@ struct TypeCheckDmlExprRewriter<'a> {
     combined_schema: RelationSchema,
 }
 
-impl DmlExprRewriter for TypeCheckDmlExprRewriter<'_> {
-    fn rewrite_expr(
-        &mut self,
+impl TypeCheckDmlExprRewriter<'_> {
+    fn rewrite_for_scope(
+        &self,
         graph: &mut PlanGraph,
         expr: ExpressionId,
         scope: DmlExprScope,
@@ -125,17 +125,29 @@ impl DmlExprRewriter for TypeCheckDmlExprRewriter<'_> {
                 self.rel_rewriter
                     .type_check_expression(graph, expr, &self.target_schema)
             }
-            DmlExprScope::Source => match &self.source_schema {
-                Some(src) => self.rel_rewriter.type_check_expression(graph, expr, src),
-                None => self
-                    .rel_rewriter
-                    .type_check_expression(graph, expr, &self.target_schema),
-            },
+            DmlExprScope::Source => {
+                if let Some(src) = &self.source_schema {
+                    return self.rel_rewriter.type_check_expression(graph, expr, src);
+                }
+                self.rel_rewriter
+                    .type_check_expression(graph, expr, &self.target_schema)
+            }
             DmlExprScope::TargetAndSource => {
                 self.rel_rewriter
                     .type_check_expression(graph, expr, &self.combined_schema)
             }
         }
+    }
+}
+
+impl DmlExprRewriter for TypeCheckDmlExprRewriter<'_> {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        scope: DmlExprScope,
+    ) -> PlanResult<ExpressionId> {
+        self.rewrite_for_scope(graph, expr, scope)
     }
 }
 
@@ -943,364 +955,541 @@ impl TypeCheckRelationRewriter {
             | RelationKind::Range(_)
             | RelationKind::LocalRelation(_) => Ok(id),
             RelationKind::Values(values) => {
-                let empty_schema = RelationSchema::new(Vec::new());
-                let typed_rows =
-                    self.type_check_value_rows(graph, values.rows.as_slice(), &empty_schema)?;
-                let Deferred::Ready(existing_schema) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let (coerced_rows, attrs) = self.coerce_value_rows(
-                    graph,
-                    typed_rows,
-                    existing_schema.attributes.as_slice(),
-                    origin,
-                )?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Values(Values { rows: coerced_rows }),
-                    schema: Deferred::Ready(RelationSchema {
-                        attributes: attrs,
-                        metadata: existing_schema.metadata,
-                    }),
-                    origin,
-                })
+                self.type_check_values(graph, values, relation.schema, origin)
             }
-            RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let predicate =
-                    self.type_check_expression(graph, filter.predicate, &child_schema)?;
-                let predicate = self.ensure_boolean_predicate(graph, predicate, origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Filter(Filter {
-                        input: mapped_input,
-                        predicate,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
+            RelationKind::Filter(filter) => self.type_check_filter(graph, filter, mapped, origin),
             RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let Deferred::Ready(existing_schema) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let (items, attributes) = self.type_check_project_items(
-                    graph,
-                    project.items.as_slice(),
-                    existing_schema.attributes.as_slice(),
-                    &child_schema,
-                    origin,
-                )?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Project(Project {
-                        input: mapped_input,
-                        items,
-                    }),
-                    schema: Deferred::Ready(RelationSchema {
-                        attributes,
-                        metadata: existing_schema.metadata,
-                    }),
-                    origin,
-                })
+                self.type_check_project(graph, project, relation.schema, mapped, origin)
             }
             RelationKind::Join(join) => self.type_check_join(graph, join, mapped, origin),
             RelationKind::LateralJoin(join) => {
-                let left = require_mapped_relation(mapped, join.left, origin)?;
-                let right = require_mapped_relation(mapped, join.right, origin)?;
-                let left_schema = graph.require_relation_schema(left, origin)?.clone();
-                let right_schema = graph.require_relation_schema(right, origin)?.clone();
-                let combined = concat_schemas(&left_schema, &right_schema);
-                let condition = match join.condition {
-                    Some(c) => {
-                        let checked = self.type_check_expression(graph, c, &combined)?;
-                        Some(self.ensure_boolean_predicate(graph, checked, origin)?)
-                    }
-                    None => None,
-                };
-                let out_schema = compute_join_schema(join.kind, &left_schema, &right_schema);
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::LateralJoin(LateralJoin {
-                        left,
-                        right,
-                        kind: join.kind,
-                        condition,
-                    }),
-                    schema: Deferred::Ready(out_schema),
-                    origin,
-                })
+                self.type_check_lateral_join(graph, join, mapped, origin)
             }
             RelationKind::Aggregate(agg) => {
-                let mapped_input = require_mapped_relation(mapped, agg.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let Deferred::Ready(existing_schema) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let grouping =
-                    self.type_check_expr_list(graph, agg.grouping.as_slice(), &child_schema)?;
-                let aggregates =
-                    self.type_check_expr_list(graph, agg.aggregates.as_slice(), &child_schema)?;
-                let attributes = update_aggregate_schema(
-                    graph,
-                    grouping.as_slice(),
-                    aggregates.as_slice(),
-                    agg.with_grouping_expressions,
-                    existing_schema.attributes.as_slice(),
-                );
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Aggregate(Aggregate {
-                        input: mapped_input,
-                        grouping,
-                        aggregates,
-                        aggregate_aliases: agg.aggregate_aliases,
-                        having: None,
-                        with_grouping_expressions: agg.with_grouping_expressions,
-                        mode: agg.mode,
-                        slot_mapping: None,
-                    }),
-                    schema: Deferred::Ready(RelationSchema {
-                        attributes,
-                        metadata: existing_schema.metadata,
-                    }),
-                    origin,
-                })
+                self.type_check_aggregate(graph, agg, relation.schema, mapped, origin)
             }
             RelationKind::Window(window) => {
-                let mapped_input = require_mapped_relation(mapped, window.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let Deferred::Ready(existing_schema) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let (items, attributes) = self.type_check_window_items(
-                    graph,
-                    window.items.as_slice(),
-                    &child_schema,
-                    existing_schema.attributes.as_slice(),
-                )?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Window(WindowRelation {
-                        input: mapped_input,
-                        items,
-                    }),
-                    schema: Deferred::Ready(RelationSchema {
-                        attributes,
-                        metadata: existing_schema.metadata,
-                    }),
-                    origin,
-                })
+                self.type_check_window_relation(graph, window, relation.schema, mapped, origin)
             }
-            RelationKind::Sort(sort) => {
-                let mapped_input = require_mapped_relation(mapped, sort.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let order =
-                    self.type_check_sort_orders(graph, sort.order.as_slice(), &child_schema)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Sort(Sort {
-                        input: mapped_input,
-                        order,
-                        is_global: sort.is_global,
-                        fetch: sort.fetch,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
-            RelationKind::Limit(limit) => {
-                let mapped_input = require_mapped_relation(mapped, limit.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Limit(Limit {
-                        input: mapped_input,
-                        skip: limit.skip,
-                        fetch: limit.fetch,
-                        resolved_skip: limit.resolved_skip,
-                        resolved_fetch: limit.resolved_fetch,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
+            RelationKind::Sort(sort) => self.type_check_sort(graph, sort, mapped, origin),
+            RelationKind::Limit(limit) => self.type_check_limit(graph, limit, mapped, origin),
             RelationKind::Distinct(distinct) => {
-                let mapped_input = require_mapped_relation(mapped, distinct.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let on_exprs = match distinct.on_exprs {
-                    Some(exprs) => {
-                        Some(self.type_check_expr_list(graph, exprs.as_slice(), &child_schema)?)
-                    }
-                    None => None,
-                };
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Distinct(Distinct {
-                        input: mapped_input,
-                        on_exprs,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
+                self.type_check_distinct(graph, distinct, mapped, origin)
             }
             RelationKind::SetOperation(op) => {
                 self.type_check_set_op(graph, op, relation.schema, mapped, origin)
             }
             RelationKind::Generate(gen_node) => {
-                let mapped_input = require_mapped_relation(mapped, gen_node.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let Deferred::Ready(existing_schema) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let generator =
-                    self.type_check_expression(graph, gen_node.generator, &child_schema)?;
-                let attributes = update_generate_schema(
-                    graph,
-                    generator,
-                    gen_node.outer,
-                    &child_schema,
-                    existing_schema.attributes.as_slice(),
-                )?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Generate(Generate {
-                        input: mapped_input,
-                        generator,
-                        outer: gen_node.outer,
-                        qualifier: gen_node.qualifier,
-                        column_names: gen_node.column_names,
-                    }),
-                    schema: Deferred::Ready(RelationSchema {
-                        attributes,
-                        metadata: existing_schema.metadata,
-                    }),
-                    origin,
-                })
+                self.type_check_generate(graph, gen_node, relation.schema, mapped, origin)
             }
             RelationKind::Repartition(rep) => {
-                let mapped_input = require_mapped_relation(mapped, rep.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let kind = match rep.kind {
-                    RepartitionKind::RoundRobin => RepartitionKind::RoundRobin,
-                    RepartitionKind::Coalesce => RepartitionKind::Coalesce,
-                    RepartitionKind::Hash(exprs) => RepartitionKind::Hash(
-                        self.type_check_expr_list(graph, exprs.as_slice(), &child_schema)?,
-                    ),
-                };
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Repartition(Repartition {
-                        input: mapped_input,
-                        kind,
-                        num_partitions: rep.num_partitions,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
+                self.type_check_repartition(graph, rep, mapped, origin)
             }
-            RelationKind::Sample(sample) => {
-                let mapped_input = require_mapped_relation(mapped, sample.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Sample(Sample {
-                        input: mapped_input,
-                        lower_bound_bits: sample.lower_bound_bits,
-                        upper_bound_bits: sample.upper_bound_bits,
-                        with_replacement: sample.with_replacement,
-                        seed: sample.seed,
-                        deterministic_order: sample.deterministic_order,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
-            RelationKind::Tail(tail) => {
-                let mapped_input = require_mapped_relation(mapped, tail.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let limit = self.type_check_expression(graph, tail.limit, &child_schema)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Tail(Tail {
-                        input: mapped_input,
-                        limit,
-                        resolved_limit: tail.resolved_limit,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
+            RelationKind::Sample(sample) => self.type_check_sample(graph, sample, mapped, origin),
+            RelationKind::Tail(tail) => self.type_check_tail(graph, tail, mapped, origin),
             RelationKind::MonotonicId(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let Deferred::Ready(existing) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let schema = refresh_appended_column_schema(child_schema, existing, origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::MonotonicId(MonotonicId {
-                        input: mapped_input,
-                        column_name: node.column_name,
-                    }),
-                    schema: Deferred::Ready(schema),
-                    origin,
-                })
+                self.type_check_monotonic_id(graph, node, relation.schema, mapped, origin)
             }
             RelationKind::SparkPartitionId(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let Deferred::Ready(existing) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let schema = refresh_appended_column_schema(child_schema, existing, origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::SparkPartitionId(SparkPartitionId {
-                        input: mapped_input,
-                        column_name: node.column_name,
-                    }),
-                    schema: Deferred::Ready(schema),
-                    origin,
-                })
+                self.type_check_spark_partition_id(graph, node, relation.schema, mapped, origin)
             }
             RelationKind::SeededRandom(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let Deferred::Ready(existing) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                let schema = refresh_appended_column_schema(child_schema, existing, origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::SeededRandom(SeededRandom {
-                        input: mapped_input,
-                        column_name: node.column_name,
-                        seed: node.seed,
-                    }),
-                    schema: Deferred::Ready(schema),
-                    origin,
-                })
+                self.type_check_seeded_random(graph, node, relation.schema, mapped, origin)
             }
             RelationKind::SchemaPivot(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let Deferred::Ready(existing) = relation.schema else {
-                    return Err(PlanError::InvalidStorage { origin });
-                };
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::SchemaPivot(SchemaPivot {
-                        input: mapped_input,
-                        names: node.names,
-                        values: node.values,
-                    }),
-                    schema: Deferred::Ready(existing),
-                    origin,
-                })
+                self.type_check_schema_pivot(graph, node, relation.schema, mapped, origin)
             }
             RelationKind::Extension(ext) => {
-                let inputs = remap_relation_list(mapped, ext.inputs.as_slice(), origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Extension(RelationExtension {
-                        site: ext.site,
-                        kind: ext.kind,
-                        payload_id: ext.payload_id,
-                        inputs,
-                        effect: ext.effect,
-                    }),
-                    schema: relation.schema,
-                    origin,
-                })
+                self.type_check_extension(graph, ext, relation.schema, mapped, origin)
             }
             _ => Err(PlanError::ConstraintViolation { origin }),
         }
+    }
+
+    fn type_check_values(
+        &mut self,
+        graph: &mut PlanGraph,
+        values: Values,
+        schema: Deferred<RelationSchema>,
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let empty_schema = RelationSchema::new(Vec::new());
+        let typed_rows =
+            self.type_check_value_rows(graph, values.rows.as_slice(), &empty_schema)?;
+        let Deferred::Ready(existing_schema) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let (coerced_rows, attrs) = self.coerce_value_rows(
+            graph,
+            typed_rows,
+            existing_schema.attributes.as_slice(),
+            origin,
+        )?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Values(Values { rows: coerced_rows }),
+            schema: Deferred::Ready(RelationSchema {
+                attributes: attrs,
+                metadata: existing_schema.metadata,
+            }),
+            origin,
+        })
+    }
+
+    fn type_check_filter(
+        &mut self,
+        graph: &mut PlanGraph,
+        filter: Filter,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let predicate = self.type_check_expression(graph, filter.predicate, &child_schema)?;
+        let predicate = self.ensure_boolean_predicate(graph, predicate, origin)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Filter(Filter {
+                input: mapped_input,
+                predicate,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn type_check_project(
+        &mut self,
+        graph: &mut PlanGraph,
+        project: Project,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let Deferred::Ready(existing_schema) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let (items, attributes) = self.type_check_project_items(
+            graph,
+            project.items.as_slice(),
+            existing_schema.attributes.as_slice(),
+            &child_schema,
+            origin,
+        )?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Project(Project {
+                input: mapped_input,
+                items,
+            }),
+            schema: Deferred::Ready(RelationSchema {
+                attributes,
+                metadata: existing_schema.metadata,
+            }),
+            origin,
+        })
+    }
+
+    fn type_check_lateral_join(
+        &mut self,
+        graph: &mut PlanGraph,
+        join: LateralJoin,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let left = require_mapped_relation(mapped, join.left, origin)?;
+        let right = require_mapped_relation(mapped, join.right, origin)?;
+        let left_schema = graph.require_relation_schema(left, origin)?.clone();
+        let right_schema = graph.require_relation_schema(right, origin)?.clone();
+        let combined = concat_schemas(&left_schema, &right_schema);
+        let condition = match join.condition {
+            Some(c) => {
+                let checked = self.type_check_expression(graph, c, &combined)?;
+                Some(self.ensure_boolean_predicate(graph, checked, origin)?)
+            }
+            None => None,
+        };
+        let out_schema = compute_join_schema(join.kind, &left_schema, &right_schema);
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::LateralJoin(LateralJoin {
+                left,
+                right,
+                kind: join.kind,
+                condition,
+            }),
+            schema: Deferred::Ready(out_schema),
+            origin,
+        })
+    }
+
+    fn type_check_aggregate(
+        &mut self,
+        graph: &mut PlanGraph,
+        agg: Aggregate,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, agg.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let Deferred::Ready(existing_schema) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let grouping = self.type_check_expr_list(graph, agg.grouping.as_slice(), &child_schema)?;
+        let aggregates =
+            self.type_check_expr_list(graph, agg.aggregates.as_slice(), &child_schema)?;
+        let attributes = update_aggregate_schema(
+            graph,
+            grouping.as_slice(),
+            aggregates.as_slice(),
+            agg.with_grouping_expressions,
+            existing_schema.attributes.as_slice(),
+        );
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Aggregate(Aggregate {
+                input: mapped_input,
+                grouping,
+                aggregates,
+                aggregate_aliases: agg.aggregate_aliases,
+                having: None,
+                with_grouping_expressions: agg.with_grouping_expressions,
+                mode: agg.mode,
+                slot_mapping: None,
+            }),
+            schema: Deferred::Ready(RelationSchema {
+                attributes,
+                metadata: existing_schema.metadata,
+            }),
+            origin,
+        })
+    }
+
+    fn type_check_window_relation(
+        &mut self,
+        graph: &mut PlanGraph,
+        window: WindowRelation,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, window.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let Deferred::Ready(existing_schema) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let (items, attributes) = self.type_check_window_items(
+            graph,
+            window.items.as_slice(),
+            &child_schema,
+            existing_schema.attributes.as_slice(),
+        )?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Window(WindowRelation {
+                input: mapped_input,
+                items,
+            }),
+            schema: Deferred::Ready(RelationSchema {
+                attributes,
+                metadata: existing_schema.metadata,
+            }),
+            origin,
+        })
+    }
+
+    fn type_check_sort(
+        &mut self,
+        graph: &mut PlanGraph,
+        sort: Sort,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, sort.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let order = self.type_check_sort_orders(graph, sort.order.as_slice(), &child_schema)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Sort(Sort {
+                input: mapped_input,
+                order,
+                is_global: sort.is_global,
+                fetch: sort.fetch,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn type_check_limit(
+        &mut self,
+        graph: &mut PlanGraph,
+        limit: Limit,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, limit.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Limit(Limit {
+                input: mapped_input,
+                skip: limit.skip,
+                fetch: limit.fetch,
+                resolved_skip: limit.resolved_skip,
+                resolved_fetch: limit.resolved_fetch,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn type_check_distinct(
+        &mut self,
+        graph: &mut PlanGraph,
+        distinct: Distinct,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, distinct.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let on_exprs = match distinct.on_exprs {
+            Some(exprs) => {
+                Some(self.type_check_expr_list(graph, exprs.as_slice(), &child_schema)?)
+            }
+            None => None,
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Distinct(Distinct {
+                input: mapped_input,
+                on_exprs,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn type_check_generate(
+        &mut self,
+        graph: &mut PlanGraph,
+        gen_node: Generate,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, gen_node.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let Deferred::Ready(existing_schema) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let generator = self.type_check_expression(graph, gen_node.generator, &child_schema)?;
+        let attributes = update_generate_schema(
+            graph,
+            generator,
+            gen_node.outer,
+            &child_schema,
+            existing_schema.attributes.as_slice(),
+        )?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Generate(Generate {
+                input: mapped_input,
+                generator,
+                outer: gen_node.outer,
+                qualifier: gen_node.qualifier,
+                column_names: gen_node.column_names,
+            }),
+            schema: Deferred::Ready(RelationSchema {
+                attributes,
+                metadata: existing_schema.metadata,
+            }),
+            origin,
+        })
+    }
+
+    fn type_check_repartition(
+        &mut self,
+        graph: &mut PlanGraph,
+        rep: Repartition,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, rep.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let kind = match rep.kind {
+            RepartitionKind::RoundRobin => RepartitionKind::RoundRobin,
+            RepartitionKind::Coalesce => RepartitionKind::Coalesce,
+            RepartitionKind::Hash(exprs) => RepartitionKind::Hash(self.type_check_expr_list(
+                graph,
+                exprs.as_slice(),
+                &child_schema,
+            )?),
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Repartition(Repartition {
+                input: mapped_input,
+                kind,
+                num_partitions: rep.num_partitions,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn type_check_sample(
+        &mut self,
+        graph: &mut PlanGraph,
+        sample: Sample,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, sample.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Sample(Sample {
+                input: mapped_input,
+                lower_bound_bits: sample.lower_bound_bits,
+                upper_bound_bits: sample.upper_bound_bits,
+                with_replacement: sample.with_replacement,
+                seed: sample.seed,
+                deterministic_order: sample.deterministic_order,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn type_check_tail(
+        &mut self,
+        graph: &mut PlanGraph,
+        tail: Tail,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, tail.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let limit = self.type_check_expression(graph, tail.limit, &child_schema)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Tail(Tail {
+                input: mapped_input,
+                limit,
+                resolved_limit: tail.resolved_limit,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn type_check_monotonic_id(
+        &mut self,
+        graph: &mut PlanGraph,
+        node: MonotonicId,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let Deferred::Ready(existing) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let schema = refresh_appended_column_schema(child_schema, existing, origin)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::MonotonicId(MonotonicId {
+                input: mapped_input,
+                column_name: node.column_name,
+            }),
+            schema: Deferred::Ready(schema),
+            origin,
+        })
+    }
+
+    fn type_check_spark_partition_id(
+        &mut self,
+        graph: &mut PlanGraph,
+        node: SparkPartitionId,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let Deferred::Ready(existing) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let schema = refresh_appended_column_schema(child_schema, existing, origin)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SparkPartitionId(SparkPartitionId {
+                input: mapped_input,
+                column_name: node.column_name,
+            }),
+            schema: Deferred::Ready(schema),
+            origin,
+        })
+    }
+
+    fn type_check_seeded_random(
+        &mut self,
+        graph: &mut PlanGraph,
+        node: SeededRandom,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let Deferred::Ready(existing) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let schema = refresh_appended_column_schema(child_schema, existing, origin)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SeededRandom(SeededRandom {
+                input: mapped_input,
+                column_name: node.column_name,
+                seed: node.seed,
+            }),
+            schema: Deferred::Ready(schema),
+            origin,
+        })
+    }
+
+    fn type_check_schema_pivot(
+        &mut self,
+        graph: &mut PlanGraph,
+        node: SchemaPivot,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let Deferred::Ready(existing) = schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SchemaPivot(SchemaPivot {
+                input: mapped_input,
+                names: node.names,
+                values: node.values,
+            }),
+            schema: Deferred::Ready(existing),
+            origin,
+        })
+    }
+
+    fn type_check_extension(
+        &mut self,
+        graph: &mut PlanGraph,
+        ext: RelationExtension,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let inputs = remap_relation_list(mapped, ext.inputs.as_slice(), origin)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Extension(RelationExtension {
+                site: ext.site,
+                kind: ext.kind,
+                payload_id: ext.payload_id,
+                inputs,
+                effect: ext.effect,
+            }),
+            schema,
+            origin,
+        })
     }
 }
 
@@ -2072,96 +2261,53 @@ impl TypeCheckRelationRewriter {
         let right_type_id = right_field.data_type;
         let right_nullable = right_field.nullable;
         let (left, right, result_type, result_nullable, extra_fallible) = match operator.kind() {
-            BinaryOperatorKind::Logical => {
-                let left_data_type = expression_data_type(graph, left)?;
-                let right_data_type = expression_data_type(graph, right)?;
-                let left = self.coerce_to_boolean(graph, left, &left_data_type, origin)?;
-                let right = self.coerce_to_boolean(graph, right, &right_data_type, origin)?;
-                (
-                    left,
-                    right,
-                    self.boolean_type,
-                    left_nullable || right_nullable,
-                    false,
-                )
-            }
-            BinaryOperatorKind::Comparison => {
-                let Some(common) = find_comparison_type(graph, left_type_id, right_type_id)? else {
-                    return Err(PlanError::TypeMismatch { origin });
-                };
-                let left = wrap_cast(graph, left, common, self.default_name, origin)?;
-                let right = wrap_cast(graph, right, common, self.default_name, origin)?;
-                (
-                    left,
-                    right,
-                    self.boolean_type,
-                    left_nullable || right_nullable,
-                    false,
-                )
-            }
-            BinaryOperatorKind::NullSafeComparison => {
-                let Some(common) = find_comparison_type(graph, left_type_id, right_type_id)? else {
-                    return Err(PlanError::TypeMismatch { origin });
-                };
-                let left = wrap_cast(graph, left, common, self.default_name, origin)?;
-                let right = wrap_cast(graph, right, common, self.default_name, origin)?;
-                (left, right, self.boolean_type, false, false)
-            }
-            BinaryOperatorKind::Arithmetic => {
-                let left_dt = expression_data_type(graph, left)?;
-                let right_dt = expression_data_type(graph, right)?;
-                if is_temporal_or_interval(&left_dt) || is_temporal_or_interval(&right_dt) {
-                    let result_type = if is_temporal_or_interval(&left_dt) {
-                        left_type_id
-                    } else {
-                        right_type_id
-                    };
-                    (
-                        left,
-                        right,
-                        result_type,
-                        left_nullable || right_nullable,
-                        false,
-                    )
-                } else {
-                    let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
-                        return Err(PlanError::TypeMismatch { origin });
-                    };
-                    let left = wrap_cast(graph, left, common, self.default_name, origin)?;
-                    let right = wrap_cast(graph, right, common, self.default_name, origin)?;
-                    let division_or_modulo =
-                        matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo);
-                    let result_type =
-                        if operator == BinaryOperator::Divide && is_integer_type(graph, common) {
-                            graph.add_data_type(DataType::Float64)?
-                        } else {
-                            common
-                        };
-                    let (left, right) = if result_type != common {
-                        (
-                            wrap_cast(graph, left, result_type, self.default_name, origin)?,
-                            wrap_cast(graph, right, result_type, self.default_name, origin)?,
-                        )
-                    } else {
-                        (left, right)
-                    };
-                    (
-                        left,
-                        right,
-                        result_type,
-                        left_nullable || right_nullable || division_or_modulo,
-                        division_or_modulo && graph.context().semantic.ansi_mode,
-                    )
-                }
-            }
-            BinaryOperatorKind::Bitwise => {
-                let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
-                    return Err(PlanError::TypeMismatch { origin });
-                };
-                let left = wrap_cast(graph, left, common, self.default_name, origin)?;
-                let right = wrap_cast(graph, right, common, self.default_name, origin)?;
-                (left, right, common, left_nullable || right_nullable, false)
-            }
+            BinaryOperatorKind::Logical => self.type_check_binary_logical(
+                graph,
+                left,
+                right,
+                left_nullable,
+                right_nullable,
+                origin,
+            )?,
+            BinaryOperatorKind::Comparison => self.type_check_binary_comparison(
+                graph,
+                left,
+                right,
+                left_type_id,
+                right_type_id,
+                left_nullable || right_nullable,
+                origin,
+            )?,
+            BinaryOperatorKind::NullSafeComparison => self.type_check_binary_comparison(
+                graph,
+                left,
+                right,
+                left_type_id,
+                right_type_id,
+                false,
+                origin,
+            )?,
+            BinaryOperatorKind::Arithmetic => self.type_check_binary_arithmetic(
+                graph,
+                operator,
+                left,
+                right,
+                left_type_id,
+                right_type_id,
+                left_nullable,
+                right_nullable,
+                origin,
+            )?,
+            BinaryOperatorKind::Bitwise => self.type_check_binary_bitwise(
+                graph,
+                left,
+                right,
+                left_type_id,
+                right_type_id,
+                left_nullable,
+                right_nullable,
+                origin,
+            )?,
             BinaryOperatorKind::StringConcat => {
                 let left = wrap_cast(graph, left, self.utf8_type, self.default_name, origin)?;
                 let right = wrap_cast(graph, right, self.utf8_type, self.default_name, origin)?;
@@ -2197,6 +2343,124 @@ impl TypeCheckRelationRewriter {
             properties: Deferred::Ready(properties),
             origin,
         })
+    }
+
+    fn type_check_binary_logical(
+        &self,
+        graph: &mut PlanGraph,
+        left: ExpressionId,
+        right: ExpressionId,
+        left_nullable: bool,
+        right_nullable: bool,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
+        let left_data_type = expression_data_type(graph, left)?;
+        let right_data_type = expression_data_type(graph, right)?;
+        let left = self.coerce_to_boolean(graph, left, &left_data_type, origin)?;
+        let right = self.coerce_to_boolean(graph, right, &right_data_type, origin)?;
+        Ok((
+            left,
+            right,
+            self.boolean_type,
+            left_nullable || right_nullable,
+            false,
+        ))
+    }
+
+    fn type_check_binary_comparison(
+        &self,
+        graph: &mut PlanGraph,
+        left: ExpressionId,
+        right: ExpressionId,
+        left_type_id: DataTypeId,
+        right_type_id: DataTypeId,
+        result_nullable: bool,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
+        let Some(common) = find_comparison_type(graph, left_type_id, right_type_id)? else {
+            return Err(PlanError::TypeMismatch { origin });
+        };
+        let left = wrap_cast(graph, left, common, self.default_name, origin)?;
+        let right = wrap_cast(graph, right, common, self.default_name, origin)?;
+        Ok((left, right, self.boolean_type, result_nullable, false))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn type_check_binary_arithmetic(
+        &self,
+        graph: &mut PlanGraph,
+        operator: BinaryOperator,
+        left: ExpressionId,
+        right: ExpressionId,
+        left_type_id: DataTypeId,
+        right_type_id: DataTypeId,
+        left_nullable: bool,
+        right_nullable: bool,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
+        let left_dt = expression_data_type(graph, left)?;
+        let right_dt = expression_data_type(graph, right)?;
+        if is_temporal_or_interval(&left_dt) || is_temporal_or_interval(&right_dt) {
+            let result_type = if is_temporal_or_interval(&left_dt) {
+                left_type_id
+            } else {
+                right_type_id
+            };
+            return Ok((
+                left,
+                right,
+                result_type,
+                left_nullable || right_nullable,
+                false,
+            ));
+        }
+        let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
+            return Err(PlanError::TypeMismatch { origin });
+        };
+        let left = wrap_cast(graph, left, common, self.default_name, origin)?;
+        let right = wrap_cast(graph, right, common, self.default_name, origin)?;
+        let division_or_modulo =
+            matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo);
+        let result_type = if operator == BinaryOperator::Divide && is_integer_type(graph, common) {
+            graph.add_data_type(DataType::Float64)?
+        } else {
+            common
+        };
+        let (left, right) = if result_type != common {
+            (
+                wrap_cast(graph, left, result_type, self.default_name, origin)?,
+                wrap_cast(graph, right, result_type, self.default_name, origin)?,
+            )
+        } else {
+            (left, right)
+        };
+        Ok((
+            left,
+            right,
+            result_type,
+            left_nullable || right_nullable || division_or_modulo,
+            division_or_modulo && graph.context().semantic.ansi_mode,
+        ))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn type_check_binary_bitwise(
+        &self,
+        graph: &mut PlanGraph,
+        left: ExpressionId,
+        right: ExpressionId,
+        left_type_id: DataTypeId,
+        right_type_id: DataTypeId,
+        left_nullable: bool,
+        right_nullable: bool,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId, DataTypeId, bool, bool)> {
+        let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
+            return Err(PlanError::TypeMismatch { origin });
+        };
+        let left = wrap_cast(graph, left, common, self.default_name, origin)?;
+        let right = wrap_cast(graph, right, common, self.default_name, origin)?;
+        Ok((left, right, common, left_nullable || right_nullable, false))
     }
 
     fn type_check_case(
@@ -2592,19 +2856,36 @@ impl TypeCheckRelationRewriter {
                 origin,
             ));
         }
-        let Some(DataType::Struct { fields }) = graph.data_type(struct_field.data_type).cloned()
-        else {
-            if !self.strict {
-                return graph.add_expression(Expression::new(
-                    ExpressionKind::UpdateFields(UpdateFields {
-                        struct_expr,
-                        field_path: update.field_path,
-                        value_expr,
-                    }),
-                    origin,
-                ));
+        let fields = match graph.data_type(struct_field.data_type) {
+            Some(dt) => match dt.as_struct_fields() {
+                Some(fields) => fields.to_vec(),
+                None => {
+                    if !self.strict {
+                        return graph.add_expression(Expression::new(
+                            ExpressionKind::UpdateFields(UpdateFields {
+                                struct_expr,
+                                field_path: update.field_path,
+                                value_expr,
+                            }),
+                            origin,
+                        ));
+                    }
+                    return Err(PlanError::TypeMismatch { origin });
+                }
+            },
+            None => {
+                if !self.strict {
+                    return graph.add_expression(Expression::new(
+                        ExpressionKind::UpdateFields(UpdateFields {
+                            struct_expr,
+                            field_path: update.field_path,
+                            value_expr,
+                        }),
+                        origin,
+                    ));
+                }
+                return Err(PlanError::TypeMismatch { origin });
             }
-            return Err(PlanError::TypeMismatch { origin });
         };
         let case_sensitive = graph.context().semantic.case_sensitive;
         let new_fields = compute_updated_struct_fields(
@@ -3765,6 +4046,19 @@ fn extract_struct_generator_fields(
     Some(out)
 }
 
+fn generator_arg_list_item(arg_dt: &DataType) -> Option<Field> {
+    if let Some(item) = arg_dt.as_list_item() {
+        return Some(item.clone());
+    }
+    if let Some(item) = arg_dt.as_large_list_item() {
+        return Some(item.clone());
+    }
+    if let Some((item, _)) = arg_dt.as_fixed_size_list() {
+        return Some(item.clone());
+    }
+    None
+}
+
 fn compute_generator_output_types(
     graph: &mut PlanGraph,
     generator: ExpressionId,
@@ -3785,32 +4079,27 @@ fn compute_generator_output_types(
     };
     let int32_type = graph.add_data_type(DataType::Int32)?;
     let mut out = Vec::new();
-    match arg_dt {
-        DataType::List { item }
-        | DataType::LargeList { item }
-        | DataType::FixedSizeList { item, .. } => {
-            if kind == 2
-                && let Some(fields_out) =
-                    extract_struct_generator_fields(graph, item.data_type, true)
-            {
-                return Ok(fields_out);
-            }
-            if kind == 1 {
-                out.push((int32_type, outer, Metadata::empty()));
-            }
-            let elem_null = item.nullable || outer;
-            out.push((item.data_type, elem_null, item.metadata));
+    if let Some(item) = generator_arg_list_item(&arg_dt) {
+        if kind == 2
+            && let Some(fields_out) = extract_struct_generator_fields(graph, item.data_type, true)
+        {
+            return Ok(fields_out);
         }
-        DataType::Map { key, value, .. } => {
-            if kind == 1 {
-                out.push((int32_type, outer, Metadata::empty()));
-            }
-            let key_null = key.nullable || outer;
-            let val_null = value.nullable || outer;
-            out.push((key.data_type, key_null, key.metadata));
-            out.push((value.data_type, val_null, value.metadata));
+        if kind == 1 {
+            out.push((int32_type, outer, Metadata::empty()));
         }
-        _ => {}
+        let elem_null = item.nullable || outer;
+        out.push((item.data_type, elem_null, item.metadata));
+        return Ok(out);
+    }
+    if let Some((_, key, value, _)) = arg_dt.as_map() {
+        if kind == 1 {
+            out.push((int32_type, outer, Metadata::empty()));
+        }
+        let key_null = key.nullable || outer;
+        let val_null = value.nullable || outer;
+        out.push((key.data_type, key_null, key.metadata.clone()));
+        out.push((value.data_type, val_null, value.metadata.clone()));
     }
     Ok(out)
 }
@@ -4105,70 +4394,60 @@ fn widen_container_l1(
     right: &DataType,
     comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
-    match (left, right) {
-        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::List { item: common_elem })?,
-            ))
-        }
-        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(graph.add_data_type(DataType::LargeList {
-                item: common_elem,
-            })?))
-        }
-        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
-            if l_fields.len() != r_fields.len() {
-                return Ok(None);
-            }
-            let Some(merged) = widen_struct_fields_l2(
-                graph,
-                l_fields.as_slice(),
-                r_fields.as_slice(),
-                comparison,
-            )?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::Struct { fields: merged })?,
-            ))
-        }
-        (
-            DataType::Map {
-                entry_name: l_entry,
-                key: l_key,
-                value: l_val,
-                keys_sorted: l_sorted,
-            },
-            DataType::Map {
-                key: r_key,
-                value: r_val,
-                keys_sorted: r_sorted,
-                ..
-            },
-        ) => {
-            let Some(common_key) = widen_field_l2(graph, l_key, r_key, comparison)? else {
-                return Ok(None);
-            };
-            let Some(common_val) = widen_field_l2(graph, l_val, r_val, comparison)? else {
-                return Ok(None);
-            };
-            let keys_sorted = *l_sorted && *r_sorted;
-            Ok(Some(graph.add_data_type(DataType::Map {
-                entry_name: *l_entry,
-                key: common_key,
-                value: common_val,
-                keys_sorted,
-            })?))
-        }
-        _ => Ok(None),
+    if let Some(l_item) = left.as_list_item() {
+        let Some(r_item) = right.as_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::List { item: common_elem })?,
+        ));
     }
+    if let Some(l_item) = left.as_large_list_item() {
+        let Some(r_item) = right.as_large_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::LargeList { item: common_elem })?,
+        ));
+    }
+    if let Some(l_fields) = left.as_struct_fields() {
+        let Some(r_fields) = right.as_struct_fields() else {
+            return Ok(None);
+        };
+        if l_fields.len() != r_fields.len() {
+            return Ok(None);
+        }
+        let Some(merged) = widen_struct_fields_l2(graph, l_fields, r_fields, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::Struct { fields: merged })?,
+        ));
+    }
+    if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
+        let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
+            return Ok(None);
+        };
+        let Some(common_key) = widen_field_l2(graph, l_key, r_key, comparison)? else {
+            return Ok(None);
+        };
+        let Some(common_val) = widen_field_l2(graph, l_val, r_val, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(graph.add_data_type(DataType::Map {
+            entry_name: l_entry,
+            key: common_key,
+            value: common_val,
+            keys_sorted: l_sorted && r_sorted,
+        })?));
+    }
+    Ok(None)
 }
 
 fn widen_field_l2(
@@ -4229,70 +4508,60 @@ fn widen_container_l2(
     right: &DataType,
     comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
-    match (left, right) {
-        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::List { item: common_elem })?,
-            ))
-        }
-        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(graph.add_data_type(DataType::LargeList {
-                item: common_elem,
-            })?))
-        }
-        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
-            if l_fields.len() != r_fields.len() {
-                return Ok(None);
-            }
-            let Some(merged) = widen_struct_fields_l3(
-                graph,
-                l_fields.as_slice(),
-                r_fields.as_slice(),
-                comparison,
-            )?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::Struct { fields: merged })?,
-            ))
-        }
-        (
-            DataType::Map {
-                entry_name: l_entry,
-                key: l_key,
-                value: l_val,
-                keys_sorted: l_sorted,
-            },
-            DataType::Map {
-                key: r_key,
-                value: r_val,
-                keys_sorted: r_sorted,
-                ..
-            },
-        ) => {
-            let Some(common_key) = widen_field_l3(graph, l_key, r_key, comparison)? else {
-                return Ok(None);
-            };
-            let Some(common_val) = widen_field_l3(graph, l_val, r_val, comparison)? else {
-                return Ok(None);
-            };
-            let keys_sorted = *l_sorted && *r_sorted;
-            Ok(Some(graph.add_data_type(DataType::Map {
-                entry_name: *l_entry,
-                key: common_key,
-                value: common_val,
-                keys_sorted,
-            })?))
-        }
-        _ => Ok(None),
+    if let Some(l_item) = left.as_list_item() {
+        let Some(r_item) = right.as_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::List { item: common_elem })?,
+        ));
     }
+    if let Some(l_item) = left.as_large_list_item() {
+        let Some(r_item) = right.as_large_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::LargeList { item: common_elem })?,
+        ));
+    }
+    if let Some(l_fields) = left.as_struct_fields() {
+        let Some(r_fields) = right.as_struct_fields() else {
+            return Ok(None);
+        };
+        if l_fields.len() != r_fields.len() {
+            return Ok(None);
+        }
+        let Some(merged) = widen_struct_fields_l3(graph, l_fields, r_fields, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::Struct { fields: merged })?,
+        ));
+    }
+    if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
+        let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
+            return Ok(None);
+        };
+        let Some(common_key) = widen_field_l3(graph, l_key, r_key, comparison)? else {
+            return Ok(None);
+        };
+        let Some(common_val) = widen_field_l3(graph, l_val, r_val, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(graph.add_data_type(DataType::Map {
+            entry_name: l_entry,
+            key: common_key,
+            value: common_val,
+            keys_sorted: l_sorted && r_sorted,
+        })?));
+    }
+    Ok(None)
 }
 
 fn widen_field_l3(
@@ -4353,70 +4622,60 @@ fn widen_container_l3(
     right: &DataType,
     comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
-    match (left, right) {
-        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::List { item: common_elem })?,
-            ))
-        }
-        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(graph.add_data_type(DataType::LargeList {
-                item: common_elem,
-            })?))
-        }
-        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
-            if l_fields.len() != r_fields.len() {
-                return Ok(None);
-            }
-            let Some(merged) = widen_struct_fields_l4(
-                graph,
-                l_fields.as_slice(),
-                r_fields.as_slice(),
-                comparison,
-            )?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::Struct { fields: merged })?,
-            ))
-        }
-        (
-            DataType::Map {
-                entry_name: l_entry,
-                key: l_key,
-                value: l_val,
-                keys_sorted: l_sorted,
-            },
-            DataType::Map {
-                key: r_key,
-                value: r_val,
-                keys_sorted: r_sorted,
-                ..
-            },
-        ) => {
-            let Some(common_key) = widen_field_l4(graph, l_key, r_key, comparison)? else {
-                return Ok(None);
-            };
-            let Some(common_val) = widen_field_l4(graph, l_val, r_val, comparison)? else {
-                return Ok(None);
-            };
-            let keys_sorted = *l_sorted && *r_sorted;
-            Ok(Some(graph.add_data_type(DataType::Map {
-                entry_name: *l_entry,
-                key: common_key,
-                value: common_val,
-                keys_sorted,
-            })?))
-        }
-        _ => Ok(None),
+    if let Some(l_item) = left.as_list_item() {
+        let Some(r_item) = right.as_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::List { item: common_elem })?,
+        ));
     }
+    if let Some(l_item) = left.as_large_list_item() {
+        let Some(r_item) = right.as_large_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::LargeList { item: common_elem })?,
+        ));
+    }
+    if let Some(l_fields) = left.as_struct_fields() {
+        let Some(r_fields) = right.as_struct_fields() else {
+            return Ok(None);
+        };
+        if l_fields.len() != r_fields.len() {
+            return Ok(None);
+        }
+        let Some(merged) = widen_struct_fields_l4(graph, l_fields, r_fields, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::Struct { fields: merged })?,
+        ));
+    }
+    if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
+        let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
+            return Ok(None);
+        };
+        let Some(common_key) = widen_field_l4(graph, l_key, r_key, comparison)? else {
+            return Ok(None);
+        };
+        let Some(common_val) = widen_field_l4(graph, l_val, r_val, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(graph.add_data_type(DataType::Map {
+            entry_name: l_entry,
+            key: common_key,
+            value: common_val,
+            keys_sorted: l_sorted && r_sorted,
+        })?));
+    }
+    Ok(None)
 }
 
 fn widen_field_l4(
@@ -4477,70 +4736,61 @@ fn widen_container_l4(
     right: &DataType,
     comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
-    match (left, right) {
-        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
-            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::List { item: common_elem })?,
-            ))
-        }
-        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
-            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
-                return Ok(None);
-            };
-            Ok(Some(graph.add_data_type(DataType::LargeList {
-                item: common_elem,
-            })?))
-        }
-        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
-            if l_fields.len() != r_fields.len() {
-                return Ok(None);
-            }
-            let Some(merged) = widen_struct_fields_scalar(
-                graph,
-                l_fields.as_slice(),
-                r_fields.as_slice(),
-                comparison,
-            )?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(
-                graph.add_data_type(DataType::Struct { fields: merged })?,
-            ))
-        }
-        (
-            DataType::Map {
-                entry_name: l_entry,
-                key: l_key,
-                value: l_val,
-                keys_sorted: l_sorted,
-            },
-            DataType::Map {
-                key: r_key,
-                value: r_val,
-                keys_sorted: r_sorted,
-                ..
-            },
-        ) => {
-            let Some(common_key) = widen_field_scalar(graph, l_key, r_key, comparison)? else {
-                return Ok(None);
-            };
-            let Some(common_val) = widen_field_scalar(graph, l_val, r_val, comparison)? else {
-                return Ok(None);
-            };
-            let keys_sorted = *l_sorted && *r_sorted;
-            Ok(Some(graph.add_data_type(DataType::Map {
-                entry_name: *l_entry,
-                key: common_key,
-                value: common_val,
-                keys_sorted,
-            })?))
-        }
-        _ => Ok(None),
+    if let Some(l_item) = left.as_list_item() {
+        let Some(r_item) = right.as_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::List { item: common_elem })?,
+        ));
     }
+    if let Some(l_item) = left.as_large_list_item() {
+        let Some(r_item) = right.as_large_list_item() else {
+            return Ok(None);
+        };
+        let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::LargeList { item: common_elem })?,
+        ));
+    }
+    if let Some(l_fields) = left.as_struct_fields() {
+        let Some(r_fields) = right.as_struct_fields() else {
+            return Ok(None);
+        };
+        if l_fields.len() != r_fields.len() {
+            return Ok(None);
+        }
+        let Some(merged) = widen_struct_fields_scalar(graph, l_fields, r_fields, comparison)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            graph.add_data_type(DataType::Struct { fields: merged })?,
+        ));
+    }
+    if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
+        let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
+            return Ok(None);
+        };
+        let Some(common_key) = widen_field_scalar(graph, l_key, r_key, comparison)? else {
+            return Ok(None);
+        };
+        let Some(common_val) = widen_field_scalar(graph, l_val, r_val, comparison)? else {
+            return Ok(None);
+        };
+        return Ok(Some(graph.add_data_type(DataType::Map {
+            entry_name: l_entry,
+            key: common_key,
+            value: common_val,
+            keys_sorted: l_sorted && r_sorted,
+        })?));
+    }
+    Ok(None)
 }
 
 fn widen_field_scalar(
@@ -4581,23 +4831,41 @@ fn widen_struct_fields_scalar(
     Ok(Some(out))
 }
 
+#[derive(Clone, Copy)]
+enum StringBinaryKind {
+    Utf8,
+    LargeUtf8,
+    Utf8View,
+    Binary,
+    LargeBinary,
+    BinaryView,
+    Other,
+}
+
+fn classify_string_binary(dt: &DataType) -> StringBinaryKind {
+    match dt {
+        DataType::Utf8 => StringBinaryKind::Utf8,
+        DataType::LargeUtf8 => StringBinaryKind::LargeUtf8,
+        DataType::Utf8View => StringBinaryKind::Utf8View,
+        DataType::Binary => StringBinaryKind::Binary,
+        DataType::LargeBinary => StringBinaryKind::LargeBinary,
+        DataType::BinaryView => StringBinaryKind::BinaryView,
+        _ => StringBinaryKind::Other,
+    }
+}
+
 fn widen_string(left: &DataType, right: &DataType) -> Option<DataType> {
-    match (left, right) {
-        (DataType::Utf8, DataType::Utf8View) | (DataType::Utf8View, DataType::Utf8) => {
-            Some(DataType::Utf8View)
-        }
-        (DataType::Utf8, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8) => {
-            Some(DataType::LargeUtf8)
-        }
-        (DataType::Utf8View, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8View) => {
-            Some(DataType::Utf8View)
-        }
-        (DataType::Binary, DataType::LargeBinary) | (DataType::LargeBinary, DataType::Binary) => {
-            Some(DataType::LargeBinary)
-        }
-        (DataType::Binary, DataType::BinaryView) | (DataType::BinaryView, DataType::Binary) => {
-            Some(DataType::BinaryView)
-        }
+    match (classify_string_binary(left), classify_string_binary(right)) {
+        (StringBinaryKind::Utf8, StringBinaryKind::Utf8View)
+        | (StringBinaryKind::Utf8View, StringBinaryKind::Utf8)
+        | (StringBinaryKind::Utf8View, StringBinaryKind::LargeUtf8)
+        | (StringBinaryKind::LargeUtf8, StringBinaryKind::Utf8View) => Some(DataType::Utf8View),
+        (StringBinaryKind::Utf8, StringBinaryKind::LargeUtf8)
+        | (StringBinaryKind::LargeUtf8, StringBinaryKind::Utf8) => Some(DataType::LargeUtf8),
+        (StringBinaryKind::Binary, StringBinaryKind::LargeBinary)
+        | (StringBinaryKind::LargeBinary, StringBinaryKind::Binary) => Some(DataType::LargeBinary),
+        (StringBinaryKind::Binary, StringBinaryKind::BinaryView)
+        | (StringBinaryKind::BinaryView, StringBinaryKind::Binary) => Some(DataType::BinaryView),
         _ => None,
     }
 }

@@ -7826,6 +7826,7 @@ dependencies = [
 name = "sail-plan-analyzer"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-core",
  "sail-plan-macro",
 ]
@@ -7858,11 +7859,15 @@ dependencies = [
 [[package]]
 name = "sail-plan-core"
 version = "0.8.0"
+dependencies = [
+ "sail-build-scripts",
+]
 
 [[package]]
 name = "sail-plan-engine"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-analyzer",
  "sail-plan-core",
  "sail-plan-optimizer",
@@ -7919,6 +7924,7 @@ dependencies = [
 name = "sail-plan-optimizer"
 version = "0.8.0"
 dependencies = [
+ "sail-build-scripts",
  "sail-plan-core",
  "sail-plan-macro",
 ]

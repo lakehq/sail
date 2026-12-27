@@ -26,6 +26,11 @@ pub trait Rule {
     fn preserves(before: &PlanGraph, after: &PlanGraph) -> bool;
 }
 
+/// Rule variant that reports whether applying the transformation modified the graph.
+pub trait TrackedRule: Rule {
+    fn apply_tracked(&self, graph: PlanGraph) -> PlanResult<(PlanGraph, bool)>;
+}
+
 /// Witness that rule `R` can be applied to a plan carrying marker `M`.
 pub trait Applicable<M>: Rule {}
 

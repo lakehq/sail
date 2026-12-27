@@ -9,7 +9,8 @@ use crate::graph::id::{DataTypeId, ExpressionId, RelationId, SiteId, SymbolId};
 use crate::graph::value::TypedValue;
 
 /// Common table expression scope (`WITH [RECURSIVE] ...`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct WithCtes {
     pub input: RelationId,
     pub recursive: bool,
@@ -17,14 +18,16 @@ pub struct WithCtes {
 }
 
 /// Spark Connect `WithRelations` scope mapping referenced plans by optional `plan_id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct WithRelations {
     pub root: RelationId,
     pub references: Vec<(Option<i64>, RelationId)>,
 }
 
 /// Parameterized SQL scope (`WithParameters`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct WithParameters {
     pub input: RelationId,
     pub positional: Vec<ExpressionId>,
@@ -32,21 +35,24 @@ pub struct WithParameters {
 }
 
 /// Named window definitions (`WINDOW w AS (...)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct NamedWindows {
     pub input: RelationId,
     pub windows: Vec<(SymbolId, WindowSpec)>,
 }
 
 /// Preserves a DataFrame `plan_id` scope marker until column and wildcard resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PlanIdScope {
     pub input: RelationId,
     pub plan_id: i64,
 }
 
 /// Query hint wrapper eliminated during desugaring.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Hint {
     pub input: RelationId,
     pub name: SymbolId,
@@ -54,21 +60,24 @@ pub struct Hint {
 }
 
 /// One pivot output value entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PivotValueSyntax {
     pub values: Vec<ExpressionId>,
     pub alias: Option<SymbolId>,
 }
 
 /// One resolved pivot value tuple with its formatted display alias.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ResolvedPivotValue {
     pub values: Vec<TypedValue>,
     pub alias: SymbolId,
 }
 
 /// Dependency-resolved metadata and distinct/constant values for a `PivotSyntax` node.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ResolvedPivotData {
     pub pivot_col_types: Vec<DataTypeId>,
     pub agg_names: Vec<SymbolId>,
@@ -77,7 +86,8 @@ pub struct ResolvedPivotData {
 }
 
 /// Surface `PIVOT` syntax lowered during analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PivotSyntax {
     pub site: SiteId,
     pub input: RelationId,
@@ -89,14 +99,16 @@ pub struct PivotSyntax {
 }
 
 /// One unpivot value group.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct UnpivotValueSyntax {
     pub columns: Vec<ExpressionId>,
     pub alias: Option<SymbolId>,
 }
 
 /// Surface `UNPIVOT` syntax lowered during analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct UnpivotSyntax {
     pub input: RelationId,
     pub ids: Option<Vec<ExpressionId>>,
@@ -107,7 +119,8 @@ pub struct UnpivotSyntax {
 }
 
 /// Table sampling method syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum TableSampleMethod {
     Percent(ExpressionId),
     Rows(ExpressionId),
@@ -115,21 +128,24 @@ pub enum TableSampleMethod {
 }
 
 /// Stratum sampling fraction entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SampleFraction {
     pub stratum: TypedValue,
     pub fraction_bits: u64,
 }
 
 /// Value replacement pair for `DataFrame.na.replace`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ValueReplacement {
     pub old_value: TypedValue,
     pub new_value: TypedValue,
 }
 
 /// Surface DataFrame and SQL sugar operators eliminated during analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum SurfaceRelationOp {
     ToDf {
         input: RelationId,

@@ -43,21 +43,22 @@ use crate::schedule::steps::{
 };
 
 /// Fixed schedule requested by the service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ScheduleMode {
     Analyze,
     Compile,
 }
 
 /// Result produced when a planning schedule completes.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Clone))]
 pub enum PlanningOutput {
     Analyzed(AnalyzedPlan),
     Physical(PhysicalPlan),
 }
 
 /// Descriptor emitted for each completed transformation at an observable inspection boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct PlanningStep {
     pub rule: String,
     pub scope: ScopeId,
@@ -178,17 +179,17 @@ enum EngineStage {
     },
     LogicalSimplify {
         plan: Plan<LogicalInvariant>,
-        round_before: PlanGraph,
+        round_changed: bool,
         rounds_remaining: u32,
     },
     LogicalPushDown {
         plan: Plan<LogicalInvariant>,
-        round_before: PlanGraph,
+        round_changed: bool,
         rounds_remaining: u32,
     },
     LogicalOptimizeProjections {
         plan: Plan<LogicalInvariant>,
-        round_before: PlanGraph,
+        round_changed: bool,
         rounds_remaining: u32,
     },
     CollectScanReads(Plan<LogicalInvariant>),
@@ -355,28 +356,303 @@ fn complete_state(output: PlanningOutput) -> PlanningProgress {
     PlanningProgress::Complete(output)
 }
 
-fn step_once(mut state: PlanningState) -> PlanResult<StepOutcome> {
+struct StateHead {
+    mode: ScheduleMode,
+    observable: bool,
+    max_optimization_rounds: u32,
+    runtime: PlanningRuntime,
+    site_ancestry: Vec<(SiteId, Vec<String>)>,
+}
+
+impl StateHead {
+    fn into_state(self, stage: EngineStage) -> PlanningState {
+        PlanningState {
+            mode: self.mode,
+            observable: self.observable,
+            max_optimization_rounds: self.max_optimization_rounds,
+            runtime: self.runtime,
+            site_ancestry: self.site_ancestry,
+            stage,
+        }
+    }
+}
+
+fn step_collect_sources(
+    mut head: StateHead,
+    plan: Plan<InputValidatedMarker>,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_sources(plan.graph())?;
+    if items.is_empty() {
+        Ok(StepOutcome::Continue(
+            head.into_state(EngineStage::CollectDiscoveries(plan)),
+        ))
+    } else {
+        let pairs = build_source_requests(plan.graph(), items)?;
+        let waits = enqueue_source_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(
+            head.into_state(EngineStage::WaitSources { plan, waits }),
+        ))
+    }
+}
+
+fn step_collect_discoveries(
+    mut head: StateHead,
+    plan: Plan<InputValidatedMarker>,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_function_discoveries(plan.graph())?;
+    if items.is_empty() {
+        Ok(StepOutcome::Continue(
+            head.into_state(EngineStage::CollectPivots(plan)),
+        ))
+    } else {
+        let pairs = build_function_discovery_requests(plan.graph(), items)?;
+        let waits = enqueue_discovery_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(
+            head.into_state(EngineStage::WaitDiscoveries { plan, waits }),
+        ))
+    }
+}
+
+fn step_collect_pivots(
+    mut head: StateHead,
+    plan: Plan<InputValidatedMarker>,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_pivots(plan.graph())?;
+    if items.is_empty() {
+        Ok(StepOutcome::Continue(
+            head.into_state(EngineStage::Desugar(plan)),
+        ))
+    } else {
+        let origin = items[0].origin;
+        let pivot_scope = head.runtime.open_child_scope(origin)?;
+        let pairs = build_pivot_requests(plan.graph(), items)?;
+        let waits = enqueue_pivot_requests(&mut head.runtime, pivot_scope, pairs)?;
+        Ok(StepOutcome::Suspended(head.into_state(
+            EngineStage::WaitPivots {
+                plan,
+                pivot_scope,
+                waits,
+            },
+        )))
+    }
+}
+
+fn step_collect_ready_functions(
+    mut head: StateHead,
+    plan: Plan<ColumnsResolvedMarker>,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_functions(plan.graph())?;
+    if items.is_empty() {
+        let _stalled = has_any_pending_function(plan.graph());
+        Ok(StepOutcome::Continue(
+            head.into_state(EngineStage::ResolveFunctions(plan)),
+        ))
+    } else {
+        let pairs = build_function_requests(plan.graph(), items)?;
+        let waits = enqueue_function_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(
+            head.into_state(EngineStage::WaitFunctions { plan, waits }),
+        ))
+    }
+}
+
+fn step_finish_or_optimize(head: StateHead, plan: Plan<AnalyzedMarker>) -> PlanResult<StepOutcome> {
+    match head.mode {
+        ScheduleMode::Analyze => {
+            if head.runtime.has_pending_requests() {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            }
+            Ok(StepOutcome::Complete(PlanningOutput::Analyzed(
+                AnalyzedPlan::from_plan(plan),
+            )))
+        }
+        ScheduleMode::Compile => {
+            let plan = summarize_decorrelated_pending(plan.apply(&RewriteSubqueries)?);
+            Ok(StepOutcome::Advanced {
+                state: head.into_state(EngineStage::CollectOptimizerFunctions { plan }),
+                rule: String::from("RewriteSubqueries"),
+            })
+        }
+    }
+}
+
+fn step_collect_optimizer_functions(
+    mut head: StateHead,
+    plan: Plan<DecorrelatedPendingFunctionsMarker>,
+) -> PlanResult<StepOutcome> {
+    let items = collect_pending_functions(plan.graph())?;
+    if items.is_empty() {
+        let plan = summarize_logical_invariant(plan.apply(&ResolveFunctions)?);
+        let rounds_remaining = head.max_optimization_rounds;
+        let next_stage = if rounds_remaining == 0 {
+            EngineStage::CollectScanReads(plan)
+        } else {
+            EngineStage::LogicalSimplify {
+                plan,
+                round_changed: false,
+                rounds_remaining,
+            }
+        };
+        Ok(StepOutcome::Continue(head.into_state(next_stage)))
+    } else {
+        let pairs = build_function_requests(plan.graph(), items)?;
+        let waits = enqueue_function_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(head.into_state(
+            EngineStage::WaitOptimizerFunctions { plan, waits },
+        )))
+    }
+}
+
+fn step_logical_simplify(
+    head: StateHead,
+    plan: Plan<LogicalInvariant>,
+    round_changed: bool,
+    rounds_remaining: u32,
+) -> PlanResult<StepOutcome> {
+    let enabled = plan
+        .graph()
+        .context()
+        .planning
+        .enable_predicate_simplification;
+    if enabled {
+        let (plan, changed) = plan.apply_tracked(&SimplifyPredicates)?;
+        let plan = summarize_logical_invariant(plan);
+        Ok(StepOutcome::Advanced {
+            state: head.into_state(EngineStage::LogicalPushDown {
+                plan,
+                round_changed: round_changed || changed,
+                rounds_remaining,
+            }),
+            rule: String::from("SimplifyPredicates"),
+        })
+    } else {
+        Ok(StepOutcome::Continue(head.into_state(
+            EngineStage::LogicalPushDown {
+                plan,
+                round_changed,
+                rounds_remaining,
+            },
+        )))
+    }
+}
+
+fn step_logical_push_down(
+    head: StateHead,
+    plan: Plan<LogicalInvariant>,
+    round_changed: bool,
+    rounds_remaining: u32,
+) -> PlanResult<StepOutcome> {
+    let enabled = plan.graph().context().planning.enable_filter_pushdown;
+    if enabled {
+        let (plan, changed) = plan.apply_tracked(&PushDownFilter)?;
+        let plan = summarize_logical_invariant(plan);
+        Ok(StepOutcome::Advanced {
+            state: head.into_state(EngineStage::LogicalOptimizeProjections {
+                plan,
+                round_changed: round_changed || changed,
+                rounds_remaining,
+            }),
+            rule: String::from("PushDownFilter"),
+        })
+    } else {
+        Ok(StepOutcome::Continue(head.into_state(
+            EngineStage::LogicalOptimizeProjections {
+                plan,
+                round_changed,
+                rounds_remaining,
+            },
+        )))
+    }
+}
+
+fn step_logical_optimize_projections(
+    head: StateHead,
+    plan: Plan<LogicalInvariant>,
+    round_changed: bool,
+    rounds_remaining: u32,
+) -> PlanResult<StepOutcome> {
+    let enabled = plan.graph().context().planning.enable_projection_pruning;
+    let (plan, applied, changed) = if enabled {
+        let (plan, changed) = plan.apply_tracked(&OptimizeProjections)?;
+        (summarize_logical_invariant(plan), true, changed)
+    } else {
+        (plan, false, false)
+    };
+    let round_changed = round_changed || changed;
+    let next_remaining = rounds_remaining.saturating_sub(1);
+    let next_stage = if next_remaining == 0 || !round_changed {
+        EngineStage::CollectScanReads(plan)
+    } else {
+        EngineStage::LogicalSimplify {
+            plan,
+            round_changed: false,
+            rounds_remaining: next_remaining,
+        }
+    };
+    let state = head.into_state(next_stage);
+    if applied {
+        Ok(StepOutcome::Advanced {
+            state,
+            rule: String::from("OptimizeProjections"),
+        })
+    } else {
+        Ok(StepOutcome::Continue(state))
+    }
+}
+
+fn step_collect_scan_reads(
+    mut head: StateHead,
+    plan: Plan<LogicalInvariant>,
+) -> PlanResult<StepOutcome> {
+    let candidates = collect_scan_read_candidates(plan.graph())?;
+    if candidates.is_empty() {
+        let plan = summarize_sources_prepared(plan.apply(&ImportScanReads {
+            decisions: Vec::new(),
+        })?);
+        Ok(StepOutcome::Advanced {
+            state: head.into_state(EngineStage::PlanEffects(plan)),
+            rule: String::from("ImportScanReads"),
+        })
+    } else {
+        let pairs = build_scan_read_requests(plan.graph(), candidates)?;
+        let waits = enqueue_scan_read_requests(&mut head.runtime, pairs)?;
+        Ok(StepOutcome::Suspended(
+            head.into_state(EngineStage::WaitScanReads { plan, waits }),
+        ))
+    }
+}
+
+fn step_bind_columns(head: StateHead, plan: Plan<ExchangesValidMarker>) -> PlanResult<StepOutcome> {
+    let plan = plan.apply(&BindColumns)?;
+    if head.runtime.has_pending_requests() {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    }
+    Ok(StepOutcome::Complete(PlanningOutput::Physical(
+        PhysicalPlan::from_plan(plan),
+    )))
+}
+
+fn step_once(state: PlanningState) -> PlanResult<StepOutcome> {
+    let head = StateHead {
+        mode: state.mode,
+        observable: state.observable,
+        max_optimization_rounds: state.max_optimization_rounds,
+        runtime: state.runtime,
+        site_ancestry: state.site_ancestry,
+    };
     match state.stage {
         EngineStage::BindScopes(plan) => {
             let plan = summarize_input_validated(plan.apply(&BindScopes)?);
-            state.stage = EngineStage::CollectSources(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::CollectSources(plan)),
                 rule: String::from("BindScopes"),
             })
         }
-        EngineStage::CollectSources(plan) => {
-            let items = collect_pending_sources(plan.graph())?;
-            if items.is_empty() {
-                state.stage = EngineStage::CollectDiscoveries(plan);
-                Ok(StepOutcome::Continue(state))
-            } else {
-                let pairs = build_source_requests(plan.graph(), items)?;
-                let waits = enqueue_source_requests(&mut state.runtime, pairs)?;
-                state.stage = EngineStage::WaitSources { plan, waits };
-                Ok(StepOutcome::Suspended(state))
-            }
-        }
+        EngineStage::CollectSources(plan) => step_collect_sources(head, plan),
         EngineStage::WaitSources { .. }
         | EngineStage::WaitDiscoveries { .. }
         | EngineStage::WaitPivots { .. }
@@ -385,291 +661,100 @@ fn step_once(mut state: PlanningState) -> PlanResult<StepOutcome> {
         | EngineStage::WaitScanReads { .. } => Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         }),
-        EngineStage::CollectDiscoveries(plan) => {
-            let items = collect_pending_function_discoveries(plan.graph())?;
-            if items.is_empty() {
-                state.stage = EngineStage::CollectPivots(plan);
-                Ok(StepOutcome::Continue(state))
-            } else {
-                let pairs = build_function_discovery_requests(plan.graph(), items)?;
-                let waits = enqueue_discovery_requests(&mut state.runtime, pairs)?;
-                state.stage = EngineStage::WaitDiscoveries { plan, waits };
-                Ok(StepOutcome::Suspended(state))
-            }
-        }
-        EngineStage::CollectPivots(plan) => {
-            let items = collect_pending_pivots(plan.graph())?;
-            if items.is_empty() {
-                state.stage = EngineStage::Desugar(plan);
-                Ok(StepOutcome::Continue(state))
-            } else {
-                let origin = items[0].origin;
-                let pivot_scope = state.runtime.open_child_scope(origin)?;
-                let pairs = build_pivot_requests(plan.graph(), items)?;
-                let waits = enqueue_pivot_requests(&mut state.runtime, pivot_scope, pairs)?;
-                state.stage = EngineStage::WaitPivots {
-                    plan,
-                    pivot_scope,
-                    waits,
-                };
-                Ok(StepOutcome::Suspended(state))
-            }
-        }
+        EngineStage::CollectDiscoveries(plan) => step_collect_discoveries(head, plan),
+        EngineStage::CollectPivots(plan) => step_collect_pivots(head, plan),
         EngineStage::Desugar(plan) => {
             let plan = summarize_desugared(plan.apply(&DesugarPlan)?);
-            state.stage = EngineStage::ResolveColumns(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::ResolveColumns(plan)),
                 rule: String::from("DesugarPlan"),
             })
         }
         EngineStage::ResolveColumns(plan) => {
             let plan = summarize_columns_resolved(plan.apply(&ResolveColumns)?);
-            state.stage = EngineStage::PropagateAndCollectFunctions { plan };
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::PropagateAndCollectFunctions { plan }),
                 rule: String::from("ResolveColumns"),
             })
         }
         EngineStage::PropagateAndCollectFunctions { plan } => {
             let plan = summarize_columns_resolved(plan.apply(&PropagateTypes)?);
-            state.stage = EngineStage::CollectReadyFunctions { plan };
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::CollectReadyFunctions { plan }),
                 rule: String::from("PropagateTypes"),
             })
         }
-        EngineStage::CollectReadyFunctions { plan } => {
-            let items = collect_pending_functions(plan.graph())?;
-            if items.is_empty() {
-                let _stalled = has_any_pending_function(plan.graph());
-                state.stage = EngineStage::ResolveFunctions(plan);
-                Ok(StepOutcome::Continue(state))
-            } else {
-                let pairs = build_function_requests(plan.graph(), items)?;
-                let waits = enqueue_function_requests(&mut state.runtime, pairs)?;
-                state.stage = EngineStage::WaitFunctions { plan, waits };
-                Ok(StepOutcome::Suspended(state))
-            }
-        }
+        EngineStage::CollectReadyFunctions { plan } => step_collect_ready_functions(head, plan),
         EngineStage::ResolveFunctions(plan) => {
             let plan = summarize_functions_resolved(plan.apply(&ResolveFunctions)?);
-            state.stage = EngineStage::CheckTypes(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::CheckTypes(plan)),
                 rule: String::from("ResolveFunctions"),
             })
         }
         EngineStage::CheckTypes(plan) => {
             let plan = summarize_analyzed(plan.apply(&CheckTypes)?);
-            state.stage = EngineStage::FinishOrOptimize(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::FinishOrOptimize(plan)),
                 rule: String::from("CheckTypes"),
             })
         }
-        EngineStage::FinishOrOptimize(plan) => match state.mode {
-            ScheduleMode::Analyze => {
-                if state.runtime.has_pending_requests() {
-                    return Err(PlanError::InvalidResponse {
-                        origin: Origin::none(),
-                    });
-                }
-                Ok(StepOutcome::Complete(PlanningOutput::Analyzed(
-                    AnalyzedPlan::from_plan(plan),
-                )))
-            }
-            ScheduleMode::Compile => {
-                let plan = summarize_decorrelated_pending(plan.apply(&RewriteSubqueries)?);
-                state.stage = EngineStage::CollectOptimizerFunctions { plan };
-                Ok(StepOutcome::Advanced {
-                    state,
-                    rule: String::from("RewriteSubqueries"),
-                })
-            }
-        },
+        EngineStage::FinishOrOptimize(plan) => step_finish_or_optimize(head, plan),
         EngineStage::CollectOptimizerFunctions { plan } => {
-            let items = collect_pending_functions(plan.graph())?;
-            if items.is_empty() {
-                let plan = summarize_logical_invariant(plan.apply(&ResolveFunctions)?);
-                let rounds_remaining = state.max_optimization_rounds;
-                if rounds_remaining == 0 {
-                    state.stage = EngineStage::CollectScanReads(plan);
-                } else {
-                    let round_before = plan.graph().clone();
-                    state.stage = EngineStage::LogicalSimplify {
-                        plan,
-                        round_before,
-                        rounds_remaining,
-                    };
-                }
-                Ok(StepOutcome::Continue(state))
-            } else {
-                let pairs = build_function_requests(plan.graph(), items)?;
-                let waits = enqueue_function_requests(&mut state.runtime, pairs)?;
-                state.stage = EngineStage::WaitOptimizerFunctions { plan, waits };
-                Ok(StepOutcome::Suspended(state))
-            }
+            step_collect_optimizer_functions(head, plan)
         }
         EngineStage::LogicalSimplify {
             plan,
-            round_before,
+            round_changed,
             rounds_remaining,
-        } => {
-            let enabled = plan
-                .graph()
-                .context()
-                .planning
-                .enable_predicate_simplification;
-            if enabled {
-                let plan = summarize_logical_invariant(plan.apply(&SimplifyPredicates)?);
-                state.stage = EngineStage::LogicalPushDown {
-                    plan,
-                    round_before,
-                    rounds_remaining,
-                };
-                Ok(StepOutcome::Advanced {
-                    state,
-                    rule: String::from("SimplifyPredicates"),
-                })
-            } else {
-                state.stage = EngineStage::LogicalPushDown {
-                    plan,
-                    round_before,
-                    rounds_remaining,
-                };
-                Ok(StepOutcome::Continue(state))
-            }
-        }
+        } => step_logical_simplify(head, plan, round_changed, rounds_remaining),
         EngineStage::LogicalPushDown {
             plan,
-            round_before,
+            round_changed,
             rounds_remaining,
-        } => {
-            let enabled = plan.graph().context().planning.enable_filter_pushdown;
-            if enabled {
-                let plan = summarize_logical_invariant(plan.apply(&PushDownFilter)?);
-                state.stage = EngineStage::LogicalOptimizeProjections {
-                    plan,
-                    round_before,
-                    rounds_remaining,
-                };
-                Ok(StepOutcome::Advanced {
-                    state,
-                    rule: String::from("PushDownFilter"),
-                })
-            } else {
-                state.stage = EngineStage::LogicalOptimizeProjections {
-                    plan,
-                    round_before,
-                    rounds_remaining,
-                };
-                Ok(StepOutcome::Continue(state))
-            }
-        }
+        } => step_logical_push_down(head, plan, round_changed, rounds_remaining),
         EngineStage::LogicalOptimizeProjections {
             plan,
-            round_before,
+            round_changed,
             rounds_remaining,
-        } => {
-            let enabled = plan.graph().context().planning.enable_projection_pruning;
-            let (plan, applied) = if enabled {
-                (
-                    summarize_logical_invariant(plan.apply(&OptimizeProjections)?),
-                    true,
-                )
-            } else {
-                (plan, false)
-            };
-            let next_remaining = rounds_remaining.saturating_sub(1);
-            if next_remaining == 0 || round_before == *plan.graph() {
-                state.stage = EngineStage::CollectScanReads(plan);
-            } else {
-                let next_before = plan.graph().clone();
-                state.stage = EngineStage::LogicalSimplify {
-                    plan,
-                    round_before: next_before,
-                    rounds_remaining: next_remaining,
-                };
-            }
-            if applied {
-                Ok(StepOutcome::Advanced {
-                    state,
-                    rule: String::from("OptimizeProjections"),
-                })
-            } else {
-                Ok(StepOutcome::Continue(state))
-            }
-        }
-        EngineStage::CollectScanReads(plan) => {
-            let candidates = collect_scan_read_candidates(plan.graph())?;
-            if candidates.is_empty() {
-                let plan = summarize_sources_prepared(plan.apply(&ImportScanReads {
-                    decisions: Vec::new(),
-                })?);
-                state.stage = EngineStage::PlanEffects(plan);
-                Ok(StepOutcome::Advanced {
-                    state,
-                    rule: String::from("ImportScanReads"),
-                })
-            } else {
-                let pairs = build_scan_read_requests(plan.graph(), candidates)?;
-                let waits = enqueue_scan_read_requests(&mut state.runtime, pairs)?;
-                state.stage = EngineStage::WaitScanReads { plan, waits };
-                Ok(StepOutcome::Suspended(state))
-            }
-        }
+        } => step_logical_optimize_projections(head, plan, round_changed, rounds_remaining),
+        EngineStage::CollectScanReads(plan) => step_collect_scan_reads(head, plan),
         EngineStage::PlanEffects(plan) => {
             let plan = summarize_effects_planned(plan.apply(&PlanEffects)?);
-            state.stage = EngineStage::CheckDomains(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::CheckDomains(plan)),
                 rule: String::from("PlanEffects"),
             })
         }
         EngineStage::CheckDomains(plan) => {
             let plan = summarize_domains_consistent(plan.apply(&CheckDomains)?);
-            state.stage = EngineStage::SelectPhysicalStrategies(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::SelectPhysicalStrategies(plan)),
                 rule: String::from("CheckDomains"),
             })
         }
         EngineStage::SelectPhysicalStrategies(plan) => {
             let plan = summarize_strategies_selected(plan.apply(&SelectPhysicalStrategies)?);
-            state.stage = EngineStage::EnforcePhysicalRequirements(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::EnforcePhysicalRequirements(plan)),
                 rule: String::from("SelectPhysicalStrategies"),
             })
         }
         EngineStage::EnforcePhysicalRequirements(plan) => {
             let plan = summarize_requirements_met(plan.apply(&EnforcePhysicalRequirements)?);
-            state.stage = EngineStage::ValidateExchanges(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::ValidateExchanges(plan)),
                 rule: String::from("EnforcePhysicalRequirements"),
             })
         }
         EngineStage::ValidateExchanges(plan) => {
             let plan = summarize_exchanges_valid(plan.apply(&ValidateExchanges)?);
-            state.stage = EngineStage::BindColumns(plan);
             Ok(StepOutcome::Advanced {
-                state,
+                state: head.into_state(EngineStage::BindColumns(plan)),
                 rule: String::from("ValidateExchanges"),
             })
         }
-        EngineStage::BindColumns(plan) => {
-            let plan = plan.apply(&BindColumns)?;
-            if state.runtime.has_pending_requests() {
-                return Err(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                });
-            }
-            Ok(StepOutcome::Complete(PlanningOutput::Physical(
-                PhysicalPlan::from_plan(plan),
-            )))
-        }
+        EngineStage::BindColumns(plan) => step_bind_columns(head, plan),
     }
 }
 

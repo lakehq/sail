@@ -28,3 +28,46 @@ set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 open sail_plan_core
 
+/-- [sail_plan_core::graph::data_type::{impl core::cmp::PartialEq<sail_plan_core::graph::data_type::DataType> for sail_plan_core::graph::data_type::DataType}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 53:16-53:25
+    Visibility: public -/
+axiom graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+  : graph.data_type.DataType → graph.data_type.DataType → RustM Bool
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperator> for sail_plan_core::graph::expression::BinaryOperator}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 65:22-65:31
+    Visibility: public -/
+axiom graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator.eq
+  :
+  graph.expression.BinaryOperator → graph.expression.BinaryOperator → RustM
+    Bool
+
+/-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnaryOperator> for sail_plan_core::graph::expression::UnaryOperator}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 48:22-48:31
+    Visibility: public -/
+axiom graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator.eq
+  :
+  graph.expression.UnaryOperator → graph.expression.UnaryOperator → RustM
+    Bool
+
+/-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::Value> for sail_plan_core::graph::value::Value}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:16-10:25
+    Visibility: public -/
+axiom graph.value.Value.Insts.CoreCmpPartialEqValue.eq
+  : graph.value.Value → graph.value.Value → RustM Bool
+
+/-- [sail_plan_core::graph::relation::join::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::join::JoinKind> for sail_plan_core::graph::relation::join::JoinKind}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/relation/join.rs', lines 9:22-9:31
+    Visibility: public -/
+axiom graph.relation.join.JoinKind.Insts.CoreCmpPartialEqJoinKind.eq
+  :
+  graph.relation.join.JoinKind → graph.relation.join.JoinKind → RustM Bool
+
+/-- [sail_plan_core::graph::relation::scan::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::scan::SourceSyntax> for sail_plan_core::graph::relation::scan::SourceSyntax}::eq]:
+    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 19:16-19:25
+    Visibility: public -/
+axiom graph.relation.scan.SourceSyntax.Insts.CoreCmpPartialEqSourceSyntax.eq
+  :
+  graph.relation.scan.SourceSyntax → graph.relation.scan.SourceSyntax →
+    RustM Bool
+

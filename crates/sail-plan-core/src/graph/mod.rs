@@ -78,14 +78,16 @@ pub use crate::graph::symbol::SymbolTable;
 pub use crate::graph::value::{TypedValue, Value, ValueStore};
 
 /// Root entry of a `PlanGraph`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum PlanRoot {
     Relation(RelationId),
     Command(CommandId),
 }
 
 /// Unified arena-backed query plan graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PlanGraph {
     root: PlanRoot,
     context: PlanContext,

@@ -14,7 +14,8 @@ use crate::graph::id::{ExpressionId, FunctionId, SymbolId};
 use crate::graph::value::TypedValue;
 
 /// Comparison policy separating unresolved surface syntax equality from bound semantic structure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ExprComparePolicy {
     UnresolvedSyntax { case_sensitive: bool },
     BoundStructure,

@@ -49,13 +49,15 @@ pub use crate::graph::relation::surface::{
 pub use crate::graph::relation::window::{WindowItem, WindowRelation};
 
 /// Empty leaf relation producing either zero rows or one zero-column row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Empty {
     pub produce_one_row: bool,
 }
 
 /// Subquery or table alias introducing a qualifier scope and optional column aliases.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SubqueryAlias {
     pub input: RelationId,
     pub alias: SymbolId,
@@ -64,7 +66,8 @@ pub struct SubqueryAlias {
 }
 
 /// Closed set of relational operators in a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum RelationKind {
     // Core relational operators.
     Scan(Scan),
@@ -107,6 +110,77 @@ pub enum RelationKind {
 }
 
 impl RelationKind {
+    pub fn is_exchange_write(&self) -> bool {
+        matches!(self, Self::ExchangeWrite(_))
+    }
+
+    pub fn is_lateral_join(&self) -> bool {
+        matches!(self, Self::LateralJoin(_))
+    }
+
+    pub fn as_subquery_alias(&self) -> Option<&SubqueryAlias> {
+        match self {
+            Self::SubqueryAlias(alias) => Some(alias),
+            _ => None,
+        }
+    }
+
+    pub fn as_distinct(&self) -> Option<&Distinct> {
+        match self {
+            Self::Distinct(distinct) => Some(distinct),
+            _ => None,
+        }
+    }
+
+    pub fn as_aggregate(&self) -> Option<&Aggregate> {
+        match self {
+            Self::Aggregate(agg) => Some(agg),
+            _ => None,
+        }
+    }
+
+    pub fn as_values(&self) -> Option<&Values> {
+        match self {
+            Self::Values(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    pub fn as_scan(&self) -> Option<&Scan> {
+        match self {
+            Self::Scan(scan) => Some(scan),
+            _ => None,
+        }
+    }
+
+    pub fn as_filter(&self) -> Option<&Filter> {
+        match self {
+            Self::Filter(filter) => Some(filter),
+            _ => None,
+        }
+    }
+
+    pub fn as_project(&self) -> Option<&Project> {
+        match self {
+            Self::Project(project) => Some(project),
+            _ => None,
+        }
+    }
+
+    pub fn as_join(&self) -> Option<&Join> {
+        match self {
+            Self::Join(join) => Some(join),
+            _ => None,
+        }
+    }
+
+    pub fn as_empty(&self) -> Option<&Empty> {
+        match self {
+            Self::Empty(empty) => Some(empty),
+            _ => None,
+        }
+    }
+
     /// Returns whether this relation is surface syntax that must be removed before `Desugared` holds.
     pub fn is_surface_syntax(&self) -> bool {
         matches!(
@@ -483,7 +557,8 @@ impl SurfaceRelationOp {
 }
 
 /// Relation arena entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Relation {
     pub kind: RelationKind,
     pub schema: Deferred<RelationSchema>,

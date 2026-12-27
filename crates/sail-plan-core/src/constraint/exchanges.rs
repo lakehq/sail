@@ -33,7 +33,7 @@ fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
     match &relation.kind {
         RelationKind::ExchangeWrite(write) => {
             if let Some(child) = graph.relation(write.input)
-                && matches!(child.kind, RelationKind::ExchangeWrite(_))
+                && child.kind.is_exchange_write()
             {
                 return false;
             }
@@ -49,7 +49,7 @@ fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
             let Some(producer) = graph.relation(read.producer) else {
                 return false;
             };
-            if !matches!(producer.kind, RelationKind::ExchangeWrite(_)) {
+            if !producer.kind.is_exchange_write() {
                 return false;
             }
             if let ExchangeInputMode::Rescale { partitions } = read.mode
@@ -71,7 +71,7 @@ fn are_non_exchange_inputs_valid(graph: &PlanGraph, inputs: &[crate::graph::Rela
     for &input in inputs {
         match graph.relation(input) {
             Some(child) => {
-                if matches!(child.kind, RelationKind::ExchangeWrite(_)) {
+                if child.kind.is_exchange_write() {
                     return false;
                 }
             }

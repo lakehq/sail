@@ -10,9 +10,9 @@ use sail_plan_analyzer::analysis::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    ColumnReference, CompactTableBuilder, Deferred, ExpressionId, ExpressionKind, Metadata,
-    MetadataEntry, Origin, PlanGraph, RelationKind, Schema, SnapshotSelector, SourceOption,
-    SourceSyntax, SymbolId, UnresolvedColumn,
+    ColumnReference, CompactTableBuilder, Deferred, ExpressionFragment, ExpressionId,
+    ExpressionKind, Metadata, MetadataEntry, Origin, PlanGraph, RelationId, RelationKind, Schema,
+    SnapshotSelector, SourceOption, SourceSyntax, SymbolId, TypedValue, UnresolvedColumn,
 };
 use sail_plan_optimizer::physical::ScanReadCandidate;
 
@@ -86,6 +86,105 @@ fn command_origin(graph: &PlanGraph, id: sail_plan_core::graph::CommandId) -> Or
     }
 }
 
+fn resolve_optional_symbol(
+    graph: &PlanGraph,
+    symbol: Option<SymbolId>,
+    origin: Origin,
+) -> PlanResult<Option<String>> {
+    match symbol {
+        Some(symbol) => Ok(Some(graph.require_symbol_owned(symbol, origin)?)),
+        None => Ok(None),
+    }
+}
+
+fn build_optional_source_schema_descriptor(
+    graph: &PlanGraph,
+    schema: &Option<Schema>,
+) -> PlanResult<Option<SourceSchemaDescriptor>> {
+    match schema {
+        Some(s) => Ok(Some(build_source_schema_descriptor(graph, s)?)),
+        None => Ok(None),
+    }
+}
+
+fn build_source_lookup_syntax(
+    graph: &PlanGraph,
+    relation: RelationId,
+    syntax: &SourceSyntax,
+    origin: Origin,
+) -> PlanResult<SourceLookupSyntax> {
+    match syntax {
+        SourceSyntax::NamedTable { name, options } => Ok(SourceLookupSyntax::NamedTable {
+            name: build_symbol_list(graph, name.as_slice())?,
+            options: build_options(graph, options.as_slice())?,
+        }),
+        SourceSyntax::DataSource {
+            format,
+            schema,
+            paths,
+            options,
+            is_streaming,
+            ..
+        } => {
+            let format = resolve_optional_symbol(graph, *format, origin)?;
+            let schema = build_optional_source_schema_descriptor(graph, schema)?;
+            Ok(SourceLookupSyntax::DataSource {
+                format,
+                schema,
+                paths: build_symbol_list(graph, paths.as_slice())?,
+                options: build_options(graph, options.as_slice())?,
+                is_streaming: *is_streaming,
+            })
+        }
+        SourceSyntax::TableFunction {
+            name,
+            options,
+            payload_id,
+            ..
+        } => Ok(SourceLookupSyntax::TableFunction {
+            name: build_symbol_list(graph, name.as_slice())?,
+            options: build_options(graph, options.as_slice())?,
+            relation,
+            payload_id: *payload_id,
+        }),
+        SourceSyntax::DynamicTable { options, .. } => Ok(SourceLookupSyntax::DynamicTable {
+            options: build_options(graph, options.as_slice())?,
+            relation,
+        }),
+    }
+}
+
+fn build_snapshot_lookup_selector(
+    graph: &PlanGraph,
+    selector: &SnapshotSelector,
+    origin: Origin,
+) -> PlanResult<SnapshotLookupSelector> {
+    match selector {
+        SnapshotSelector::Latest => Ok(SnapshotLookupSelector::Latest),
+        SnapshotSelector::Version(version) => Ok(SnapshotLookupSelector::Version(*version)),
+        SnapshotSelector::TimestampMicroseconds(timestamp) => {
+            Ok(SnapshotLookupSelector::TimestampMicroseconds(*timestamp))
+        }
+        SnapshotSelector::BranchOrTag(symbol) => Ok(SnapshotLookupSelector::BranchOrTag(
+            graph.require_symbol_owned(*symbol, origin)?,
+        )),
+        SnapshotSelector::VersionExpression(expression) => {
+            let fragment = graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
+            Ok(SnapshotLookupSelector::VersionExpression {
+                expression: *expression,
+                fragment,
+            })
+        }
+        SnapshotSelector::TimestampExpression(expression) => {
+            let fragment = graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
+            Ok(SnapshotLookupSelector::TimestampExpression {
+                expression: *expression,
+                fragment,
+            })
+        }
+    }
+}
+
 fn build_source_request(
     graph: &PlanGraph,
     item: &PendingSourceItem,
@@ -98,77 +197,8 @@ fn build_source_request(
             selector,
         } => {
             let origin = relation_origin(graph, *relation);
-            let syntax = match syntax {
-                SourceSyntax::NamedTable { name, options } => SourceLookupSyntax::NamedTable {
-                    name: build_symbol_list(graph, name.as_slice())?,
-                    options: build_options(graph, options.as_slice())?,
-                },
-                SourceSyntax::DataSource {
-                    format,
-                    schema,
-                    paths,
-                    options,
-                    is_streaming,
-                    ..
-                } => {
-                    let format = match format {
-                        Some(symbol) => Some(graph.require_symbol_owned(*symbol, origin)?),
-                        None => None,
-                    };
-                    let schema = match schema {
-                        Some(s) => Some(build_source_schema_descriptor(graph, s)?),
-                        None => None,
-                    };
-                    SourceLookupSyntax::DataSource {
-                        format,
-                        schema,
-                        paths: build_symbol_list(graph, paths.as_slice())?,
-                        options: build_options(graph, options.as_slice())?,
-                        is_streaming: *is_streaming,
-                    }
-                }
-                SourceSyntax::TableFunction {
-                    name,
-                    options,
-                    payload_id,
-                    ..
-                } => SourceLookupSyntax::TableFunction {
-                    name: build_symbol_list(graph, name.as_slice())?,
-                    options: build_options(graph, options.as_slice())?,
-                    relation: *relation,
-                    payload_id: *payload_id,
-                },
-                SourceSyntax::DynamicTable { options, .. } => SourceLookupSyntax::DynamicTable {
-                    options: build_options(graph, options.as_slice())?,
-                    relation: *relation,
-                },
-            };
-            let selector = match selector {
-                SnapshotSelector::Latest => SnapshotLookupSelector::Latest,
-                SnapshotSelector::Version(version) => SnapshotLookupSelector::Version(*version),
-                SnapshotSelector::TimestampMicroseconds(timestamp) => {
-                    SnapshotLookupSelector::TimestampMicroseconds(*timestamp)
-                }
-                SnapshotSelector::BranchOrTag(symbol) => SnapshotLookupSelector::BranchOrTag(
-                    graph.require_symbol_owned(*symbol, origin)?,
-                ),
-                SnapshotSelector::VersionExpression(expression) => {
-                    let fragment =
-                        graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
-                    SnapshotLookupSelector::VersionExpression {
-                        expression: *expression,
-                        fragment,
-                    }
-                }
-                SnapshotSelector::TimestampExpression(expression) => {
-                    let fragment =
-                        graph.extract_expression_fragment(&[*expression], None, Vec::new())?;
-                    SnapshotLookupSelector::TimestampExpression {
-                        expression: *expression,
-                        fragment,
-                    }
-                }
-            };
+            let syntax = build_source_lookup_syntax(graph, *relation, syntax, origin)?;
+            let selector = build_snapshot_lookup_selector(graph, selector, origin)?;
             let metadata_references = collect_metadata_column_references(graph);
             Ok(SourceLookupRequest {
                 site: *site,
@@ -320,12 +350,14 @@ fn collect_qualifier_metadata_parts(
 fn extract_metadata_column_parts(graph: &PlanGraph, col: &UnresolvedColumn) -> Option<Vec<String>> {
     let mut parts = Vec::with_capacity(col.qualifier.len() + 1);
     let qual_meta = collect_qualifier_metadata_parts(graph, col.qualifier.as_slice(), &mut parts)?;
-    let name = graph.symbols().get(col.name)?;
-    let name_meta = starts_with_underscore(name);
-    if !col.is_metadata_column && !qual_meta && !name_meta {
+    let name_str = graph.symbols().get(col.name)?;
+    let name_meta = starts_with_underscore(name_str);
+    let name = String::from(name_str);
+    let is_meta = col.is_metadata_column || qual_meta || name_meta;
+    if !is_meta {
         return None;
     }
-    parts.push(String::from(name));
+    parts.push(name);
     Some(parts)
 }
 
@@ -466,6 +498,26 @@ fn collect_order_by_fields(
     Ok(out)
 }
 
+fn build_function_arg_value_parts(
+    graph: &PlanGraph,
+    tables: &mut CompactTableBuilder,
+    arg_expr: ExpressionId,
+    arg_kind: &ExpressionKind,
+) -> PlanResult<(Option<TypedValue>, Option<ExpressionFragment>)> {
+    if let Some(tv) = arg_kind.as_literal() {
+        let copied =
+            tables.copy_typed_value(graph.symbols(), graph.data_types(), graph.values(), tv)?;
+        Ok((Some(copied), None))
+    } else if is_foldable_constant_candidate(graph, arg_expr) {
+        let frag = graph
+            .extract_expression_fragment(&[arg_expr], None, Vec::new())
+            .ok();
+        Ok((None, frag))
+    } else {
+        Ok((None, None))
+    }
+}
+
 fn build_function_arg_descriptor(
     graph: &PlanGraph,
     tables: &mut CompactTableBuilder,
@@ -481,32 +533,10 @@ fn build_function_arg_descriptor(
         });
     };
     let copied_field = tables.copy_field(graph.symbols(), graph.data_types(), field)?;
-    let alias = match arg.name {
-        Some(sym) => Some(graph.require_symbol_owned(sym, origin)?),
-        None => None,
-    };
+    let alias = resolve_optional_symbol(graph, arg.name, origin)?;
     let lambda_params = extract_lambda_param_names(graph, arg_node)?;
-    let (literal_value, constant_fragment) = match &arg_node.kind {
-        ExpressionKind::Literal(tv) => {
-            let copied = tables.copy_typed_value(
-                graph.symbols(),
-                graph.data_types(),
-                graph.values(),
-                *tv,
-            )?;
-            (Some(copied), None)
-        }
-        _ => {
-            let frag = if is_foldable_constant_candidate(graph, arg.expression) {
-                graph
-                    .extract_expression_fragment(&[arg.expression], None, Vec::new())
-                    .ok()
-            } else {
-                None
-            };
-            (None, frag)
-        }
-    };
+    let (literal_value, constant_fragment) =
+        build_function_arg_value_parts(graph, tables, arg.expression, &arg_node.kind)?;
     Ok(FunctionBindArgumentDescriptor {
         field: copied_field,
         alias,

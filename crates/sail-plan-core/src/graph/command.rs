@@ -10,7 +10,8 @@ use crate::graph::origin::Origin;
 use crate::graph::relation::TaskPlacement;
 
 /// Publication and effect policy declared by a command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum CommandEffect {
     ReadOnly,
     SessionState,
@@ -19,7 +20,8 @@ pub enum CommandEffect {
 }
 
 /// Visibility scope for a DML expression relative to the command target and source relations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum DmlExprScope {
     /// Sees only the target relation (DELETE/UPDATE predicates, UPDATE values,
     /// MERGE NOT MATCHED BY SOURCE predicates and values).
@@ -31,21 +33,24 @@ pub enum DmlExprScope {
 }
 
 /// One typed column assignment (`destination = value`) in an UPDATE or MERGE command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct DmlAssignment {
     pub target_column: Vec<SymbolId>,
     pub value: ExpressionId,
 }
 
 /// One expression resolved against an explicit DML visibility scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ScopedDmlExpr {
     pub expression: ExpressionId,
     pub scope: DmlExprScope,
 }
 
 /// Visibility class of a MERGE clause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum MergeClauseKind {
     Matched,
     NotMatchedByTarget,
@@ -53,7 +58,8 @@ pub enum MergeClauseKind {
 }
 
 /// Action carried by one ordered MERGE clause.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum MergeActionKind {
     Delete,
     UpdateAll,
@@ -66,7 +72,8 @@ pub enum MergeActionKind {
 }
 
 /// One ordered MERGE clause preserving SQL clause order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct MergeClause {
     pub kind: MergeClauseKind,
     pub condition: Option<ExpressionId>,
@@ -74,7 +81,8 @@ pub struct MergeClause {
 }
 
 /// Native portable DML command resolved with explicit target/source visibility rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum DmlCommand {
     Delete {
         site: SiteId,
@@ -190,7 +198,8 @@ fn push_scoped_dml_expressions(items: &[ScopedDmlExpr], stack: &mut Vec<Expressi
 }
 
 /// Closed set of command kinds in a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum CommandKind {
     Explain {
         target: PlanRoot,
@@ -219,7 +228,8 @@ pub enum CommandKind {
 }
 
 /// Command arena entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Command {
     pub kind: CommandKind,
     pub schema: Deferred<Schema>,

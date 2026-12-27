@@ -4,6 +4,19 @@ mod expression;
 mod predicate;
 mod relation;
 
+use crate::error::PlanResult;
+use crate::graph::{DmlExprScope, ExpressionId, PlanGraph};
+
+/// Rewriter for expressions attached directly to a native `CommandKind::Dml`.
+pub trait DmlExprRewriter {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        scope: DmlExprScope,
+    ) -> PlanResult<ExpressionId>;
+}
+
 pub use crate::rewrite::expression::{
     ExpressionRewriter, collect_referenced_attributes, push_unique_attribute,
     push_unique_attributes, remap_call_arguments, require_mapped_expression, rewrite_expression,

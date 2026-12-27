@@ -15,7 +15,7 @@ use crate::graph::expression::{
     WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
     WindowSpec,
 };
-use crate::graph::id::{CommandId, ExpressionId, RelationId};
+use crate::graph::id::{CommandId, ExpressionId, RelationId, SnapshotId, SourceId};
 use crate::graph::origin::Origin;
 use crate::graph::relation::{
     Aggregate, Distinct, ExchangeDistribution, ExchangeRead, ExchangeWrite, Filter, Generate, Hint,
@@ -357,7 +357,8 @@ fn visit_expr_postorder(
     if start_idx >= state.len() || state[start_idx] != 0 {
         return;
     }
-    let mut stack: Vec<(ExpressionId, bool)> = vec![(start, false)];
+    let mut stack: Vec<(ExpressionId, bool)> = Vec::new();
+    stack.push((start, false));
     while let Some((id, expanded)) = stack.pop() {
         step_visit_expr_postorder(
             expressions,
@@ -1388,87 +1389,152 @@ fn remap_surface_op(
     }
 }
 
-fn remap_relation(
-    relation: &Relation,
+fn remap_scan_source(
+    source: &Deferred<SourceId, SourceSyntax>,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Deferred<SourceId, SourceSyntax>> {
+    match source {
+        Deferred::Ready(id) => Ok(Deferred::Ready(*id)),
+        Deferred::Pending(syntax) => Ok(Deferred::Pending(remap_source_syntax(
+            syntax,
+            expression_map,
+        )?)),
+    }
+}
+
+fn remap_scan_snapshot(
+    snapshot: &Deferred<Option<SnapshotId>, SnapshotSelector>,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Deferred<Option<SnapshotId>, SnapshotSelector>> {
+    match snapshot {
+        Deferred::Ready(id) => Ok(Deferred::Ready(*id)),
+        Deferred::Pending(selector) => Ok(Deferred::Pending(remap_snapshot_selector(
+            selector,
+            expression_map,
+        )?)),
+    }
+}
+
+fn remap_scan_read(
+    read: &Deferred<ScanRead>,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Deferred<ScanRead>> {
+    match read {
+        Deferred::Pending(_) => Ok(Deferred::pending()),
+        Deferred::Ready(read) => {
+            let pushed_filters =
+                remap_pushed_filters(read.pushed_filters.as_slice(), expression_map)?;
+            Ok(Deferred::Ready(ScanRead {
+                projection: read.projection.clone(),
+                pushed_filters,
+                partition_count: read.partition_count,
+            }))
+        }
+    }
+}
+
+fn remap_join_condition(
+    condition: &Deferred<JoinCondition, JoinCriteriaSyntax>,
+    expression_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Deferred<JoinCondition, JoinCriteriaSyntax>> {
+    match condition {
+        Deferred::Pending(JoinCriteriaSyntax::Natural) => {
+            Ok(Deferred::Pending(JoinCriteriaSyntax::Natural))
+        }
+        Deferred::Pending(JoinCriteriaSyntax::None) => {
+            Ok(Deferred::Pending(JoinCriteriaSyntax::None))
+        }
+        Deferred::Pending(JoinCriteriaSyntax::Using(names)) => {
+            Ok(Deferred::Pending(JoinCriteriaSyntax::Using(names.clone())))
+        }
+        Deferred::Pending(JoinCriteriaSyntax::On(expr)) => Ok(Deferred::Pending(
+            JoinCriteriaSyntax::On(require_mapped_expression(expression_map, *expr, origin)?),
+        )),
+        Deferred::Ready(cond) => Ok(Deferred::Ready(JoinCondition {
+            equi_keys: remap_join_keys(cond.equi_keys.as_slice(), expression_map)?,
+            filter: remap_optional_expression(cond.filter, expression_map)?,
+            null_aware: cond.null_aware,
+        })),
+    }
+}
+
+fn remap_optional_expression_list(
+    exprs: &Option<Vec<ExpressionId>>,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Option<Vec<ExpressionId>>> {
+    match exprs {
+        Some(exprs) => Ok(Some(remap_expression_list(
+            exprs.as_slice(),
+            expression_map,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_repartition_kind(
+    kind: &RepartitionKind,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<RepartitionKind> {
+    match kind {
+        RepartitionKind::RoundRobin => Ok(RepartitionKind::RoundRobin),
+        RepartitionKind::Coalesce => Ok(RepartitionKind::Coalesce),
+        RepartitionKind::Hash(exprs) => Ok(RepartitionKind::Hash(remap_expression_list(
+            exprs.as_slice(),
+            expression_map,
+        )?)),
+    }
+}
+
+fn remap_exchange_distribution(
+    distribution: &ExchangeDistribution,
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<ExchangeDistribution> {
+    match distribution {
+        ExchangeDistribution::Single => Ok(ExchangeDistribution::Single),
+        ExchangeDistribution::RoundRobin { partitions } => Ok(ExchangeDistribution::RoundRobin {
+            partitions: *partitions,
+        }),
+        ExchangeDistribution::Hash { keys, partitions } => {
+            let keys = remap_expression_list(keys.as_slice(), expression_map)?;
+            Ok(ExchangeDistribution::Hash {
+                keys,
+                partitions: *partitions,
+            })
+        }
+    }
+}
+
+fn remap_relation_kind(
+    kind: &RelationKind,
     relation_map: &[Option<RelationId>],
     expression_map: &[Option<ExpressionId>],
-) -> PlanResult<Relation> {
+) -> PlanResult<RelationKind> {
     let origin = Origin::none();
-    let kind = match &relation.kind {
-        RelationKind::Scan(scan) => {
-            let source = match &scan.source {
-                Deferred::Ready(id) => Deferred::Ready(*id),
-                Deferred::Pending(syntax) => {
-                    Deferred::Pending(remap_source_syntax(syntax, expression_map)?)
-                }
-            };
-            let snapshot = match &scan.snapshot {
-                Deferred::Ready(id) => Deferred::Ready(*id),
-                Deferred::Pending(selector) => {
-                    Deferred::Pending(remap_snapshot_selector(selector, expression_map)?)
-                }
-            };
-            let read = match &scan.read {
-                Deferred::Pending(_) => Deferred::pending(),
-                Deferred::Ready(read) => {
-                    let pushed_filters =
-                        remap_pushed_filters(read.pushed_filters.as_slice(), expression_map)?;
-                    Deferred::Ready(ScanRead {
-                        projection: read.projection.clone(),
-                        pushed_filters,
-                        partition_count: read.partition_count,
-                    })
-                }
-            };
-            RelationKind::Scan(Scan {
-                site: scan.site,
-                source,
-                snapshot,
-                read,
-            })
-        }
-        RelationKind::Project(project) => RelationKind::Project(Project {
+    match kind {
+        RelationKind::Scan(scan) => Ok(RelationKind::Scan(Scan {
+            site: scan.site,
+            source: remap_scan_source(&scan.source, expression_map)?,
+            snapshot: remap_scan_snapshot(&scan.snapshot, expression_map)?,
+            read: remap_scan_read(&scan.read, expression_map)?,
+        })),
+        RelationKind::Project(project) => Ok(RelationKind::Project(Project {
             input: require_mapped_relation(relation_map, project.input, origin)?,
             items: remap_select_items(project.items.as_slice(), expression_map)?,
-        }),
-        RelationKind::Filter(filter) => RelationKind::Filter(Filter {
+        })),
+        RelationKind::Filter(filter) => Ok(RelationKind::Filter(Filter {
             input: require_mapped_relation(relation_map, filter.input, origin)?,
             predicate: require_mapped_expression(expression_map, filter.predicate, origin)?,
-        }),
-        RelationKind::Join(join) => {
-            let condition = match &join.condition {
-                Deferred::Pending(JoinCriteriaSyntax::Natural) => {
-                    Deferred::Pending(JoinCriteriaSyntax::Natural)
-                }
-                Deferred::Pending(JoinCriteriaSyntax::None) => {
-                    Deferred::Pending(JoinCriteriaSyntax::None)
-                }
-                Deferred::Pending(JoinCriteriaSyntax::Using(names)) => {
-                    Deferred::Pending(JoinCriteriaSyntax::Using(names.clone()))
-                }
-                Deferred::Pending(JoinCriteriaSyntax::On(expr)) => {
-                    Deferred::Pending(JoinCriteriaSyntax::On(require_mapped_expression(
-                        expression_map,
-                        *expr,
-                        origin,
-                    )?))
-                }
-                Deferred::Ready(cond) => Deferred::Ready(JoinCondition {
-                    equi_keys: remap_join_keys(cond.equi_keys.as_slice(), expression_map)?,
-                    filter: remap_optional_expression(cond.filter, expression_map)?,
-                    null_aware: cond.null_aware,
-                }),
-            };
-            RelationKind::Join(Join {
-                left: require_mapped_relation(relation_map, join.left, origin)?,
-                right: require_mapped_relation(relation_map, join.right, origin)?,
-                kind: join.kind,
-                condition,
-                join_data_type: join.join_data_type,
-                strategy: join.strategy,
-            })
-        }
-        RelationKind::Aggregate(agg) => RelationKind::Aggregate(Aggregate {
+        })),
+        RelationKind::Join(join) => Ok(RelationKind::Join(Join {
+            left: require_mapped_relation(relation_map, join.left, origin)?,
+            right: require_mapped_relation(relation_map, join.right, origin)?,
+            kind: join.kind,
+            condition: remap_join_condition(&join.condition, expression_map, origin)?,
+            join_data_type: join.join_data_type,
+            strategy: join.strategy,
+        })),
+        RelationKind::Aggregate(agg) => Ok(RelationKind::Aggregate(Aggregate {
             input: require_mapped_relation(relation_map, agg.input, origin)?,
             grouping: remap_expression_list(agg.grouping.as_slice(), expression_map)?,
             aggregates: remap_expression_list(agg.aggregates.as_slice(), expression_map)?,
@@ -1477,181 +1543,163 @@ fn remap_relation(
             with_grouping_expressions: agg.with_grouping_expressions,
             mode: agg.mode,
             slot_mapping: remap_aggregate_slot_mapping(&agg.slot_mapping, expression_map)?,
-        }),
-        RelationKind::Window(window) => RelationKind::Window(WindowRelation {
+        })),
+        RelationKind::Window(window) => Ok(RelationKind::Window(WindowRelation {
             input: require_mapped_relation(relation_map, window.input, origin)?,
             items: remap_window_items(window.items.as_slice(), expression_map)?,
-        }),
-        RelationKind::Sort(sort) => RelationKind::Sort(Sort {
+        })),
+        RelationKind::Sort(sort) => Ok(RelationKind::Sort(Sort {
             input: require_mapped_relation(relation_map, sort.input, origin)?,
             order: remap_sort_orders(sort.order.as_slice(), expression_map)?,
             is_global: sort.is_global,
             fetch: sort.fetch,
-        }),
-        RelationKind::Limit(limit) => RelationKind::Limit(Limit {
+        })),
+        RelationKind::Limit(limit) => Ok(RelationKind::Limit(Limit {
             input: require_mapped_relation(relation_map, limit.input, origin)?,
             skip: remap_optional_expression(limit.skip, expression_map)?,
             fetch: remap_optional_expression(limit.fetch, expression_map)?,
             resolved_skip: limit.resolved_skip,
             resolved_fetch: limit.resolved_fetch,
-        }),
-        RelationKind::Distinct(distinct) => {
-            let on_exprs = match &distinct.on_exprs {
-                Some(exprs) => Some(remap_expression_list(exprs.as_slice(), expression_map)?),
-                None => None,
-            };
-            RelationKind::Distinct(Distinct {
-                input: require_mapped_relation(relation_map, distinct.input, origin)?,
-                on_exprs,
-            })
-        }
-        RelationKind::SetOperation(op) => RelationKind::SetOperation(SetOperation {
+        })),
+        RelationKind::Distinct(distinct) => Ok(RelationKind::Distinct(Distinct {
+            input: require_mapped_relation(relation_map, distinct.input, origin)?,
+            on_exprs: remap_optional_expression_list(&distinct.on_exprs, expression_map)?,
+        })),
+        RelationKind::SetOperation(op) => Ok(RelationKind::SetOperation(SetOperation {
             left: require_mapped_relation(relation_map, op.left, origin)?,
             right: require_mapped_relation(relation_map, op.right, origin)?,
             kind: op.kind,
             is_all: op.is_all,
             by_name: op.by_name,
             allow_missing_columns: op.allow_missing_columns,
-        }),
-        RelationKind::Values(values) => RelationKind::Values(Values {
+        })),
+        RelationKind::Values(values) => Ok(RelationKind::Values(Values {
             rows: remap_value_rows(values.rows.as_slice(), expression_map)?,
-        }),
-        RelationKind::Range(range) => RelationKind::Range(*range),
-        RelationKind::LocalRelation(local) => RelationKind::LocalRelation(*local),
-        RelationKind::Empty(empty) => RelationKind::Empty(*empty),
-        RelationKind::Generate(generate) => RelationKind::Generate(Generate {
+        })),
+        RelationKind::Range(range) => Ok(RelationKind::Range(*range)),
+        RelationKind::LocalRelation(local) => Ok(RelationKind::LocalRelation(*local)),
+        RelationKind::Empty(empty) => Ok(RelationKind::Empty(*empty)),
+        RelationKind::Generate(generate) => Ok(RelationKind::Generate(Generate {
             input: require_mapped_relation(relation_map, generate.input, origin)?,
             generator: require_mapped_expression(expression_map, generate.generator, origin)?,
             outer: generate.outer,
             qualifier: generate.qualifier,
             column_names: generate.column_names.clone(),
-        }),
-        RelationKind::LateralJoin(join) => RelationKind::LateralJoin(LateralJoin {
+        })),
+        RelationKind::LateralJoin(join) => Ok(RelationKind::LateralJoin(LateralJoin {
             left: require_mapped_relation(relation_map, join.left, origin)?,
             right: require_mapped_relation(relation_map, join.right, origin)?,
             kind: join.kind,
             condition: remap_optional_expression(join.condition, expression_map)?,
-        }),
-        RelationKind::Repartition(repartition) => {
-            let kind = match &repartition.kind {
-                RepartitionKind::RoundRobin => RepartitionKind::RoundRobin,
-                RepartitionKind::Coalesce => RepartitionKind::Coalesce,
-                RepartitionKind::Hash(exprs) => {
-                    RepartitionKind::Hash(remap_expression_list(exprs.as_slice(), expression_map)?)
-                }
-            };
-            RelationKind::Repartition(Repartition {
-                input: require_mapped_relation(relation_map, repartition.input, origin)?,
-                kind,
-                num_partitions: repartition.num_partitions,
-            })
-        }
-        RelationKind::Sample(sample) => RelationKind::Sample(Sample {
+        })),
+        RelationKind::Repartition(repartition) => Ok(RelationKind::Repartition(Repartition {
+            input: require_mapped_relation(relation_map, repartition.input, origin)?,
+            kind: remap_repartition_kind(&repartition.kind, expression_map)?,
+            num_partitions: repartition.num_partitions,
+        })),
+        RelationKind::Sample(sample) => Ok(RelationKind::Sample(Sample {
             input: require_mapped_relation(relation_map, sample.input, origin)?,
             lower_bound_bits: sample.lower_bound_bits,
             upper_bound_bits: sample.upper_bound_bits,
             with_replacement: sample.with_replacement,
             seed: sample.seed,
             deterministic_order: sample.deterministic_order,
-        }),
-        RelationKind::Tail(tail) => RelationKind::Tail(Tail {
+        })),
+        RelationKind::Tail(tail) => Ok(RelationKind::Tail(Tail {
             input: require_mapped_relation(relation_map, tail.input, origin)?,
             limit: require_mapped_expression(expression_map, tail.limit, origin)?,
             resolved_limit: tail.resolved_limit,
-        }),
-        RelationKind::MonotonicId(node) => RelationKind::MonotonicId(MonotonicId {
+        })),
+        RelationKind::MonotonicId(node) => Ok(RelationKind::MonotonicId(MonotonicId {
             input: require_mapped_relation(relation_map, node.input, origin)?,
             column_name: node.column_name,
-        }),
-        RelationKind::SparkPartitionId(node) => RelationKind::SparkPartitionId(SparkPartitionId {
-            input: require_mapped_relation(relation_map, node.input, origin)?,
-            column_name: node.column_name,
-        }),
-        RelationKind::SeededRandom(node) => RelationKind::SeededRandom(SeededRandom {
+        })),
+        RelationKind::SparkPartitionId(node) => {
+            Ok(RelationKind::SparkPartitionId(SparkPartitionId {
+                input: require_mapped_relation(relation_map, node.input, origin)?,
+                column_name: node.column_name,
+            }))
+        }
+        RelationKind::SeededRandom(node) => Ok(RelationKind::SeededRandom(SeededRandom {
             input: require_mapped_relation(relation_map, node.input, origin)?,
             column_name: node.column_name,
             seed: node.seed,
-        }),
-        RelationKind::SchemaPivot(node) => RelationKind::SchemaPivot(SchemaPivot {
+        })),
+        RelationKind::SchemaPivot(node) => Ok(RelationKind::SchemaPivot(SchemaPivot {
             input: require_mapped_relation(relation_map, node.input, origin)?,
             names: node.names.clone(),
             values: node.values.clone(),
-        }),
-        RelationKind::Extension(ext) => RelationKind::Extension(RelationExtension {
+        })),
+        RelationKind::Extension(ext) => Ok(RelationKind::Extension(RelationExtension {
             site: ext.site,
             kind: ext.kind,
             payload_id: ext.payload_id,
             inputs: remap_relation_list(ext.inputs.as_slice(), relation_map)?,
             effect: ext.effect,
-        }),
-        RelationKind::ExchangeWrite(write) => {
-            let distribution = match &write.distribution {
-                ExchangeDistribution::Single => ExchangeDistribution::Single,
-                ExchangeDistribution::RoundRobin { partitions } => {
-                    ExchangeDistribution::RoundRobin {
-                        partitions: *partitions,
-                    }
-                }
-                ExchangeDistribution::Hash { keys, partitions } => {
-                    let keys = remap_expression_list(keys.as_slice(), expression_map)?;
-                    ExchangeDistribution::Hash {
-                        keys,
-                        partitions: *partitions,
-                    }
-                }
-            };
-            RelationKind::ExchangeWrite(ExchangeWrite {
-                input: require_mapped_relation(relation_map, write.input, origin)?,
-                distribution,
-                mode: write.mode,
-                placement: write.placement,
-            })
-        }
-        RelationKind::ExchangeRead(read) => RelationKind::ExchangeRead(ExchangeRead {
+        })),
+        RelationKind::ExchangeWrite(write) => Ok(RelationKind::ExchangeWrite(ExchangeWrite {
+            input: require_mapped_relation(relation_map, write.input, origin)?,
+            distribution: remap_exchange_distribution(&write.distribution, expression_map)?,
+            mode: write.mode,
+            placement: write.placement,
+        })),
+        RelationKind::ExchangeRead(read) => Ok(RelationKind::ExchangeRead(ExchangeRead {
             producer: require_mapped_relation(relation_map, read.producer, origin)?,
             mode: read.mode,
-        }),
-        RelationKind::FragmentInput(input_id) => RelationKind::FragmentInput(*input_id),
-        RelationKind::SubqueryAlias(alias) => RelationKind::SubqueryAlias(SubqueryAlias {
+        })),
+        RelationKind::FragmentInput(input_id) => Ok(RelationKind::FragmentInput(*input_id)),
+        RelationKind::SubqueryAlias(alias) => Ok(RelationKind::SubqueryAlias(SubqueryAlias {
             input: require_mapped_relation(relation_map, alias.input, origin)?,
             alias: alias.alias,
             qualifier: alias.qualifier.clone(),
             columns: alias.columns.clone(),
-        }),
-        RelationKind::WithCtes(with_ctes) => RelationKind::WithCtes(WithCtes {
+        })),
+        RelationKind::WithCtes(with_ctes) => Ok(RelationKind::WithCtes(WithCtes {
             input: require_mapped_relation(relation_map, with_ctes.input, origin)?,
             recursive: with_ctes.recursive,
             ctes: remap_cte_entries(with_ctes.ctes.as_slice(), relation_map)?,
-        }),
-        RelationKind::WithRelations(with_relations) => RelationKind::WithRelations(WithRelations {
-            root: require_mapped_relation(relation_map, with_relations.root, origin)?,
-            references: remap_with_relation_entries(
-                with_relations.references.as_slice(),
-                relation_map,
-            )?,
-        }),
-        RelationKind::WithParameters(params) => RelationKind::WithParameters(WithParameters {
+        })),
+        RelationKind::WithRelations(with_relations) => {
+            Ok(RelationKind::WithRelations(WithRelations {
+                root: require_mapped_relation(relation_map, with_relations.root, origin)?,
+                references: remap_with_relation_entries(
+                    with_relations.references.as_slice(),
+                    relation_map,
+                )?,
+            }))
+        }
+        RelationKind::WithParameters(params) => Ok(RelationKind::WithParameters(WithParameters {
             input: require_mapped_relation(relation_map, params.input, origin)?,
             positional: remap_expression_list(params.positional.as_slice(), expression_map)?,
             named: remap_named_param_entries(params.named.as_slice(), expression_map)?,
-        }),
-        RelationKind::NamedWindows(windows) => RelationKind::NamedWindows(NamedWindows {
+        })),
+        RelationKind::NamedWindows(windows) => Ok(RelationKind::NamedWindows(NamedWindows {
             input: require_mapped_relation(relation_map, windows.input, origin)?,
             windows: remap_named_window_entries(windows.windows.as_slice(), expression_map)?,
-        }),
-        RelationKind::PlanIdScope(scope) => RelationKind::PlanIdScope(PlanIdScope {
+        })),
+        RelationKind::PlanIdScope(scope) => Ok(RelationKind::PlanIdScope(PlanIdScope {
             input: require_mapped_relation(relation_map, scope.input, origin)?,
             plan_id: scope.plan_id,
-        }),
-        RelationKind::Hint(hint) => RelationKind::Hint(Hint {
+        })),
+        RelationKind::Hint(hint) => Ok(RelationKind::Hint(Hint {
             input: require_mapped_relation(relation_map, hint.input, origin)?,
             name: hint.name,
             parameters: remap_expression_list(hint.parameters.as_slice(), expression_map)?,
-        }),
-        RelationKind::SurfaceOp(op) => {
-            RelationKind::SurfaceOp(remap_surface_op(op, relation_map, expression_map)?)
-        }
-    };
+        })),
+        RelationKind::SurfaceOp(op) => Ok(RelationKind::SurfaceOp(remap_surface_op(
+            op,
+            relation_map,
+            expression_map,
+        )?)),
+    }
+}
+
+fn remap_relation(
+    relation: &Relation,
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
+) -> PlanResult<Relation> {
+    let kind = remap_relation_kind(&relation.kind, relation_map, expression_map)?;
     Ok(Relation {
         kind,
         schema: relation.schema.clone(),

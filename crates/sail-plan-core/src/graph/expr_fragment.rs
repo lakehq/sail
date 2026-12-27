@@ -31,7 +31,8 @@ use crate::graph::{PlanGraph, PlanRoot};
 
 /// Self-contained portable expression fragment carrying only the symbols, data types, values,
 /// expressions, and bound function definitions reachable from its roots.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExpressionFragment {
     pub context: PlanContext,
     pub input_schema: Option<RelationSchema>,
@@ -2338,7 +2339,7 @@ fn import_one_fragment_expression_or_slot(
     expr_map: &[Option<ExpressionId>],
     origin_override: Option<Origin>,
 ) -> PlanResult<ExpressionId> {
-    if let ExpressionKind::ArgumentSlot(slot_index) = expr.kind {
+    if let Some(slot_index) = expr.kind.as_argument_slot() {
         let idx = slot_index as usize;
         if idx >= arg_bindings.len() {
             return Err(PlanError::InvalidFragment {

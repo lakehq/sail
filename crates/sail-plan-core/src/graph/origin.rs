@@ -3,7 +3,8 @@
 use crate::graph::id::OriginId;
 
 /// Lightweight reference to source span or protocol location stored outside the graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash))]
 pub struct Origin {
     pub id: Option<OriginId>,
 }

@@ -351,42 +351,13 @@ impl RewriteSubqueriesRelationRewriter {
             let subquery = remap_subquery_relation(mapped, subquery);
             return self.lower_in_subquery(graph, current, expression, subquery, negated, origin);
         }
-        let expr = graph.require_expression(conjunct, origin)?.clone();
-        match expr.kind {
-            ExpressionKind::Exists { subquery, negated } => {
+        let expr = graph.require_expression(conjunct, origin)?;
+        match classify_filter_conjunct(graph, &expr.kind, origin)? {
+            FilterConjunctKind::Exists { subquery, negated } => {
                 let subquery = remap_subquery_relation(mapped, subquery);
                 self.lower_exists_subquery(graph, current, subquery, negated, origin)
             }
-            ExpressionKind::Unary {
-                operator: UnaryOperator::Not,
-                expression: inner_id,
-            } => {
-                let inner = graph.require_expression(inner_id, origin)?.clone();
-                match inner.kind {
-                    ExpressionKind::Exists { subquery, negated } => {
-                        let subquery = remap_subquery_relation(mapped, subquery);
-                        self.lower_exists_subquery(graph, current, subquery, !negated, origin)
-                    }
-                    ExpressionKind::InSubquery {
-                        expression,
-                        subquery,
-                        negated,
-                    } => {
-                        let subquery = remap_subquery_relation(mapped, subquery);
-                        self.lower_in_subquery(
-                            graph, current, expression, subquery, !negated, origin,
-                        )
-                    }
-                    _ => {
-                        let (next_input, rewritten_expr) = self.lower_scalar_subqueries_in_expr(
-                            graph, current, conjunct, mapped, origin,
-                        )?;
-                        residuals.push(rewritten_expr);
-                        Ok(next_input)
-                    }
-                }
-            }
-            ExpressionKind::InSubquery {
+            FilterConjunctKind::InSubquery {
                 expression,
                 subquery,
                 negated,
@@ -394,7 +365,7 @@ impl RewriteSubqueriesRelationRewriter {
                 let subquery = remap_subquery_relation(mapped, subquery);
                 self.lower_in_subquery(graph, current, expression, subquery, negated, origin)
             }
-            _ => {
+            FilterConjunctKind::Other => {
                 let (next_input, rewritten_expr) =
                     self.lower_scalar_subqueries_in_expr(graph, current, conjunct, mapped, origin)?;
                 residuals.push(rewritten_expr);
@@ -1446,33 +1417,98 @@ enum JoinUnwrapDir {
     None,
 }
 
+enum FilterConjunctKind {
+    Exists {
+        subquery: RelationId,
+        negated: bool,
+    },
+    InSubquery {
+        expression: ExpressionId,
+        subquery: RelationId,
+        negated: bool,
+    },
+    Other,
+}
+
+fn classify_negated_filter_conjunct(kind: &ExpressionKind) -> FilterConjunctKind {
+    match kind {
+        ExpressionKind::Exists { subquery, negated } => FilterConjunctKind::Exists {
+            subquery: *subquery,
+            negated: !*negated,
+        },
+        ExpressionKind::InSubquery {
+            expression,
+            subquery,
+            negated,
+        } => FilterConjunctKind::InSubquery {
+            expression: *expression,
+            subquery: *subquery,
+            negated: !*negated,
+        },
+        _ => FilterConjunctKind::Other,
+    }
+}
+
+fn classify_filter_conjunct(
+    graph: &PlanGraph,
+    kind: &ExpressionKind,
+    origin: Origin,
+) -> PlanResult<FilterConjunctKind> {
+    match kind {
+        ExpressionKind::Exists { subquery, negated } => Ok(FilterConjunctKind::Exists {
+            subquery: *subquery,
+            negated: *negated,
+        }),
+        ExpressionKind::InSubquery {
+            expression,
+            subquery,
+            negated,
+        } => Ok(FilterConjunctKind::InSubquery {
+            expression: *expression,
+            subquery: *subquery,
+            negated: *negated,
+        }),
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            expression: inner_id,
+        } => {
+            let inner = graph.require_expression(*inner_id, origin)?;
+            Ok(classify_negated_filter_conjunct(&inner.kind))
+        }
+        _ => Ok(FilterConjunctKind::Other),
+    }
+}
+
 fn classify_join_for_unwrap(graph: &PlanGraph, join: &Join) -> JoinUnwrapDir {
     let left_corr = relation_contains_outer_ref(graph, join.left);
     let right_corr = relation_contains_outer_ref(graph, join.right);
-    if left_corr && right_corr && matches!(join.kind, JoinKind::Inner | JoinKind::Cross) {
-        JoinUnwrapDir::Both
-    } else if left_corr
-        && !right_corr
-        && matches!(
-            join.kind,
-            JoinKind::Inner
-                | JoinKind::Cross
-                | JoinKind::LeftOuter
-                | JoinKind::LeftSemi
-                | JoinKind::LeftAnti
-        )
-    {
-        JoinUnwrapDir::Left
-    } else if right_corr
-        && !left_corr
-        && matches!(
-            join.kind,
-            JoinKind::Inner | JoinKind::Cross | JoinKind::RightOuter
-        )
-    {
-        JoinUnwrapDir::Right
-    } else {
-        JoinUnwrapDir::None
+    match join.kind {
+        JoinKind::Inner | JoinKind::Cross => {
+            if left_corr && right_corr {
+                JoinUnwrapDir::Both
+            } else if left_corr {
+                JoinUnwrapDir::Left
+            } else if right_corr {
+                JoinUnwrapDir::Right
+            } else {
+                JoinUnwrapDir::None
+            }
+        }
+        JoinKind::LeftOuter | JoinKind::LeftSemi | JoinKind::LeftAnti => {
+            if left_corr && !right_corr {
+                JoinUnwrapDir::Left
+            } else {
+                JoinUnwrapDir::None
+            }
+        }
+        JoinKind::RightOuter => {
+            if right_corr && !left_corr {
+                JoinUnwrapDir::Right
+            } else {
+                JoinUnwrapDir::None
+            }
+        }
+        _ => JoinUnwrapDir::None,
     }
 }
 
@@ -1778,73 +1814,71 @@ fn common_in_subquery_type_l2(
     let Some(right) = graph.data_type(right_id).cloned() else {
         return Ok(None);
     };
-    match (&left, &right) {
-        (DataType::Struct { fields: lf }, DataType::Struct { fields: rf }) => {
-            common_struct_fields_scalar(graph, lf.as_slice(), rf.as_slice(), ansi_mode)
-        }
-        (DataType::List { item: li }, DataType::List { item: ri }) => {
-            if let Some(elem_dt) =
-                common_in_subquery_scalar_type_id(graph, li.data_type, ri.data_type, ansi_mode)?
-            {
-                let dt = graph.add_data_type(DataType::List {
-                    item: Field {
-                        name: li.name,
-                        data_type: elem_dt,
-                        nullable: li.nullable || ri.nullable,
-                        metadata: li.metadata.clone(),
-                    },
-                })?;
-                Ok(Some(dt))
-            } else {
-                Ok(None)
-            }
-        }
-        (DataType::LargeList { item: li }, DataType::LargeList { item: ri }) => {
-            if let Some(elem_dt) =
-                common_in_subquery_scalar_type_id(graph, li.data_type, ri.data_type, ansi_mode)?
-            {
-                let dt = graph.add_data_type(DataType::LargeList {
-                    item: Field {
-                        name: li.name,
-                        data_type: elem_dt,
-                        nullable: li.nullable || ri.nullable,
-                        metadata: li.metadata.clone(),
-                    },
-                })?;
-                Ok(Some(dt))
-            } else {
-                Ok(None)
-            }
-        }
-        (
-            DataType::FixedSizeList {
-                item: li,
-                length: ll,
-            },
-            DataType::FixedSizeList {
-                item: ri,
-                length: rl,
-            },
-        ) if *ll == *rl => {
-            if let Some(elem_dt) =
-                common_in_subquery_scalar_type_id(graph, li.data_type, ri.data_type, ansi_mode)?
-            {
-                let dt = graph.add_data_type(DataType::FixedSizeList {
-                    item: Field {
-                        name: li.name,
-                        data_type: elem_dt,
-                        nullable: li.nullable || ri.nullable,
-                        metadata: li.metadata.clone(),
-                    },
-                    length: *ll,
-                })?;
-                Ok(Some(dt))
-            } else {
-                Ok(None)
-            }
-        }
-        _ => Ok(None),
+    if let Some(lf) = left.as_struct_fields() {
+        let Some(rf) = right.as_struct_fields() else {
+            return Ok(None);
+        };
+        return common_struct_fields_scalar(graph, lf, rf, ansi_mode);
     }
+    if let Some(li) = left.as_list_item() {
+        let Some(ri) = right.as_list_item() else {
+            return Ok(None);
+        };
+        if let Some(elem_dt) =
+            common_in_subquery_scalar_type_id(graph, li.data_type, ri.data_type, ansi_mode)?
+        {
+            let dt = graph.add_data_type(DataType::List {
+                item: Field {
+                    name: li.name,
+                    data_type: elem_dt,
+                    nullable: li.nullable || ri.nullable,
+                    metadata: li.metadata.clone(),
+                },
+            })?;
+            return Ok(Some(dt));
+        }
+        return Ok(None);
+    }
+    if let Some(li) = left.as_large_list_item() {
+        let Some(ri) = right.as_large_list_item() else {
+            return Ok(None);
+        };
+        if let Some(elem_dt) =
+            common_in_subquery_scalar_type_id(graph, li.data_type, ri.data_type, ansi_mode)?
+        {
+            let dt = graph.add_data_type(DataType::LargeList {
+                item: Field {
+                    name: li.name,
+                    data_type: elem_dt,
+                    nullable: li.nullable || ri.nullable,
+                    metadata: li.metadata.clone(),
+                },
+            })?;
+            return Ok(Some(dt));
+        }
+        return Ok(None);
+    }
+    if let Some((li, ll)) = left.as_fixed_size_list() {
+        let Some((ri, rl)) = right.as_fixed_size_list() else {
+            return Ok(None);
+        };
+        if ll == rl
+            && let Some(elem_dt) =
+                common_in_subquery_scalar_type_id(graph, li.data_type, ri.data_type, ansi_mode)?
+        {
+            let dt = graph.add_data_type(DataType::FixedSizeList {
+                item: Field {
+                    name: li.name,
+                    data_type: elem_dt,
+                    nullable: li.nullable || ri.nullable,
+                    metadata: li.metadata.clone(),
+                },
+                length: ll,
+            })?;
+            return Ok(Some(dt));
+        }
+    }
+    Ok(None)
 }
 
 fn common_struct_fields_l2(
@@ -1934,72 +1968,101 @@ fn common_in_subquery_type_id(
     let Some(right) = graph.data_type(right_id).cloned() else {
         return Ok(None);
     };
-    match (&left, &right) {
-        (DataType::Struct { fields: lf }, DataType::Struct { fields: rf }) => {
-            common_struct_fields_l2(graph, lf.as_slice(), rf.as_slice(), ansi_mode)
+    if let Some(lf) = left.as_struct_fields() {
+        let Some(rf) = right.as_struct_fields() else {
+            return Ok(None);
+        };
+        return common_struct_fields_l2(graph, lf, rf, ansi_mode);
+    }
+    if let Some(li) = left.as_list_item() {
+        let Some(ri) = right.as_list_item() else {
+            return Ok(None);
+        };
+        if let Some(elem_dt) =
+            common_in_subquery_type_l2(graph, li.data_type, ri.data_type, ansi_mode)?
+        {
+            let dt = graph.add_data_type(DataType::List {
+                item: Field {
+                    name: li.name,
+                    data_type: elem_dt,
+                    nullable: li.nullable || ri.nullable,
+                    metadata: li.metadata.clone(),
+                },
+            })?;
+            return Ok(Some(dt));
         }
-        (DataType::List { item: li }, DataType::List { item: ri }) => {
-            if let Some(elem_dt) =
+        return Ok(None);
+    }
+    if let Some(li) = left.as_large_list_item() {
+        let Some(ri) = right.as_large_list_item() else {
+            return Ok(None);
+        };
+        if let Some(elem_dt) =
+            common_in_subquery_type_l2(graph, li.data_type, ri.data_type, ansi_mode)?
+        {
+            let dt = graph.add_data_type(DataType::LargeList {
+                item: Field {
+                    name: li.name,
+                    data_type: elem_dt,
+                    nullable: li.nullable || ri.nullable,
+                    metadata: li.metadata.clone(),
+                },
+            })?;
+            return Ok(Some(dt));
+        }
+        return Ok(None);
+    }
+    if let Some((li, ll)) = left.as_fixed_size_list() {
+        let Some((ri, rl)) = right.as_fixed_size_list() else {
+            return Ok(None);
+        };
+        if ll == rl
+            && let Some(elem_dt) =
                 common_in_subquery_type_l2(graph, li.data_type, ri.data_type, ansi_mode)?
-            {
-                let dt = graph.add_data_type(DataType::List {
-                    item: Field {
-                        name: li.name,
-                        data_type: elem_dt,
-                        nullable: li.nullable || ri.nullable,
-                        metadata: li.metadata.clone(),
-                    },
-                })?;
-                Ok(Some(dt))
-            } else {
-                Ok(None)
-            }
-        }
-        (DataType::LargeList { item: li }, DataType::LargeList { item: ri }) => {
-            if let Some(elem_dt) =
-                common_in_subquery_type_l2(graph, li.data_type, ri.data_type, ansi_mode)?
-            {
-                let dt = graph.add_data_type(DataType::LargeList {
-                    item: Field {
-                        name: li.name,
-                        data_type: elem_dt,
-                        nullable: li.nullable || ri.nullable,
-                        metadata: li.metadata.clone(),
-                    },
-                })?;
-                Ok(Some(dt))
-            } else {
-                Ok(None)
-            }
-        }
-        (
-            DataType::FixedSizeList {
-                item: li,
+        {
+            let dt = graph.add_data_type(DataType::FixedSizeList {
+                item: Field {
+                    name: li.name,
+                    data_type: elem_dt,
+                    nullable: li.nullable || ri.nullable,
+                    metadata: li.metadata.clone(),
+                },
                 length: ll,
-            },
-            DataType::FixedSizeList {
-                item: ri,
-                length: rl,
-            },
-        ) if *ll == *rl => {
-            if let Some(elem_dt) =
-                common_in_subquery_type_l2(graph, li.data_type, ri.data_type, ansi_mode)?
-            {
-                let dt = graph.add_data_type(DataType::FixedSizeList {
-                    item: Field {
-                        name: li.name,
-                        data_type: elem_dt,
-                        nullable: li.nullable || ri.nullable,
-                        metadata: li.metadata.clone(),
-                    },
-                    length: *ll,
-                })?;
-                Ok(Some(dt))
-            } else {
-                Ok(None)
-            }
+            })?;
+            return Ok(Some(dt));
         }
-        _ => Ok(None),
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy)]
+enum InScalarClass {
+    Int(u8),
+    Float32,
+    Float64,
+    Decimal128(u8, i8),
+    Other,
+}
+
+fn classify_in_scalar(dt: &DataType) -> InScalarClass {
+    match dt {
+        DataType::Int8 => InScalarClass::Int(1),
+        DataType::Int16 => InScalarClass::Int(2),
+        DataType::Int32 => InScalarClass::Int(3),
+        DataType::Int64 => InScalarClass::Int(4),
+        DataType::Float32 => InScalarClass::Float32,
+        DataType::Float64 => InScalarClass::Float64,
+        DataType::Decimal128 { precision, scale } => InScalarClass::Decimal128(*precision, *scale),
+        _ => InScalarClass::Other,
+    }
+}
+
+fn signed_int_from_rank(rank: u8) -> Option<DataType> {
+    match rank {
+        2 => Some(DataType::Int16),
+        3 => Some(DataType::Int32),
+        4 => Some(DataType::Int64),
+        _ => None,
     }
 }
 
@@ -2008,24 +2071,17 @@ fn common_in_subquery_scalar_type(
     right: &DataType,
     ansi_mode: bool,
 ) -> Option<DataType> {
-    match (left, right) {
-        (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64, DataType::Int64)
-        | (DataType::Int64, DataType::Int8 | DataType::Int16 | DataType::Int32) => {
-            Some(DataType::Int64)
+    match (classify_in_scalar(left), classify_in_scalar(right)) {
+        (InScalarClass::Int(a), InScalarClass::Int(b)) => {
+            let max_rank = if a > b { a } else { b };
+            if max_rank > 1 {
+                signed_int_from_rank(max_rank)
+            } else {
+                common_in_subquery_string_temporal_type(left, right, ansi_mode)
+            }
         }
-        (DataType::Int8 | DataType::Int16 | DataType::Int32, DataType::Int32)
-        | (DataType::Int32, DataType::Int8 | DataType::Int16) => Some(DataType::Int32),
-        (DataType::Int8 | DataType::Int16, DataType::Int16) | (DataType::Int16, DataType::Int8) => {
-            Some(DataType::Int16)
-        }
-        (
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-            DataType::Float32,
-        )
-        | (
-            DataType::Float32,
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-        ) => {
+        (InScalarClass::Int(_), InScalarClass::Float32)
+        | (InScalarClass::Float32, InScalarClass::Int(_)) => {
             if ansi_mode {
                 Some(DataType::Float64)
             } else {
@@ -2033,69 +2089,39 @@ fn common_in_subquery_scalar_type(
             }
         }
         (
-            DataType::Float32
-            | DataType::Float64
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Decimal128 { .. },
-            DataType::Float64,
+            InScalarClass::Int(_)
+            | InScalarClass::Float32
+            | InScalarClass::Float64
+            | InScalarClass::Decimal128(..),
+            InScalarClass::Float64,
         )
         | (
-            DataType::Float64,
-            DataType::Float32
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Decimal128 { .. },
+            InScalarClass::Float64,
+            InScalarClass::Int(_) | InScalarClass::Float32 | InScalarClass::Decimal128(..),
         ) => Some(DataType::Float64),
-        (DataType::Decimal128 { .. }, DataType::Float32)
-        | (DataType::Float32, DataType::Decimal128 { .. }) => Some(DataType::Float64),
-        (
-            DataType::Decimal128 {
-                precision: p1,
-                scale: s1,
-            },
-            DataType::Decimal128 {
-                precision: p2,
-                scale: s2,
-            },
-        ) => common_decimal_in_type(*p1, *s1, *p2, *s2),
-        (
-            DataType::Decimal128 {
-                precision: p1,
-                scale: s1,
-            },
-            other,
-        ) => {
-            let p2 = int_decimal_precision(other)?;
-            common_decimal_in_type(*p1, *s1, p2, 0)
+        (InScalarClass::Decimal128(..), InScalarClass::Float32)
+        | (InScalarClass::Float32, InScalarClass::Decimal128(..)) => Some(DataType::Float64),
+        (InScalarClass::Decimal128(p1, s1), InScalarClass::Decimal128(p2, s2)) => {
+            common_decimal_in_type(p1, s1, p2, s2)
         }
-        (
-            other,
-            DataType::Decimal128 {
-                precision: p2,
-                scale: s2,
-            },
-        ) => {
-            let p1 = int_decimal_precision(other)?;
-            common_decimal_in_type(p1, 0, *p2, *s2)
+        (InScalarClass::Decimal128(p1, s1), _) => {
+            let p2 = int_decimal_precision(right)?;
+            common_decimal_in_type(p1, s1, p2, 0)
+        }
+        (_, InScalarClass::Decimal128(p2, s2)) => {
+            let p1 = int_decimal_precision(left)?;
+            common_decimal_in_type(p1, 0, p2, s2)
         }
         _ => common_in_subquery_string_temporal_type(left, right, ansi_mode),
     }
 }
 
 fn is_in_string_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
+    dt.is_string()
 }
 
 fn is_in_date_type(dt: &DataType) -> bool {
-    matches!(dt, DataType::Date32 | DataType::Date64)
+    dt.is_date()
 }
 
 fn common_in_subquery_string_temporal_type(
@@ -2115,28 +2141,25 @@ fn common_in_subquery_string_temporal_type(
     if is_in_date_type(left) && is_in_date_type(right) {
         return Some(DataType::Date32);
     }
-    match left {
-        DataType::Timestamp { unit: u1, zone: z1 } => match right {
-            DataType::Timestamp { unit: u2, zone: z2 } => {
-                let unit = max_in_time_unit(*u1, *u2);
-                let zone = combine_in_timestamp_zones(*z1, *z2);
-                Some(DataType::Timestamp { unit, zone })
-            }
-            DataType::Date32 | DataType::Date64 => {
-                let zone = normalize_in_timestamp_zone(*z1);
-                Some(DataType::Timestamp { unit: *u1, zone })
-            }
-            _ => None,
-        },
-        DataType::Date32 | DataType::Date64 => match right {
-            DataType::Timestamp { unit: u2, zone: z2 } => {
-                let zone = normalize_in_timestamp_zone(*z2);
-                Some(DataType::Timestamp { unit: *u2, zone })
-            }
-            _ => None,
-        },
-        _ => None,
+    if let Some((u1, z1)) = left.as_timestamp() {
+        if let Some((u2, z2)) = right.as_timestamp() {
+            let unit = max_in_time_unit(u1, u2);
+            let zone = combine_in_timestamp_zones(z1, z2);
+            return Some(DataType::Timestamp { unit, zone });
+        }
+        if is_in_date_type(right) {
+            let zone = normalize_in_timestamp_zone(z1);
+            return Some(DataType::Timestamp { unit: u1, zone });
+        }
+        return None;
     }
+    if is_in_date_type(left)
+        && let Some((u2, z2)) = right.as_timestamp()
+    {
+        let zone = normalize_in_timestamp_zone(z2);
+        return Some(DataType::Timestamp { unit: u2, zone });
+    }
+    None
 }
 
 fn normalize_in_timestamp_zone(zone: TimestampZone) -> TimestampZone {
@@ -2247,69 +2270,72 @@ fn agg_exprs_equal(graph: &PlanGraph, left: ExpressionId, right: ExpressionId) -
         let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
             return false;
         };
-        match (&a.kind, &b.kind) {
-            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
-                if ca != cb {
-                    return false;
-                }
-            }
-            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
-                if la.data_type != lb.data_type {
-                    return false;
-                }
-                match (la.value, lb.value) {
-                    (None, None) => {}
-                    (Some(va), Some(vb)) => {
-                        if graph.value(va) != graph.value(vb) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
-                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
-                    return false;
-                }
-                stack.push((ca.expression, cb.expression));
-            }
-            (
-                ExpressionKind::Unary {
-                    operator: oa,
-                    expression: ea,
-                },
-                ExpressionKind::Unary {
-                    operator: ob,
-                    expression: eb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ea, *eb));
-            }
-            (
-                ExpressionKind::Binary {
-                    operator: oa,
-                    left: la,
-                    right: ra,
-                },
-                ExpressionKind::Binary {
-                    operator: ob,
-                    left: lb,
-                    right: rb,
-                },
-            ) => {
-                if oa != ob {
-                    return false;
-                }
-                stack.push((*ra, *rb));
-                stack.push((*la, *lb));
-            }
-            _ => return false,
+        if !step_agg_exprs_equal(graph, &a.kind, &b.kind, &mut stack) {
+            return false;
         }
     }
     true
+}
+
+fn step_agg_exprs_equal(
+    graph: &PlanGraph,
+    a: &ExpressionKind,
+    b: &ExpressionKind,
+    stack: &mut Vec<(ExpressionId, ExpressionId)>,
+) -> bool {
+    match a {
+        ExpressionKind::Column(ca) => {
+            let Some(cb) = b.as_column() else {
+                return false;
+            };
+            ca == cb
+        }
+        ExpressionKind::Literal(la) => {
+            let Some(lb) = b.as_literal() else {
+                return false;
+            };
+            la.data_type == lb.data_type && literal_values_equal(graph, la.value, lb.value)
+        }
+        ExpressionKind::Cast(ca) => {
+            let Some(cb) = b.as_cast() else {
+                return false;
+            };
+            if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
+                return false;
+            }
+            stack.push((ca.expression, cb.expression));
+            true
+        }
+        ExpressionKind::Unary {
+            operator: oa,
+            expression: ea,
+        } => {
+            let Some((ob, eb)) = b.as_unary() else {
+                return false;
+            };
+            if *oa != ob {
+                return false;
+            }
+            stack.push((*ea, eb));
+            true
+        }
+        ExpressionKind::Binary {
+            operator: oa,
+            left: la,
+            right: ra,
+        } => {
+            let Some((ob, lb, rb)) = b.as_binary() else {
+                return false;
+            };
+            if *oa != ob {
+                return false;
+            }
+            stack.push((*ra, rb));
+            stack.push((*la, lb));
+            true
+        }
+        _ => false,
+    }
 }
 
 fn agg_grouping_contains_expr(
@@ -4827,42 +4853,36 @@ fn try_lower_one_row_lateral_join(
         origin,
     )?;
     if matches!(kind, JoinKind::LeftOuter) {
-        let mut proj_items = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
-        let mut out_attrs = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
-        append_passthrough_select_items(
+        return lower_one_row_lateral_left_outer(
             graph,
-            left_schema.attributes.as_slice(),
-            origin,
-            &mut proj_items,
-            &mut out_attrs,
-        )?;
-        let right_items = convert_one_row_select_items(
-            graph,
-            raw_items.as_slice(),
+            left,
             left_schema,
+            raw_items.as_slice(),
+            &right_schema,
             combined_pred,
             origin,
-        )?;
-        for item in right_items {
-            proj_items.push(item);
-        }
-        let mut i = 0usize;
-        while i < right_schema.attributes.len() {
-            let mut attr = right_schema.attributes[i].clone();
-            attr.field.nullable = true;
-            out_attrs.push(attr);
-            i += 1;
-        }
-        let rel = graph.add_relation_detached(Relation {
-            kind: RelationKind::Project(Project {
-                input: left,
-                items: proj_items,
-            }),
-            schema: Deferred::Ready(RelationSchema::new(out_attrs)),
-            origin,
-        })?;
-        return Ok(Some(rel));
+        );
     }
+    lower_one_row_lateral_inner(
+        graph,
+        left,
+        left_schema,
+        raw_items.as_slice(),
+        &right_schema,
+        combined_pred,
+        origin,
+    )
+}
+
+fn lower_one_row_lateral_left_outer(
+    graph: &mut PlanGraph,
+    left: RelationId,
+    left_schema: &RelationSchema,
+    raw_items: &[SelectItem],
+    right_schema: &RelationSchema,
+    combined_pred: Option<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<Option<RelationId>> {
     let mut proj_items = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
     let mut out_attrs = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
     append_passthrough_select_items(
@@ -4873,7 +4893,47 @@ fn try_lower_one_row_lateral_join(
         &mut out_attrs,
     )?;
     let right_items =
-        convert_one_row_select_items(graph, raw_items.as_slice(), left_schema, None, origin)?;
+        convert_one_row_select_items(graph, raw_items, left_schema, combined_pred, origin)?;
+    for item in right_items {
+        proj_items.push(item);
+    }
+    let mut i = 0usize;
+    while i < right_schema.attributes.len() {
+        let mut attr = right_schema.attributes[i].clone();
+        attr.field.nullable = true;
+        out_attrs.push(attr);
+        i += 1;
+    }
+    let rel = graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project {
+            input: left,
+            items: proj_items,
+        }),
+        schema: Deferred::Ready(RelationSchema::new(out_attrs)),
+        origin,
+    })?;
+    Ok(Some(rel))
+}
+
+fn lower_one_row_lateral_inner(
+    graph: &mut PlanGraph,
+    left: RelationId,
+    left_schema: &RelationSchema,
+    raw_items: &[SelectItem],
+    right_schema: &RelationSchema,
+    combined_pred: Option<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<Option<RelationId>> {
+    let mut proj_items = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
+    let mut out_attrs = Vec::with_capacity(left_schema.attributes.len() + raw_items.len());
+    append_passthrough_select_items(
+        graph,
+        left_schema.attributes.as_slice(),
+        origin,
+        &mut proj_items,
+        &mut out_attrs,
+    )?;
+    let right_items = convert_one_row_select_items(graph, raw_items, left_schema, None, origin)?;
     for item in right_items {
         proj_items.push(item);
     }
@@ -5395,20 +5455,23 @@ fn step_rel_equiv(
     let Some(rb) = graph.relation(b) else {
         return false;
     };
-    match (&ra.kind, &rb.kind) {
-        (RelationKind::SubqueryAlias(sa), RelationKind::SubqueryAlias(sb)) => {
+    if let Some(sa) = ra.kind.as_subquery_alias() {
+        if let Some(sb) = rb.kind.as_subquery_alias() {
             stack.push(EquivTask::Rel(sa.input, sb.input));
-            true
-        }
-        (RelationKind::SubqueryAlias(sa), _) => {
+        } else {
             stack.push(EquivTask::Rel(sa.input, b));
-            true
         }
-        (_, RelationKind::SubqueryAlias(sb)) => {
-            stack.push(EquivTask::Rel(a, sb.input));
-            true
-        }
-        (RelationKind::Distinct(da), RelationKind::Distinct(db)) => {
+        return true;
+    }
+    if let Some(sb) = rb.kind.as_subquery_alias() {
+        stack.push(EquivTask::Rel(a, sb.input));
+        return true;
+    }
+    match &ra.kind {
+        RelationKind::Distinct(da) => {
+            let Some(db) = rb.kind.as_distinct() else {
+                return false;
+            };
             stack.push(EquivTask::Rel(da.input, db.input));
             match (&da.on_exprs, &db.on_exprs) {
                 (None, None) => true,
@@ -5418,7 +5481,10 @@ fn step_rel_equiv(
                 _ => false,
             }
         }
-        (RelationKind::Aggregate(aa), RelationKind::Aggregate(ab)) => {
+        RelationKind::Aggregate(aa) => {
+            let Some(ab) = rb.kind.as_aggregate() else {
+                return false;
+            };
             if aa.with_grouping_expressions != ab.with_grouping_expressions
                 || aa.having.is_some()
                 || ab.having.is_some()
@@ -5434,20 +5500,37 @@ fn step_rel_equiv(
                     stack,
                 )
         }
-        (RelationKind::Values(va), RelationKind::Values(vb)) => {
+        RelationKind::Values(va) => {
+            let Some(vb) = rb.kind.as_values() else {
+                return false;
+            };
             push_values_row_pairs(va.rows.as_slice(), vb.rows.as_slice(), stack)
         }
-        (RelationKind::Scan(sa), RelationKind::Scan(sb)) => sa.source == sb.source,
-        (RelationKind::Filter(fa), RelationKind::Filter(fb)) => {
+        RelationKind::Scan(sa) => {
+            let Some(sb) = rb.kind.as_scan() else {
+                return false;
+            };
+            sa.source == sb.source
+        }
+        RelationKind::Filter(fa) => {
+            let Some(fb) = rb.kind.as_filter() else {
+                return false;
+            };
             stack.push(EquivTask::Rel(fa.input, fb.input));
             stack.push(EquivTask::Expr(fa.predicate, fb.predicate, true));
             true
         }
-        (RelationKind::Project(pa), RelationKind::Project(pb)) => {
+        RelationKind::Project(pa) => {
+            let Some(pb) = rb.kind.as_project() else {
+                return false;
+            };
             stack.push(EquivTask::Rel(pa.input, pb.input));
             push_select_item_pairs(pa.items.as_slice(), pb.items.as_slice(), stack)
         }
-        (RelationKind::Join(ja), RelationKind::Join(jb)) => {
+        RelationKind::Join(ja) => {
+            let Some(jb) = rb.kind.as_join() else {
+                return false;
+            };
             if ja.kind != jb.kind {
                 return false;
             }
@@ -5455,7 +5538,10 @@ fn step_rel_equiv(
             stack.push(EquivTask::Rel(ja.right, jb.right));
             push_join_cond_pairs(&ja.condition, &jb.condition, stack)
         }
-        (RelationKind::Empty(ea), RelationKind::Empty(eb)) => {
+        RelationKind::Empty(ea) => {
+            let Some(eb) = rb.kind.as_empty() else {
+                return false;
+            };
             ea.produce_one_row == eb.produce_one_row
         }
         _ => false,
@@ -5480,18 +5566,23 @@ fn step_expr_equiv(
     let Some(eb) = graph.expression(b) else {
         return false;
     };
-    match (&ea.kind, &eb.kind) {
-        (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
+    match &ea.kind {
+        ExpressionKind::Literal(la) => {
+            let Some(lb) = eb.kind.as_literal() else {
+                return false;
+            };
             la.data_type == lb.data_type && literal_values_equal(graph, la.value, lb.value)
         }
-        (
-            ExpressionKind::OuterReference { attribute: aa },
-            ExpressionKind::OuterReference { attribute: ab },
-        ) => aa.0 == ab.0,
-        (
-            ExpressionKind::Column(ColumnReference::Resolved(aa)),
-            ExpressionKind::Column(ColumnReference::Resolved(ab)),
-        ) => {
+        ExpressionKind::OuterReference { attribute: aa } => {
+            let Some(ab) = eb.kind.as_outer_reference() else {
+                return false;
+            };
+            aa.0 == ab.0
+        }
+        ExpressionKind::Column(ColumnReference::Resolved(aa)) => {
+            let Some(ColumnReference::Resolved(ab)) = eb.kind.as_column() else {
+                return false;
+            };
             if !inside_subquery {
                 aa.0 == ab.0
             } else {
@@ -5503,44 +5594,40 @@ fn step_expr_equiv(
                 }
             }
         }
-        (
-            ExpressionKind::Unary {
-                operator: oa,
-                expression: xa,
-            },
-            ExpressionKind::Unary {
-                operator: ob,
-                expression: xb,
-            },
-        ) => {
-            if *oa == *ob {
-                stack.push(EquivTask::Expr(*xa, *xb, inside_subquery));
+        ExpressionKind::Unary {
+            operator: oa,
+            expression: xa,
+        } => {
+            let Some((ob, xb)) = eb.kind.as_unary() else {
+                return false;
+            };
+            if *oa == ob {
+                stack.push(EquivTask::Expr(*xa, xb, inside_subquery));
                 true
             } else {
                 false
             }
         }
-        (
-            ExpressionKind::Binary {
-                operator: oa,
-                left: la,
-                right: ra,
-            },
-            ExpressionKind::Binary {
-                operator: ob,
-                left: lb,
-                right: rb,
-            },
-        ) => {
-            if *oa == *ob {
-                stack.push(EquivTask::Expr(*la, *lb, inside_subquery));
-                stack.push(EquivTask::Expr(*ra, *rb, inside_subquery));
+        ExpressionKind::Binary {
+            operator: oa,
+            left: la,
+            right: ra,
+        } => {
+            let Some((ob, lb, rb)) = eb.kind.as_binary() else {
+                return false;
+            };
+            if *oa == ob {
+                stack.push(EquivTask::Expr(*la, lb, inside_subquery));
+                stack.push(EquivTask::Expr(*ra, rb, inside_subquery));
                 true
             } else {
                 false
             }
         }
-        (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
+        ExpressionKind::Cast(ca) => {
+            let Some(cb) = eb.kind.as_cast() else {
+                return false;
+            };
             if ca.target_type == cb.target_type && ca.is_try == cb.is_try {
                 stack.push(EquivTask::Expr(
                     ca.expression,
@@ -5552,24 +5639,24 @@ fn step_expr_equiv(
                 false
             }
         }
-        (
-            ExpressionKind::InSubquery {
-                expression: la,
-                subquery: sa,
-                negated: na,
-            },
-            ExpressionKind::InSubquery {
-                expression: lb,
-                subquery: sb,
-                negated: nb,
-            },
-        ) if *na == *nb
-            && subquery_has_only_outer_only_corr_filters(graph, *sa)
-            && subquery_has_only_outer_only_corr_filters(graph, *sb) =>
-        {
-            stack.push(EquivTask::Expr(*la, *lb, inside_subquery));
-            stack.push(EquivTask::Rel(*sa, *sb));
-            true
+        ExpressionKind::InSubquery {
+            expression: la,
+            subquery: sa,
+            negated: na,
+        } => {
+            let Some((lb, sb, nb)) = eb.kind.as_in_subquery() else {
+                return false;
+            };
+            if *na == nb
+                && subquery_has_only_outer_only_corr_filters(graph, *sa)
+                && subquery_has_only_outer_only_corr_filters(graph, sb)
+            {
+                stack.push(EquivTask::Expr(*la, lb, inside_subquery));
+                stack.push(EquivTask::Rel(*sa, sb));
+                true
+            } else {
+                false
+            }
         }
         _ => false,
     }
@@ -6014,6 +6101,60 @@ fn push_not_into_in_subquery_expr(
     push_not_in_recursive(graph, root, boolean_type, and_name, origin, 0)
 }
 
+enum PushNotExprKind {
+    UnaryNot(ExpressionId),
+    Binary(BinaryOperator, ExpressionId, ExpressionId),
+    Other,
+}
+
+fn classify_push_not_expr(kind: &ExpressionKind) -> PushNotExprKind {
+    match kind {
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            expression,
+        } => PushNotExprKind::UnaryNot(*expression),
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => PushNotExprKind::Binary(*operator, *left, *right),
+        _ => PushNotExprKind::Other,
+    }
+}
+
+enum PushNotInnerKind {
+    InSubquery(ExpressionId, RelationId, bool),
+    DoubleNot(ExpressionId),
+    DeMorganOr(ExpressionId, ExpressionId),
+    DeMorganAnd(ExpressionId, ExpressionId),
+    Other,
+}
+
+fn classify_push_not_inner(kind: &ExpressionKind) -> PushNotInnerKind {
+    match kind {
+        ExpressionKind::InSubquery {
+            expression,
+            subquery,
+            negated,
+        } => PushNotInnerKind::InSubquery(*expression, *subquery, *negated),
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            expression,
+        } => PushNotInnerKind::DoubleNot(*expression),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Or,
+            left,
+            right,
+        } => PushNotInnerKind::DeMorganOr(*left, *right),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::And,
+            left,
+            right,
+        } => PushNotInnerKind::DeMorganAnd(*left, *right),
+        _ => PushNotInnerKind::Other,
+    }
+}
+
 fn push_not_in_recursive(
     graph: &mut PlanGraph,
     id: ExpressionId,
@@ -6026,118 +6167,19 @@ fn push_not_in_recursive(
         return Ok(id);
     }
     let expr = graph.require_expression(id, origin)?.clone();
-    match expr.kind {
-        ExpressionKind::Unary {
-            operator: UnaryOperator::Not,
-            expression: inner_id,
-        } => {
-            let inner_id =
-                push_not_in_recursive(graph, inner_id, boolean_type, and_name, origin, depth + 1)?;
-            let inner = graph.require_expression(inner_id, origin)?.clone();
-            match inner.kind {
-                ExpressionKind::InSubquery {
-                    expression,
-                    subquery,
-                    negated,
-                } => graph.add_expression(Expression {
-                    kind: ExpressionKind::InSubquery {
-                        expression,
-                        subquery,
-                        negated: !negated,
-                    },
-                    field: inner.field,
-                    properties: inner.properties,
-                    origin: inner.origin,
-                }),
-                ExpressionKind::Unary {
-                    operator: UnaryOperator::Not,
-                    expression: double_inner,
-                } => Ok(double_inner),
-                ExpressionKind::Binary {
-                    operator: BinaryOperator::Or,
-                    left,
-                    right,
-                } => {
-                    let not_l = wrap_optional_not(graph, left, true, boolean_type, origin)?;
-                    let not_r = wrap_optional_not(graph, right, true, boolean_type, origin)?;
-                    let pushed_l = push_not_in_recursive(
-                        graph,
-                        not_l,
-                        boolean_type,
-                        and_name,
-                        origin,
-                        depth + 1,
-                    )?;
-                    let pushed_r = push_not_in_recursive(
-                        graph,
-                        not_r,
-                        boolean_type,
-                        and_name,
-                        origin,
-                        depth + 1,
-                    )?;
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Binary {
-                            operator: BinaryOperator::And,
-                            left: pushed_l,
-                            right: pushed_r,
-                        },
-                        field: Deferred::Ready(Field::new(and_name, boolean_type, true)),
-                        properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                        origin,
-                    })
-                }
-                ExpressionKind::Binary {
-                    operator: BinaryOperator::And,
-                    left,
-                    right,
-                } => {
-                    let not_l = wrap_optional_not(graph, left, true, boolean_type, origin)?;
-                    let not_r = wrap_optional_not(graph, right, true, boolean_type, origin)?;
-                    let pushed_l = push_not_in_recursive(
-                        graph,
-                        not_l,
-                        boolean_type,
-                        and_name,
-                        origin,
-                        depth + 1,
-                    )?;
-                    let pushed_r = push_not_in_recursive(
-                        graph,
-                        not_r,
-                        boolean_type,
-                        and_name,
-                        origin,
-                        depth + 1,
-                    )?;
-                    let or_name = graph.intern_symbol("or")?;
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Binary {
-                            operator: BinaryOperator::Or,
-                            left: pushed_l,
-                            right: pushed_r,
-                        },
-                        field: Deferred::Ready(Field::new(or_name, boolean_type, true)),
-                        properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                        origin,
-                    })
-                }
-                _ => graph.add_expression(Expression {
-                    kind: ExpressionKind::Unary {
-                        operator: UnaryOperator::Not,
-                        expression: inner_id,
-                    },
-                    field: expr.field,
-                    properties: expr.properties,
-                    origin: expr.origin,
-                }),
-            }
-        }
-        ExpressionKind::Binary {
-            operator,
-            left,
-            right,
-        } => {
+    match classify_push_not_expr(&expr.kind) {
+        PushNotExprKind::UnaryNot(inner_id) => push_not_into_unary_not(
+            graph,
+            inner_id,
+            expr.field,
+            expr.properties,
+            expr.origin,
+            boolean_type,
+            and_name,
+            origin,
+            depth,
+        ),
+        PushNotExprKind::Binary(operator, left, right) => {
             let nl = push_not_in_recursive(graph, left, boolean_type, and_name, origin, depth + 1)?;
             let nr =
                 push_not_in_recursive(graph, right, boolean_type, and_name, origin, depth + 1)?;
@@ -6156,8 +6198,102 @@ fn push_not_in_recursive(
                 })
             }
         }
-        _ => Ok(id),
+        PushNotExprKind::Other => Ok(id),
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn push_not_into_unary_not(
+    graph: &mut PlanGraph,
+    inner_id: ExpressionId,
+    outer_field: Deferred<Field>,
+    outer_properties: Deferred<ExpressionProperties>,
+    outer_origin: Origin,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+    depth: usize,
+) -> PlanResult<ExpressionId> {
+    let inner_id =
+        push_not_in_recursive(graph, inner_id, boolean_type, and_name, origin, depth + 1)?;
+    let inner = graph.require_expression(inner_id, origin)?.clone();
+    match classify_push_not_inner(&inner.kind) {
+        PushNotInnerKind::InSubquery(expression, subquery, negated) => {
+            graph.add_expression(Expression {
+                kind: ExpressionKind::InSubquery {
+                    expression,
+                    subquery,
+                    negated: !negated,
+                },
+                field: inner.field,
+                properties: inner.properties,
+                origin: inner.origin,
+            })
+        }
+        PushNotInnerKind::DoubleNot(double_inner) => Ok(double_inner),
+        PushNotInnerKind::DeMorganOr(left, right) => push_not_demorgan(
+            graph,
+            left,
+            right,
+            BinaryOperator::And,
+            and_name,
+            boolean_type,
+            and_name,
+            origin,
+            depth,
+        ),
+        PushNotInnerKind::DeMorganAnd(left, right) => {
+            let or_name = graph.intern_symbol("or")?;
+            push_not_demorgan(
+                graph,
+                left,
+                right,
+                BinaryOperator::Or,
+                or_name,
+                boolean_type,
+                and_name,
+                origin,
+                depth,
+            )
+        }
+        PushNotInnerKind::Other => graph.add_expression(Expression {
+            kind: ExpressionKind::Unary {
+                operator: UnaryOperator::Not,
+                expression: inner_id,
+            },
+            field: outer_field,
+            properties: outer_properties,
+            origin: outer_origin,
+        }),
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn push_not_demorgan(
+    graph: &mut PlanGraph,
+    left: ExpressionId,
+    right: ExpressionId,
+    new_operator: BinaryOperator,
+    field_name: SymbolId,
+    boolean_type: DataTypeId,
+    and_name: SymbolId,
+    origin: Origin,
+    depth: usize,
+) -> PlanResult<ExpressionId> {
+    let not_l = wrap_optional_not(graph, left, true, boolean_type, origin)?;
+    let not_r = wrap_optional_not(graph, right, true, boolean_type, origin)?;
+    let pushed_l = push_not_in_recursive(graph, not_l, boolean_type, and_name, origin, depth + 1)?;
+    let pushed_r = push_not_in_recursive(graph, not_r, boolean_type, and_name, origin, depth + 1)?;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: new_operator,
+            left: pushed_l,
+            right: pushed_r,
+        },
+        field: Deferred::Ready(Field::new(field_name, boolean_type, true)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin,
+    })
 }
 
 fn grouping_set_has_empty_and_non_empty(
@@ -6582,155 +6718,19 @@ fn rebuild_empty_gs_wrappers(
     let mut handled_empty_gs = false;
     while let Some(wrapper) = wrappers.pop() {
         let (next_rel, next_schema) = match wrapper {
-            OuterFilterWrapper::Aggregate(mut agg, mut agg_schema, w_origin) => {
-                agg.grouping =
-                    refresh_expr_list_nullability(graph, agg.grouping.as_slice(), &current_schema)?;
-                agg.aggregates = refresh_expr_list_nullability(
+            OuterFilterWrapper::Aggregate(agg, agg_schema, w_origin) => {
+                rebuild_empty_gs_aggregate_wrapper(
                     graph,
-                    agg.aggregates.as_slice(),
+                    agg,
+                    agg_schema,
+                    w_origin,
+                    rebuilt,
                     &current_schema,
-                )?;
-                let (has_empty, any_non_empty, gs_width) =
-                    grouping_set_has_empty_and_non_empty(graph, agg.grouping.as_slice());
-                if !handled_empty_gs && has_empty && gs_width <= 62 {
-                    handled_empty_gs = true;
-                    let present_col = graph.add_expression(Expression {
-                        kind: ExpressionKind::Column(ColumnReference::Resolved(present_attr.id)),
-                        field: Deferred::Ready(Field::new(
-                            present_attr.field.name,
-                            present_attr.field.data_type,
-                            true,
-                        )),
-                        properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                        origin: w_origin,
-                    })?;
-                    agg.aggregates = rewrite_count_star_to_present_col(
-                        graph,
-                        agg.aggregates,
-                        present_col,
-                        w_origin,
-                    )?;
-                    let filter_attrs = if any_non_empty && gs_width > 0 {
-                        let (cnt_expr, cnt_attr, gid_expr, gid_attr) =
-                            build_present_count_and_gid_exprs(graph, present_col, w_origin)?;
-                        agg.aggregates.push(cnt_expr);
-                        agg.aggregate_aliases.push(Some(cnt_attr.field.name));
-                        agg_schema.attributes.push(cnt_attr.clone());
-                        agg.aggregates.push(gid_expr);
-                        agg.aggregate_aliases.push(Some(gid_attr.field.name));
-                        agg_schema.attributes.push(gid_attr.clone());
-                        Some((cnt_attr, gid_attr))
-                    } else {
-                        None
-                    };
-                    let (agg_rel, out_schema) = rebuild_agg_wrapper_with_corr(
-                        graph,
-                        agg,
-                        agg_schema,
-                        rebuilt,
-                        &current_schema,
-                        domain_attr_ids,
-                        w_origin,
-                    )?;
-                    if let Some((cnt_attr, gid_attr)) = filter_attrs {
-                        let int64_type = graph.add_data_type(DataType::Int64)?;
-                        let zero_val = graph.add_value(Value::Int64(0))?;
-                        let zero_lit = graph.add_expression(Expression {
-                            kind: ExpressionKind::Literal(TypedValue {
-                                data_type: int64_type,
-                                value: Some(zero_val),
-                            }),
-                            field: Deferred::Ready(Field::new(
-                                cnt_attr.field.name,
-                                int64_type,
-                                false,
-                            )),
-                            properties: Deferred::Ready(ExpressionProperties::constant_total()),
-                            origin: w_origin,
-                        })?;
-                        let cnt_ref = graph.add_expression(Expression {
-                            kind: ExpressionKind::Column(ColumnReference::Resolved(cnt_attr.id)),
-                            field: Deferred::Ready(cnt_attr.field.clone()),
-                            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                            origin: w_origin,
-                        })?;
-                        let gt_name = graph.intern_symbol("gt")?;
-                        let has_rows = graph.add_expression(Expression {
-                            kind: ExpressionKind::Binary {
-                                operator: BinaryOperator::GreaterThan,
-                                left: cnt_ref,
-                                right: zero_lit,
-                            },
-                            field: Deferred::Ready(Field::new(gt_name, boolean_type, false)),
-                            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                            origin: w_origin,
-                        })?;
-                        let full_mask = (1i64 << gs_width) - 1;
-                        let mask_val = graph.add_value(Value::Int64(full_mask))?;
-                        let mask_lit = graph.add_expression(Expression {
-                            kind: ExpressionKind::Literal(TypedValue {
-                                data_type: int64_type,
-                                value: Some(mask_val),
-                            }),
-                            field: Deferred::Ready(Field::new(
-                                gid_attr.field.name,
-                                int64_type,
-                                false,
-                            )),
-                            properties: Deferred::Ready(ExpressionProperties::constant_total()),
-                            origin: w_origin,
-                        })?;
-                        let gid_ref = graph.add_expression(Expression {
-                            kind: ExpressionKind::Column(ColumnReference::Resolved(gid_attr.id)),
-                            field: Deferred::Ready(gid_attr.field.clone()),
-                            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                            origin: w_origin,
-                        })?;
-                        let eq_name = graph.intern_symbol("eq")?;
-                        let is_empty_set = graph.add_expression(Expression {
-                            kind: ExpressionKind::Binary {
-                                operator: BinaryOperator::Equal,
-                                left: gid_ref,
-                                right: mask_lit,
-                            },
-                            field: Deferred::Ready(Field::new(eq_name, boolean_type, false)),
-                            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                            origin: w_origin,
-                        })?;
-                        let or_name = graph.intern_symbol("or")?;
-                        let keep_pred = graph.add_expression(Expression {
-                            kind: ExpressionKind::Binary {
-                                operator: BinaryOperator::Or,
-                                left: has_rows,
-                                right: is_empty_set,
-                            },
-                            field: Deferred::Ready(Field::new(or_name, boolean_type, false)),
-                            properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                            origin: w_origin,
-                        })?;
-                        let filtered = graph.add_relation_detached(Relation {
-                            kind: RelationKind::Filter(Filter {
-                                input: agg_rel,
-                                predicate: keep_pred,
-                            }),
-                            schema: Deferred::Ready(out_schema.clone()),
-                            origin: w_origin,
-                        })?;
-                        (filtered, out_schema)
-                    } else {
-                        (agg_rel, out_schema)
-                    }
-                } else {
-                    rebuild_agg_wrapper_with_corr(
-                        graph,
-                        agg,
-                        agg_schema,
-                        rebuilt,
-                        &current_schema,
-                        domain_attr_ids,
-                        w_origin,
-                    )?
-                }
+                    domain_attr_ids,
+                    present_attr,
+                    boolean_type,
+                    &mut handled_empty_gs,
+                )?
             }
             other => {
                 // Delegate any remaining non-empty-GS wrapper to single-step rebuild.
@@ -6751,6 +6751,174 @@ fn rebuild_empty_gs_wrappers(
         current_schema = next_schema;
     }
     Ok(rebuilt)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn rebuild_empty_gs_aggregate_wrapper(
+    graph: &mut PlanGraph,
+    mut agg: Aggregate,
+    mut agg_schema: RelationSchema,
+    w_origin: Origin,
+    rebuilt: RelationId,
+    current_schema: &RelationSchema,
+    domain_attr_ids: &[AttributeId],
+    present_attr: &Attribute,
+    boolean_type: DataTypeId,
+    handled_empty_gs: &mut bool,
+) -> PlanResult<(RelationId, RelationSchema)> {
+    agg.grouping = refresh_expr_list_nullability(graph, agg.grouping.as_slice(), current_schema)?;
+    agg.aggregates =
+        refresh_expr_list_nullability(graph, agg.aggregates.as_slice(), current_schema)?;
+    let (has_empty, any_non_empty, gs_width) =
+        grouping_set_has_empty_and_non_empty(graph, agg.grouping.as_slice());
+    if *handled_empty_gs || !has_empty || gs_width > 62 {
+        return rebuild_agg_wrapper_with_corr(
+            graph,
+            agg,
+            agg_schema,
+            rebuilt,
+            current_schema,
+            domain_attr_ids,
+            w_origin,
+        );
+    }
+    *handled_empty_gs = true;
+    let present_col = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(present_attr.id)),
+        field: Deferred::Ready(Field::new(
+            present_attr.field.name,
+            present_attr.field.data_type,
+            true,
+        )),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: w_origin,
+    })?;
+    agg.aggregates =
+        rewrite_count_star_to_present_col(graph, agg.aggregates, present_col, w_origin)?;
+    let filter_attrs = if any_non_empty && gs_width > 0 {
+        let (cnt_expr, cnt_attr, gid_expr, gid_attr) =
+            build_present_count_and_gid_exprs(graph, present_col, w_origin)?;
+        agg.aggregates.push(cnt_expr);
+        agg.aggregate_aliases.push(Some(cnt_attr.field.name));
+        agg_schema.attributes.push(cnt_attr.clone());
+        agg.aggregates.push(gid_expr);
+        agg.aggregate_aliases.push(Some(gid_attr.field.name));
+        agg_schema.attributes.push(gid_attr.clone());
+        Some((cnt_attr, gid_attr))
+    } else {
+        None
+    };
+    let (agg_rel, out_schema) = rebuild_agg_wrapper_with_corr(
+        graph,
+        agg,
+        agg_schema,
+        rebuilt,
+        current_schema,
+        domain_attr_ids,
+        w_origin,
+    )?;
+    if let Some((cnt_attr, gid_attr)) = filter_attrs {
+        let filtered = filter_empty_gs_rows(
+            graph,
+            agg_rel,
+            &out_schema,
+            &cnt_attr,
+            &gid_attr,
+            gs_width,
+            boolean_type,
+            w_origin,
+        )?;
+        Ok((filtered, out_schema))
+    } else {
+        Ok((agg_rel, out_schema))
+    }
+}
+
+fn filter_empty_gs_rows(
+    graph: &mut PlanGraph,
+    agg_rel: RelationId,
+    out_schema: &RelationSchema,
+    cnt_attr: &Attribute,
+    gid_attr: &Attribute,
+    gs_width: usize,
+    boolean_type: DataTypeId,
+    w_origin: Origin,
+) -> PlanResult<RelationId> {
+    let int64_type = graph.add_data_type(DataType::Int64)?;
+    let zero_val = graph.add_value(Value::Int64(0))?;
+    let zero_lit = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: int64_type,
+            value: Some(zero_val),
+        }),
+        field: Deferred::Ready(Field::new(cnt_attr.field.name, int64_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        origin: w_origin,
+    })?;
+    let cnt_ref = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(cnt_attr.id)),
+        field: Deferred::Ready(cnt_attr.field.clone()),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: w_origin,
+    })?;
+    let gt_name = graph.intern_symbol("gt")?;
+    let has_rows = graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::GreaterThan,
+            left: cnt_ref,
+            right: zero_lit,
+        },
+        field: Deferred::Ready(Field::new(gt_name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: w_origin,
+    })?;
+    let full_mask = (1i64 << gs_width) - 1;
+    let mask_val = graph.add_value(Value::Int64(full_mask))?;
+    let mask_lit = graph.add_expression(Expression {
+        kind: ExpressionKind::Literal(TypedValue {
+            data_type: int64_type,
+            value: Some(mask_val),
+        }),
+        field: Deferred::Ready(Field::new(gid_attr.field.name, int64_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::constant_total()),
+        origin: w_origin,
+    })?;
+    let gid_ref = graph.add_expression(Expression {
+        kind: ExpressionKind::Column(ColumnReference::Resolved(gid_attr.id)),
+        field: Deferred::Ready(gid_attr.field.clone()),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: w_origin,
+    })?;
+    let eq_name = graph.intern_symbol("eq")?;
+    let is_empty_set = graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::Equal,
+            left: gid_ref,
+            right: mask_lit,
+        },
+        field: Deferred::Ready(Field::new(eq_name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: w_origin,
+    })?;
+    let or_name = graph.intern_symbol("or")?;
+    let keep_pred = graph.add_expression(Expression {
+        kind: ExpressionKind::Binary {
+            operator: BinaryOperator::Or,
+            left: has_rows,
+            right: is_empty_set,
+        },
+        field: Deferred::Ready(Field::new(or_name, boolean_type, false)),
+        properties: Deferred::Ready(ExpressionProperties::pure_total()),
+        origin: w_origin,
+    })?;
+    graph.add_relation_detached(Relation {
+        kind: RelationKind::Filter(Filter {
+            input: agg_rel,
+            predicate: keep_pred,
+        }),
+        schema: Deferred::Ready(out_schema.clone()),
+        origin: w_origin,
+    })
 }
 
 type DomainProjectionSpec = (
@@ -7045,14 +7213,33 @@ fn try_lower_empty_grouping_set_scalar_subquery(
         &seeded.present_attr,
         boolean_type,
     )?;
-    let rebuilt_schema = graph.require_relation_schema(rebuilt, origin)?.clone();
-
-    let final_equi = build_null_safe_domain_join_keys(
+    finish_empty_gs_scalar_join(
         graph,
+        current_left,
+        left_schema,
+        rebuilt,
         outer_attrs.as_slice(),
         seeded.domain_attrs.as_slice(),
+        first_attr,
+        orig_nullable,
         origin,
-    )?;
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn finish_empty_gs_scalar_join(
+    graph: &mut PlanGraph,
+    current_left: RelationId,
+    left_schema: &RelationSchema,
+    rebuilt: RelationId,
+    outer_attrs: &[Attribute],
+    domain_attrs: &[Attribute],
+    first_attr: Attribute,
+    orig_nullable: bool,
+    origin: Origin,
+) -> PlanResult<Option<(RelationId, ExpressionId)>> {
+    let rebuilt_schema = graph.require_relation_schema(rebuilt, origin)?.clone();
+    let final_equi = build_null_safe_domain_join_keys(graph, outer_attrs, domain_attrs, origin)?;
     let out_schema = build_join_schema(JoinKind::LeftOuter, left_schema, &rebuilt_schema);
     let joined = graph.add_relation_detached(Relation {
         kind: RelationKind::Join(Join {

@@ -3,7 +3,8 @@
 use crate::graph::Origin;
 
 /// Pure, closed error type shared by the core, analyzer, optimizer, engine, and function contracts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum PlanError {
     InvalidStorage { origin: Origin },
     InvalidIndex { origin: Origin },

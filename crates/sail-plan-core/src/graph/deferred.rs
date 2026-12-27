@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// A decision attached to an operator or expression that starts pending and becomes ready.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum Deferred<T, U = ()> {
     Pending(U),
     Ready(T),

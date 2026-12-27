@@ -9,8 +9,14 @@ public import Aeneas
 public import CoreModels
 public import PlanEngine.Extraction.Types
 public import PlanCore.Extraction
-public import PlanAnalyzer.Extraction
-public import PlanOptimizer.Extraction
+public import PlanAnalyzerImports.Extraction
+public import PlanAnalyzerScopes.Extraction
+public import PlanAnalyzerDesugar.Extraction
+public import PlanAnalyzerColumns.Extraction
+public import PlanAnalyzerTypes.Extraction
+public import PlanOptimizerLogical.Extraction
+public import PlanOptimizerSubqueries.Extraction
+public import PlanOptimizerPhysical.Extraction
 @[expose] public section
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc

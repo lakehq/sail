@@ -20,7 +20,7 @@ use crate::analysis::source::{
 };
 
 /// Pending function call awaiting invocation capability discovery before desugaring.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct PendingFunctionDiscoveryItem {
     pub expression: ExpressionId,
     pub site: SiteId,
@@ -29,7 +29,7 @@ pub struct PendingFunctionDiscoveryItem {
 }
 
 /// Discovered invocation capabilities paired with the call site expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct DiscoveredFunctionEntry {
     pub expression: ExpressionId,
     pub site: SiteId,
@@ -123,7 +123,7 @@ fn import_one_discovered_function(
 }
 
 /// Pending function call collected for external contract binding in `sail-plan-function`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct PendingFunctionItem {
     pub expression: ExpressionId,
     pub site: SiteId,
@@ -136,7 +136,8 @@ pub struct PendingFunctionItem {
 }
 
 /// Self-contained portable function binding result returned by the service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExternalFunctionBinding {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
@@ -155,7 +156,7 @@ pub struct ExternalFunctionBinding {
 }
 
 /// One resolved function binding paired with its expression and site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct BoundFunctionEntry {
     pub expression: ExpressionId,
     pub site: SiteId,

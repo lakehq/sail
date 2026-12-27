@@ -14,21 +14,23 @@ use crate::graph::relation::{
 use crate::graph::{PlanGraph, PlanRoot};
 
 /// Root selection for `PlanGraph::extract_fragment`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum FragmentRoot {
     Result,
     Producer(RelationId),
 }
 
 /// Dependency linking one fragment input leaf to an upstream exchange producer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExchangeDependency {
     pub producer: RelationId,
     pub mode: ExchangeInputMode,
 }
 
 /// Typed input leaf contract for a `PlanFragment`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct FragmentInput {
     pub id: FragmentInputId,
     pub schema: RelationSchema,
@@ -36,7 +38,7 @@ pub struct FragmentInput {
 }
 
 /// Output contract for a `PlanFragment`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum FragmentOutputContract {
     Result,
     Exchange {
@@ -48,7 +50,7 @@ pub enum FragmentOutputContract {
 }
 
 /// Self-contained execution or format fragment extracted from a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct PlanFragment {
     pub inputs: Vec<FragmentInput>,
     pub output: FragmentOutputContract,

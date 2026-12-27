@@ -23,13 +23,26 @@ charon-args = [
   "--exclude={impl core::hash::Hash for sail_plan_core::_}",
   "--exclude={impl core::cmp::Ord for sail_plan_core::_}",
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_core::_}",
+  "--opaque={impl core::cmp::PartialEq<_> for sail_plan_core::graph::data_type::DataType}",
+  "--opaque={impl core::cmp::PartialEq<_> for sail_plan_core::graph::value::Value}",
+  "--opaque={impl core::cmp::PartialEq<_> for sail_plan_core::graph::expression::BinaryOperator}",
+  "--opaque={impl core::cmp::PartialEq<_> for sail_plan_core::graph::expression::UnaryOperator}",
+  "--opaque={impl core::cmp::PartialEq<_> for sail_plan_core::graph::relation::join::JoinKind}",
+  "--opaque={impl core::cmp::PartialEq<_> for sail_plan_core::graph::relation::scan::SourceSyntax}",
 ]
 aeneas-args = ["-emit-json"]
 
-[scenario.plan-analyzer]
+[scenario.plan-analyzer-imports]
 backend = "lean"
 package = "sail-plan-analyzer"
-output-dir = "../../lean/scenarios/plan-analyzer"
+include = [
+  "sail_plan_analyzer::analysis::dml",
+  "sail_plan_analyzer::analysis::helpers",
+  "sail_plan_analyzer::analysis::source",
+  "sail_plan_analyzer::analysis::pivot",
+  "sail_plan_analyzer::analysis::resolve_functions",
+]
+output-dir = "../../lean/scenarios/plan-analyzer-imports"
 charon-args = [
   "--exclude={impl core::fmt::Debug for sail_plan_analyzer::_}",
   "--exclude={impl core::marker::Copy for sail_plan_analyzer::_}",
@@ -40,17 +53,123 @@ charon-args = [
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
 ]
 aeneas-args = [
-  "-sequential",
   "-emit-json",
   "-external-names",
   "../../lean/scenarios/plan-core/translation.json",
   "-extra-includes=PlanCore.Extraction",
 ]
 
-[scenario.plan-optimizer]
+[scenario.plan-analyzer-scopes]
+backend = "lean"
+package = "sail-plan-analyzer"
+include = ["sail_plan_analyzer::analysis::bind_scopes"]
+output-dir = "../../lean/scenarios/plan-analyzer-scopes"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::Copy for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::StructuralPartialEq for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Eq for sail_plan_analyzer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
+  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::helpers::_",
+  "--opaque=sail_plan_analyzer::analysis::source::_",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer-imports/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanAnalyzerImports.Extraction",
+]
+
+[scenario.plan-analyzer-desugar]
+backend = "lean"
+package = "sail-plan-analyzer"
+include = ["sail_plan_analyzer::analysis::desugar"]
+output-dir = "../../lean/scenarios/plan-analyzer-desugar"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::Copy for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::StructuralPartialEq for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Eq for sail_plan_analyzer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
+  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::helpers::_",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer-imports/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanAnalyzerImports.Extraction",
+]
+
+[scenario.plan-analyzer-columns]
+backend = "lean"
+package = "sail-plan-analyzer"
+include = ["sail_plan_analyzer::analysis::resolve_columns"]
+output-dir = "../../lean/scenarios/plan-analyzer-columns"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::Copy for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::StructuralPartialEq for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Eq for sail_plan_analyzer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
+  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::helpers::_",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer-imports/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanAnalyzerImports.Extraction",
+]
+
+[scenario.plan-analyzer-types]
+backend = "lean"
+package = "sail-plan-analyzer"
+include = ["sail_plan_analyzer::analysis::type_check"]
+output-dir = "../../lean/scenarios/plan-analyzer-types"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::Copy for sail_plan_analyzer::_}",
+  "--exclude={impl core::marker::StructuralPartialEq for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Eq for sail_plan_analyzer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_analyzer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_analyzer::_}",
+  "--opaque=sail_plan_analyzer::analysis::dml::_",
+  "--opaque=sail_plan_analyzer::analysis::helpers::_",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer-imports/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanAnalyzerImports.Extraction",
+]
+
+[scenario.plan-optimizer-logical]
 backend = "lean"
 package = "sail-plan-optimizer"
-output-dir = "../../lean/scenarios/plan-optimizer"
+include = [
+  "sail_plan_optimizer::logical::helpers",
+  "sail_plan_optimizer::logical::optimize_projections",
+  "sail_plan_optimizer::logical::push_down_filter",
+  "sail_plan_optimizer::logical::simplify_predicates",
+]
+output-dir = "../../lean/scenarios/plan-optimizer-logical"
 charon-args = [
   "--exclude={impl core::fmt::Debug for sail_plan_optimizer::_}",
   "--exclude={impl core::marker::Copy for sail_plan_optimizer::_}",
@@ -61,11 +180,61 @@ charon-args = [
   "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_optimizer::_}",
 ]
 aeneas-args = [
-  "-sequential",
   "-emit-json",
   "-external-names",
   "../../lean/scenarios/plan-core/translation.json",
   "-extra-includes=PlanCore.Extraction",
+]
+
+[scenario.plan-optimizer-subqueries]
+backend = "lean"
+package = "sail-plan-optimizer"
+include = ["sail_plan_optimizer::logical::rewrite_subqueries"]
+output-dir = "../../lean/scenarios/plan-optimizer-subqueries"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_optimizer::_}",
+  "--exclude={impl core::marker::Copy for sail_plan_optimizer::_}",
+  "--exclude={impl core::marker::StructuralPartialEq for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::Eq for sail_plan_optimizer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_optimizer::_}",
+  "--opaque=sail_plan_optimizer::logical::helpers::_",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-optimizer-logical/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanOptimizerLogical.Extraction",
+]
+
+[scenario.plan-optimizer-physical]
+backend = "lean"
+package = "sail-plan-optimizer"
+include = [
+  "sail_plan_optimizer::physical",
+  "sail_plan_optimizer::statistics",
+]
+output-dir = "../../lean/scenarios/plan-optimizer-physical"
+charon-args = [
+  "--exclude={impl core::fmt::Debug for sail_plan_optimizer::_}",
+  "--exclude={impl core::marker::Copy for sail_plan_optimizer::_}",
+  "--exclude={impl core::marker::StructuralPartialEq for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::Eq for sail_plan_optimizer::_}",
+  "--exclude={impl core::hash::Hash for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::Ord for sail_plan_optimizer::_}",
+  "--exclude={impl core::cmp::PartialOrd<_> for sail_plan_optimizer::_}",
+  "--opaque=sail_plan_optimizer::logical::helpers::_",
+]
+aeneas-args = [
+  "-emit-json",
+  "-external-names",
+  "../../lean/scenarios/plan-core/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-optimizer-logical/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanOptimizerLogical.Extraction",
 ]
 
 [scenario.plan-engine]
@@ -86,8 +255,20 @@ aeneas-args = [
   "-external-names",
   "../../lean/scenarios/plan-core/translation.json",
   "-external-names",
-  "../../lean/scenarios/plan-analyzer/translation.json",
+  "../../lean/scenarios/plan-analyzer-imports/translation.json",
   "-external-names",
-  "../../lean/scenarios/plan-optimizer/translation.json",
-  "-extra-includes=PlanCore.Extraction,PlanAnalyzer.Extraction,PlanOptimizer.Extraction",
+  "../../lean/scenarios/plan-analyzer-scopes/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer-desugar/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer-columns/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-analyzer-types/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-optimizer-logical/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-optimizer-subqueries/translation.json",
+  "-external-names",
+  "../../lean/scenarios/plan-optimizer-physical/translation.json",
+  "-extra-includes=PlanCore.Extraction,PlanAnalyzerImports.Extraction,PlanAnalyzerScopes.Extraction,PlanAnalyzerDesugar.Extraction,PlanAnalyzerColumns.Extraction,PlanAnalyzerTypes.Extraction,PlanOptimizerLogical.Extraction,PlanOptimizerSubqueries.Extraction,PlanOptimizerPhysical.Extraction",
 ]

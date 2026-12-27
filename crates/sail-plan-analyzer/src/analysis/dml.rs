@@ -8,16 +8,7 @@ use sail_plan_core::graph::{
     MergeClause, MergeClauseKind, Origin, PlanGraph, PlanRoot, RelationId, RelationSchema,
     ScopedDmlExpr,
 };
-
-/// Rewriter for expressions attached directly to a native `CommandKind::Dml`.
-pub(crate) trait DmlExprRewriter {
-    fn rewrite_expr(
-        &mut self,
-        graph: &mut PlanGraph,
-        expr: ExpressionId,
-        scope: DmlExprScope,
-    ) -> PlanResult<ExpressionId>;
-}
+pub(crate) use sail_plan_core::rewrite::DmlExprRewriter;
 
 /// Returns `(command_id, target, optional_source)` if the graph root is `CommandKind::Dml`.
 pub(crate) fn root_dml_relations(

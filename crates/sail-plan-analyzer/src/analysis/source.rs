@@ -31,11 +31,11 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::bind_scopes::rebuild_expression_with_mapped_children;
 use crate::analysis::dml::{DmlExprRewriter, rewrite_dml_command_expressions, root_dml_relations};
+use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
 /// Pending scan source, local relation, extension, or command metadata lookup collected from a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum PendingSourceItem {
     Scan {
         relation: RelationId,
@@ -63,7 +63,8 @@ pub enum PendingSourceItem {
 }
 
 /// Self-contained portable description returned by the service for a resolved table source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExternalSourceDescription {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
@@ -76,7 +77,8 @@ pub struct ExternalSourceDescription {
 }
 
 /// Self-contained portable view fragment returned when a named table resolves to a view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExternalViewDescription {
     pub fragment: Box<PlanGraph>,
     pub alias: Option<SymbolId>,
@@ -85,7 +87,8 @@ pub struct ExternalViewDescription {
 }
 
 /// Self-contained portable schema description for a local relation, extension, or command action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExternalSchemaDescription {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
@@ -95,7 +98,8 @@ pub struct ExternalSchemaDescription {
 }
 
 /// Resolved payload for one pending source or metadata request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ResolvedSourcePayload {
     Table(ExternalSourceDescription),
     View(ExternalViewDescription),
@@ -103,7 +107,7 @@ pub enum ResolvedSourcePayload {
 }
 
 /// One resolved scan source or view answer paired with its target site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct ResolvedSourceEntry {
     pub relation: Option<RelationId>,
     pub command: Option<CommandId>,
@@ -2083,37 +2087,65 @@ fn remap_select_item_full(
     }
 }
 
+fn remap_opt_symbol(
+    sym: Option<SymbolId>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Option<SymbolId>> {
+    match sym {
+        Some(sym) => Ok(Some(require_mapped_symbol(sym, symbol_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_optional_symbol_vec(
+    cols: &Option<Vec<SymbolId>>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Option<Vec<SymbolId>>> {
+    match cols {
+        Some(cols) => Ok(Some(remap_symbol_list(cols.as_slice(), symbol_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_opt_wildcard_replaces_full(
+    replaces: &Option<Vec<WildcardReplaceColumn>>,
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Option<Vec<WildcardReplaceColumn>>> {
+    match replaces {
+        Some(replaces) => Ok(Some(remap_wildcard_replaces_full(
+            replaces.as_slice(),
+            symbol_map,
+            expr_map,
+            origin,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_opt_symbol_pairs(
+    renames: &Option<Vec<(SymbolId, SymbolId)>>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Option<Vec<(SymbolId, SymbolId)>>> {
+    match renames {
+        Some(renames) => Ok(Some(remap_symbol_pairs(renames.as_slice(), symbol_map)?)),
+        None => Ok(None),
+    }
+}
+
 fn remap_wildcard_options_full(
     options: &WildcardOptions,
     symbol_map: &[SymbolId],
     expr_map: &[Option<ExpressionId>],
     origin: Origin,
 ) -> PlanResult<WildcardOptions> {
-    let ilike_pattern = match options.ilike_pattern {
-        Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
-        None => None,
-    };
-    let exclude_columns = match &options.exclude_columns {
-        Some(cols) => Some(remap_symbol_list(cols.as_slice(), symbol_map)?),
-        None => None,
-    };
-    let except_columns = match &options.except_columns {
-        Some(cols) => Some(remap_symbol_list(cols.as_slice(), symbol_map)?),
-        None => None,
-    };
-    let replace_columns = match &options.replace_columns {
-        Some(replaces) => Some(remap_wildcard_replaces_full(
-            replaces.as_slice(),
-            symbol_map,
-            expr_map,
-            origin,
-        )?),
-        None => None,
-    };
-    let rename_columns = match &options.rename_columns {
-        Some(renames) => Some(remap_symbol_pairs(renames.as_slice(), symbol_map)?),
-        None => None,
-    };
+    let ilike_pattern = remap_opt_symbol(options.ilike_pattern, symbol_map)?;
+    let exclude_columns = remap_optional_symbol_vec(&options.exclude_columns, symbol_map)?;
+    let except_columns = remap_optional_symbol_vec(&options.except_columns, symbol_map)?;
+    let replace_columns =
+        remap_opt_wildcard_replaces_full(&options.replace_columns, symbol_map, expr_map, origin)?;
+    let rename_columns = remap_opt_symbol_pairs(&options.rename_columns, symbol_map)?;
     Ok(WildcardOptions {
         ilike_pattern,
         exclude_columns,

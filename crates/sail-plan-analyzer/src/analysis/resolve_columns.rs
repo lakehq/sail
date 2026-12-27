@@ -22,10 +22,10 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::bind_scopes::rebuild_expression_with_mapped_children;
 use crate::analysis::dml::{
     DmlExprRewriter, combine_relation_schemas, rewrite_dml_command_expressions, root_dml_relations,
 };
+use crate::analysis::helpers::rebuild_expression_with_mapped_children;
 
 type ResolvedProjectItem = (SelectItem, Attribute, bool, Option<(SymbolId, AttributeId)>);
 
@@ -139,6 +139,25 @@ impl ResolveColumnsDmlExprRewriter<'_> {
         }
         Ok(resolved)
     }
+    fn rewrite_for_scope(
+        &self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        scope: DmlExprScope,
+    ) -> PlanResult<ExpressionId> {
+        match scope {
+            DmlExprScope::Target => self.resolve_with_schema(graph, expr, &self.target_schema),
+            DmlExprScope::Source => {
+                if let Some(src) = &self.source_schema {
+                    return self.resolve_with_schema(graph, expr, src);
+                }
+                self.resolve_with_schema(graph, expr, &self.target_schema)
+            }
+            DmlExprScope::TargetAndSource => {
+                self.resolve_with_schema(graph, expr, &self.combined_schema)
+            }
+        }
+    }
 }
 
 impl DmlExprRewriter for ResolveColumnsDmlExprRewriter<'_> {
@@ -148,16 +167,7 @@ impl DmlExprRewriter for ResolveColumnsDmlExprRewriter<'_> {
         expr: ExpressionId,
         scope: DmlExprScope,
     ) -> PlanResult<ExpressionId> {
-        match scope {
-            DmlExprScope::Target => self.resolve_with_schema(graph, expr, &self.target_schema),
-            DmlExprScope::Source => match &self.source_schema {
-                Some(src) => self.resolve_with_schema(graph, expr, src),
-                None => self.resolve_with_schema(graph, expr, &self.target_schema),
-            },
-            DmlExprScope::TargetAndSource => {
-                self.resolve_with_schema(graph, expr, &self.combined_schema)
-            }
-        }
+        self.rewrite_for_scope(graph, expr, scope)
     }
 }
 
@@ -437,27 +447,7 @@ impl ResolveColumnsRelationRewriter {
     ) -> PlanResult<RelationId> {
         let origin = relation.origin;
         match relation.kind {
-            RelationKind::Scan(scan) => {
-                let Deferred::Ready(source_id) = scan.source else {
-                    return Err(PlanError::UnresolvedSource { origin });
-                };
-                let schema = match relation.schema {
-                    Deferred::Ready(existing) => existing,
-                    Deferred::Pending(_) => {
-                        let source = graph.require_source(source_id, origin)?.clone();
-                        let attributes =
-                            graph.allocate_attributes(source.schema.fields.as_slice())?;
-                        RelationSchema {
-                            attributes,
-                            metadata: source.schema.metadata,
-                        }
-                    }
-                };
-                if let Some(slot) = graph.relation_mut(id) {
-                    slot.schema = Deferred::Ready(schema);
-                }
-                Ok(id)
-            }
+            RelationKind::Scan(scan) => self.resolve_scan(graph, id, scan, relation.schema, origin),
             RelationKind::Empty(_) => {
                 let schema = RelationSchema::new(Vec::new());
                 if let Some(slot) = graph.relation_mut(id) {
@@ -465,391 +455,572 @@ impl ResolveColumnsRelationRewriter {
                 }
                 Ok(id)
             }
-            RelationKind::Range(_) => {
-                let id_sym = graph.intern_symbol("id")?;
-                let attr_id = graph.allocate_attribute_id()?;
-                let schema = RelationSchema::new(vec![Attribute {
-                    id: attr_id,
-                    field: Field::new(id_sym, self.int64_type, false),
-                }]);
-                if let Some(slot) = graph.relation_mut(id) {
-                    slot.schema = Deferred::Ready(schema);
-                }
-                Ok(id)
-            }
+            RelationKind::Range(_) => self.resolve_range(graph, id),
             RelationKind::LocalRelation(_) => {
                 let Deferred::Ready(_) = relation.schema else {
                     return Err(PlanError::UnresolvedSource { origin });
                 };
                 Ok(id)
             }
-            RelationKind::Values(values) => {
-                let empty_schema = RelationSchema::new(Vec::new());
-                let resolved_rows =
-                    self.resolve_value_rows(graph, values.rows.as_slice(), &empty_schema)?;
-                let col_count = if resolved_rows.is_empty() {
-                    0
-                } else {
-                    resolved_rows[0].len()
-                };
-                let attributes = self.allocate_placeholder_columns(graph, col_count, "col", 1)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Values(Values {
-                        rows: resolved_rows,
-                    }),
-                    schema: Deferred::Ready(RelationSchema::new(attributes)),
-                    origin,
-                })
-            }
-            RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let predicate =
-                    self.resolve_expression(graph, filter.predicate, &child_schema, None)?;
-                if self.allow_deferred_outer {
-                    bind_outer_refs_in_expression_subqueries(
-                        graph,
-                        predicate,
-                        &child_schema,
-                        self.case_sensitive,
-                        self.placeholder_null_type,
-                    )?;
-                }
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Filter(Filter {
-                        input: mapped_input,
-                        predicate,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
-            RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let (final_input, final_input_schema, items, attributes, all_passthrough) = self
-                    .resolve_project_items(
-                        graph,
-                        mapped_input,
-                        project.items.as_slice(),
-                        &child_schema,
-                        origin,
-                    )?;
-                if self.allow_deferred_outer {
-                    bind_outer_refs_in_project_items(
-                        graph,
-                        items.as_slice(),
-                        &final_input_schema,
-                        self.case_sensitive,
-                        self.placeholder_null_type,
-                    )?;
-                }
-                let metadata = if all_passthrough {
-                    child_schema.metadata
-                } else {
-                    Metadata::empty()
-                };
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Project(Project {
-                        input: final_input,
-                        items,
-                    }),
-                    schema: Deferred::Ready(RelationSchema {
-                        attributes,
-                        metadata,
-                    }),
-                    origin,
-                })
-            }
+            RelationKind::Values(values) => self.resolve_values(graph, values, origin),
+            RelationKind::Filter(filter) => self.resolve_filter(graph, filter, mapped, origin),
+            RelationKind::Project(project) => self.resolve_project(graph, project, mapped, origin),
             RelationKind::Join(join) => self.resolve_join(graph, join, mapped, origin),
             RelationKind::LateralJoin(join) => {
-                let left = require_mapped_relation(mapped, join.left, origin)?;
-                let right = require_mapped_relation(mapped, join.right, origin)?;
-                let left_schema = graph.require_relation_schema(left, origin)?.clone();
-                if self.allow_deferred_outer {
-                    bind_outer_refs_in_relation_tree(
-                        graph,
-                        right,
-                        &left_schema,
-                        self.case_sensitive,
-                        self.placeholder_null_type,
-                    )?;
-                }
-                let right_schema = graph.require_relation_schema(right, origin)?.clone();
-                let combined_schema = concat_relation_schemas(&left_schema, &right_schema);
-                let condition = match join.condition {
-                    Some(c) => Some(self.resolve_expression(graph, c, &combined_schema, None)?),
-                    None => None,
-                };
-                let out_schema = build_join_output_schema(join.kind, &left_schema, &right_schema);
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::LateralJoin(LateralJoin {
-                        left,
-                        right,
-                        kind: join.kind,
-                        condition,
-                    }),
-                    schema: Deferred::Ready(out_schema),
-                    origin,
-                })
+                self.resolve_lateral_join(graph, join, mapped, origin)
             }
             RelationKind::Aggregate(agg) => self.resolve_aggregate(graph, agg, mapped, origin),
             RelationKind::Window(window) => {
-                let mapped_input = require_mapped_relation(mapped, window.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let (items, out_schema) =
-                    self.resolve_window_items(graph, window.items.as_slice(), &child_schema)?;
-                if self.allow_deferred_outer {
-                    bind_outer_refs_in_window_items(
-                        graph,
-                        items.as_slice(),
-                        &child_schema,
-                        self.case_sensitive,
-                        self.placeholder_null_type,
-                    )?;
-                }
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Window(WindowRelation {
-                        input: mapped_input,
-                        items,
-                    }),
-                    schema: Deferred::Ready(out_schema),
-                    origin,
-                })
+                self.resolve_window_relation(graph, window, mapped, origin)
             }
-            RelationKind::Sort(sort) => {
-                let mapped_input = require_mapped_relation(mapped, sort.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let order =
-                    self.resolve_sort_orders(graph, sort.order.as_slice(), &child_schema, origin)?;
-                if self.allow_deferred_outer {
-                    bind_outer_refs_in_sort_orders(
-                        graph,
-                        order.as_slice(),
-                        &child_schema,
-                        self.case_sensitive,
-                        self.placeholder_null_type,
-                    )?;
-                }
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Sort(Sort {
-                        input: mapped_input,
-                        order,
-                        is_global: sort.is_global,
-                        fetch: sort.fetch,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
-            RelationKind::Limit(limit) => {
-                let mapped_input = require_mapped_relation(mapped, limit.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let resolved_skip = resolve_limit_bound(graph, limit.resolved_skip, limit.skip);
-                let resolved_fetch = resolve_limit_bound(graph, limit.resolved_fetch, limit.fetch);
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Limit(Limit {
-                        input: mapped_input,
-                        skip: None,
-                        fetch: None,
-                        resolved_skip,
-                        resolved_fetch,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
+            RelationKind::Sort(sort) => self.resolve_sort(graph, sort, mapped, origin),
+            RelationKind::Limit(limit) => self.resolve_limit(graph, limit, mapped, origin),
             RelationKind::Distinct(distinct) => {
-                let mapped_input = require_mapped_relation(mapped, distinct.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let on_exprs = match distinct.on_exprs {
-                    Some(exprs) => {
-                        Some(self.resolve_expr_list(graph, exprs.as_slice(), &child_schema)?)
-                    }
-                    None => None,
-                };
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Distinct(Distinct {
-                        input: mapped_input,
-                        on_exprs,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
+                self.resolve_distinct(graph, distinct, mapped, origin)
             }
             RelationKind::SetOperation(op) => self.resolve_set_op(graph, op, mapped, origin),
             RelationKind::Generate(gen_node) => {
-                let mapped_input = require_mapped_relation(mapped, gen_node.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let generator =
-                    self.resolve_expression(graph, gen_node.generator, &child_schema, None)?;
-                let mut attributes = child_schema.attributes.clone();
-                for &col_name in &gen_node.column_names {
-                    let attr_id = graph.allocate_attribute_id()?;
-                    attributes.push(Attribute {
-                        id: attr_id,
-                        field: Field::new(col_name, self.placeholder_null_type, true),
-                    });
-                }
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Generate(Generate {
-                        input: mapped_input,
-                        generator,
-                        outer: gen_node.outer,
-                        qualifier: gen_node.qualifier,
-                        column_names: gen_node.column_names,
-                    }),
-                    schema: Deferred::Ready(RelationSchema {
-                        attributes,
-                        metadata: child_schema.metadata,
-                    }),
-                    origin,
-                })
+                self.resolve_generate(graph, gen_node, mapped, origin)
             }
-            RelationKind::Repartition(rep) => {
-                let mapped_input = require_mapped_relation(mapped, rep.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let kind =
-                    match rep.kind {
-                        RepartitionKind::RoundRobin => RepartitionKind::RoundRobin,
-                        RepartitionKind::Coalesce => RepartitionKind::Coalesce,
-                        RepartitionKind::Hash(exprs) => RepartitionKind::Hash(
-                            self.resolve_expr_list(graph, exprs.as_slice(), &child_schema)?,
-                        ),
-                    };
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Repartition(Repartition {
-                        input: mapped_input,
-                        kind,
-                        num_partitions: rep.num_partitions,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
-            RelationKind::Sample(sample) => {
-                let mapped_input = require_mapped_relation(mapped, sample.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Sample(Sample {
-                        input: mapped_input,
-                        lower_bound_bits: sample.lower_bound_bits,
-                        upper_bound_bits: sample.upper_bound_bits,
-                        with_replacement: sample.with_replacement,
-                        seed: sample.seed,
-                        deterministic_order: sample.deterministic_order,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
-            RelationKind::Tail(tail) => {
-                let mapped_input = require_mapped_relation(mapped, tail.input, origin)?;
-                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let resolved_limit = resolve_tail_limit(graph, tail.resolved_limit, tail.limit);
-                let limit_expr = self.resolve_expression(graph, tail.limit, &child_schema, None)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Tail(Tail {
-                        input: mapped_input,
-                        limit: limit_expr,
-                        resolved_limit,
-                    }),
-                    schema: Deferred::Ready(child_schema),
-                    origin,
-                })
-            }
+            RelationKind::Repartition(rep) => self.resolve_repartition(graph, rep, mapped, origin),
+            RelationKind::Sample(sample) => self.resolve_sample(graph, sample, mapped, origin),
+            RelationKind::Tail(tail) => self.resolve_tail(graph, tail, mapped, origin),
             RelationKind::MonotonicId(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let mut schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let attr_id = graph.allocate_attribute_id()?;
-                schema.attributes.push(Attribute {
-                    id: attr_id,
-                    field: Field::new(node.column_name, self.int64_type, false),
-                });
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::MonotonicId(MonotonicId {
-                        input: mapped_input,
-                        column_name: node.column_name,
-                    }),
-                    schema: Deferred::Ready(schema),
-                    origin,
-                })
+                self.resolve_monotonic_id(graph, node, mapped, origin)
             }
             RelationKind::SparkPartitionId(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let mut schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let attr_id = graph.allocate_attribute_id()?;
-                schema.attributes.push(Attribute {
-                    id: attr_id,
-                    field: Field::new(node.column_name, self.int32_type, false),
-                });
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::SparkPartitionId(SparkPartitionId {
-                        input: mapped_input,
-                        column_name: node.column_name,
-                    }),
-                    schema: Deferred::Ready(schema),
-                    origin,
-                })
+                self.resolve_spark_partition_id(graph, node, mapped, origin)
             }
             RelationKind::SeededRandom(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let mut schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let attr_id = graph.allocate_attribute_id()?;
-                schema.attributes.push(Attribute {
-                    id: attr_id,
-                    field: Field::new(node.column_name, self.float64_type, false),
-                });
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::SeededRandom(SeededRandom {
-                        input: mapped_input,
-                        column_name: node.column_name,
-                        seed: node.seed,
-                    }),
-                    schema: Deferred::Ready(schema),
-                    origin,
-                })
+                self.resolve_seeded_random(graph, node, mapped, origin)
             }
             RelationKind::SchemaPivot(node) => {
-                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
-                let mut attributes = Vec::with_capacity(node.names.len());
-                for &name in &node.names {
-                    let attr_id = graph.allocate_attribute_id()?;
-                    attributes.push(Attribute {
-                        id: attr_id,
-                        field: Field::new(name, self.utf8_type, true),
-                    });
-                }
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::SchemaPivot(SchemaPivot {
-                        input: mapped_input,
-                        names: node.names,
-                        values: node.values,
-                    }),
-                    schema: Deferred::Ready(RelationSchema::new(attributes)),
-                    origin,
-                })
+                self.resolve_schema_pivot(graph, node, mapped, origin)
             }
             RelationKind::Extension(ext) => {
-                let inputs = remap_relation_ids(mapped, ext.inputs.as_slice(), origin)?;
-                let schema = match relation.schema {
-                    Deferred::Ready(s) => s,
-                    Deferred::Pending(_) => RelationSchema::new(Vec::new()),
-                };
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Extension(RelationExtension {
-                        site: ext.site,
-                        kind: ext.kind,
-                        payload_id: ext.payload_id,
-                        inputs,
-                        effect: ext.effect,
-                    }),
-                    schema: Deferred::Ready(schema),
-                    origin,
-                })
+                self.resolve_extension(graph, ext, relation.schema, mapped, origin)
             }
             _ => Err(PlanError::ConstraintViolation { origin }),
         }
+    }
+
+    fn resolve_scan(
+        &self,
+        graph: &mut PlanGraph,
+        id: RelationId,
+        scan: sail_plan_core::graph::Scan,
+        schema: Deferred<RelationSchema>,
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let Deferred::Ready(source_id) = scan.source else {
+            return Err(PlanError::UnresolvedSource { origin });
+        };
+        let schema = match schema {
+            Deferred::Ready(existing) => existing,
+            Deferred::Pending(_) => {
+                let source = graph.require_source(source_id, origin)?.clone();
+                let attributes = graph.allocate_attributes(source.schema.fields.as_slice())?;
+                RelationSchema {
+                    attributes,
+                    metadata: source.schema.metadata,
+                }
+            }
+        };
+        if let Some(slot) = graph.relation_mut(id) {
+            slot.schema = Deferred::Ready(schema);
+        }
+        Ok(id)
+    }
+
+    fn resolve_range(&self, graph: &mut PlanGraph, id: RelationId) -> PlanResult<RelationId> {
+        let id_sym = graph.intern_symbol("id")?;
+        let attr_id = graph.allocate_attribute_id()?;
+        let schema = RelationSchema::new(vec![Attribute {
+            id: attr_id,
+            field: Field::new(id_sym, self.int64_type, false),
+        }]);
+        if let Some(slot) = graph.relation_mut(id) {
+            slot.schema = Deferred::Ready(schema);
+        }
+        Ok(id)
+    }
+
+    fn resolve_values(
+        &self,
+        graph: &mut PlanGraph,
+        values: Values,
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let empty_schema = RelationSchema::new(Vec::new());
+        let resolved_rows =
+            self.resolve_value_rows(graph, values.rows.as_slice(), &empty_schema)?;
+        let col_count = if resolved_rows.is_empty() {
+            0
+        } else {
+            resolved_rows[0].len()
+        };
+        let attributes = self.allocate_placeholder_columns(graph, col_count, "col", 1)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Values(Values {
+                rows: resolved_rows,
+            }),
+            schema: Deferred::Ready(RelationSchema::new(attributes)),
+            origin,
+        })
+    }
+
+    fn resolve_filter(
+        &self,
+        graph: &mut PlanGraph,
+        filter: Filter,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let predicate = self.resolve_expression(graph, filter.predicate, &child_schema, None)?;
+        if self.allow_deferred_outer {
+            bind_outer_refs_in_expression_subqueries(
+                graph,
+                predicate,
+                &child_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+        }
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Filter(Filter {
+                input: mapped_input,
+                predicate,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn resolve_project(
+        &self,
+        graph: &mut PlanGraph,
+        project: Project,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let (final_input, final_input_schema, items, attributes, all_passthrough) = self
+            .resolve_project_items(
+                graph,
+                mapped_input,
+                project.items.as_slice(),
+                &child_schema,
+                origin,
+            )?;
+        if self.allow_deferred_outer {
+            bind_outer_refs_in_project_items(
+                graph,
+                items.as_slice(),
+                &final_input_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+        }
+        let metadata = if all_passthrough {
+            child_schema.metadata
+        } else {
+            Metadata::empty()
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Project(Project {
+                input: final_input,
+                items,
+            }),
+            schema: Deferred::Ready(RelationSchema {
+                attributes,
+                metadata,
+            }),
+            origin,
+        })
+    }
+
+    fn resolve_lateral_join(
+        &self,
+        graph: &mut PlanGraph,
+        join: LateralJoin,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let left = require_mapped_relation(mapped, join.left, origin)?;
+        let right = require_mapped_relation(mapped, join.right, origin)?;
+        let left_schema = graph.require_relation_schema(left, origin)?.clone();
+        if self.allow_deferred_outer {
+            bind_outer_refs_in_relation_tree(
+                graph,
+                right,
+                &left_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+        }
+        let right_schema = graph.require_relation_schema(right, origin)?.clone();
+        let combined_schema = concat_relation_schemas(&left_schema, &right_schema);
+        let condition = match join.condition {
+            Some(c) => Some(self.resolve_expression(graph, c, &combined_schema, None)?),
+            None => None,
+        };
+        let out_schema = build_join_output_schema(join.kind, &left_schema, &right_schema);
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::LateralJoin(LateralJoin {
+                left,
+                right,
+                kind: join.kind,
+                condition,
+            }),
+            schema: Deferred::Ready(out_schema),
+            origin,
+        })
+    }
+
+    fn resolve_window_relation(
+        &self,
+        graph: &mut PlanGraph,
+        window: WindowRelation,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, window.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let (items, out_schema) =
+            self.resolve_window_items(graph, window.items.as_slice(), &child_schema)?;
+        if self.allow_deferred_outer {
+            bind_outer_refs_in_window_items(
+                graph,
+                items.as_slice(),
+                &child_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+        }
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Window(WindowRelation {
+                input: mapped_input,
+                items,
+            }),
+            schema: Deferred::Ready(out_schema),
+            origin,
+        })
+    }
+
+    fn resolve_sort(
+        &self,
+        graph: &mut PlanGraph,
+        sort: Sort,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, sort.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let order =
+            self.resolve_sort_orders(graph, sort.order.as_slice(), &child_schema, origin)?;
+        if self.allow_deferred_outer {
+            bind_outer_refs_in_sort_orders(
+                graph,
+                order.as_slice(),
+                &child_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+        }
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Sort(Sort {
+                input: mapped_input,
+                order,
+                is_global: sort.is_global,
+                fetch: sort.fetch,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn resolve_limit(
+        &self,
+        graph: &mut PlanGraph,
+        limit: Limit,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, limit.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let resolved_skip = resolve_limit_bound(graph, limit.resolved_skip, limit.skip);
+        let resolved_fetch = resolve_limit_bound(graph, limit.resolved_fetch, limit.fetch);
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Limit(Limit {
+                input: mapped_input,
+                skip: None,
+                fetch: None,
+                resolved_skip,
+                resolved_fetch,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn resolve_distinct(
+        &self,
+        graph: &mut PlanGraph,
+        distinct: Distinct,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, distinct.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let on_exprs = match distinct.on_exprs {
+            Some(exprs) => Some(self.resolve_expr_list(graph, exprs.as_slice(), &child_schema)?),
+            None => None,
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Distinct(Distinct {
+                input: mapped_input,
+                on_exprs,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn resolve_generate(
+        &self,
+        graph: &mut PlanGraph,
+        gen_node: Generate,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, gen_node.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let generator = self.resolve_expression(graph, gen_node.generator, &child_schema, None)?;
+        let mut attributes = child_schema.attributes.clone();
+        for &col_name in &gen_node.column_names {
+            let attr_id = graph.allocate_attribute_id()?;
+            attributes.push(Attribute {
+                id: attr_id,
+                field: Field::new(col_name, self.placeholder_null_type, true),
+            });
+        }
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Generate(Generate {
+                input: mapped_input,
+                generator,
+                outer: gen_node.outer,
+                qualifier: gen_node.qualifier,
+                column_names: gen_node.column_names,
+            }),
+            schema: Deferred::Ready(RelationSchema {
+                attributes,
+                metadata: child_schema.metadata,
+            }),
+            origin,
+        })
+    }
+
+    fn resolve_repartition(
+        &self,
+        graph: &mut PlanGraph,
+        rep: Repartition,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, rep.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let kind = match rep.kind {
+            RepartitionKind::RoundRobin => RepartitionKind::RoundRobin,
+            RepartitionKind::Coalesce => RepartitionKind::Coalesce,
+            RepartitionKind::Hash(exprs) => RepartitionKind::Hash(self.resolve_expr_list(
+                graph,
+                exprs.as_slice(),
+                &child_schema,
+            )?),
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Repartition(Repartition {
+                input: mapped_input,
+                kind,
+                num_partitions: rep.num_partitions,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn resolve_sample(
+        &self,
+        graph: &mut PlanGraph,
+        sample: Sample,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, sample.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Sample(Sample {
+                input: mapped_input,
+                lower_bound_bits: sample.lower_bound_bits,
+                upper_bound_bits: sample.upper_bound_bits,
+                with_replacement: sample.with_replacement,
+                seed: sample.seed,
+                deterministic_order: sample.deterministic_order,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn resolve_tail(
+        &self,
+        graph: &mut PlanGraph,
+        tail: Tail,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, tail.input, origin)?;
+        let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let resolved_limit = resolve_tail_limit(graph, tail.resolved_limit, tail.limit);
+        let limit_expr = self.resolve_expression(graph, tail.limit, &child_schema, None)?;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Tail(Tail {
+                input: mapped_input,
+                limit: limit_expr,
+                resolved_limit,
+            }),
+            schema: Deferred::Ready(child_schema),
+            origin,
+        })
+    }
+
+    fn resolve_monotonic_id(
+        &self,
+        graph: &mut PlanGraph,
+        node: MonotonicId,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let mut schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let attr_id = graph.allocate_attribute_id()?;
+        schema.attributes.push(Attribute {
+            id: attr_id,
+            field: Field::new(node.column_name, self.int64_type, false),
+        });
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::MonotonicId(MonotonicId {
+                input: mapped_input,
+                column_name: node.column_name,
+            }),
+            schema: Deferred::Ready(schema),
+            origin,
+        })
+    }
+
+    fn resolve_spark_partition_id(
+        &self,
+        graph: &mut PlanGraph,
+        node: SparkPartitionId,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let mut schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let attr_id = graph.allocate_attribute_id()?;
+        schema.attributes.push(Attribute {
+            id: attr_id,
+            field: Field::new(node.column_name, self.int32_type, false),
+        });
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SparkPartitionId(SparkPartitionId {
+                input: mapped_input,
+                column_name: node.column_name,
+            }),
+            schema: Deferred::Ready(schema),
+            origin,
+        })
+    }
+
+    fn resolve_seeded_random(
+        &self,
+        graph: &mut PlanGraph,
+        node: SeededRandom,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let mut schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+        let attr_id = graph.allocate_attribute_id()?;
+        schema.attributes.push(Attribute {
+            id: attr_id,
+            field: Field::new(node.column_name, self.float64_type, false),
+        });
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SeededRandom(SeededRandom {
+                input: mapped_input,
+                column_name: node.column_name,
+                seed: node.seed,
+            }),
+            schema: Deferred::Ready(schema),
+            origin,
+        })
+    }
+
+    fn resolve_schema_pivot(
+        &self,
+        graph: &mut PlanGraph,
+        node: SchemaPivot,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+        let mut attributes = Vec::with_capacity(node.names.len());
+        for &name in &node.names {
+            let attr_id = graph.allocate_attribute_id()?;
+            attributes.push(Attribute {
+                id: attr_id,
+                field: Field::new(name, self.utf8_type, true),
+            });
+        }
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SchemaPivot(SchemaPivot {
+                input: mapped_input,
+                names: node.names,
+                values: node.values,
+            }),
+            schema: Deferred::Ready(RelationSchema::new(attributes)),
+            origin,
+        })
+    }
+
+    fn resolve_extension(
+        &self,
+        graph: &mut PlanGraph,
+        ext: RelationExtension,
+        schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let inputs = remap_relation_ids(mapped, ext.inputs.as_slice(), origin)?;
+        let schema = match schema {
+            Deferred::Ready(s) => s,
+            Deferred::Pending(_) => RelationSchema::new(Vec::new()),
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Extension(RelationExtension {
+                site: ext.site,
+                kind: ext.kind,
+                payload_id: ext.payload_id,
+                inputs,
+                effect: ext.effect,
+            }),
+            schema: Deferred::Ready(schema),
+            origin,
+        })
     }
 }
 

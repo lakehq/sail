@@ -3,6 +3,7 @@
 mod bind_scopes;
 mod desugar;
 mod dml;
+mod helpers;
 mod pivot;
 mod resolve_columns;
 mod resolve_functions;

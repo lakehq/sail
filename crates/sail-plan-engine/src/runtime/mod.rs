@@ -15,15 +15,18 @@ use sail_plan_core::graph::{
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 /// Monotonic identifier unique to one request within an operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq, PartialOrd, Ord, Hash))]
 pub struct RequestId(pub u64);
 
 /// Resource scope identifier for speculative attempts and cleanup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq, PartialOrd, Ord, Hash))]
 pub struct ScopeId(pub u32);
 
 /// Classification of an external planning request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum RequestKind {
     ResolveSource,
     DiscoverFunction,
@@ -33,14 +36,14 @@ pub enum RequestKind {
 }
 
 /// Decoded key-value source option sent to the service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct DecodedSourceOption {
     pub key: String,
     pub value: String,
 }
 
 /// Self-contained portable schema descriptor carried on `SourceLookupSyntax::DataSource`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct SourceSchemaDescriptor {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
@@ -48,7 +51,7 @@ pub struct SourceSchemaDescriptor {
 }
 
 /// Decoded source syntax sent to the service for asynchronous catalog or provider lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum SourceLookupSyntax {
     NamedTable {
         name: Vec<String>,
@@ -87,7 +90,7 @@ pub enum SourceLookupSyntax {
 }
 
 /// Decoded snapshot selector sent to the service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum SnapshotLookupSelector {
     Latest,
     Version(i64),
@@ -105,7 +108,7 @@ pub enum SnapshotLookupSelector {
 
 /// Request payload asking the service to resolve a table, view, data source, local relation,
 /// extension, or command action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct SourceLookupRequest {
     pub site: SiteId,
     pub origin: Origin,
@@ -115,7 +118,7 @@ pub struct SourceLookupRequest {
 }
 
 /// Self-contained descriptor for one argument in a `FunctionBindLookupRequest`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct FunctionBindArgumentDescriptor {
     pub field: Field,
     pub alias: Option<String>,
@@ -126,7 +129,7 @@ pub struct FunctionBindArgumentDescriptor {
 
 /// Request payload asking the service to discover invocation capabilities for one pending call
 /// before desugaring.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct FunctionDiscoverLookupRequest {
     pub site: SiteId,
     pub expression: ExpressionId,
@@ -141,7 +144,7 @@ pub struct FunctionDiscoverLookupRequest {
 /// Request payload carrying a closed portable subgraph rooted at a pending `PivotSyntax` node so
 /// the host can resolve input schema, pivot key types, aggregate fields, and explicit or
 /// distinct pivot values in a dedicated child scope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct PivotLookupRequest {
     pub site: SiteId,
     pub relation: RelationId,
@@ -150,7 +153,7 @@ pub struct PivotLookupRequest {
 }
 
 /// Request payload asking the service to bind one function call contract against `sail-plan-function`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct FunctionBindLookupRequest {
     pub site: SiteId,
     pub expression: ExpressionId,
@@ -173,7 +176,7 @@ pub struct FunctionBindLookupRequest {
 }
 
 /// Request payload asking the service to negotiate filter pushdown and partitioning for one scan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct ScanReadLookupRequest {
     pub site: SiteId,
     pub scan_relation: RelationId,
@@ -186,7 +189,7 @@ pub struct ScanReadLookupRequest {
 }
 
 /// Request payload issued by the engine to the service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum RequestPayload {
     ResolveSource(SourceLookupRequest),
     DiscoverFunction(FunctionDiscoverLookupRequest),
@@ -196,7 +199,7 @@ pub enum RequestPayload {
 }
 
 /// One external request emitted by the engine on suspension.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct Request {
     pub id: RequestId,
     pub operation_id: u64,
@@ -206,14 +209,14 @@ pub struct Request {
 }
 
 /// Provider response for a `PlanScanRead` request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct ScanReadLookupResponse {
     pub filter_statuses: Vec<FilterPushdownStatus>,
     pub partition_count: u32,
 }
 
 /// Typed payload returned by the service for one request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub enum ResponsePayload {
     SourceResolved(ResolvedSourcePayload),
     FunctionDiscovered(FunctionInvocationCapabilities),
@@ -223,7 +226,7 @@ pub enum ResponsePayload {
 }
 
 /// One external response delivered back to the engine on resumption.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct Response {
     pub id: RequestId,
     pub operation_id: u64,
@@ -261,7 +264,8 @@ impl ResponseBatch {
 }
 
 /// Expected metadata recorded by the engine for each issued request in the pending batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub(crate) struct RequestExpectation {
     pub(crate) id: RequestId,
     pub(crate) scope: ScopeId,

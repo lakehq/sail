@@ -13,6 +13,7 @@ use sail_plan_core::rewrite::{
     combine_conjuncts, is_pure_total_expression, require_mapped_relation, rewrite_expression,
     rewrite_relations, split_conjuncts,
 };
+use sail_plan_core::rule::TrackedRule;
 use sail_plan_macro::rule;
 
 use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
@@ -28,10 +29,16 @@ use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_childr
 pub struct PushDownFilter;
 
 impl PushDownFilter {
-    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let (graph, _) = self.run_tracked(graph)?;
+        Ok(graph)
+    }
+
+    fn run_tracked(&self, mut graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
         let boolean_type = graph.add_data_type(DataType::Boolean)?;
         let default_name = graph.intern_symbol("and")?;
         let mut round = 0usize;
+        let mut any_changed = false;
         while round < 8 {
             round += 1;
             let mut rewriter = PushDownFilterRelationRewriter {
@@ -43,8 +50,15 @@ impl PushDownFilter {
             if !rewriter.changed {
                 break;
             }
+            any_changed = true;
         }
-        Ok(graph)
+        Ok((graph, any_changed))
+    }
+}
+
+impl TrackedRule for PushDownFilter {
+    fn apply_tracked(&self, graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
+        self.run_tracked(graph)
     }
 }
 
@@ -274,6 +288,116 @@ fn find_substitution(
 }
 
 impl PushDownFilterRelationRewriter {
+    fn maybe_wrap_side_filter(
+        &mut self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        side_only: &[ExpressionId],
+        side_schema: RelationSchema,
+        filter_origin: sail_plan_core::graph::Origin,
+    ) -> PlanResult<RelationId> {
+        let Some(pred) = combine_conjuncts(
+            graph,
+            side_only,
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )?
+        else {
+            return Ok(input);
+        };
+        self.changed = true;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Filter(Filter {
+                input,
+                predicate: pred,
+            }),
+            schema: Deferred::Ready(side_schema),
+            origin: filter_origin,
+        })
+    }
+
+    fn maybe_apply_new_equi_keys(
+        &mut self,
+        cond: &mut sail_plan_core::graph::JoinCondition,
+        kind: &mut JoinKind,
+        new_equi: Vec<JoinKeyPair>,
+    ) {
+        if !new_equi.is_empty() {
+            self.changed = true;
+            for pair in new_equi {
+                cond.equi_keys.push(pair);
+            }
+            if *kind == JoinKind::Cross {
+                *kind = JoinKind::Inner;
+            }
+        }
+    }
+
+    fn maybe_merge_join_residuals(
+        &mut self,
+        graph: &mut PlanGraph,
+        cond: &mut sail_plan_core::graph::JoinCondition,
+        kind: &mut JoinKind,
+        join_residuals: &[ExpressionId],
+        filter_origin: sail_plan_core::graph::Origin,
+    ) -> PlanResult<()> {
+        let Some(res_pred) = combine_conjuncts(
+            graph,
+            join_residuals,
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )?
+        else {
+            return Ok(());
+        };
+        self.changed = true;
+        cond.filter = match cond.filter {
+            Some(existing) => Some(combine_and(
+                graph,
+                existing,
+                res_pred,
+                self.boolean_type,
+                self.default_name,
+                filter_origin,
+            )?),
+            None => Some(res_pred),
+        };
+        if *kind == JoinKind::Cross {
+            *kind = JoinKind::Inner;
+        }
+        Ok(())
+    }
+
+    fn maybe_wrap_top_filter(
+        &self,
+        graph: &mut PlanGraph,
+        join_id: RelationId,
+        top_residuals: &[ExpressionId],
+        join_schema: Deferred<RelationSchema>,
+        filter_origin: sail_plan_core::graph::Origin,
+    ) -> PlanResult<RelationId> {
+        let Some(top_pred) = combine_conjuncts(
+            graph,
+            top_residuals,
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )?
+        else {
+            return Ok(join_id);
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Filter(Filter {
+                input: join_id,
+                predicate: top_pred,
+            }),
+            schema: join_schema,
+            origin: filter_origin,
+        })
+    }
+
     fn push_filter_into_join(
         &mut self,
         graph: &mut PlanGraph,
@@ -313,75 +437,29 @@ impl PushDownFilterRelationRewriter {
             &mut join_residuals,
             &mut top_residuals,
         )?;
-        let mut new_left = join.left;
-        if let Some(left_pred) = combine_conjuncts(
+        let new_left = self.maybe_wrap_side_filter(
             graph,
+            join.left,
             left_only.as_slice(),
-            self.boolean_type,
-            self.default_name,
+            left_schema,
             filter_origin,
-        )? {
-            self.changed = true;
-            new_left = graph.add_relation_detached(Relation {
-                kind: RelationKind::Filter(Filter {
-                    input: join.left,
-                    predicate: left_pred,
-                }),
-                schema: Deferred::Ready(left_schema),
-                origin: filter_origin,
-            })?;
-        }
-        let mut new_right = join.right;
-        if let Some(right_pred) = combine_conjuncts(
+        )?;
+        let new_right = self.maybe_wrap_side_filter(
             graph,
+            join.right,
             right_only.as_slice(),
-            self.boolean_type,
-            self.default_name,
+            right_schema,
             filter_origin,
-        )? {
-            self.changed = true;
-            new_right = graph.add_relation_detached(Relation {
-                kind: RelationKind::Filter(Filter {
-                    input: join.right,
-                    predicate: right_pred,
-                }),
-                schema: Deferred::Ready(right_schema),
-                origin: filter_origin,
-            })?;
-        }
+        )?;
         let mut kind = join.kind;
-        if !new_equi.is_empty() {
-            self.changed = true;
-            for pair in new_equi {
-                cond.equi_keys.push(pair);
-            }
-            if kind == JoinKind::Cross {
-                kind = JoinKind::Inner;
-            }
-        }
-        if let Some(res_pred) = combine_conjuncts(
+        self.maybe_apply_new_equi_keys(&mut cond, &mut kind, new_equi);
+        self.maybe_merge_join_residuals(
             graph,
+            &mut cond,
+            &mut kind,
             join_residuals.as_slice(),
-            self.boolean_type,
-            self.default_name,
             filter_origin,
-        )? {
-            self.changed = true;
-            cond.filter = match cond.filter {
-                Some(existing) => Some(combine_and(
-                    graph,
-                    existing,
-                    res_pred,
-                    self.boolean_type,
-                    self.default_name,
-                    filter_origin,
-                )?),
-                None => Some(res_pred),
-            };
-            if kind == JoinKind::Cross {
-                kind = JoinKind::Inner;
-            }
-        }
+        )?;
         let join_id = graph.add_relation_detached(Relation {
             kind: RelationKind::Join(Join {
                 left: new_left,
@@ -394,24 +472,13 @@ impl PushDownFilterRelationRewriter {
             schema: join_schema.clone(),
             origin: join_origin,
         })?;
-        if let Some(top_pred) = combine_conjuncts(
+        self.maybe_wrap_top_filter(
             graph,
+            join_id,
             top_residuals.as_slice(),
-            self.boolean_type,
-            self.default_name,
+            join_schema,
             filter_origin,
-        )? {
-            graph.add_relation_detached(Relation {
-                kind: RelationKind::Filter(Filter {
-                    input: join_id,
-                    predicate: top_pred,
-                }),
-                schema: join_schema,
-                origin: filter_origin,
-            })
-        } else {
-            Ok(join_id)
-        }
+        )
     }
 }
 

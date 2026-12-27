@@ -6,7 +6,8 @@ use crate::graph::expression::SortOrderExpr;
 use crate::graph::id::{ExpressionId, RelationId};
 
 /// Sort relation operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Sort {
     pub input: RelationId,
     pub order: Vec<SortOrderExpr>,
@@ -15,7 +16,8 @@ pub struct Sort {
 }
 
 /// Limit and offset relation operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Limit {
     pub input: RelationId,
     pub skip: Option<ExpressionId>,
@@ -25,7 +27,8 @@ pub struct Limit {
 }
 
 /// Tail relation operator returning the last `limit` rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Tail {
     pub input: RelationId,
     pub limit: ExpressionId,

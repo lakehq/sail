@@ -20,7 +20,8 @@ use sail_plan_macro::rule;
 use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
 
 /// Provider pushdown classification for one candidate filter conjunct.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum FilterPushdownStatus {
     Exact,
     Inexact,
@@ -28,7 +29,7 @@ pub enum FilterPushdownStatus {
 }
 
 /// Candidate scan read description collected before asking the service provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct ScanReadCandidate {
     pub scan_relation: RelationId,
     pub site: SiteId,
@@ -41,7 +42,8 @@ pub struct ScanReadCandidate {
 }
 
 /// Provider answer for one scan read site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ScanReadDecision {
     pub scan_relation: RelationId,
     pub site: SiteId,

@@ -16,7 +16,8 @@ use crate::analysis::source::{
 };
 
 /// Pending `Pivot` relation awaiting schema, type, and value discovery before desugaring.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PendingPivotItem {
     pub relation: RelationId,
     pub site: SiteId,
@@ -24,7 +25,8 @@ pub struct PendingPivotItem {
 }
 
 /// Self-contained portable pivot resolution payload returned by the service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExternalPivotResolution {
     pub symbols: SymbolTable,
     pub data_types: Vec<DataType>,
@@ -36,7 +38,7 @@ pub struct ExternalPivotResolution {
 }
 
 /// One resolved pivot answer paired with its target relation and site.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug, Clone, PartialEq, Eq))]
 pub struct ResolvedPivotEntry {
     pub relation: RelationId,
     pub site: SiteId,

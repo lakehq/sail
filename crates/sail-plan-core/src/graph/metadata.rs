@@ -5,14 +5,16 @@ use alloc::vec::Vec;
 use crate::graph::id::SymbolId;
 
 /// Single key-value entry in field or schema metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct MetadataEntry {
     pub key: SymbolId,
     pub value: SymbolId,
 }
 
 /// Ordered collection of metadata entries attached to a field, schema, or relation schema.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub struct Metadata {
     pub entries: Vec<MetadataEntry>,
 }

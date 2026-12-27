@@ -3,7 +3,8 @@
 use crate::graph::id::RelationId;
 
 /// Binary set operation kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum SetOpKind {
     Union,
     Intersect,
@@ -11,7 +12,8 @@ pub enum SetOpKind {
 }
 
 /// Binary set operation (`UNION`, `INTERSECT`, `EXCEPT`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SetOperation {
     pub left: RelationId,
     pub right: RelationId,

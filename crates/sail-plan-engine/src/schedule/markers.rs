@@ -10,10 +10,10 @@ use sail_plan_core::constraint::{
 };
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::rule::{After, Applicable, Initial, Rule, Satisfies};
+use sail_plan_core::rule::{After, Applicable, Initial, Rule, Satisfies, TrackedRule};
 
 /// Opaque analyzed plan produced only after the analysis schedule discharges its contracts.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Clone))]
 pub struct AnalyzedPlan {
     graph: PlanGraph,
 }
@@ -42,7 +42,7 @@ impl AnalyzedPlan {
 
 /// Opaque physical plan erased only after the schedule discharges all twelve dispatch constraints
 /// or after validating an untrusted imported graph at the trust boundary.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(lean), derive(Debug, Clone))]
 pub struct PhysicalPlan {
     graph: PlanGraph,
 }
@@ -119,6 +119,20 @@ impl<M> Plan<M> {
             graph,
             marker: PhantomData,
         })
+    }
+
+    pub(crate) fn apply_tracked<R: Applicable<M> + TrackedRule>(
+        self,
+        rule: &R,
+    ) -> PlanResult<(Plan<After<R, M>>, bool)> {
+        let (graph, changed) = <R as TrackedRule>::apply_tracked(rule, self.graph)?;
+        Ok((
+            Plan {
+                graph,
+                marker: PhantomData,
+            },
+            changed,
+        ))
     }
 
     pub(crate) fn graph(&self) -> &PlanGraph {

@@ -6,7 +6,8 @@ use crate::graph::deferred::Deferred;
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
 
 /// Logical join type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum JoinKind {
     Inner,
     LeftOuter,
@@ -22,7 +23,8 @@ pub enum JoinKind {
 }
 
 /// Unresolved join criteria syntax preserved until column resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum JoinCriteriaSyntax {
     Natural,
     On(ExpressionId),
@@ -31,7 +33,8 @@ pub enum JoinCriteriaSyntax {
 }
 
 /// Single equality key pair extracted from a join condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct JoinKeyPair {
     pub left: ExpressionId,
     pub right: ExpressionId,
@@ -39,7 +42,8 @@ pub struct JoinKeyPair {
 }
 
 /// Resolved join condition separating equality keys from residual predicates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct JoinCondition {
     pub equi_keys: Vec<JoinKeyPair>,
     pub filter: Option<ExpressionId>,
@@ -47,14 +51,16 @@ pub struct JoinCondition {
 }
 
 /// Optional struct-wrapping flags for Spark Connect `joinWith` semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct JoinDataType {
     pub is_left_struct: bool,
     pub is_right_struct: bool,
 }
 
 /// Physical join execution strategy selected during physical planning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum JoinStrategy {
     Hash,
     NestedLoop,
@@ -62,7 +68,8 @@ pub enum JoinStrategy {
 }
 
 /// Join relation operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Join {
     pub left: RelationId,
     pub right: RelationId,
@@ -73,7 +80,8 @@ pub struct Join {
 }
 
 /// Lateral join operator where `right` may reference columns from `left`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct LateralJoin {
     pub left: RelationId,
     pub right: RelationId,

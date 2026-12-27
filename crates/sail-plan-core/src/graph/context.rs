@@ -3,7 +3,8 @@
 use alloc::string::String;
 
 /// Frozen semantic behavior options captured for one planning operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct SemanticOptions {
     pub case_sensitive: bool,
     pub ansi_mode: bool,
@@ -37,7 +38,8 @@ impl Default for SemanticOptions {
 }
 
 /// Frozen planning and optimization policy options captured for one operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PlanningOptions {
     pub batch_size: u32,
     pub target_partitions: u32,
@@ -61,7 +63,8 @@ impl Default for PlanningOptions {
 }
 
 /// Immutable per-operation context stored inside a `PlanGraph`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PlanContext {
     pub operation_id: u64,
     pub registry_version: u64,

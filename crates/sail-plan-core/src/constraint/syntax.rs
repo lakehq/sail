@@ -92,7 +92,7 @@ fn are_relations_decorrelated(graph: &PlanGraph) -> bool {
     for (i, relation) in graph.relations().iter().enumerate() {
         if i < reachable_relations.len()
             && reachable_relations[i]
-            && matches!(relation.kind, RelationKind::LateralJoin(_))
+            && relation.kind.is_lateral_join()
         {
             return false;
         }
@@ -105,13 +105,7 @@ fn are_expressions_decorrelated(graph: &PlanGraph) -> bool {
     for (i, expression) in graph.expressions().iter().enumerate() {
         if i < reachable_expressions.len()
             && reachable_expressions[i]
-            && matches!(
-                expression.kind,
-                ExpressionKind::OuterReference { .. }
-                    | ExpressionKind::ScalarSubquery { .. }
-                    | ExpressionKind::Exists { .. }
-                    | ExpressionKind::InSubquery { .. }
-            )
+            && expression.kind.is_correlated_or_subquery()
         {
             return false;
         }

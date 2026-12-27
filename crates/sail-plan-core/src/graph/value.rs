@@ -7,7 +7,8 @@ use crate::graph::id::{DataTypeId, SymbolId, ValueId};
 use crate::graph::origin::Origin;
 
 /// Value stored in `ValueStore`. Floating-point values keep their exact IEEE bit pattern.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum Value {
     Boolean(bool),
     Int8(i8),
@@ -50,14 +51,16 @@ pub enum Value {
 }
 
 /// Typed literal value distinguishing a typed null (`value: None`) from an omitted argument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct TypedValue {
     pub data_type: DataTypeId,
     pub value: Option<ValueId>,
 }
 
 /// Arena storing literal values with child values placed before parents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ValueStore {
     values: Vec<Value>,
 }

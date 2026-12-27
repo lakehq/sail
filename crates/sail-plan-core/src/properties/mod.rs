@@ -5,14 +5,16 @@ use crate::graph::{
 };
 
 /// Execution domain distinguishing batch plans from streaming flows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum Domain {
     Batch,
     Flow,
 }
 
 /// Physical partitioning distribution property.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Debug, Eq))]
 pub enum Distribution {
     Unspecified,
     Single,
@@ -22,13 +24,15 @@ pub enum Distribution {
 }
 
 /// Physical ordering requirement or guarantee.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum Ordering {
     Unspecified,
 }
 
 /// Provided physical properties of a relation operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PhysicalProperties {
     pub domain: Domain,
     pub distribution: Distribution,
@@ -37,7 +41,8 @@ pub struct PhysicalProperties {
 }
 
 /// Required physical properties for a child input of an operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct PhysicalRequirement {
     pub domain: Option<Domain>,
     pub distribution: Distribution,

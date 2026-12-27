@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use crate::graph::id::{ExpressionId, RelationId, SymbolId};
 
 /// Physical aggregation mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum AggregateMode {
     Single,
     Partial,
@@ -14,7 +15,8 @@ pub enum AggregateMode {
 
 /// Explicit grouping layout and aggregate slot mappings computed during portable column binding
 /// so the backend consumes slot indices directly without semantic expression matching.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct AggregateSlotMapping {
     /// Flat ordered list of unique physical grouping expressions.
     pub flat_group_exprs: Vec<ExpressionId>,
@@ -28,7 +30,8 @@ pub struct AggregateSlotMapping {
 }
 
 /// Aggregate relation operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Aggregate {
     pub input: RelationId,
     pub grouping: Vec<ExpressionId>,
@@ -41,7 +44,8 @@ pub struct Aggregate {
 }
 
 /// Distinct / deduplicate operator on all columns or a specified key expression list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct Distinct {
     pub input: RelationId,
     pub on_exprs: Option<Vec<ExpressionId>>,

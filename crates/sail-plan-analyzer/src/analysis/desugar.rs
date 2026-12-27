@@ -24,10 +24,10 @@ use sail_plan_core::rewrite::{
 };
 use sail_plan_macro::rule;
 
-use crate::analysis::bind_scopes::{
+use crate::analysis::dml::{DmlExprRewriter, rewrite_dml_command_expressions, root_dml_relations};
+use crate::analysis::helpers::{
     rebuild_expression_with_mapped_children, remap_mapped_opt_expr, remap_mapped_sort_orders,
 };
-use crate::analysis::dml::{DmlExprRewriter, rewrite_dml_command_expressions, root_dml_relations};
 
 type DesugaredAggregateList = (Vec<ExpressionId>, Vec<Option<SymbolId>>, Vec<SymbolId>);
 
@@ -107,9 +107,9 @@ struct DesugarDmlExprRewriter<'a> {
     combined_scope: ScopeInfo,
 }
 
-impl DmlExprRewriter for DesugarDmlExprRewriter<'_> {
-    fn rewrite_expr(
-        &mut self,
+impl DesugarDmlExprRewriter<'_> {
+    fn rewrite_for_scope(
+        &self,
         graph: &mut PlanGraph,
         expr: ExpressionId,
         scope: DmlExprScope,
@@ -119,17 +119,29 @@ impl DmlExprRewriter for DesugarDmlExprRewriter<'_> {
                 self.rel_rewriter
                     .desugar_expression(graph, expr, &self.target_scope)
             }
-            DmlExprScope::Source => match &self.source_scope {
-                Some(src) => self.rel_rewriter.desugar_expression(graph, expr, src),
-                None => self
-                    .rel_rewriter
-                    .desugar_expression(graph, expr, &self.target_scope),
-            },
+            DmlExprScope::Source => {
+                if let Some(src) = &self.source_scope {
+                    return self.rel_rewriter.desugar_expression(graph, expr, src);
+                }
+                self.rel_rewriter
+                    .desugar_expression(graph, expr, &self.target_scope)
+            }
             DmlExprScope::TargetAndSource => {
                 self.rel_rewriter
                     .desugar_expression(graph, expr, &self.combined_scope)
             }
         }
+    }
+}
+
+impl DmlExprRewriter for DesugarDmlExprRewriter<'_> {
+    fn rewrite_expr(
+        &mut self,
+        graph: &mut PlanGraph,
+        expr: ExpressionId,
+        scope: DmlExprScope,
+    ) -> PlanResult<ExpressionId> {
+        self.rewrite_for_scope(graph, expr, scope)
     }
 }
 
@@ -1132,32 +1144,61 @@ impl DesugarPlanRelationRewriter {
             && !has_grouping_alias
             && all_bare_aggregate_calls(graph, aggregates.as_slice())
         {
-            let mut grouping_names = Vec::new();
-            collect_derived_names(graph, flat_grouping.as_slice(), &mut grouping_names)?;
-            let agg_scope = build_aggregate_output_scope(
+            return desugar_aggregate_bare(
                 graph,
-                flat_grouping.as_slice(),
-                grouping_names.as_slice(),
-                agg_names.as_slice(),
+                input,
+                grouping,
+                flat_grouping,
+                aggregates,
+                explicit_aliases,
+                agg_names,
+                agg.mode,
                 &input_scope,
                 !has_grouping_sets,
-            );
-            let agg_id = graph.add_relation_detached(Relation::new(
-                RelationKind::Aggregate(Aggregate {
-                    input,
-                    grouping,
-                    aggregates,
-                    aggregate_aliases: explicit_aliases,
-                    having: None,
-                    with_grouping_expressions: true,
-                    mode: agg.mode,
-                    slot_mapping: None,
-                }),
                 origin,
-            ))?;
-            return Ok((agg_id, agg_scope));
+            );
         }
 
+        self.desugar_aggregate_mixed(
+            graph,
+            input,
+            grouping,
+            flat_grouping,
+            grouping_aliases,
+            aggregates,
+            explicit_aliases,
+            agg_names,
+            agg.having,
+            agg.with_grouping_expressions,
+            agg.mode,
+            extracted_part_ops,
+            extracted_windows,
+            &input_scope,
+            !has_grouping_sets,
+            origin,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn desugar_aggregate_mixed(
+        &self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        grouping: Vec<ExpressionId>,
+        flat_grouping: Vec<ExpressionId>,
+        grouping_aliases: Vec<Option<SymbolId>>,
+        aggregates: Vec<ExpressionId>,
+        explicit_aliases: Vec<Option<SymbolId>>,
+        agg_names: Vec<SymbolId>,
+        having: Option<ExpressionId>,
+        with_grouping_expressions: bool,
+        mode: AggregateMode,
+        extracted_part_ops: Vec<(PartitionOpKind, SymbolId)>,
+        extracted_windows: Vec<(ExpressionId, SymbolId)>,
+        input_scope: &ScopeInfo,
+        include_grouping_in_scope: bool,
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
         // Mixed aggregate/projection list (e.g. `SELECT k, SUM(v) FROM t GROUP BY k` or
         // `SELECT SUM(v) + 1 FROM t`): extract pure aggregate calls into `Aggregate` and project.
         let mut pure_aggs = Vec::new();
@@ -1166,7 +1207,7 @@ impl DesugarPlanRelationRewriter {
         let mut output_names = Vec::new();
         Self::maybe_append_grouping_passthrough(
             graph,
-            agg.with_grouping_expressions,
+            with_grouping_expressions,
             flat_grouping.as_slice(),
             grouping_aliases.as_slice(),
             origin,
@@ -1188,8 +1229,8 @@ impl DesugarPlanRelationRewriter {
         )?;
         let rewritten_having = self.desugar_aggregate_having(
             graph,
-            agg.having,
-            &input_scope,
+            having,
+            input_scope,
             aggregates.as_slice(),
             explicit_aliases.as_slice(),
             flat_grouping.as_slice(),
@@ -1207,43 +1248,29 @@ impl DesugarPlanRelationRewriter {
                 aggregate_aliases: pure_aliases,
                 having: None,
                 with_grouping_expressions: true,
-                mode: agg.mode,
+                mode,
                 slot_mapping: None,
             }),
             origin,
         ))?;
         let filtered = Self::apply_optional_having_filter(graph, agg_id, rewritten_having, origin)?;
-        let empty_scope = ScopeInfo::empty();
-        let (windowed, proj_items) = extract_windows_from_project(
+        let (windowed, proj_items, output_names) = finish_mixed_aggregate_projection(
             graph,
             filtered,
             proj_items,
-            &empty_scope,
-            false,
-            self.case_sensitive,
-            origin,
-        )?;
-        let (windowed, proj_items, output_names) = extract_generators_from_project(
-            graph,
-            windowed,
-            proj_items,
-            Vec::new(),
             output_names,
-            &empty_scope,
             self.case_sensitive,
             origin,
         )?;
-        let (windowed, proj_items) =
-            extract_partition_ops_from_project(graph, windowed, proj_items, origin)?;
         let out_scope = build_mixed_aggregate_output_scope(
             graph,
-            agg.with_grouping_expressions,
+            with_grouping_expressions,
             flat_grouping.as_slice(),
             grouping_aliases.as_slice(),
             proj_items.as_slice(),
             output_names.as_slice(),
-            &input_scope,
-            !has_grouping_sets,
+            input_scope,
+            include_grouping_in_scope,
         );
         let project = graph.add_relation_detached(Relation::new(
             RelationKind::Project(Project {
@@ -1739,6 +1766,53 @@ impl DesugarPlanRelationRewriter {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
+    fn desugar_select_expression_item(
+        &self,
+        graph: &mut PlanGraph,
+        expression: ExpressionId,
+        alias: Option<SymbolId>,
+        metadata: &Option<Metadata>,
+        input_scope: &ScopeInfo,
+        position: usize,
+        items: &mut Vec<SelectItem>,
+        output_names: &mut Vec<SymbolId>,
+    ) -> PlanResult<()> {
+        let (expression, hoisted_alias, hoisted_metadata) = unwrap_top_alias(graph, expression)?;
+        let alias = match alias {
+            Some(alias) => Some(alias),
+            None => hoisted_alias,
+        };
+        let metadata = match metadata {
+            Some(metadata) => Some(metadata.clone()),
+            None => hoisted_metadata,
+        };
+        let dotted_leaf = if alias.is_none() {
+            extract_dotted_unresolved_leaf(graph, expression)
+        } else {
+            None
+        };
+        let expression = self.desugar_expression(graph, expression, input_scope)?;
+        let alias = match alias {
+            Some(alias) => Some(alias),
+            None => match dotted_leaf {
+                Some(leaf) if is_extract_value_expr(graph, expression) => Some(leaf),
+                _ => None,
+            },
+        };
+        let derived_name = match alias {
+            Some(alias) => alias,
+            None => derive_expression_name(graph, expression, position)?,
+        };
+        output_names.push(derived_name);
+        items.push(SelectItem::Expression {
+            expression,
+            alias,
+            metadata,
+        });
+        Ok(())
+    }
+
     fn desugar_select_item(
         &self,
         graph: &mut PlanGraph,
@@ -1779,7 +1853,7 @@ impl DesugarPlanRelationRewriter {
                 metadata,
             } => {
                 if let Some(expr) = graph.expression(*expression)
-                    && let ExpressionKind::UnresolvedRegex { pattern, plan_id } = expr.kind
+                    && let Some((pattern, plan_id)) = expr.kind.as_unresolved_regex()
                 {
                     return self.expand_regex_item(
                         graph,
@@ -1791,40 +1865,16 @@ impl DesugarPlanRelationRewriter {
                         output_names,
                     );
                 }
-                let (expression, hoisted_alias, hoisted_metadata) =
-                    unwrap_top_alias(graph, *expression)?;
-                let alias = match alias {
-                    Some(alias) => Some(*alias),
-                    None => hoisted_alias,
-                };
-                let metadata = match metadata {
-                    Some(metadata) => Some(metadata.clone()),
-                    None => hoisted_metadata,
-                };
-                let dotted_leaf = if alias.is_none() {
-                    extract_dotted_unresolved_leaf(graph, expression)
-                } else {
-                    None
-                };
-                let expression = self.desugar_expression(graph, expression, input_scope)?;
-                let alias = match alias {
-                    Some(alias) => Some(alias),
-                    None => match dotted_leaf {
-                        Some(leaf) if is_extract_value_expr(graph, expression) => Some(leaf),
-                        _ => None,
-                    },
-                };
-                let derived_name = match alias {
-                    Some(alias) => alias,
-                    None => derive_expression_name(graph, expression, position)?,
-                };
-                output_names.push(derived_name);
-                items.push(SelectItem::Expression {
-                    expression,
-                    alias,
+                self.desugar_select_expression_item(
+                    graph,
+                    *expression,
+                    *alias,
                     metadata,
-                });
-                Ok(())
+                    input_scope,
+                    position,
+                    items,
+                    output_names,
+                )
             }
         }
     }
@@ -1943,106 +1993,15 @@ impl DesugarPlanRelationRewriter {
             SurfaceRelationOp::ToDf {
                 input,
                 column_names,
-            } => {
-                let mapped_input = require_mapped_relation(mapped, input, origin)?;
-                let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
-                let visible_count = count_visible_columns(input_scope.columns.as_slice());
-                if column_names.len() != visible_count {
-                    return Err(PlanError::InvalidProjection { origin });
-                }
-                let (items, out_scope) = if visible_count == input_scope.columns.len() {
-                    let items = build_rename_projection_items(
-                        graph,
-                        input_scope.columns.as_slice(),
-                        column_names.as_slice(),
-                        origin,
-                    )?;
-                    (
-                        items,
-                        input_scope
-                            .renamed_preserving_types(column_names.as_slice())
-                            .with_transparent_parent(input),
-                    )
-                } else {
-                    let (items, cols) = build_to_df_preserving_hidden_items(
-                        graph,
-                        input_scope.columns.as_slice(),
-                        column_names.as_slice(),
-                        origin,
-                    )?;
-                    (
-                        items,
-                        ScopeInfo {
-                            columns: cols,
-                            transparent_parent: Some(input),
-                        },
-                    )
-                };
-                let rewritten = graph.add_relation_detached(Relation::new(
-                    RelationKind::Project(Project {
-                        input: mapped_input,
-                        items,
-                    }),
-                    origin,
-                ))?;
-                Ok((rewritten, out_scope))
-            }
+            } => self.desugar_to_df(graph, input, column_names, mapped, origin),
             SurfaceRelationOp::WithColumnsRenamed { input, renames } => {
-                let mapped_input = require_mapped_relation(mapped, input, origin)?;
-                let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
-                let (items, cols) = build_with_columns_renamed_items(
-                    graph,
-                    input_scope.columns.as_slice(),
-                    renames.as_slice(),
-                    self.case_sensitive,
-                    origin,
-                )?;
-                let rewritten = graph.add_relation_detached(Relation::new(
-                    RelationKind::Project(Project {
-                        input: mapped_input,
-                        items,
-                    }),
-                    origin,
-                ))?;
-                Ok((
-                    rewritten,
-                    ScopeInfo {
-                        columns: cols,
-                        transparent_parent: Some(input),
-                    },
-                ))
+                self.desugar_with_columns_renamed(graph, input, renames, mapped, origin)
             }
             SurfaceRelationOp::Drop {
                 input,
                 columns,
                 column_names,
-            } => {
-                let mapped_input = require_mapped_relation(mapped, input, origin)?;
-                let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
-                let mut drop_names = column_names;
-                collect_drop_column_expr_names(graph, columns.as_slice(), &mut drop_names);
-                let (items, cols) = build_drop_items(
-                    graph,
-                    input_scope.columns.as_slice(),
-                    drop_names.as_slice(),
-                    self.case_sensitive,
-                    origin,
-                )?;
-                let rewritten = graph.add_relation_detached(Relation::new(
-                    RelationKind::Project(Project {
-                        input: mapped_input,
-                        items,
-                    }),
-                    origin,
-                ))?;
-                Ok((
-                    rewritten,
-                    ScopeInfo {
-                        columns: cols,
-                        transparent_parent: Some(input),
-                    },
-                ))
-            }
+            } => self.desugar_drop(graph, input, columns, column_names, mapped, origin),
             SurfaceRelationOp::WithColumns { input, aliases } => {
                 let mapped_input = require_mapped_relation(mapped, input, origin)?;
                 let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
@@ -2115,54 +2074,14 @@ impl DesugarPlanRelationRewriter {
                 column_names,
                 all_columns_as_keys,
                 within_watermark: _,
-            } => {
-                let mapped_input = require_mapped_relation(mapped, input, origin)?;
-                let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
-                let (on_exprs, is_on) = if all_columns_as_keys || column_names.is_empty() {
-                    if input_scope.columns.is_empty() {
-                        (None, false)
-                    } else if scope_has_hidden_columns(&input_scope)
-                        && count_visible_columns(input_scope.columns.as_slice()) > 0
-                    {
-                        (
-                            Some(build_visible_indexed_column_expr_list(
-                                graph,
-                                input_scope.columns.as_slice(),
-                                origin,
-                            )?),
-                            true,
-                        )
-                    } else {
-                        (
-                            Some(build_indexed_column_expr_list(
-                                graph,
-                                input_scope.columns.as_slice(),
-                                origin,
-                            )?),
-                            true,
-                        )
-                    }
-                } else {
-                    (
-                        Some(build_column_expr_list(
-                            graph,
-                            column_names.as_slice(),
-                            origin,
-                        )?),
-                        true,
-                    )
-                };
-                let rewritten = graph.add_relation_detached(Relation::new(
-                    RelationKind::Distinct(Distinct {
-                        input: mapped_input,
-                        on_exprs,
-                    }),
-                    origin,
-                ))?;
-                let mut out_scope = input_scope;
-                out_scope.transparent_parent = if is_on { Some(input) } else { None };
-                Ok((rewritten, out_scope))
-            }
+            } => self.desugar_deduplicate(
+                graph,
+                input,
+                column_names,
+                all_columns_as_keys,
+                mapped,
+                origin,
+            ),
             SurfaceRelationOp::LateralView {
                 input,
                 function,
@@ -2170,124 +2089,22 @@ impl DesugarPlanRelationRewriter {
                 table_alias,
                 column_aliases,
                 outer,
-            } => {
-                let (mapped_input, input_scope) = match input {
-                    Some(id) => (
-                        require_mapped_relation(mapped, id, origin)?,
-                        require_scope(self.scopes.as_slice(), id, origin)?,
-                    ),
-                    None => {
-                        let empty = graph.add_relation_detached(Relation::new(
-                            RelationKind::Empty(Empty {
-                                produce_one_row: true,
-                            }),
-                            origin,
-                        ))?;
-                        (empty, ScopeInfo::empty())
-                    }
-                };
-                let desugared_args =
-                    self.desugar_call_args(graph, arguments.as_slice(), &input_scope)?;
-                let site = graph.allocate_site_id()?;
-                let gen_expr = graph.add_expression(Expression::new(
-                    ExpressionKind::FunctionCall(FunctionCall {
-                        site,
-                        function: Deferred::Pending(FunctionSyntax::simple(function, false)),
-                        arguments: desugared_args,
-                        is_distinct: false,
-                        ignore_nulls: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    }),
-                    origin,
-                ))?;
-                let qualifier = if table_alias.is_empty() {
-                    None
-                } else {
-                    Some(table_alias[table_alias.len() - 1])
-                };
-                let col_names = match column_aliases {
-                    Some(cols) if !cols.is_empty() => cols,
-                    _ => default_generator_column_names(graph, gen_expr)?,
-                };
-                let (gen_input, gen_expr, extra_part_cols) =
-                    extract_partition_ops_from_expr(graph, mapped_input, gen_expr, origin)?;
-                let mut out_scope = input_scope.clone();
-                let qual_vec = match qualifier {
-                    Some(q) => vec![q],
-                    None => Vec::new(),
-                };
-                for &col in &col_names {
-                    out_scope.columns.push(ScopedColumn {
-                        name: col,
-                        qualifier: qual_vec.clone(),
-                        plan_ids: Vec::new(),
-                        data_type: None,
-                        hidden_metadata: false,
-                        hidden_using_key: false,
-                        origin: None,
-                    });
-                }
-                let generated = graph.add_relation_detached(Relation::new(
-                    RelationKind::Generate(Generate {
-                        input: gen_input,
-                        generator: gen_expr,
-                        outer: outer || is_outer_generator_call(graph, gen_expr),
-                        qualifier,
-                        column_names: col_names.clone(),
-                    }),
-                    origin,
-                ))?;
-                let rewritten = if extra_part_cols > 0 {
-                    trim_generate_partition_op_cols(
-                        graph,
-                        generated,
-                        input_scope.columns.as_slice(),
-                        extra_part_cols,
-                        col_names.as_slice(),
-                        origin,
-                    )?
-                } else {
-                    generated
-                };
-                Ok((rewritten, out_scope))
-            }
+            } => self.desugar_lateral_view(
+                graph,
+                input,
+                function,
+                arguments,
+                table_alias,
+                column_aliases,
+                outer,
+                mapped,
+                origin,
+            ),
             SurfaceRelationOp::TableSample {
                 input,
                 method,
                 seed: _,
-            } => {
-                let mapped_input = require_mapped_relation(mapped, input, origin)?;
-                let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
-                match method {
-                    TableSampleMethod::Rows(expr) => {
-                        let fetch = self.desugar_expression(graph, expr, &input_scope)?;
-                        let rewritten = graph.add_relation_detached(Relation::new(
-                            RelationKind::Limit(Limit {
-                                input: mapped_input,
-                                skip: None,
-                                fetch: Some(fetch),
-                                resolved_skip: None,
-                                resolved_fetch: None,
-                            }),
-                            origin,
-                        ))?;
-                        Ok((rewritten, input_scope))
-                    }
-                    TableSampleMethod::Percent(_expr) => {
-                        Err(PlanError::InvalidProjection { origin })
-                    }
-                    TableSampleMethod::Bucket {
-                        numerator: _,
-                        denominator,
-                    } => {
-                        if denominator == 0 {
-                            return Err(PlanError::UnsupportedSyntax { origin });
-                        }
-                        Err(PlanError::UnsupportedSyntax { origin })
-                    }
-                }
-            }
+            } => self.desugar_table_sample(graph, input, method, mapped, origin),
             SurfaceRelationOp::Pivot(pivot) => self.desugar_pivot(graph, pivot, mapped, origin),
             SurfaceRelationOp::Unpivot(unpivot) => {
                 self.desugar_unpivot(graph, unpivot, mapped, origin)
@@ -2296,95 +2113,29 @@ impl DesugarPlanRelationRewriter {
                 input,
                 left_column,
                 right_column,
-            } => {
-                let mapped_input = require_mapped_relation(mapped, input, origin)?;
-                let left = make_unresolved_col(graph, left_column, origin)?;
-                let right = make_unresolved_col(graph, right_column, origin)?;
-                let cov_sym = graph.intern_symbol("covar_samp")?;
-                let site = graph.allocate_site_id()?;
-                let call = graph.add_expression(Expression::new(
-                    ExpressionKind::FunctionCall(FunctionCall {
-                        site,
-                        function: Deferred::Pending(FunctionSyntax::simple(vec![cov_sym], false)),
-                        arguments: vec![
-                            CallArgument {
-                                name: None,
-                                expression: left,
-                            },
-                            CallArgument {
-                                name: None,
-                                expression: right,
-                            },
-                        ],
-                        is_distinct: false,
-                        ignore_nulls: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    }),
-                    origin,
-                ))?;
-                let agg = graph.add_relation_detached(Relation::new(
-                    RelationKind::Aggregate(Aggregate {
-                        input: mapped_input,
-                        grouping: Vec::new(),
-                        aggregates: vec![call],
-                        aggregate_aliases: vec![Some(cov_sym)],
-                        having: None,
-                        with_grouping_expressions: false,
-                        mode: AggregateMode::Single,
-                        slot_mapping: None,
-                    }),
-                    origin,
-                ))?;
-                Ok((agg, ScopeInfo::from_names(&[cov_sym])))
-            }
+            } => desugar_stat_binary_agg(
+                graph,
+                input,
+                left_column,
+                right_column,
+                "covar_samp",
+                mapped,
+                origin,
+            ),
             SurfaceRelationOp::StatCorr {
                 input,
                 left_column,
                 right_column,
                 method: _,
-            } => {
-                let mapped_input = require_mapped_relation(mapped, input, origin)?;
-                let left = make_unresolved_col(graph, left_column, origin)?;
-                let right = make_unresolved_col(graph, right_column, origin)?;
-                let corr_sym = graph.intern_symbol("corr")?;
-                let site = graph.allocate_site_id()?;
-                let call = graph.add_expression(Expression::new(
-                    ExpressionKind::FunctionCall(FunctionCall {
-                        site,
-                        function: Deferred::Pending(FunctionSyntax::simple(vec![corr_sym], false)),
-                        arguments: vec![
-                            CallArgument {
-                                name: None,
-                                expression: left,
-                            },
-                            CallArgument {
-                                name: None,
-                                expression: right,
-                            },
-                        ],
-                        is_distinct: false,
-                        ignore_nulls: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    }),
-                    origin,
-                ))?;
-                let agg = graph.add_relation_detached(Relation::new(
-                    RelationKind::Aggregate(Aggregate {
-                        input: mapped_input,
-                        grouping: Vec::new(),
-                        aggregates: vec![call],
-                        aggregate_aliases: vec![Some(corr_sym)],
-                        having: None,
-                        with_grouping_expressions: false,
-                        mode: AggregateMode::Single,
-                        slot_mapping: None,
-                    }),
-                    origin,
-                ))?;
-                Ok((agg, ScopeInfo::from_names(&[corr_sym])))
-            }
+            } => desugar_stat_binary_agg(
+                graph,
+                input,
+                left_column,
+                right_column,
+                "corr",
+                mapped,
+                origin,
+            ),
             SurfaceRelationOp::StatSummary { input, .. }
             | SurfaceRelationOp::StatDescribe { input, .. }
             | SurfaceRelationOp::StatCrosstab { input, .. }
@@ -2392,6 +2143,286 @@ impl DesugarPlanRelationRewriter {
                 let mapped_input = require_mapped_relation(mapped, input, origin)?;
                 let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
                 Ok((mapped_input, input_scope))
+            }
+        }
+    }
+
+    fn desugar_to_df(
+        &self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        column_names: Vec<SymbolId>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        let mapped_input = require_mapped_relation(mapped, input, origin)?;
+        let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
+        let visible_count = count_visible_columns(input_scope.columns.as_slice());
+        if column_names.len() != visible_count {
+            return Err(PlanError::InvalidProjection { origin });
+        }
+        let (items, out_scope) = if visible_count == input_scope.columns.len() {
+            let items = build_rename_projection_items(
+                graph,
+                input_scope.columns.as_slice(),
+                column_names.as_slice(),
+                origin,
+            )?;
+            (
+                items,
+                input_scope
+                    .renamed_preserving_types(column_names.as_slice())
+                    .with_transparent_parent(input),
+            )
+        } else {
+            let (items, cols) = build_to_df_preserving_hidden_items(
+                graph,
+                input_scope.columns.as_slice(),
+                column_names.as_slice(),
+                origin,
+            )?;
+            (
+                items,
+                ScopeInfo {
+                    columns: cols,
+                    transparent_parent: Some(input),
+                },
+            )
+        };
+        let rewritten = graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: mapped_input,
+                items,
+            }),
+            origin,
+        ))?;
+        Ok((rewritten, out_scope))
+    }
+
+    fn desugar_with_columns_renamed(
+        &self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        renames: Vec<(SymbolId, SymbolId)>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        let mapped_input = require_mapped_relation(mapped, input, origin)?;
+        let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
+        let (items, cols) = build_with_columns_renamed_items(
+            graph,
+            input_scope.columns.as_slice(),
+            renames.as_slice(),
+            self.case_sensitive,
+            origin,
+        )?;
+        let rewritten = graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: mapped_input,
+                items,
+            }),
+            origin,
+        ))?;
+        Ok((
+            rewritten,
+            ScopeInfo {
+                columns: cols,
+                transparent_parent: Some(input),
+            },
+        ))
+    }
+
+    fn desugar_drop(
+        &self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        columns: Vec<ExpressionId>,
+        mut drop_names: Vec<SymbolId>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        let mapped_input = require_mapped_relation(mapped, input, origin)?;
+        let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
+        collect_drop_column_expr_names(graph, columns.as_slice(), &mut drop_names);
+        let (items, cols) = build_drop_items(
+            graph,
+            input_scope.columns.as_slice(),
+            drop_names.as_slice(),
+            self.case_sensitive,
+            origin,
+        )?;
+        let rewritten = graph.add_relation_detached(Relation::new(
+            RelationKind::Project(Project {
+                input: mapped_input,
+                items,
+            }),
+            origin,
+        ))?;
+        Ok((
+            rewritten,
+            ScopeInfo {
+                columns: cols,
+                transparent_parent: Some(input),
+            },
+        ))
+    }
+
+    fn desugar_deduplicate(
+        &self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        column_names: Vec<SymbolId>,
+        all_columns_as_keys: bool,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        let mapped_input = require_mapped_relation(mapped, input, origin)?;
+        let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
+        let (on_exprs, is_on) = if all_columns_as_keys || column_names.is_empty() {
+            if input_scope.columns.is_empty() {
+                (None, false)
+            } else if scope_has_hidden_columns(&input_scope)
+                && count_visible_columns(input_scope.columns.as_slice()) > 0
+            {
+                (
+                    Some(build_visible_indexed_column_expr_list(
+                        graph,
+                        input_scope.columns.as_slice(),
+                        origin,
+                    )?),
+                    true,
+                )
+            } else {
+                (
+                    Some(build_indexed_column_expr_list(
+                        graph,
+                        input_scope.columns.as_slice(),
+                        origin,
+                    )?),
+                    true,
+                )
+            }
+        } else {
+            (
+                Some(build_column_expr_list(
+                    graph,
+                    column_names.as_slice(),
+                    origin,
+                )?),
+                true,
+            )
+        };
+        let rewritten = graph.add_relation_detached(Relation::new(
+            RelationKind::Distinct(Distinct {
+                input: mapped_input,
+                on_exprs,
+            }),
+            origin,
+        ))?;
+        let mut out_scope = input_scope;
+        out_scope.transparent_parent = if is_on { Some(input) } else { None };
+        Ok((rewritten, out_scope))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn desugar_lateral_view(
+        &self,
+        graph: &mut PlanGraph,
+        input: Option<RelationId>,
+        function: Vec<SymbolId>,
+        arguments: Vec<CallArgument>,
+        table_alias: Vec<SymbolId>,
+        column_aliases: Option<Vec<SymbolId>>,
+        outer: bool,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        let (mapped_input, input_scope) =
+            self.resolve_lateral_view_input(graph, input, mapped, origin)?;
+        let desugared_args = self.desugar_call_args(graph, arguments.as_slice(), &input_scope)?;
+        let site = graph.allocate_site_id()?;
+        let gen_expr = graph.add_expression(Expression::new(
+            ExpressionKind::FunctionCall(FunctionCall {
+                site,
+                function: Deferred::Pending(FunctionSyntax::simple(function, false)),
+                arguments: desugared_args,
+                is_distinct: false,
+                ignore_nulls: None,
+                filter: None,
+                order_by: Vec::new(),
+            }),
+            origin,
+        ))?;
+        finish_lateral_view_generate(
+            graph,
+            mapped_input,
+            input_scope,
+            gen_expr,
+            table_alias.as_slice(),
+            column_aliases,
+            outer,
+            origin,
+        )
+    }
+
+    fn resolve_lateral_view_input(
+        &self,
+        graph: &mut PlanGraph,
+        input: Option<RelationId>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        match input {
+            Some(id) => Ok((
+                require_mapped_relation(mapped, id, origin)?,
+                require_scope(self.scopes.as_slice(), id, origin)?,
+            )),
+            None => {
+                let empty = graph.add_relation_detached(Relation::new(
+                    RelationKind::Empty(Empty {
+                        produce_one_row: true,
+                    }),
+                    origin,
+                ))?;
+                Ok((empty, ScopeInfo::empty()))
+            }
+        }
+    }
+
+    fn desugar_table_sample(
+        &self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        method: TableSampleMethod,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, ScopeInfo)> {
+        let mapped_input = require_mapped_relation(mapped, input, origin)?;
+        let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
+        match method {
+            TableSampleMethod::Rows(expr) => {
+                let fetch = self.desugar_expression(graph, expr, &input_scope)?;
+                let rewritten = graph.add_relation_detached(Relation::new(
+                    RelationKind::Limit(Limit {
+                        input: mapped_input,
+                        skip: None,
+                        fetch: Some(fetch),
+                        resolved_skip: None,
+                        resolved_fetch: None,
+                    }),
+                    origin,
+                ))?;
+                Ok((rewritten, input_scope))
+            }
+            TableSampleMethod::Percent(_expr) => Err(PlanError::InvalidProjection { origin }),
+            TableSampleMethod::Bucket {
+                numerator: _,
+                denominator,
+            } => {
+                if denominator == 0 {
+                    return Err(PlanError::UnsupportedSyntax { origin });
+                }
+                Err(PlanError::UnsupportedSyntax { origin })
             }
         }
     }
@@ -2958,6 +2989,33 @@ impl DesugarPlanRelationRewriter {
             None => return Err(PlanError::UnsupportedSyntax { origin }),
         };
         let n_val_cols = unpivot.value_column_names.len();
+        let stack_call = self.build_unpivot_stack_call(
+            graph,
+            values.as_slice(),
+            n_val_cols,
+            &input_scope,
+            origin,
+        )?;
+        build_unpivot_projection(
+            graph,
+            mapped_input,
+            stack_call,
+            ids.as_slice(),
+            unpivot.variable_column_name,
+            unpivot.value_column_names.as_slice(),
+            unpivot.include_nulls,
+            origin,
+        )
+    }
+
+    fn build_unpivot_stack_call(
+        &self,
+        graph: &mut PlanGraph,
+        values: &[sail_plan_core::graph::UnpivotValueSyntax],
+        n_val_cols: usize,
+        input_scope: &ScopeInfo,
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
         let n_rows = values.len();
         let int32_type = graph.add_data_type(DataType::Int32)?;
         let utf8_type = graph.add_data_type(DataType::Utf8)?;
@@ -2976,15 +3034,15 @@ impl DesugarPlanRelationRewriter {
         });
         self.append_unpivot_stack_args(
             graph,
-            values.as_slice(),
+            values,
             utf8_type,
-            &input_scope,
+            input_scope,
             origin,
             &mut stack_args,
         )?;
         let stack_sym = graph.intern_symbol("stack")?;
         let site = graph.allocate_site_id()?;
-        let stack_call = graph.add_expression(Expression::new(
+        graph.add_expression(Expression::new(
             ExpressionKind::FunctionCall(FunctionCall {
                 site,
                 function: Deferred::Pending(FunctionSyntax::simple(vec![stack_sym], false)),
@@ -2995,53 +3053,7 @@ impl DesugarPlanRelationRewriter {
                 order_by: Vec::new(),
             }),
             origin,
-        ))?;
-        let mut gen_col_names = Vec::with_capacity(1 + n_val_cols);
-        gen_col_names.push(unpivot.variable_column_name);
-        for &name in &unpivot.value_column_names {
-            gen_col_names.push(name);
-        }
-        let gen_rel = graph.add_relation_detached(Relation::new(
-            RelationKind::Generate(Generate {
-                input: mapped_input,
-                generator: stack_call,
-                outer: false,
-                qualifier: None,
-                column_names: gen_col_names.clone(),
-            }),
-            origin,
-        ))?;
-        let after_filter = if !unpivot.include_nulls && !unpivot.value_column_names.is_empty() {
-            let pred =
-                build_any_not_null_predicate(graph, unpivot.value_column_names.as_slice(), origin)?;
-            graph.add_relation_detached(Relation::new(
-                RelationKind::Filter(Filter {
-                    input: gen_rel,
-                    predicate: pred,
-                }),
-                origin,
-            ))?
-        } else {
-            gen_rel
-        };
-        let mut proj_items = Vec::with_capacity(ids.len() + gen_col_names.len());
-        let mut out_names = Vec::with_capacity(ids.len() + gen_col_names.len());
-        append_unpivot_id_items(graph, ids.as_slice(), &mut proj_items, &mut out_names)?;
-        append_unpivot_gen_items(
-            graph,
-            gen_col_names.as_slice(),
-            origin,
-            &mut proj_items,
-            &mut out_names,
-        )?;
-        let rewritten = graph.add_relation_detached(Relation::new(
-            RelationKind::Project(Project {
-                input: after_filter,
-                items: proj_items,
-            }),
-            origin,
-        ))?;
-        Ok((rewritten, ScopeInfo::from_names(out_names.as_slice())))
+        ))
     }
 
     fn append_unpivot_stack_args(
@@ -3289,6 +3301,58 @@ struct DesugarPlanExpressionRewriter<'a> {
     outer_index_sentinel: SymbolId,
 }
 
+fn find_unique_column_index_for_desugar(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    unresolved: &UnresolvedColumn,
+    case_sensitive: bool,
+    recovered_start: Option<usize>,
+    match_count: usize,
+) -> Option<usize> {
+    if match_count == 1 {
+        return find_first_matching_column_in_scope(graph, scope, unresolved, case_sensitive);
+    }
+    if match_count > 1 {
+        if let Some(idx) =
+            find_same_origin_matching_column_in_scope(graph, scope, unresolved, case_sensitive)
+        {
+            return Some(idx);
+        }
+        if let Some(rec_start) = recovered_start {
+            return find_unique_matching_column_in_prefix(
+                graph,
+                scope,
+                rec_start,
+                unresolved,
+                case_sensitive,
+            );
+        }
+    }
+    None
+}
+
+fn is_qualified_missing_column(
+    graph: &PlanGraph,
+    scope: &ScopeInfo,
+    unresolved: &UnresolvedColumn,
+    case_sensitive: bool,
+) -> bool {
+    scope_has_matching_qualifier(
+        graph,
+        scope,
+        unresolved.qualifier.as_slice(),
+        case_sensitive,
+    ) && !scope_has_column_with_name(graph, scope, unresolved.qualifier[0], case_sensitive)
+        && scope_has_column_with_name(graph, scope, unresolved.name, case_sensitive)
+        && !scope_has_dotted_column_name(
+            graph,
+            scope,
+            unresolved.qualifier.as_slice(),
+            unresolved.name,
+            case_sensitive,
+        )
+}
+
 fn desugar_column_expression(
     graph: &mut PlanGraph,
     scope: &ScopeInfo,
@@ -3303,28 +3367,14 @@ fn desugar_column_expression(
     if unresolved.resolved_index.is_none() {
         let match_count =
             count_matching_columns_in_scope(graph, scope, &unresolved, case_sensitive);
-        if match_count == 1
-            && let Some(idx) =
-                find_first_matching_column_in_scope(graph, scope, &unresolved, case_sensitive)
-        {
-            unresolved.resolved_index = Some(idx);
-            unresolved.qualifier.clear();
-        } else if match_count > 1
-            && let Some(idx) =
-                find_same_origin_matching_column_in_scope(graph, scope, &unresolved, case_sensitive)
-        {
-            unresolved.resolved_index = Some(idx);
-            unresolved.qualifier.clear();
-        } else if match_count > 1
-            && let Some(rec_start) = recovered_start
-            && let Some(idx) = find_unique_matching_column_in_prefix(
-                graph,
-                scope,
-                rec_start,
-                &unresolved,
-                case_sensitive,
-            )
-        {
+        if let Some(idx) = find_unique_column_index_for_desugar(
+            graph,
+            scope,
+            &unresolved,
+            case_sensitive,
+            recovered_start,
+            match_count,
+        ) {
             unresolved.resolved_index = Some(idx);
             unresolved.qualifier.clear();
         } else if match_count == 0 && !unresolved.qualifier.is_empty() {
@@ -3338,25 +3388,7 @@ fn desugar_column_expression(
             )? {
                 return Ok(extracted);
             }
-            if scope_has_matching_qualifier(
-                graph,
-                scope,
-                unresolved.qualifier.as_slice(),
-                case_sensitive,
-            ) && !scope_has_column_with_name(
-                graph,
-                scope,
-                unresolved.qualifier[0],
-                case_sensitive,
-            ) && scope_has_column_with_name(graph, scope, unresolved.name, case_sensitive)
-                && !scope_has_dotted_column_name(
-                    graph,
-                    scope,
-                    unresolved.qualifier.as_slice(),
-                    unresolved.name,
-                    case_sensitive,
-                )
-            {
+            if is_qualified_missing_column(graph, scope, &unresolved, case_sensitive) {
                 return Err(PlanError::UnresolvedColumn { origin });
             }
         }
@@ -6112,21 +6144,23 @@ fn collect_field_name_symbols(fields: &[Field]) -> Vec<SymbolId> {
     names
 }
 
-fn inline_struct_field_names(graph: &PlanGraph, dt: Option<DataTypeId>) -> Option<Vec<SymbolId>> {
-    let id = dt?;
-    let elem_dt = match graph.data_type(id)? {
+fn list_element_data_type(dt: &DataType) -> Option<DataTypeId> {
+    match dt {
         DataType::List { item }
         | DataType::LargeList { item }
-        | DataType::FixedSizeList { item, .. } => item.data_type,
-        _ => return None,
-    };
-    let DataType::Struct { fields } = graph.data_type(elem_dt)? else {
-        return None;
-    };
+        | DataType::FixedSizeList { item, .. } => Some(item.data_type),
+        _ => None,
+    }
+}
+
+fn inline_struct_field_names(graph: &PlanGraph, dt: Option<DataTypeId>) -> Option<Vec<SymbolId>> {
+    let id = dt?;
+    let elem_dt = list_element_data_type(graph.data_type(id)?)?;
+    let fields = graph.data_type(elem_dt)?.as_struct_fields()?;
     if fields.is_empty() {
         return None;
     }
-    Some(collect_field_name_symbols(fields.as_slice()))
+    Some(collect_field_name_symbols(fields))
 }
 
 struct ExtractNestedGeneratorRewriter {
@@ -7860,6 +7894,268 @@ fn has_any_grouping_alias(aliases: &[Option<SymbolId>]) -> bool {
     found
 }
 
+#[expect(clippy::too_many_arguments)]
+fn desugar_aggregate_bare(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    grouping: Vec<ExpressionId>,
+    flat_grouping: Vec<ExpressionId>,
+    aggregates: Vec<ExpressionId>,
+    explicit_aliases: Vec<Option<SymbolId>>,
+    agg_names: Vec<SymbolId>,
+    mode: AggregateMode,
+    input_scope: &ScopeInfo,
+    include_grouping_in_scope: bool,
+    origin: Origin,
+) -> PlanResult<(RelationId, ScopeInfo)> {
+    let mut grouping_names = Vec::new();
+    collect_derived_names(graph, flat_grouping.as_slice(), &mut grouping_names)?;
+    let agg_scope = build_aggregate_output_scope(
+        graph,
+        flat_grouping.as_slice(),
+        grouping_names.as_slice(),
+        agg_names.as_slice(),
+        input_scope,
+        include_grouping_in_scope,
+    );
+    let agg_id = graph.add_relation_detached(Relation::new(
+        RelationKind::Aggregate(Aggregate {
+            input,
+            grouping,
+            aggregates,
+            aggregate_aliases: explicit_aliases,
+            having: None,
+            with_grouping_expressions: true,
+            mode,
+            slot_mapping: None,
+        }),
+        origin,
+    ))?;
+    Ok((agg_id, agg_scope))
+}
+
+fn finish_mixed_aggregate_projection(
+    graph: &mut PlanGraph,
+    filtered: RelationId,
+    proj_items: Vec<SelectItem>,
+    output_names: Vec<SymbolId>,
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<SelectItem>, Vec<SymbolId>)> {
+    let empty_scope = ScopeInfo::empty();
+    let (windowed, proj_items) = extract_windows_from_project(
+        graph,
+        filtered,
+        proj_items,
+        &empty_scope,
+        false,
+        case_sensitive,
+        origin,
+    )?;
+    let (windowed, proj_items, output_names) = extract_generators_from_project(
+        graph,
+        windowed,
+        proj_items,
+        Vec::new(),
+        output_names,
+        &empty_scope,
+        case_sensitive,
+        origin,
+    )?;
+    let (windowed, proj_items) =
+        extract_partition_ops_from_project(graph, windowed, proj_items, origin)?;
+    Ok((windowed, proj_items, output_names))
+}
+
+fn desugar_stat_binary_agg(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    left_column: SymbolId,
+    right_column: SymbolId,
+    fn_name: &str,
+    mapped: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<(RelationId, ScopeInfo)> {
+    let mapped_input = require_mapped_relation(mapped, input, origin)?;
+    let left = make_unresolved_col(graph, left_column, origin)?;
+    let right = make_unresolved_col(graph, right_column, origin)?;
+    let fn_sym = graph.intern_symbol(fn_name)?;
+    let site = graph.allocate_site_id()?;
+    let call = graph.add_expression(Expression::new(
+        ExpressionKind::FunctionCall(FunctionCall {
+            site,
+            function: Deferred::Pending(FunctionSyntax::simple(vec![fn_sym], false)),
+            arguments: vec![
+                CallArgument {
+                    name: None,
+                    expression: left,
+                },
+                CallArgument {
+                    name: None,
+                    expression: right,
+                },
+            ],
+            is_distinct: false,
+            ignore_nulls: None,
+            filter: None,
+            order_by: Vec::new(),
+        }),
+        origin,
+    ))?;
+    let agg = graph.add_relation_detached(Relation::new(
+        RelationKind::Aggregate(Aggregate {
+            input: mapped_input,
+            grouping: Vec::new(),
+            aggregates: vec![call],
+            aggregate_aliases: vec![Some(fn_sym)],
+            having: None,
+            with_grouping_expressions: false,
+            mode: AggregateMode::Single,
+            slot_mapping: None,
+        }),
+        origin,
+    ))?;
+    Ok((agg, ScopeInfo::from_names(&[fn_sym])))
+}
+
+fn resolve_lateral_view_col_names(
+    graph: &mut PlanGraph,
+    gen_expr: ExpressionId,
+    column_aliases: Option<Vec<SymbolId>>,
+) -> PlanResult<Vec<SymbolId>> {
+    match column_aliases {
+        Some(cols) if !cols.is_empty() => Ok(cols),
+        _ => default_generator_column_names(graph, gen_expr),
+    }
+}
+
+fn append_lateral_view_scope_columns(
+    input_scope: &ScopeInfo,
+    qualifier: Option<SymbolId>,
+    col_names: &[SymbolId],
+) -> ScopeInfo {
+    let mut out_scope = input_scope.clone();
+    let qual_vec = match qualifier {
+        Some(q) => vec![q],
+        None => Vec::new(),
+    };
+    for &col in col_names {
+        out_scope.columns.push(ScopedColumn {
+            name: col,
+            qualifier: qual_vec.clone(),
+            plan_ids: Vec::new(),
+            data_type: None,
+            hidden_metadata: false,
+            hidden_using_key: false,
+            origin: None,
+        });
+    }
+    out_scope
+}
+
+fn finish_lateral_view_generate(
+    graph: &mut PlanGraph,
+    mapped_input: RelationId,
+    input_scope: ScopeInfo,
+    gen_expr: ExpressionId,
+    table_alias: &[SymbolId],
+    column_aliases: Option<Vec<SymbolId>>,
+    outer: bool,
+    origin: Origin,
+) -> PlanResult<(RelationId, ScopeInfo)> {
+    let qualifier = if table_alias.is_empty() {
+        None
+    } else {
+        Some(table_alias[table_alias.len() - 1])
+    };
+    let col_names = resolve_lateral_view_col_names(graph, gen_expr, column_aliases)?;
+    let (gen_input, gen_expr, extra_part_cols) =
+        extract_partition_ops_from_expr(graph, mapped_input, gen_expr, origin)?;
+    let out_scope =
+        append_lateral_view_scope_columns(&input_scope, qualifier, col_names.as_slice());
+    let is_outer = outer || is_outer_generator_call(graph, gen_expr);
+    let generated = graph.add_relation_detached(Relation::new(
+        RelationKind::Generate(Generate {
+            input: gen_input,
+            generator: gen_expr,
+            outer: is_outer,
+            qualifier,
+            column_names: col_names.clone(),
+        }),
+        origin,
+    ))?;
+    let rewritten = if extra_part_cols > 0 {
+        trim_generate_partition_op_cols(
+            graph,
+            generated,
+            input_scope.columns.as_slice(),
+            extra_part_cols,
+            col_names.as_slice(),
+            origin,
+        )?
+    } else {
+        generated
+    };
+    Ok((rewritten, out_scope))
+}
+
+fn build_unpivot_projection(
+    graph: &mut PlanGraph,
+    mapped_input: RelationId,
+    stack_call: ExpressionId,
+    ids: &[ExpressionId],
+    variable_column_name: SymbolId,
+    value_column_names: &[SymbolId],
+    include_nulls: bool,
+    origin: Origin,
+) -> PlanResult<(RelationId, ScopeInfo)> {
+    let mut gen_col_names = Vec::with_capacity(1 + value_column_names.len());
+    gen_col_names.push(variable_column_name);
+    for &name in value_column_names {
+        gen_col_names.push(name);
+    }
+    let gen_rel = graph.add_relation_detached(Relation::new(
+        RelationKind::Generate(Generate {
+            input: mapped_input,
+            generator: stack_call,
+            outer: false,
+            qualifier: None,
+            column_names: gen_col_names.clone(),
+        }),
+        origin,
+    ))?;
+    let after_filter = if !include_nulls && !value_column_names.is_empty() {
+        let pred = build_any_not_null_predicate(graph, value_column_names, origin)?;
+        graph.add_relation_detached(Relation::new(
+            RelationKind::Filter(Filter {
+                input: gen_rel,
+                predicate: pred,
+            }),
+            origin,
+        ))?
+    } else {
+        gen_rel
+    };
+    let mut proj_items = Vec::with_capacity(ids.len() + gen_col_names.len());
+    let mut out_names = Vec::with_capacity(ids.len() + gen_col_names.len());
+    append_unpivot_id_items(graph, ids, &mut proj_items, &mut out_names)?;
+    append_unpivot_gen_items(
+        graph,
+        gen_col_names.as_slice(),
+        origin,
+        &mut proj_items,
+        &mut out_names,
+    )?;
+    let rewritten = graph.add_relation_detached(Relation::new(
+        RelationKind::Project(Project {
+            input: after_filter,
+            items: proj_items,
+        }),
+        origin,
+    ))?;
+    Ok((rewritten, ScopeInfo::from_names(out_names.as_slice())))
+}
+
 fn append_grouping_passthrough_items(
     graph: &mut PlanGraph,
     grouping: &[ExpressionId],
@@ -8920,34 +9216,31 @@ fn step_struct_field_path(
     let Some(dt) = graph.data_type(dt_id) else {
         return StructFieldStep::Done(StructFieldMatch::Unknown);
     };
-    let struct_dt_id = match dt {
-        DataType::Struct { .. } => dt_id,
-        DataType::List { item }
-        | DataType::LargeList { item }
-        | DataType::FixedSizeList { item, .. } => item.data_type,
-        _ => return StructFieldStep::Done(StructFieldMatch::Missing),
-    };
-    let Some(DataType::Struct { fields }) = graph.data_type(struct_dt_id) else {
+    let struct_dt_id = if dt.as_struct_fields().is_some() {
+        dt_id
+    } else if let Some(item) = dt.as_list_item() {
+        item.data_type
+    } else if let Some(item) = dt.as_large_list_item() {
+        item.data_type
+    } else if let Some((item, _)) = dt.as_fixed_size_list() {
+        item.data_type
+    } else {
         return StructFieldStep::Done(StructFieldMatch::Missing);
     };
-    let count = count_matching_struct_fields(
-        graph.symbols(),
-        fields.as_slice(),
-        field_sym,
-        case_sensitive,
-    );
+    let Some(struct_dt) = graph.data_type(struct_dt_id) else {
+        return StructFieldStep::Done(StructFieldMatch::Missing);
+    };
+    let Some(fields) = struct_dt.as_struct_fields() else {
+        return StructFieldStep::Done(StructFieldMatch::Missing);
+    };
+    let count = count_matching_struct_fields(graph.symbols(), fields, field_sym, case_sensitive);
     if count == 0 {
         return StructFieldStep::Done(StructFieldMatch::Missing);
     }
     if count > 1 {
         return StructFieldStep::Done(StructFieldMatch::Ambiguous);
     }
-    match find_matching_struct_field_type(
-        graph.symbols(),
-        fields.as_slice(),
-        field_sym,
-        case_sensitive,
-    ) {
+    match find_matching_struct_field_type(graph.symbols(), fields, field_sym, case_sensitive) {
         Some(next_dt) => StructFieldStep::Next(next_dt),
         None => StructFieldStep::Done(StructFieldMatch::Missing),
     }
@@ -10061,7 +10354,8 @@ fn tag_immediate_outer_columns_in_subquery(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(lean), derive(Eq))]
 enum PartitionOpKind {
     SparkPartitionId,
     MonotonicId,
@@ -11115,6 +11409,16 @@ struct ReplaceSortGroupingExprRewriter<'a> {
     added_groups: Vec<(usize, SymbolId)>,
 }
 
+impl ReplaceSortGroupingExprRewriter<'_> {
+    fn is_resolved_in_work_scope(&self, graph: &PlanGraph, kind: &ExpressionKind) -> bool {
+        if let Some(u) = kind.as_unresolved_column() {
+            unresolved_col_resolves_in_scope(graph, self.work_scope, u, self.case_sensitive)
+        } else {
+            false
+        }
+    }
+}
+
 impl ExpressionRewriter for ReplaceSortGroupingExprRewriter<'_> {
     fn rewrite(
         &mut self,
@@ -11125,9 +11429,7 @@ impl ExpressionRewriter for ReplaceSortGroupingExprRewriter<'_> {
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
         // If `id` is a column that already resolves in the visible `Project` scope, keep it.
-        if let ExpressionKind::Column(ColumnReference::Unresolved(ref u)) = expression.kind
-            && unresolved_col_resolves_in_scope(graph, self.work_scope, u, self.case_sensitive)
-        {
+        if self.is_resolved_in_work_scope(graph, &expression.kind) {
             return rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin);
         }
         if let Some(g_idx) =
