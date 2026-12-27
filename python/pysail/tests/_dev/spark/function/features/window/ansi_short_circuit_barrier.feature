@@ -297,3 +297,119 @@ Feature: SPARK-60315 3-valued logic ANSI short-circuiting and guarded filter/joi
       Then query result
         | bit_lit | pow_lit | split_lit | substr_lit | trunc_lit | lday_lit | mask_bad |
         | false   | false   | false     | false      | false     | false    | false    |
+
+    Scenario: Fallible outer WHERE pushed through GROUP BY, Window, UNION ALL, or DISTINCT stays guarded by inner WHERE
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT s, cnt FROM (
+          SELECT s, count(*) AS cnt
+          FROM VALUES ('not_an_int'), ('42') AS t(s)
+          WHERE s LIKE '4%'
+          GROUP BY s
+        ) a
+        WHERE CAST(a.s AS INT) > 0
+        """
+      Then query result
+        | s  | cnt |
+        | 42 | 1   |
+      When query
+        """
+        SELECT s, rn FROM (
+          SELECT s, row_number() OVER (PARTITION BY s ORDER BY s) AS rn
+          FROM VALUES ('not_an_int'), ('42') AS t(s)
+          WHERE s LIKE '4%'
+        ) w
+        WHERE CAST(w.s AS INT) > 0
+        """
+      Then query result
+        | s  | rn |
+        | 42 | 1  |
+      When query
+        """
+        SELECT s FROM (
+          SELECT s FROM VALUES ('not_an_int'), ('42') AS t1(s) WHERE s LIKE '4%'
+          UNION ALL
+          SELECT s FROM VALUES ('10') AS t2(s) WHERE s LIKE '1%'
+        ) u
+        WHERE CAST(u.s AS INT) > 0
+        ORDER BY s
+        """
+      Then query result ordered
+        | s  |
+        | 10 |
+        | 42 |
+      When query
+        """
+        SELECT s FROM (
+          SELECT DISTINCT s
+          FROM VALUES ('not_an_int'), ('42') AS t(s)
+          WHERE s LIKE '4%'
+        ) d
+        WHERE CAST(d.s AS INT) > 0
+        """
+      Then query result
+        | s  |
+        | 42 |
+
+    Scenario: Decimal division and modulo pre-scaling overflow short-circuits on FALSE guards in ANSI and non-ANSI modes
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          flag AND (d / CAST('2.00000' AS DECIMAL(10, 5))) > 0 AS div_lit_ok,
+          flag AND (d % CAST('2.00000' AS DECIMAL(10, 5))) > 0 AS mod_lit_ok,
+          flag AND (d2 > 0 AND (d / d2) > 0) AS div_col_ok
+        FROM VALUES
+          (1, false, CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)), CAST('0.01' AS DECIMAL(10, 2))),
+          (2, true, CAST('3' AS DECIMAL(38, 0)), CAST('1.00' AS DECIMAL(10, 2)))
+        AS t(id, flag, d, d2)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | div_lit_ok | mod_lit_ok | div_col_ok |
+        | 1  | false      | false      | false      |
+        | 2  | true       | true       | true       |
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          id,
+          flag AND (d / CAST('2.00000' AS DECIMAL(10, 5))) > 0 AS div_lit_ok,
+          flag AND (d % CAST('2.00000' AS DECIMAL(10, 5))) > 0 AS mod_lit_ok,
+          flag AND (d2 > 0 AND (d / d2) > 0) AS div_col_ok
+        FROM VALUES
+          (1, false, CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)), CAST('0.01' AS DECIMAL(10, 2))),
+          (2, true, CAST('3' AS DECIMAL(38, 0)), CAST('1.00' AS DECIMAL(10, 2)))
+        AS t(id, flag, d, d2)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | div_lit_ok | mod_lit_ok | div_col_ok |
+        | 1  | false      | false      | false      |
+        | 2  | true       | true       | true       |
+
+    @sail-only
+    Scenario: Non-ANSI fallible datetime, formatting, width_bucket, and pad functions short-circuit on FALSE guards
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          id,
+          flag AND (unix_timestamp('2024-01-01', dt_fmt) IS NOT NULL) AS ut_ok,
+          flag AND (to_char(CAST(42 AS DECIMAL(10, 0)), num_fmt) IS NOT NULL) AS tc_ok,
+          flag AND (next_day(date_from_unix_date(max_d), 'MON') IS NOT NULL) AS nd_ok,
+          flag AND (width_bucket(5.0D, 0.0D, 10.0D, nb) >= 0) AS wb_ok,
+          flag AND (length(lpad('a', pad_len, 'x')) >= 0) AS lpad_ok,
+          flag AND (length(rpad('a', pad_len, 'x')) >= 0) AS rpad_ok
+        FROM VALUES
+          (1, false, 'BAD_PATTERN', 'INVALID', 2147483647, 9223372036854775807L, 2147483648L),
+          (2, true, 'yyyy-MM-dd', '999', 19723, 5L, 4L)
+        AS t(id, flag, dt_fmt, num_fmt, max_d, nb, pad_len)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | ut_ok | tc_ok | nd_ok | wb_ok | lpad_ok | rpad_ok |
+        | 1  | false | false | false | false | false   | false   |
+        | 2  | true  | true  | true  | true  | true    | true    |

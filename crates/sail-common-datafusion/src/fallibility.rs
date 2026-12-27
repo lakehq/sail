@@ -175,35 +175,35 @@ fn i256_decimal_digits(v: i256) -> i32 {
     digits
 }
 
-fn scalar_decimal_int_digits(sv: &ScalarValue) -> Option<(bool, i32)> {
+fn scalar_decimal_digit_bounds(sv: &ScalarValue) -> Option<(bool, i32, i32)> {
     match sv {
         ScalarValue::Decimal32(Some(v), _, s) if *s >= 0 => {
             if *v == 0 {
-                return Some((true, 0));
+                return Some((true, 0, 0));
             }
             let d = i128::from(*v).unsigned_abs().ilog10() as i32 + 1;
-            Some((false, (d - i32::from(*s)).max(0)))
+            Some((false, (d - i32::from(*s)).max(0), d))
         }
         ScalarValue::Decimal64(Some(v), _, s) if *s >= 0 => {
             if *v == 0 {
-                return Some((true, 0));
+                return Some((true, 0, 0));
             }
             let d = i128::from(*v).unsigned_abs().ilog10() as i32 + 1;
-            Some((false, (d - i32::from(*s)).max(0)))
+            Some((false, (d - i32::from(*s)).max(0), d))
         }
         ScalarValue::Decimal128(Some(v), _, s) if *s >= 0 => {
             if *v == 0 {
-                return Some((true, 0));
+                return Some((true, 0, 0));
             }
             let d = v.unsigned_abs().ilog10() as i32 + 1;
-            Some((false, (d - i32::from(*s)).max(0)))
+            Some((false, (d - i32::from(*s)).max(0), d))
         }
         ScalarValue::Decimal256(Some(v), _, s) if *s >= 0 => {
             if *v == i256::ZERO {
-                return Some((true, 0));
+                return Some((true, 0, 0));
             }
             let d = i256_decimal_digits(*v);
-            Some((false, (d - i32::from(*s)).max(0)))
+            Some((false, (d - i32::from(*s)).max(0), d))
         }
         _ => None,
     }
@@ -872,27 +872,32 @@ fn decimal_binary_op_cannot_overflow<N: FallibleExprNode>(
         return false;
     }
 
-    let operand_bounds = |operand: &N, dt: &DataType, p: u8, s: i8| -> Option<(bool, i32)> {
-        let mut int_digits = i32::from(p) - i32::from(s);
-        let mut is_zero = false;
-        if let Some(sv) = operand.extract_literal()
-            && let Ok(casted) = sv.cast_to(unwrap_dictionary_and_ree(dt))
-        {
-            if casted.is_null() {
-                return None;
+    let operand_bounds =
+        |operand: &N, dt: &DataType, p: u8, s: i8| -> Option<(bool, i32, i32, i32)> {
+            let mut int_digits = i32::from(p) - i32::from(s);
+            let mut max_total_digits = i32::from(p);
+            let mut min_total_digits = 1;
+            let mut is_zero = false;
+            if let Some(sv) = operand.extract_literal()
+                && let Ok(casted) = sv.cast_to(unwrap_dictionary_and_ree(dt))
+            {
+                if casted.is_null() {
+                    return None;
+                }
+                if let Some((z, lit_int, lit_total)) = scalar_decimal_digit_bounds(&casted) {
+                    is_zero = z;
+                    int_digits = int_digits.min(lit_int);
+                    max_total_digits = max_total_digits.min(lit_total);
+                    min_total_digits = if z { 0 } else { lit_total };
+                }
             }
-            if let Some((z, lit_int)) = scalar_decimal_int_digits(&casted) {
-                is_zero = z;
-                int_digits = int_digits.min(lit_int);
-            }
-        }
-        Some((is_zero, int_digits))
-    };
+            Some((is_zero, int_digits, max_total_digits, min_total_digits))
+        };
 
-    let Some((l_zero, int1)) = operand_bounds(left, l_dt, p1, s1) else {
+    let Some((l_zero, int1, l_max_total, _)) = operand_bounds(left, l_dt, p1, s1) else {
         return true;
     };
-    let Some((r_zero, int2)) = operand_bounds(right, r_dt, p2, s2) else {
+    let Some((r_zero, int2, _, r_min_total)) = operand_bounds(right, r_dt, p2, s2) else {
         return true;
     };
 
@@ -922,6 +927,26 @@ fn decimal_binary_op_cannot_overflow<N: FallibleExprNode>(
                 int1.max(int2) + 1
             };
             needed_int <= out_int
+        }
+        Operator::Divide => {
+            let expected_s_out = i32::from(s1.saturating_add(4)).min(max_p_i32);
+            let mul_pow = s_out_i32 - i32::from(s1) + i32::from(s2);
+            if r_zero || s_out_i32 != expected_s_out || mul_pow < 0 || mul_pow > max_p_i32 {
+                return false;
+            }
+            let r_floor_pow10 = (r_min_total - 1).max(0);
+            l_zero || l_max_total + mul_pow - r_floor_pow10 <= i32::from(p_out)
+        }
+        Operator::Modulo => {
+            let expected_s_out = i32::from(s1).max(i32::from(s2));
+            if r_zero
+                || s_out_i32 != expected_s_out
+                || (!l_zero && int1 + s_out_i32 > max_p_i32)
+                || int2 + s_out_i32 > max_p_i32
+            {
+                return false;
+            }
+            l_zero || int1.min(int2) + s_out_i32 <= i32::from(p_out)
         }
         _ => false,
     }
@@ -1311,14 +1336,39 @@ fn can_fail_rec<N: FallibleExprNode>(
         } else {
             match op {
                 Operator::Divide | Operator::Modulo => {
-                    let rhs_dt = right.data_type(schema).unwrap_or(DataType::Int64);
-                    let raw_dt = unwrap_dictionary_and_ree(&rhs_dt);
-                    !(matches!(
-                        raw_dt,
-                        DataType::Float16 | DataType::Float32 | DataType::Float64
-                    ) || right.extract_literal().is_some_and(is_safe_divisor_scalar)
-                        || (!raw_dt.is_signed_integer() && is_nullif_zero(right, schema))
-                        || guards_prove_safe_divisor(right, raw_dt, schema, guards))
+                    if let (Ok(l_dt), Ok(r_dt), Ok(out_dt)) = (
+                        left.data_type(schema),
+                        right.data_type(schema),
+                        expr.data_type(schema),
+                    ) {
+                        let l_raw = unwrap_dictionary_and_ree(&l_dt);
+                        let r_raw = unwrap_dictionary_and_ree(&r_dt);
+                        let out_raw = unwrap_dictionary_and_ree(&out_dt);
+                        let divisor_safe =
+                            matches!(
+                                r_raw,
+                                DataType::Float16 | DataType::Float32 | DataType::Float64
+                            ) || right.extract_literal().is_some_and(is_safe_divisor_scalar)
+                                || (!r_raw.is_signed_integer() && is_nullif_zero(right, schema))
+                                || guards_prove_safe_divisor(right, r_raw, schema, guards);
+                        if !divisor_safe
+                            || matches!(l_raw, DataType::Duration(_) | DataType::Interval(_))
+                            || matches!(out_raw, DataType::Duration(_) | DataType::Interval(_))
+                        {
+                            true
+                        } else if decimal_precision_scale(out_raw).is_some()
+                            || decimal_precision_scale(l_raw).is_some()
+                            || decimal_precision_scale(r_raw).is_some()
+                        {
+                            !decimal_binary_op_cannot_overflow(
+                                left, l_raw, op, right, r_raw, out_raw,
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
                 }
                 Operator::Plus | Operator::Minus | Operator::Multiply => {
                     if fail_on_overflow {
