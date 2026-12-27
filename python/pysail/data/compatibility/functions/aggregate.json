@@ -182,17 +182,17 @@
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_agg_bigint",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_agg_double",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "kll_sketch_agg_float",
-    "status": "not supported"
+    "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",

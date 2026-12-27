@@ -170,6 +170,7 @@ use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::grouping_id::GroupingId;
 use sail_function::aggregate::histogram_numeric::HistogramNumeric;
 use sail_function::aggregate::hll_sketch::{HllSketchAgg, HllUnionAgg};
+use sail_function::aggregate::kll_sketch::{KllMergeAgg, KllSketchAgg};
 use sail_function::aggregate::kurtosis::Kurtosis;
 use sail_function::aggregate::max_min_by::{MaxBy, MinBy};
 use sail_function::aggregate::mode::Mode;
@@ -263,6 +264,7 @@ use sail_function::scalar::math::utils::partition_random::PartitionSeed;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
 use sail_function::scalar::misc::hmac::Hmac;
+use sail_function::scalar::misc::kll_sketch::KllSketchScalar;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use sail_function::scalar::misc::theta_sketch::{
@@ -4695,6 +4697,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     }
 
     fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        if let Some(function) = KllSketchScalar::from_name(name) {
+            return Ok(Arc::new(ScalarUDF::from(function)));
+        }
         // Driver-local tasks do not have the worker's default function registry.
         // Empty definitions use the same built-ins as a default DataFusion session.
         if buf.is_empty() {
@@ -5435,6 +5440,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<TryToBinary>()
             || node_inner.is::<HllSketchEstimate>()
             || node_inner.is::<HllUnion>()
+            || node_inner.is::<KllSketchScalar>()
             || node_inner.is::<Hmac>()
             || node_inner.is::<InputFileBlockLengthFunc>()
             || node_inner.is::<InputFileBlockStartFunc>()
@@ -5732,6 +5738,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     }
 
     fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
+        if let Some(function) = KllSketchAgg::from_name(name) {
+            return Ok(Arc::new(AggregateUDF::from(function)));
+        }
+        if let Some(function) = KllMergeAgg::from_name(name) {
+            return Ok(Arc::new(AggregateUDF::from(function)));
+        }
         // Driver-local tasks do not register default aggregate functions.
         if buf.is_empty() {
             static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<AggregateUDF>>> =
@@ -5991,6 +6003,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<HistogramNumeric>()
             || node.inner().is::<HllUnionAgg>()
             || node.inner().is::<Kurtosis>()
+            || node.inner().is::<KllSketchAgg>()
+            || node.inner().is::<KllMergeAgg>()
             || node.inner().is::<MaxBy>()
             || node.inner().is::<MinBy>()
             || node.inner().is::<Mode>()

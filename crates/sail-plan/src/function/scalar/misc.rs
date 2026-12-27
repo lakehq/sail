@@ -17,6 +17,7 @@ use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
 use sail_function::scalar::misc::hmac::Hmac;
+use sail_function::scalar::misc::kll_sketch::{KllScalarOp, KllSketchScalar};
 use sail_function::scalar::misc::monotonically_increasing_id::MonotonicallyIncreasingId;
 use sail_function::scalar::misc::partition_id::PartitionId;
 use sail_function::scalar::misc::raise_error::RaiseError;
@@ -25,7 +26,7 @@ use sail_function::scalar::misc::theta_sketch::{
 };
 use sail_function::scalar::misc::uuid::Uuid;
 use sail_function::scalar::misc::version::Version;
-use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
+use sail_function::sketch::{DEFAULT_THETA_LG_NOM_ENTRIES, KllKind};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
@@ -214,63 +215,72 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("approx_top_k_estimate", F::unknown("approx_top_k_estimate")),
         (
             "kll_sketch_get_n_bigint",
-            F::unknown("kll_sketch_get_n_bigint"),
+            F::udf(KllSketchScalar::new(KllScalarOp::GetN, KllKind::Bigint)),
         ),
         (
             "kll_sketch_get_n_double",
-            F::unknown("kll_sketch_get_n_double"),
+            F::udf(KllSketchScalar::new(KllScalarOp::GetN, KllKind::Double)),
         ),
         (
             "kll_sketch_get_n_float",
-            F::unknown("kll_sketch_get_n_float"),
+            F::udf(KllSketchScalar::new(KllScalarOp::GetN, KllKind::Float)),
         ),
         (
             "kll_sketch_get_quantile_bigint",
-            F::unknown("kll_sketch_get_quantile_bigint"),
+            F::udf(KllSketchScalar::new(
+                KllScalarOp::GetQuantile,
+                KllKind::Bigint,
+            )),
         ),
         (
             "kll_sketch_get_quantile_double",
-            F::unknown("kll_sketch_get_quantile_double"),
+            F::udf(KllSketchScalar::new(
+                KllScalarOp::GetQuantile,
+                KllKind::Double,
+            )),
         ),
         (
             "kll_sketch_get_quantile_float",
-            F::unknown("kll_sketch_get_quantile_float"),
+            F::udf(KllSketchScalar::new(
+                KllScalarOp::GetQuantile,
+                KllKind::Float,
+            )),
         ),
         (
             "kll_sketch_get_rank_bigint",
-            F::unknown("kll_sketch_get_rank_bigint"),
+            F::udf(KllSketchScalar::new(KllScalarOp::GetRank, KllKind::Bigint)),
         ),
         (
             "kll_sketch_get_rank_double",
-            F::unknown("kll_sketch_get_rank_double"),
+            F::udf(KllSketchScalar::new(KllScalarOp::GetRank, KllKind::Double)),
         ),
         (
             "kll_sketch_get_rank_float",
-            F::unknown("kll_sketch_get_rank_float"),
+            F::udf(KllSketchScalar::new(KllScalarOp::GetRank, KllKind::Float)),
         ),
         (
             "kll_sketch_merge_bigint",
-            F::unknown("kll_sketch_merge_bigint"),
+            F::udf(KllSketchScalar::new(KllScalarOp::Merge, KllKind::Bigint)),
         ),
         (
             "kll_sketch_merge_double",
-            F::unknown("kll_sketch_merge_double"),
+            F::udf(KllSketchScalar::new(KllScalarOp::Merge, KllKind::Double)),
         ),
         (
             "kll_sketch_merge_float",
-            F::unknown("kll_sketch_merge_float"),
+            F::udf(KllSketchScalar::new(KllScalarOp::Merge, KllKind::Float)),
         ),
         (
             "kll_sketch_to_string_bigint",
-            F::unknown("kll_sketch_to_string_bigint"),
+            F::udf(KllSketchScalar::new(KllScalarOp::ToString, KllKind::Bigint)),
         ),
         (
             "kll_sketch_to_string_double",
-            F::unknown("kll_sketch_to_string_double"),
+            F::udf(KllSketchScalar::new(KllScalarOp::ToString, KllKind::Double)),
         ),
         (
             "kll_sketch_to_string_float",
-            F::unknown("kll_sketch_to_string_float"),
+            F::udf(KllSketchScalar::new(KllScalarOp::ToString, KllKind::Float)),
         ),
         ("hll_sketch_estimate", F::udf(HllSketchEstimate::new())),
         ("hll_union", F::custom(hll_union)),

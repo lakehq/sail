@@ -13,6 +13,7 @@ pub mod first_last;
 pub mod grouping_id;
 pub mod histogram_numeric;
 pub mod hll_sketch;
+pub mod kll_sketch;
 pub mod kurtosis;
 pub mod max_min_by;
 pub mod mode;

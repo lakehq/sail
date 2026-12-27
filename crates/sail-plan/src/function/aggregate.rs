@@ -34,6 +34,7 @@ use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::grouping_id::GroupingId;
 use sail_function::aggregate::histogram_numeric::HistogramNumeric;
 use sail_function::aggregate::hll_sketch::{HllSketchAgg, HllUnionAgg};
+use sail_function::aggregate::kll_sketch::{KllMergeAgg, KllSketchAgg};
 use sail_function::aggregate::kurtosis::Kurtosis;
 use sail_function::aggregate::max_min_by::{MaxBy, MinBy};
 use sail_function::aggregate::mode::Mode;
@@ -51,6 +52,7 @@ use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+use sail_function::sketch::KllKind;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
@@ -1063,12 +1065,30 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("histogram_numeric", F::custom(histogram_numeric)),
         ("hll_sketch_agg", F::custom(hll_sketch_agg)),
         ("hll_union_agg", F::custom(hll_union_agg)),
-        ("kll_merge_agg_bigint", F::unknown("kll_merge_agg_bigint")),
-        ("kll_merge_agg_double", F::unknown("kll_merge_agg_double")),
-        ("kll_merge_agg_float", F::unknown("kll_merge_agg_float")),
-        ("kll_sketch_agg_bigint", F::unknown("kll_sketch_agg_bigint")),
-        ("kll_sketch_agg_double", F::unknown("kll_sketch_agg_double")),
-        ("kll_sketch_agg_float", F::unknown("kll_sketch_agg_float")),
+        (
+            "kll_merge_agg_bigint",
+            F::default(|| Arc::new(AggregateUDF::from(KllMergeAgg::new(KllKind::Bigint)))),
+        ),
+        (
+            "kll_merge_agg_double",
+            F::default(|| Arc::new(AggregateUDF::from(KllMergeAgg::new(KllKind::Double)))),
+        ),
+        (
+            "kll_merge_agg_float",
+            F::default(|| Arc::new(AggregateUDF::from(KllMergeAgg::new(KllKind::Float)))),
+        ),
+        (
+            "kll_sketch_agg_bigint",
+            F::default(|| Arc::new(AggregateUDF::from(KllSketchAgg::new(KllKind::Bigint)))),
+        ),
+        (
+            "kll_sketch_agg_double",
+            F::default(|| Arc::new(AggregateUDF::from(KllSketchAgg::new(KllKind::Double)))),
+        ),
+        (
+            "kll_sketch_agg_float",
+            F::default(|| Arc::new(AggregateUDF::from(KllSketchAgg::new(KllKind::Float)))),
+        ),
         (
             "theta_intersection_agg",
             F::default(|| Arc::new(AggregateUDF::from(ThetaIntersectionAgg::new()))),

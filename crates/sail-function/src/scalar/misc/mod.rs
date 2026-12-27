@@ -3,6 +3,7 @@
 pub mod aes;
 pub mod hll_sketch;
 pub mod hmac;
+pub mod kll_sketch;
 pub mod monotonically_increasing_id;
 pub mod partition_id;
 pub mod raise_error;
