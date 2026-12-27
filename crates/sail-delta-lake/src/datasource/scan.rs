@@ -27,6 +27,7 @@ use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use object_store::path::Path;
 use parquet::arrow::RowNumber;
 use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
 use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
 use sail_common_datafusion::schema_evolution::{
@@ -36,12 +37,13 @@ use sail_common_datafusion::schema_evolution::{
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 
 use crate::conversion::ScalarConverter;
+use crate::datasource::actions::partitioned_file_from_action_in_tz;
 use crate::datasource::deletion_vector::{DeltaFileDeletionVector, DeltaParquetSource};
 use crate::datasource::file_metadata::{metadata_field, metadata_value};
 use crate::datasource::pruning::{
     arrow_type_contains_timestamp, canonicalize_float_nan_scalar, widen_timestamp_max_scalar,
 };
-use crate::datasource::{DeltaScanConfig, create_object_store_url, partitioned_file_from_action};
+use crate::datasource::{DeltaScanConfig, create_object_store_url};
 use crate::delta_log::LogStoreRef;
 use crate::schema::arrow_field_physical_name;
 use crate::spec::utils::decode_path;
@@ -287,15 +289,17 @@ pub async fn build_file_scan_config(
     let mut per_file_stats: Vec<Arc<Statistics>> = Vec::new();
 
     let object_store_url = create_object_store_url(&log_store.config().location)?;
+    let session_tz = snapshot.session_tz();
     for action in files.iter() {
         let location = rewrite_data_file_location(&log_store.config().location, &action.path)?;
-        let mut part = partitioned_file_from_action(
+        let mut part = partitioned_file_from_action_in_tz(
             action,
             location,
             &partition_columns_mapped,
             &complete_schema,
+            &session_tz,
         )?;
-        let action_stats = stats_for_add(action, &file_schema)?;
+        let action_stats = stats_for_add_in_tz(action, &file_schema, &session_tz)?;
         if let Some(stats) = action_stats {
             per_file_stats.push(Arc::clone(&stats));
             part.statistics = Some(stats);
@@ -857,7 +861,16 @@ fn arrow_type_has_inexact_delta_bounds(data_type: &ArrowDataType) -> bool {
     }
 }
 
+#[cfg(test)]
 fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Statistics>>> {
+    stats_for_add_in_tz(action, file_schema, &SparkTimeZone::UTC)
+}
+
+fn stats_for_add_in_tz(
+    action: &Add,
+    file_schema: &SchemaRef,
+    session_tz: &SparkTimeZone,
+) -> Result<Option<Arc<Statistics>>> {
     let stats = action
         .get_stats()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -883,9 +896,13 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
             .min_values
             .get(field_name)
             .and_then(|value| {
-                ScalarConverter::column_value_stat_to_arrow_scalar_value(value, field.data_type())
-                    .ok()
-                    .flatten()
+                ScalarConverter::column_value_stat_to_arrow_scalar_value_in_tz(
+                    value,
+                    field.data_type(),
+                    session_tz,
+                )
+                .ok()
+                .flatten()
             })
             .filter(|value| !value.is_null())
             .map(canonicalize_float_nan_scalar)
@@ -895,9 +912,13 @@ fn stats_for_add(action: &Add, file_schema: &SchemaRef) -> Result<Option<Arc<Sta
             .max_values
             .get(field_name)
             .and_then(|value| {
-                ScalarConverter::column_value_stat_to_arrow_scalar_value(value, field.data_type())
-                    .ok()
-                    .flatten()
+                ScalarConverter::column_value_stat_to_arrow_scalar_value_in_tz(
+                    value,
+                    field.data_type(),
+                    session_tz,
+                )
+                .ok()
+                .flatten()
             })
             .filter(|value| !value.is_null())
             .map(canonicalize_float_nan_scalar)
