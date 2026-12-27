@@ -62,7 +62,7 @@ structure analysis.pivot.ImportResolvedPivots where
   resolved : alloc.vec.Vec analysis.pivot.ResolvedPivotEntry
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::PendingFunctionDiscoveryItem]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 24:0-29:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 27:0-32:1
     Visibility: public -/
 structure analysis.resolve_functions.PendingFunctionDiscoveryItem where
   expression : sail_plan_core.graph.id.ExpressionId
@@ -71,7 +71,7 @@ structure analysis.resolve_functions.PendingFunctionDiscoveryItem where
   «syntax» : sail_plan_core.graph.expression.FunctionSyntax
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::DiscoveredFunctionEntry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 33:0-37:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 36:0-40:1
     Visibility: public -/
 structure analysis.resolve_functions.DiscoveredFunctionEntry where
   expression : sail_plan_core.graph.id.ExpressionId
@@ -79,13 +79,13 @@ structure analysis.resolve_functions.DiscoveredFunctionEntry where
   capabilities : sail_plan_core.graph.expression.FunctionInvocationCapabilities
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ImportDiscoveredFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 87:0-89:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 90:0-92:1
     Visibility: public -/
 structure analysis.resolve_functions.ImportDiscoveredFunctions where
   discovered : alloc.vec.Vec analysis.resolve_functions.DiscoveredFunctionEntry
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 127:0-136:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 130:0-139:1
     Visibility: public -/
 structure analysis.resolve_functions.PendingFunctionItem where
   expression : sail_plan_core.graph.id.ExpressionId
@@ -98,7 +98,7 @@ structure analysis.resolve_functions.PendingFunctionItem where
   has_order_by : Bool
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 141:0-156:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 144:0-159:1
     Visibility: public -/
 structure analysis.resolve_functions.ExternalFunctionBinding where
   symbols : sail_plan_core.graph.symbol.SymbolTable
@@ -119,21 +119,33 @@ structure analysis.resolve_functions.ExternalFunctionBinding where
     sail_plan_core.graph.expr_fragment.ExpressionFragment
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 160:0-164:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 163:0-167:1
     Visibility: public -/
 structure analysis.resolve_functions.BoundFunctionEntry where
   expression : sail_plan_core.graph.id.ExpressionId
   site : sail_plan_core.graph.id.SiteId
   binding : analysis.resolve_functions.ExternalFunctionBinding
 
+/-- [sail_plan_analyzer::analysis::resolve_functions::HasPendingFunctionVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 354:0-356:1 -/
+structure analysis.resolve_functions.HasPendingFunctionVisitor where
+  found : Bool
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::SubqueryBlockedVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 307:0-311:1 -/
+structure analysis.resolve_functions.SubqueryBlockedVisitor where
+  rel_has_pending : Slice Bool
+  rel_blocked : Slice Bool
+  blocked : Bool
+
 /-- [sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 454:0-456:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 467:0-469:1
     Visibility: public -/
 structure analysis.resolve_functions.ImportBoundFunctions where
   bound : alloc.vec.Vec analysis.resolve_functions.BoundFunctionEntry
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 778:0-778:28
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 791:0-791:28
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions := Unit

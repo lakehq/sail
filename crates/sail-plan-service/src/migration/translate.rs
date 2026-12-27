@@ -576,18 +576,6 @@ impl SpecTranslator<'_> {
                         )
                     }
                     spec::ReadType::Udtf(udtf) => {
-                        let parts = udtf.name.parts();
-                        if parts.len() == 1
-                            && parts[0].as_ref().eq_ignore_ascii_case("range")
-                            && let Some(range) = try_translate_range_udtf(udtf)
-                        {
-                            let mut rel = self
-                                .add_relation(Relation::new(RelationKind::Range(range), origin))?;
-                            if let Some(table_sample) = sample_opt {
-                                rel = self.wrap_table_sample(rel, table_sample, plan_id)?;
-                            }
-                            return Ok(rel);
-                        }
                         let name = self.intern_object_name(&udtf.name)?;
                         let mut arguments =
                             Vec::with_capacity(udtf.arguments.len() + udtf.named_arguments.len());
@@ -3705,44 +3693,6 @@ fn try_extract_i64_literal(expr: &spec::Expr) -> Option<i64> {
         {
             try_extract_i64_literal(&f.arguments[0]).and_then(i64::checked_neg)
         }
-        _ => None,
-    }
-}
-
-fn try_translate_range_udtf(udtf: &spec::ReadUdtf) -> Option<Range> {
-    if !udtf.named_arguments.is_empty() {
-        return None;
-    }
-    let vals: Vec<i64> = udtf
-        .arguments
-        .iter()
-        .map(try_extract_i64_literal)
-        .collect::<Option<Vec<_>>>()?;
-    match vals.as_slice() {
-        [end] => Some(Range {
-            start: 0,
-            end: *end,
-            step: 1,
-            num_partitions: None,
-        }),
-        [start, end] => Some(Range {
-            start: *start,
-            end: *end,
-            step: 1,
-            num_partitions: None,
-        }),
-        [start, end, step] => Some(Range {
-            start: *start,
-            end: *end,
-            step: *step,
-            num_partitions: None,
-        }),
-        [start, end, step, num_partitions] => Some(Range {
-            start: *start,
-            end: *end,
-            step: *step,
-            num_partitions: Some((*num_partitions).max(1) as u32),
-        }),
         _ => None,
     }
 }

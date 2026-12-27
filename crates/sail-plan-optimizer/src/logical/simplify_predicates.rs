@@ -506,27 +506,37 @@ fn split_disjuncts(
     right: ExpressionId,
 ) -> PlanResult<Vec<ExpressionId>> {
     let mut disjuncts = Vec::new();
-    let mut stack = Vec::new();
-    stack.push(right);
-    stack.push(left);
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(expr_id) = stack.pop() {
-        if visits >= max_visits {
-            return Err(PlanError::ResourceLimit {
+    let mut active = alloc::vec![false; graph.expressions().len()];
+    let mut stack: Vec<(ExpressionId, bool)> = Vec::new();
+    stack.push((right, false));
+    stack.push((left, false));
+    while let Some((expr_id, exiting)) = stack.pop() {
+        let idx = expr_id.0 as usize;
+        if idx >= active.len() {
+            return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
-        visits += 1;
+        if exiting {
+            active[idx] = false;
+            continue;
+        }
         let expr = graph.require_expression(expr_id, Origin::none())?;
+        if active[idx] {
+            return Err(PlanError::InvalidGraph {
+                origin: expr.origin,
+            });
+        }
         if let ExpressionKind::Binary {
             operator: BinaryOperator::Or,
             left,
             right,
         } = expr.kind
         {
-            stack.push(right);
-            stack.push(left);
+            active[idx] = true;
+            stack.push((expr_id, true));
+            stack.push((right, false));
+            stack.push((left, false));
         } else {
             disjuncts.push(expr_id);
         }

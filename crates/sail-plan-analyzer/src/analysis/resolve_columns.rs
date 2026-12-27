@@ -7,13 +7,12 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, CallArgument, CastExpression, CastNaming,
     ColumnReference, DataType, DataTypeId, Deferred, Distinct, DmlExprScope, Expression,
-    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate,
-    GetStructField, GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair,
-    JoinKind, LambdaId, LateralJoin, Limit, Metadata, MonotonicId, Origin, PlanGraph, PlanRoot,
-    Project, Relation, RelationExtension, RelationId, RelationKind, RelationSchema, Repartition,
-    RepartitionKind, Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort,
-    SortOrderExpr, SparkPartitionId, SymbolId, Tail, TypedValue, UnaryOperator, Value, Values,
-    WindowItem, WindowRelation,
+    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, Generate, GetStructField, Join,
+    JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LambdaId, LateralJoin, Limit,
+    Metadata, MonotonicId, Origin, PlanGraph, PlanRoot, Project, Relation, RelationExtension,
+    RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot,
+    SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail,
+    TypedValue, UnaryOperator, Value, Values, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -2351,28 +2350,24 @@ fn build_single_using_key_projection(
                 ExpressionKind::Column(ColumnReference::Resolved(r_id)),
                 origin,
             ))?;
-            let site = graph.allocate_site_id()?;
-            let coal = graph.add_expression(Expression::new(
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site,
-                    function: Deferred::Pending(FunctionSyntax::simple(vec![coalesce_sym], false)),
-                    arguments: vec![
-                        CallArgument {
-                            name: None,
-                            expression: l_expr,
-                        },
-                        CallArgument {
-                            name: None,
-                            expression: r_expr,
-                        },
-                    ],
-                    is_distinct: false,
-                    ignore_nulls: None,
-                    filter: None,
-                    order_by: Vec::new(),
-                }),
+            let coal = graph.build_system_call(
+                coalesce_sym,
+                vec![
+                    CallArgument {
+                        name: None,
+                        expression: l_expr,
+                    },
+                    CallArgument {
+                        name: None,
+                        expression: r_expr,
+                    },
+                ],
+                false,
+                None,
+                None,
+                Vec::new(),
                 origin,
-            ))?;
+            )?;
             let out_id = graph.allocate_attribute_id()?;
             let attr = Attribute {
                 id: out_id,
@@ -2839,19 +2834,8 @@ fn try_resolve_literal_function(
     match canonical {
         Some(func_name) => {
             let sym = graph.intern_symbol(func_name)?;
-            let site = graph.allocate_site_id()?;
-            let expr = graph.add_expression(Expression::new(
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site,
-                    function: Deferred::Pending(FunctionSyntax::simple(vec![sym], false)),
-                    arguments: Vec::new(),
-                    is_distinct: false,
-                    ignore_nulls: None,
-                    filter: None,
-                    order_by: Vec::new(),
-                }),
-                origin,
-            ))?;
+            let expr =
+                graph.build_system_call(sym, Vec::new(), false, None, None, Vec::new(), origin)?;
             Ok(Some(expr))
         }
         None => Ok(None),
@@ -2927,31 +2911,44 @@ fn expr_side_usage(
     left_schema: &RelationSchema,
     right_schema: &RelationSchema,
 ) -> (bool, bool) {
-    let mut has_left = false;
-    let mut has_right = false;
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            break;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
+    let mut visitor = JoinSidesVisitor {
+        left_schema,
+        right_schema,
+        has_left: false,
+        has_right: false,
+    };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    (visitor.has_left, visitor.has_right)
+}
+
+struct JoinSidesVisitor<'a> {
+    left_schema: &'a RelationSchema,
+    right_schema: &'a RelationSchema,
+    has_left: bool,
+    has_right: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for JoinSidesVisitor<'_> {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
         if let ExpressionKind::Column(ColumnReference::Resolved(attr_id)) = expr.kind {
-            if left_schema.find_attribute(attr_id).is_some() {
-                has_left = true;
+            if self.left_schema.find_attribute(attr_id).is_some() {
+                self.has_left = true;
             }
-            if right_schema.find_attribute(attr_id).is_some() {
-                has_right = true;
+            if self.right_schema.find_attribute(attr_id).is_some() {
+                self.has_right = true;
             }
-        } else {
-            expr.push_children(&mut stack);
+            if self.has_left && self.has_right {
+                return Ok(sail_plan_core::rewrite::WalkControl::Stop);
+            }
+            return Ok(sail_plan_core::rewrite::WalkControl::SkipChildren);
         }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    (has_left, has_right)
 }
 
 fn combine_raw_conjuncts(
@@ -3910,27 +3907,32 @@ fn bind_outer_refs_in_expression_subqueries(
     case_sensitive: bool,
     placeholder_null_type: DataTypeId,
 ) -> PlanResult<()> {
-    let mut subqueries = Vec::new();
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            break;
-        }
-        visits += 1;
-        if let Some(expr) = graph.expression(id) {
+    struct OuterSubqueryCollector {
+        subqueries: Vec<RelationId>,
+    }
+    impl sail_plan_core::rewrite::ExpressionVisitor for OuterSubqueryCollector {
+        fn visit(
+            &mut self,
+            _graph: &PlanGraph,
+            _id: ExpressionId,
+            expr: &Expression,
+        ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
             match expr.kind {
                 ExpressionKind::ScalarSubquery { subquery }
                 | ExpressionKind::Exists { subquery, .. }
                 | ExpressionKind::InSubquery { subquery, .. } => {
-                    subqueries.push(subquery);
+                    self.subqueries.push(subquery);
                 }
                 _ => {}
             }
-            expr.push_children(&mut stack);
+            Ok(sail_plan_core::rewrite::WalkControl::Continue)
         }
     }
+    let mut collector = OuterSubqueryCollector {
+        subqueries: Vec::new(),
+    };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut collector);
+    let subqueries = collector.subqueries;
     for sub in subqueries {
         bind_outer_refs_in_relation_tree(
             graph,
@@ -4600,92 +4602,15 @@ fn infix_arithmetic_display(name: &str) -> Option<&'static str> {
     }
 }
 
-fn resolved_grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
-    match graph.expression(id) {
-        Some(e) => match &e.kind {
-            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
-            _ => None,
-        },
-        None => None,
-    }
-}
-
 fn flatten_resolved_grouping(
     graph: &PlanGraph,
     grouping: &[ExpressionId],
 ) -> Vec<(ExpressionId, bool)> {
-    let mut out: Vec<(ExpressionId, bool)> = Vec::new();
-    let mut i = 0usize;
-    while i < grouping.len() {
-        let g = grouping[i];
-        match resolved_grouping_set_clone(graph, g) {
-            Some(gs) => {
-                append_resolved_grouping_set_exprs(graph, &gs, &mut out);
-            }
-            None => {
-                out.push((g, false));
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-fn append_resolved_grouping_set_exprs(
-    graph: &PlanGraph,
-    gs: &GroupingSetExpr,
-    out: &mut Vec<(ExpressionId, bool)>,
-) {
-    match gs {
-        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
-            let mut j = 0usize;
-            while j < items.len() {
-                out.push((items[j], true));
-                j += 1;
-            }
-        }
-        GroupingSetExpr::GroupingSets(sets) => {
-            let mut s = 0usize;
-            while s < sets.len() {
-                append_unique_resolved_exprs(graph, sets[s].as_slice(), out);
-                s += 1;
-            }
-        }
-    }
-}
-
-fn append_unique_resolved_exprs(
-    graph: &PlanGraph,
-    set: &[ExpressionId],
-    out: &mut Vec<(ExpressionId, bool)>,
-) {
-    let mut j = 0usize;
-    while j < set.len() {
-        let candidate = set[j];
-        if !resolved_grouping_contains(graph, out.as_slice(), candidate) {
-            out.push((candidate, true));
-        }
-        j += 1;
-    }
-}
-
-fn resolved_grouping_contains(
-    graph: &PlanGraph,
-    existing: &[(ExpressionId, bool)],
-    target: ExpressionId,
-) -> bool {
-    let mut i = 0usize;
-    while i < existing.len() {
-        if resolved_exprs_equal(graph, existing[i].0, target) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn resolved_exprs_equal(graph: &PlanGraph, left: ExpressionId, right: ExpressionId) -> bool {
-    sail_plan_core::graph::exprs_equal_bound(graph, left, right)
+    crate::analysis::helpers::flatten_grouping_expressions(
+        graph,
+        grouping,
+        sail_plan_core::graph::ExprComparePolicy::BoundStructure,
+    )
 }
 
 fn push_u8_decimal(out: &mut alloc::string::String, n: u8) {

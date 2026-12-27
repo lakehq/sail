@@ -3766,96 +3766,15 @@ fn drop_struct_field(
     kept
 }
 
-fn typed_grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
-    match graph.expression(id) {
-        Some(e) => match &e.kind {
-            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
-            _ => None,
-        },
-        None => None,
-    }
-}
-
 fn flatten_typed_grouping(
     graph: &PlanGraph,
     grouping: &[ExpressionId],
 ) -> Vec<(ExpressionId, bool)> {
-    let mut out: Vec<(ExpressionId, bool)> = Vec::new();
-    let mut i = 0usize;
-    while i < grouping.len() {
-        let g = grouping[i];
-        match typed_grouping_set_clone(graph, g) {
-            Some(gs) => {
-                append_typed_grouping_set_exprs(graph, &gs, &mut out);
-            }
-            None => {
-                out.push((g, false));
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-fn append_typed_grouping_set_exprs(
-    graph: &PlanGraph,
-    gs: &GroupingSetExpr,
-    out: &mut Vec<(ExpressionId, bool)>,
-) {
-    match gs {
-        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
-            let mut j = 0usize;
-            while j < items.len() {
-                out.push((items[j], true));
-                j += 1;
-            }
-        }
-        GroupingSetExpr::GroupingSets(sets) => {
-            let mut s = 0usize;
-            while s < sets.len() {
-                append_unique_typed_exprs(graph, sets[s].as_slice(), out);
-                s += 1;
-            }
-        }
-    }
-}
-
-fn append_unique_typed_exprs(
-    graph: &PlanGraph,
-    set: &[ExpressionId],
-    out: &mut Vec<(ExpressionId, bool)>,
-) {
-    let mut j = 0usize;
-    while j < set.len() {
-        let candidate = set[j];
-        if !typed_grouping_contains_expr(graph, out.as_slice(), candidate) {
-            out.push((candidate, true));
-        }
-        j += 1;
-    }
-}
-
-fn typed_grouping_contains_expr(
-    graph: &PlanGraph,
-    existing: &[(ExpressionId, bool)],
-    target: ExpressionId,
-) -> bool {
-    let mut i = 0usize;
-    while i < existing.len() {
-        if resolved_exprs_structurally_equal(graph, existing[i].0, target) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn resolved_exprs_structurally_equal(
-    graph: &PlanGraph,
-    left: ExpressionId,
-    right: ExpressionId,
-) -> bool {
-    sail_plan_core::graph::exprs_equal_bound(graph, left, right)
+    crate::analysis::helpers::flatten_grouping_expressions(
+        graph,
+        grouping,
+        sail_plan_core::graph::ExprComparePolicy::BoundStructure,
+    )
 }
 
 fn update_aggregate_schema(
@@ -4370,465 +4289,244 @@ fn find_comparison_type(
     find_common_type_with_mode(graph, left, right, true)
 }
 
+struct FieldTemplate {
+    name: SymbolId,
+    nullable: bool,
+    metadata: Metadata,
+}
+
+enum WidenTask {
+    TypePair {
+        left: DataTypeId,
+        right: DataTypeId,
+    },
+    FinishList {
+        item: FieldTemplate,
+    },
+    FinishLargeList {
+        item: FieldTemplate,
+    },
+    FinishMap {
+        entry_name: SymbolId,
+        key: FieldTemplate,
+        value: FieldTemplate,
+        keys_sorted: bool,
+    },
+    FinishStruct {
+        fields: Vec<FieldTemplate>,
+    },
+}
+
 fn find_common_type_with_mode(
     graph: &mut PlanGraph,
     left: DataTypeId,
     right: DataTypeId,
     comparison: bool,
 ) -> PlanResult<Option<DataTypeId>> {
-    if let Some(scalar) = find_common_scalar_type_with_mode(graph, left, right, comparison)? {
-        return Ok(Some(scalar));
-    }
-    let Some(left_data_type) = graph.data_type(left).cloned() else {
-        return Ok(None);
-    };
-    let Some(right_data_type) = graph.data_type(right).cloned() else {
-        return Ok(None);
-    };
-    widen_container_l1(graph, &left_data_type, &right_data_type, comparison)
-}
+    let mut work = vec![WidenTask::TypePair { left, right }];
+    let mut results: Vec<DataTypeId> = Vec::new();
 
-fn widen_container_l1(
-    graph: &mut PlanGraph,
-    left: &DataType,
-    right: &DataType,
-    comparison: bool,
-) -> PlanResult<Option<DataTypeId>> {
-    if let Some(l_item) = left.as_list_item() {
-        let Some(r_item) = right.as_list_item() else {
-            return Ok(None);
-        };
-        let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::List { item: common_elem })?,
-        ));
-    }
-    if let Some(l_item) = left.as_large_list_item() {
-        let Some(r_item) = right.as_large_list_item() else {
-            return Ok(None);
-        };
-        let Some(common_elem) = widen_field_l2(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::LargeList { item: common_elem })?,
-        ));
-    }
-    if let Some(l_fields) = left.as_struct_fields() {
-        let Some(r_fields) = right.as_struct_fields() else {
-            return Ok(None);
-        };
-        if l_fields.len() != r_fields.len() {
-            return Ok(None);
-        }
-        let Some(merged) = widen_struct_fields_l2(graph, l_fields, r_fields, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::Struct { fields: merged })?,
-        ));
-    }
-    if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
-        let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
-            return Ok(None);
-        };
-        let Some(common_key) = widen_field_l2(graph, l_key, r_key, comparison)? else {
-            return Ok(None);
-        };
-        let Some(common_val) = widen_field_l2(graph, l_val, r_val, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(graph.add_data_type(DataType::Map {
-            entry_name: l_entry,
-            key: common_key,
-            value: common_val,
-            keys_sorted: l_sorted && r_sorted,
-        })?));
-    }
-    Ok(None)
-}
-
-fn widen_field_l2(
-    graph: &mut PlanGraph,
-    left: &Field,
-    right: &Field,
-    comparison: bool,
-) -> PlanResult<Option<Field>> {
-    let dt = match find_common_scalar_type_with_mode(
-        graph,
-        left.data_type,
-        right.data_type,
-        comparison,
-    )? {
-        Some(scalar) => Some(scalar),
-        None => {
-            let l_dt = graph.data_type(left.data_type).cloned();
-            let r_dt = graph.data_type(right.data_type).cloned();
-            match (l_dt, r_dt) {
-                (Some(l), Some(r)) => widen_container_l2(graph, &l, &r, comparison)?,
-                _ => None,
+    while let Some(task) = work.pop() {
+        match task {
+            WidenTask::TypePair { left, right } => {
+                if let Some(scalar) =
+                    find_common_scalar_type_with_mode(graph, left, right, comparison)?
+                {
+                    results.push(scalar);
+                    continue;
+                }
+                let Some(l_dt) = graph.data_type(left).cloned() else {
+                    return Ok(None);
+                };
+                let Some(r_dt) = graph.data_type(right).cloned() else {
+                    return Ok(None);
+                };
+                if !push_container_widen_tasks(&l_dt, &r_dt, &mut work) {
+                    return Ok(None);
+                }
+            }
+            WidenTask::FinishList { item } => {
+                let Some(item_dt) = results.pop() else {
+                    return Ok(None);
+                };
+                let id = graph.add_data_type(DataType::List {
+                    item: Field {
+                        name: item.name,
+                        data_type: item_dt,
+                        nullable: item.nullable,
+                        metadata: item.metadata,
+                    },
+                })?;
+                results.push(id);
+            }
+            WidenTask::FinishLargeList { item } => {
+                let Some(item_dt) = results.pop() else {
+                    return Ok(None);
+                };
+                let id = graph.add_data_type(DataType::LargeList {
+                    item: Field {
+                        name: item.name,
+                        data_type: item_dt,
+                        nullable: item.nullable,
+                        metadata: item.metadata,
+                    },
+                })?;
+                results.push(id);
+            }
+            WidenTask::FinishMap {
+                entry_name,
+                key,
+                value,
+                keys_sorted,
+            } => {
+                let Some(val_dt) = results.pop() else {
+                    return Ok(None);
+                };
+                let Some(key_dt) = results.pop() else {
+                    return Ok(None);
+                };
+                let id = graph.add_data_type(DataType::Map {
+                    entry_name,
+                    key: Field {
+                        name: key.name,
+                        data_type: key_dt,
+                        nullable: key.nullable,
+                        metadata: key.metadata,
+                    },
+                    value: Field {
+                        name: value.name,
+                        data_type: val_dt,
+                        nullable: value.nullable,
+                        metadata: value.metadata,
+                    },
+                    keys_sorted,
+                })?;
+                results.push(id);
+            }
+            WidenTask::FinishStruct { fields } => {
+                let count = fields.len();
+                if results.len() < count {
+                    return Ok(None);
+                }
+                let start = results.len() - count;
+                let mut merged = Vec::with_capacity(count);
+                let mut i = 0usize;
+                for tmpl in fields {
+                    merged.push(Field {
+                        name: tmpl.name,
+                        data_type: results[start + i],
+                        nullable: tmpl.nullable,
+                        metadata: tmpl.metadata,
+                    });
+                    i += 1;
+                }
+                results.truncate(start);
+                let id = graph.add_data_type(DataType::Struct { fields: merged })?;
+                results.push(id);
             }
         }
-    };
-    let Some(dt) = dt else {
-        return Ok(None);
-    };
-    let nullable = left.nullable || right.nullable;
-    Ok(Some(Field {
-        name: left.name,
-        data_type: dt,
-        nullable,
-        metadata: left.metadata.clone(),
-    }))
-}
-
-fn widen_struct_fields_l2(
-    graph: &mut PlanGraph,
-    left: &[Field],
-    right: &[Field],
-    comparison: bool,
-) -> PlanResult<Option<Vec<Field>>> {
-    let mut out = Vec::with_capacity(left.len());
-    let mut i = 0;
-    while i < left.len() {
-        let Some(merged) = widen_field_l2(graph, &left[i], &right[i], comparison)? else {
-            return Ok(None);
-        };
-        out.push(merged);
-        i += 1;
     }
-    Ok(Some(out))
+
+    Ok(results.pop())
 }
 
-fn widen_container_l2(
-    graph: &mut PlanGraph,
+fn push_container_widen_tasks(
     left: &DataType,
     right: &DataType,
-    comparison: bool,
-) -> PlanResult<Option<DataTypeId>> {
+    work: &mut Vec<WidenTask>,
+) -> bool {
     if let Some(l_item) = left.as_list_item() {
         let Some(r_item) = right.as_list_item() else {
-            return Ok(None);
+            return false;
         };
-        let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::List { item: common_elem })?,
-        ));
+        work.push(WidenTask::FinishList {
+            item: FieldTemplate {
+                name: l_item.name,
+                nullable: l_item.nullable || r_item.nullable,
+                metadata: l_item.metadata.clone(),
+            },
+        });
+        work.push(WidenTask::TypePair {
+            left: l_item.data_type,
+            right: r_item.data_type,
+        });
+        return true;
     }
     if let Some(l_item) = left.as_large_list_item() {
         let Some(r_item) = right.as_large_list_item() else {
-            return Ok(None);
+            return false;
         };
-        let Some(common_elem) = widen_field_l3(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::LargeList { item: common_elem })?,
-        ));
+        work.push(WidenTask::FinishLargeList {
+            item: FieldTemplate {
+                name: l_item.name,
+                nullable: l_item.nullable || r_item.nullable,
+                metadata: l_item.metadata.clone(),
+            },
+        });
+        work.push(WidenTask::TypePair {
+            left: l_item.data_type,
+            right: r_item.data_type,
+        });
+        return true;
     }
     if let Some(l_fields) = left.as_struct_fields() {
         let Some(r_fields) = right.as_struct_fields() else {
-            return Ok(None);
+            return false;
         };
         if l_fields.len() != r_fields.len() {
-            return Ok(None);
+            return false;
         }
-        let Some(merged) = widen_struct_fields_l3(graph, l_fields, r_fields, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::Struct { fields: merged })?,
-        ));
+        let len = l_fields.len();
+        let mut templates = Vec::with_capacity(len);
+        let mut i = 0usize;
+        while i < len {
+            templates.push(FieldTemplate {
+                name: l_fields[i].name,
+                nullable: l_fields[i].nullable || r_fields[i].nullable,
+                metadata: l_fields[i].metadata.clone(),
+            });
+            i += 1;
+        }
+        work.push(WidenTask::FinishStruct { fields: templates });
+        let mut j = len;
+        while j > 0 {
+            j -= 1;
+            work.push(WidenTask::TypePair {
+                left: l_fields[j].data_type,
+                right: r_fields[j].data_type,
+            });
+        }
+        return true;
     }
     if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
         let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
-            return Ok(None);
+            return false;
         };
-        let Some(common_key) = widen_field_l3(graph, l_key, r_key, comparison)? else {
-            return Ok(None);
-        };
-        let Some(common_val) = widen_field_l3(graph, l_val, r_val, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(graph.add_data_type(DataType::Map {
+        work.push(WidenTask::FinishMap {
             entry_name: l_entry,
-            key: common_key,
-            value: common_val,
+            key: FieldTemplate {
+                name: l_key.name,
+                nullable: l_key.nullable || r_key.nullable,
+                metadata: l_key.metadata.clone(),
+            },
+            value: FieldTemplate {
+                name: l_val.name,
+                nullable: l_val.nullable || r_val.nullable,
+                metadata: l_val.metadata.clone(),
+            },
             keys_sorted: l_sorted && r_sorted,
-        })?));
+        });
+        work.push(WidenTask::TypePair {
+            left: l_val.data_type,
+            right: r_val.data_type,
+        });
+        work.push(WidenTask::TypePair {
+            left: l_key.data_type,
+            right: r_key.data_type,
+        });
+        return true;
     }
-    Ok(None)
-}
-
-fn widen_field_l3(
-    graph: &mut PlanGraph,
-    left: &Field,
-    right: &Field,
-    comparison: bool,
-) -> PlanResult<Option<Field>> {
-    let dt = match find_common_scalar_type_with_mode(
-        graph,
-        left.data_type,
-        right.data_type,
-        comparison,
-    )? {
-        Some(scalar) => Some(scalar),
-        None => {
-            let l_dt = graph.data_type(left.data_type).cloned();
-            let r_dt = graph.data_type(right.data_type).cloned();
-            match (l_dt, r_dt) {
-                (Some(l), Some(r)) => widen_container_l3(graph, &l, &r, comparison)?,
-                _ => None,
-            }
-        }
-    };
-    let Some(dt) = dt else {
-        return Ok(None);
-    };
-    let nullable = left.nullable || right.nullable;
-    Ok(Some(Field {
-        name: left.name,
-        data_type: dt,
-        nullable,
-        metadata: left.metadata.clone(),
-    }))
-}
-
-fn widen_struct_fields_l3(
-    graph: &mut PlanGraph,
-    left: &[Field],
-    right: &[Field],
-    comparison: bool,
-) -> PlanResult<Option<Vec<Field>>> {
-    let mut out = Vec::with_capacity(left.len());
-    let mut i = 0;
-    while i < left.len() {
-        let Some(merged) = widen_field_l3(graph, &left[i], &right[i], comparison)? else {
-            return Ok(None);
-        };
-        out.push(merged);
-        i += 1;
-    }
-    Ok(Some(out))
-}
-
-fn widen_container_l3(
-    graph: &mut PlanGraph,
-    left: &DataType,
-    right: &DataType,
-    comparison: bool,
-) -> PlanResult<Option<DataTypeId>> {
-    if let Some(l_item) = left.as_list_item() {
-        let Some(r_item) = right.as_list_item() else {
-            return Ok(None);
-        };
-        let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::List { item: common_elem })?,
-        ));
-    }
-    if let Some(l_item) = left.as_large_list_item() {
-        let Some(r_item) = right.as_large_list_item() else {
-            return Ok(None);
-        };
-        let Some(common_elem) = widen_field_l4(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::LargeList { item: common_elem })?,
-        ));
-    }
-    if let Some(l_fields) = left.as_struct_fields() {
-        let Some(r_fields) = right.as_struct_fields() else {
-            return Ok(None);
-        };
-        if l_fields.len() != r_fields.len() {
-            return Ok(None);
-        }
-        let Some(merged) = widen_struct_fields_l4(graph, l_fields, r_fields, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::Struct { fields: merged })?,
-        ));
-    }
-    if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
-        let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
-            return Ok(None);
-        };
-        let Some(common_key) = widen_field_l4(graph, l_key, r_key, comparison)? else {
-            return Ok(None);
-        };
-        let Some(common_val) = widen_field_l4(graph, l_val, r_val, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(graph.add_data_type(DataType::Map {
-            entry_name: l_entry,
-            key: common_key,
-            value: common_val,
-            keys_sorted: l_sorted && r_sorted,
-        })?));
-    }
-    Ok(None)
-}
-
-fn widen_field_l4(
-    graph: &mut PlanGraph,
-    left: &Field,
-    right: &Field,
-    comparison: bool,
-) -> PlanResult<Option<Field>> {
-    let dt = match find_common_scalar_type_with_mode(
-        graph,
-        left.data_type,
-        right.data_type,
-        comparison,
-    )? {
-        Some(scalar) => Some(scalar),
-        None => {
-            let l_dt = graph.data_type(left.data_type).cloned();
-            let r_dt = graph.data_type(right.data_type).cloned();
-            match (l_dt, r_dt) {
-                (Some(l), Some(r)) => widen_container_l4(graph, &l, &r, comparison)?,
-                _ => None,
-            }
-        }
-    };
-    let Some(dt) = dt else {
-        return Ok(None);
-    };
-    let nullable = left.nullable || right.nullable;
-    Ok(Some(Field {
-        name: left.name,
-        data_type: dt,
-        nullable,
-        metadata: left.metadata.clone(),
-    }))
-}
-
-fn widen_struct_fields_l4(
-    graph: &mut PlanGraph,
-    left: &[Field],
-    right: &[Field],
-    comparison: bool,
-) -> PlanResult<Option<Vec<Field>>> {
-    let mut out = Vec::with_capacity(left.len());
-    let mut i = 0;
-    while i < left.len() {
-        let Some(merged) = widen_field_l4(graph, &left[i], &right[i], comparison)? else {
-            return Ok(None);
-        };
-        out.push(merged);
-        i += 1;
-    }
-    Ok(Some(out))
-}
-
-fn widen_container_l4(
-    graph: &mut PlanGraph,
-    left: &DataType,
-    right: &DataType,
-    comparison: bool,
-) -> PlanResult<Option<DataTypeId>> {
-    if let Some(l_item) = left.as_list_item() {
-        let Some(r_item) = right.as_list_item() else {
-            return Ok(None);
-        };
-        let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::List { item: common_elem })?,
-        ));
-    }
-    if let Some(l_item) = left.as_large_list_item() {
-        let Some(r_item) = right.as_large_list_item() else {
-            return Ok(None);
-        };
-        let Some(common_elem) = widen_field_scalar(graph, l_item, r_item, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::LargeList { item: common_elem })?,
-        ));
-    }
-    if let Some(l_fields) = left.as_struct_fields() {
-        let Some(r_fields) = right.as_struct_fields() else {
-            return Ok(None);
-        };
-        if l_fields.len() != r_fields.len() {
-            return Ok(None);
-        }
-        let Some(merged) = widen_struct_fields_scalar(graph, l_fields, r_fields, comparison)?
-        else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            graph.add_data_type(DataType::Struct { fields: merged })?,
-        ));
-    }
-    if let Some((l_entry, l_key, l_val, l_sorted)) = left.as_map() {
-        let Some((_, r_key, r_val, r_sorted)) = right.as_map() else {
-            return Ok(None);
-        };
-        let Some(common_key) = widen_field_scalar(graph, l_key, r_key, comparison)? else {
-            return Ok(None);
-        };
-        let Some(common_val) = widen_field_scalar(graph, l_val, r_val, comparison)? else {
-            return Ok(None);
-        };
-        return Ok(Some(graph.add_data_type(DataType::Map {
-            entry_name: l_entry,
-            key: common_key,
-            value: common_val,
-            keys_sorted: l_sorted && r_sorted,
-        })?));
-    }
-    Ok(None)
-}
-
-fn widen_field_scalar(
-    graph: &mut PlanGraph,
-    left: &Field,
-    right: &Field,
-    comparison: bool,
-) -> PlanResult<Option<Field>> {
-    let Some(dt) =
-        find_common_scalar_type_with_mode(graph, left.data_type, right.data_type, comparison)?
-    else {
-        return Ok(None);
-    };
-    let nullable = left.nullable || right.nullable;
-    Ok(Some(Field {
-        name: left.name,
-        data_type: dt,
-        nullable,
-        metadata: left.metadata.clone(),
-    }))
-}
-
-fn widen_struct_fields_scalar(
-    graph: &mut PlanGraph,
-    left: &[Field],
-    right: &[Field],
-    comparison: bool,
-) -> PlanResult<Option<Vec<Field>>> {
-    let mut out = Vec::with_capacity(left.len());
-    let mut i = 0;
-    while i < left.len() {
-        let Some(merged) = widen_field_scalar(graph, &left[i], &right[i], comparison)? else {
-            return Ok(None);
-        };
-        out.push(merged);
-        i += 1;
-    }
-    Ok(Some(out))
+    false
 }
 
 #[derive(Clone, Copy)]

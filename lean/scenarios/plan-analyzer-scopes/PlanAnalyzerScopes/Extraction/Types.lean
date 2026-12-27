@@ -48,7 +48,7 @@ structure analysis.bind_scopes.LexicalScope where
     sail_plan_core.graph.expression.WindowSpec)
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::BindScopesExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1687:0-1691:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1693:0-1697:1 -/
 structure analysis.bind_scopes.BindScopesExpressionRewriter where
   scope : analysis.bind_scopes.LexicalScope
   sub_map : Slice (sail_plan_core.graph.id.RelationId ×
@@ -61,11 +61,16 @@ structure analysis.bind_scopes.BindScopesExpressionRewriter where
 def analysis.bind_scopes.parse_positive_index_bytes.closure := Std.Usize
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1575:29-1575:64 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1581:29-1581:64 -/
 @[reducible]
 def analysis.bind_scopes.bind_surface_op.closure :=
   Slice (sail_plan_core.graph.id.RelationId ×
   sail_plan_core.graph.id.RelationId)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::CollectSubqueryRelationsVisitor]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 672:0-674:1 -/
+structure analysis.bind_scopes.CollectSubqueryRelationsVisitor where
+  subqueries : alloc.vec.Vec sail_plan_core.graph.id.RelationId
 
 /-- [sail_plan_analyzer::analysis::bind_scopes::WorkItem]
     Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 240:0-256:1 -/

@@ -2247,46 +2247,20 @@ async fn resolve_table_function_source(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 1. Built-in SQL generator table functions discovered from the authoritative Rust registry.
-    let is_builtin_generator = kernels
-        .discover_function(name, None)
-        .is_some_and(|d| d.capabilities.is_generator);
-    if is_builtin_generator {
-        let gen_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
-            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
-                produce_one_row: true,
-            }))),
-            expressions: vec![spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::from([leaf.clone()]),
-                arguments: read_udtf.arguments.clone(),
-                named_arguments: read_udtf.named_arguments.clone(),
-                is_distinct: false,
-                is_user_defined_function: false,
-                is_internal: None,
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            })],
-        }));
-        let (fragment, _) = translate_plan_for_operation(
-            &gen_plan,
-            config.plan_context_with(
-                eval_context.operation_id,
-                eval_context.operation_timestamp_microseconds,
-            ),
-            catalog_state,
-        )?;
-        return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
-            fragment: Box::new(fragment),
-            alias: None,
-            column_names: Vec::new(),
-            view_identity: None,
-        }));
-    }
+    let discovered_builtin = kernels.discover_function(name, None);
+    let is_explicit_system = discovered_builtin.as_ref().is_some_and(|d| {
+        d.namespace == sail_plan_backend::registry::FunctionNamespace::SystemBuiltin
+    });
 
-    // 2. Registered catalog Python UDTFs (`spark.udtf.register(...)`).
-    if let Ok(manager) = context.extension::<CatalogManager>()
-        && let Ok(Some(func)) = manager.get_function(&leaf)
+    // 1. Registered catalog Python UDTFs (`spark.udtf.register(...)`) for bare names only.
+    //    Explicit system references (`builtin.*`, `system.builtin.*`) bypass user shadowing,
+    //    and unknown qualifiers must never redirect to a bare session registration.
+    if !is_explicit_system
+        && name.len() == 1
+        && let Ok(manager) = context.extension::<CatalogManager>()
+        && let Ok(Some(func)) = manager
+            .get_function(&name[0])
+            .or_else(|_| manager.get_function(&leaf))
         && let Some(unresolved) = func
             .inner()
             .downcast_ref::<sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF>(
@@ -2326,10 +2300,146 @@ async fn resolve_table_function_source(
         .await;
     }
 
+    // 2. Built-in `range` table function resolved through the same namespace policy.
+    if discovered_builtin
+        .as_ref()
+        .is_some_and(|d| d.canonical_name == "range")
+        && let Some(range) = try_resolve_range_table_function(&read_udtf)
+    {
+        let mut fragment = sail_plan_core::graph::PlanGraph::from_empty(
+            config.plan_context_with(
+                eval_context.operation_id,
+                eval_context.operation_timestamp_microseconds,
+            ),
+            false,
+            sail_plan_core::graph::Origin::none(),
+        );
+        let rel = fragment
+            .add_relation(sail_plan_core::graph::Relation::new(
+                sail_plan_core::graph::RelationKind::Range(range),
+                sail_plan_core::graph::Origin::none(),
+            ))
+            .map_err(|e| PlanServiceError::InvalidInput(format!("failed to build range: {e:?}")))?;
+        fragment.set_relation_root(rel).map_err(|e| {
+            PlanServiceError::InvalidInput(format!("failed to set range root: {e:?}"))
+        })?;
+        return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
+            fragment: Box::new(fragment),
+            alias: None,
+            column_names: Vec::new(),
+            view_identity: None,
+        }));
+    }
+
+    // 3. Built-in SQL generator table functions discovered from the authoritative Rust registry.
+    //    Preserve the full qualified name and mark `is_internal = Some(true)` so a same-named
+    //    session scalar UDF cannot shadow the resolved built-in generator.
+    if discovered_builtin
+        .as_ref()
+        .is_some_and(|d| d.capabilities.is_generator)
+    {
+        let gen_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+            input: Some(Box::new(spec::QueryPlan::new(spec::QueryNode::Empty {
+                produce_one_row: true,
+            }))),
+            expressions: vec![spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::from(name.to_vec()),
+                arguments: read_udtf.arguments.clone(),
+                named_arguments: read_udtf.named_arguments.clone(),
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: Some(true),
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            })],
+        }));
+        let (fragment, _) = translate_plan_for_operation(
+            &gen_plan,
+            config.plan_context_with(
+                eval_context.operation_id,
+                eval_context.operation_timestamp_microseconds,
+            ),
+            catalog_state,
+        )?;
+        return Ok(ResolvedSourcePayload::View(ExternalViewDescription {
+            fragment: Box::new(fragment),
+            alias: None,
+            column_names: Vec::new(),
+            view_identity: None,
+        }));
+    }
+
     Err(PlanServiceError::Unsupported(format!(
         "table function {} is not yet supported in unified planner",
         name.join(".")
     )))
+}
+
+fn try_extract_spec_i64(expr: &spec::Expr) -> Option<i64> {
+    match expr {
+        spec::Expr::Literal(lit) => match lit {
+            spec::Literal::Int8 { value } => value.map(i64::from),
+            spec::Literal::Int16 { value } => value.map(i64::from),
+            spec::Literal::Int32 { value } => value.map(i64::from),
+            spec::Literal::Int64 { value } => *value,
+            spec::Literal::UInt8 { value } => value.map(i64::from),
+            spec::Literal::UInt16 { value } => value.map(i64::from),
+            spec::Literal::UInt32 { value } => value.map(i64::from),
+            spec::Literal::UInt64 { value } => value.and_then(|v| i64::try_from(v).ok()),
+            _ => None,
+        },
+        spec::Expr::UnresolvedFunction(func)
+            if func.function_name.parts().len() == 1
+                && func.arguments.len() == 1
+                && !func.is_distinct =>
+        {
+            match func.function_name.parts()[0].as_ref() {
+                "-" => Some(-try_extract_spec_i64(&func.arguments[0])?),
+                "+" => try_extract_spec_i64(&func.arguments[0]),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_resolve_range_table_function(udtf: &spec::ReadUdtf) -> Option<sail_plan_core::graph::Range> {
+    if !udtf.named_arguments.is_empty() {
+        return None;
+    }
+    let vals: Vec<i64> = udtf
+        .arguments
+        .iter()
+        .map(try_extract_spec_i64)
+        .collect::<Option<Vec<_>>>()?;
+    match vals.as_slice() {
+        [end] => Some(sail_plan_core::graph::Range {
+            start: 0,
+            end: *end,
+            step: 1,
+            num_partitions: None,
+        }),
+        [start, end] => Some(sail_plan_core::graph::Range {
+            start: *start,
+            end: *end,
+            step: 1,
+            num_partitions: None,
+        }),
+        [start, end, step] => Some(sail_plan_core::graph::Range {
+            start: *start,
+            end: *end,
+            step: *step,
+            num_partitions: None,
+        }),
+        [start, end, step, num_partitions] => Some(sail_plan_core::graph::Range {
+            start: *start,
+            end: *end,
+            step: *step,
+            num_partitions: Some((*num_partitions).max(1) as u32),
+        }),
+        _ => None,
+    }
 }
 
 fn arrow_type_to_spec_simple(dt: &arrow_schema::DataType) -> PlanServiceResult<spec::DataType> {

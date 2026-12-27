@@ -5134,7 +5134,7 @@ def
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 680:4-687:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 690:4-697:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.all_branches_pure_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5154,7 +5154,7 @@ def logical.simplify_predicates.all_branches_pure_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 680:4-687:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 690:4-697:1 -/
 @[rust_loop]
 def logical.simplify_predicates.all_branches_pure_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5167,7 +5167,7 @@ def logical.simplify_predicates.all_branches_pure_loop
     i
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::all_branches_pure]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 678:0-687:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 688:0-697:1 -/
 @[reducible]
 def logical.simplify_predicates.all_branches_pure
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5177,7 +5177,7 @@ def logical.simplify_predicates.all_branches_pure
   logical.simplify_predicates.all_branches_pure_loop graph1 branches 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::extract_commutative_binary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 721:0-741:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 731:0-751:1 -/
 def logical.simplify_predicates.extract_commutative_binary
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -5317,7 +5317,7 @@ def logical.simplify_predicates.extract_commutative_binary
       sail_plan_core.graph.id.ExpressionId) residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::expressions_structurally_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 702:0-719:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 712:0-729:1 -/
 def logical.simplify_predicates.expressions_structurally_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_root : sail_plan_core.graph.id.ExpressionId)
@@ -5355,7 +5355,7 @@ def logical.simplify_predicates.expressions_structurally_equal
         else ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 694:4-700:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 704:4-710:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.contains_equivalent_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5377,7 +5377,7 @@ def logical.simplify_predicates.contains_equivalent_expr_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 694:4-700:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 704:4-710:1 -/
 @[rust_loop]
 def logical.simplify_predicates.contains_equivalent_expr_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -5392,7 +5392,7 @@ def logical.simplify_predicates.contains_equivalent_expr_loop
     iter
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::contains_equivalent_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 689:0-700:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 699:0-710:1 -/
 def logical.simplify_predicates.contains_equivalent_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (haystack : Slice sail_plan_core.graph.id.ExpressionId)
@@ -5405,7 +5405,7 @@ def logical.simplify_predicates.contains_equivalent_expr
   logical.simplify_predicates.contains_equivalent_expr_loop iter graph1 needle
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 643:4-649:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 653:4-659:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.filter_non_common_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5430,7 +5430,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts_loop.body
   else ok (done kept)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 643:4-649:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 653:4-659:5 -/
 @[rust_loop]
 def logical.simplify_predicates.filter_non_common_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5446,7 +5446,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts_loop
     (kept, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::filter_non_common_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 636:0-651:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 646:0-661:1 -/
 def logical.simplify_predicates.filter_non_common_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch : Slice sail_plan_core.graph.id.ExpressionId)
@@ -5458,7 +5458,7 @@ def logical.simplify_predicates.filter_non_common_conjuncts
     common kept 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 664:4-676:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 674:4-686:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.build_remaining_branches_loop.body
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -5511,7 +5511,7 @@ def logical.simplify_predicates.build_remaining_branches_loop.body
       graph1))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 664:4-676:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 674:4-686:1 -/
 @[rust_loop]
 def logical.simplify_predicates.build_remaining_branches_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5535,7 +5535,7 @@ def logical.simplify_predicates.build_remaining_branches_loop
     (graph1, remaining_branches, has_true_branch, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::build_remaining_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 653:0-676:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 663:0-686:1 -/
 def logical.simplify_predicates.build_remaining_branches
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -5556,7 +5556,7 @@ def logical.simplify_predicates.build_remaining_branches
     false 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 603:4-610:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 613:4-620:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.is_in_all_branches_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5578,7 +5578,7 @@ def logical.simplify_predicates.is_in_all_branches_loop.body
   else ok (done true)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 603:4-610:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 613:4-620:1 -/
 @[rust_loop]
 def logical.simplify_predicates.is_in_all_branches_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5592,7 +5592,7 @@ def logical.simplify_predicates.is_in_all_branches_loop
     i
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_in_all_branches]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 597:0-610:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 607:0-620:1 -/
 @[reducible]
 def logical.simplify_predicates.is_in_all_branches
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5604,7 +5604,7 @@ def logical.simplify_predicates.is_in_all_branches
     0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 623:4-632:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 633:4-642:5 -/
 @[rust_loop_body]
 def logical.simplify_predicates.find_common_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5645,7 +5645,7 @@ def logical.simplify_predicates.find_common_conjuncts_loop.body
   else ok (done common)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 623:4-632:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 633:4-642:5 -/
 @[rust_loop]
 def logical.simplify_predicates.find_common_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5662,7 +5662,7 @@ def logical.simplify_predicates.find_common_conjuncts_loop
     (common, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::find_common_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 612:0-634:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 622:0-644:1 -/
 def logical.simplify_predicates.find_common_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branch_conjuncts : Slice (alloc.vec.Vec
@@ -5685,7 +5685,7 @@ def logical.simplify_predicates.find_common_conjuncts
       rest 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 590:4-595:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 600:4-605:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.collect_branch_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5717,7 +5717,7 @@ def logical.simplify_predicates.collect_branch_conjuncts_loop.body
   else ok (done (core.result.Result.Ok branch_conjuncts))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 590:4-595:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 600:4-605:1 -/
 @[rust_loop]
 def logical.simplify_predicates.collect_branch_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5734,7 +5734,7 @@ def logical.simplify_predicates.collect_branch_conjuncts_loop
     (branch_conjuncts, i)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::collect_branch_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 584:0-595:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 594:0-605:1 -/
 def logical.simplify_predicates.collect_branch_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (disjuncts : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -5749,7 +5749,7 @@ def logical.simplify_predicates.collect_branch_conjuncts
     branch_conjuncts 0#usize
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_or]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 537:0-565:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 547:0-575:1 -/
 def logical.simplify_predicates.combine_or
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -5824,7 +5824,7 @@ def logical.simplify_predicates.combine_or
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 578:4-582:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 588:4-592:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.combine_disjuncts_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -5861,7 +5861,7 @@ def logical.simplify_predicates.combine_disjuncts_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 578:4-582:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 588:4-592:1 -/
 @[rust_loop]
 def logical.simplify_predicates.combine_disjuncts_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -5881,7 +5881,7 @@ def logical.simplify_predicates.combine_disjuncts_loop
     (iter, graph1, combined)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::combine_disjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 567:0-582:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 577:0-592:1 -/
 def logical.simplify_predicates.combine_disjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (disjuncts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -5908,234 +5908,277 @@ def logical.simplify_predicates.combine_disjuncts
       «name» origin combined
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 514:4-535:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 513:4-545:1 -/
 @[rust_loop_body]
 def logical.simplify_predicates.split_disjuncts_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph) (max_visits : Std.Usize)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (graph1 : sail_plan_core.graph.PlanGraph)
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
   (disjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (visits : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
-    (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × Std.Usize)
-    (core.result.Result (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-    sail_plan_core.error.PlanError))
+  (active : alloc.vec.Vec Bool) :
+  RustM (ControlFlow ((alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
+    Bool)) × (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
+    (alloc.vec.Vec Bool)) (core.result.Result (alloc.vec.Vec
+    sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError))
   := do
   let (o, stack1) ← alloc.vec.Vec.pop stack
   match o with
   | core.option.Option.None => ok (done (core.result.Result.Ok disjuncts))
-  | core.option.Option.Some expr_id =>
-    if visits >= max_visits
+  | core.option.Option.Some p =>
+    let (expr_id, exiting) := p
+    let idx ← lift (UScalar.cast .Usize expr_id)
+    let i ← alloc.vec.Vec.len active
+    if idx >= i
     then
       let o1 ← sail_plan_core.graph.origin.Origin.none
       ok (done (core.result.Result.Err
-        (sail_plan_core.error.PlanError.ResourceLimit o1)))
+        (sail_plan_core.error.PlanError.InvalidIndex o1)))
     else
-      let visits1 ← visits + 1#usize
-      let o1 ← sail_plan_core.graph.origin.Origin.none
-      let r ←
-        sail_plan_core.graph.access.PlanGraph.require_expression graph1 expr_id
-          o1
-      let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        match val.kind with
-        | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Binary bo left right
-          =>
-          match bo with
-          | sail_plan_core.graph.expression.BinaryOperator.Equal =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
-            =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.Add =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.Divide =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.And =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.Or =>
-            let stack2 ← alloc.vec.Vec.push stack1 right
-            let stack3 ← alloc.vec.Vec.push stack2 left
-            ok (cont (stack3, disjuncts, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.BitwiseAnd =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.BitwiseOr =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.BitwiseXor =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftLeft =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftRight =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.StringConcat =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.RegexMatch =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-          | sail_plan_core.graph.expression.BinaryOperator.RegexNotMatch =>
-            let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-            ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
-          =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-          let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
-          ok (cont (stack1, disjuncts1, visits1))
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r1 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-            (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
-        ok (done r1)
+      if exiting
+      then
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+            (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+        let active1 := index_mut_back false
+        ok (cont (stack1, disjuncts, active1))
+      else
+        let o1 ← sail_plan_core.graph.origin.Origin.none
+        let r ←
+          sail_plan_core.graph.access.PlanGraph.require_expression graph1
+            expr_id o1
+        let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let b ←
+            alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+              (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) active idx
+          if b
+          then
+            ok (done (core.result.Result.Err
+              (sail_plan_core.error.PlanError.InvalidGraph val.origin)))
+          else
+            match val.kind with
+            | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Binary bo left
+              right =>
+              match bo with
+              | sail_plan_core.graph.expression.BinaryOperator.Equal =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual
+                =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              |
+                sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
+                =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.Add =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.Divide =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.And =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.Or =>
+                let (_, index_mut_back) ←
+                  alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut
+                    (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool)
+                    active idx
+                let stack2 ← alloc.vec.Vec.push stack1 (expr_id, true)
+                let stack3 ← alloc.vec.Vec.push stack2 (right, false)
+                let stack4 ← alloc.vec.Vec.push stack3 (left, false)
+                let active1 := index_mut_back true
+                ok (cont (stack4, disjuncts, active1))
+              | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom
+                =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              |
+                sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
+                =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.BitwiseAnd =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.BitwiseOr =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.BitwiseXor =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftLeft
+                =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              |
+                sail_plan_core.graph.expression.BinaryOperator.BitwiseShiftRight
+                =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.StringConcat =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.RegexMatch =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+              | sail_plan_core.graph.expression.BinaryOperator.RegexNotMatch =>
+                let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+                ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _
+              _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _
+              _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
+              =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
+              _ _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+            | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+              let disjuncts1 ← alloc.vec.Vec.push disjuncts expr_id
+              ok (cont (stack1, disjuncts1, active))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r1 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+              (core.convert.From.Blanket sail_plan_core.error.PlanError)
+              residual
+          ok (done r1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 514:4-535:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 513:4-545:1 -/
 @[rust_loop]
 def logical.simplify_predicates.split_disjuncts_loop
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
+  (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId × Bool))
   (graph1 : sail_plan_core.graph.PlanGraph)
   (disjuncts : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (max_visits : Std.Usize) (visits : Std.Usize) :
+  (active : alloc.vec.Vec Bool) :
   RustM (core.result.Result (alloc.vec.Vec
     sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError)
   := do
   loop
-    (fun (stack1, disjuncts1, visits1) =>
-      logical.simplify_predicates.split_disjuncts_loop.body graph1 max_visits
-      stack1 disjuncts1 visits1)
-    (stack, disjuncts, visits)
+    (fun (stack1, disjuncts1, active1) =>
+      logical.simplify_predicates.split_disjuncts_loop.body graph1 stack1
+      disjuncts1 active1)
+    (stack, disjuncts, active)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::split_disjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 503:0-535:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 503:0-545:1 -/
 def logical.simplify_predicates.split_disjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -6144,13 +6187,15 @@ def logical.simplify_predicates.split_disjuncts
     sail_plan_core.graph.id.ExpressionId) sail_plan_core.error.PlanError)
   := do
   let disjuncts ← alloc.vec.Vec.new sail_plan_core.graph.id.ExpressionId
-  let stack ← alloc.vec.Vec.push disjuncts right
-  let stack1 ← alloc.vec.Vec.push stack left
   let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
   let i ← core.slice.Slice.len s
-  let max_visits ← i + 1#usize
-  logical.simplify_predicates.split_disjuncts_loop stack1 graph1 disjuncts
-    max_visits 0#usize
+  let active ← alloc.vec.from_elem core.Bool.Insts.CoreCloneClone false i
+  let stack ←
+    alloc.vec.Vec.new (sail_plan_core.graph.id.ExpressionId × Bool)
+  let stack1 ← alloc.vec.Vec.push stack (right, false)
+  let stack2 ← alloc.vec.Vec.push stack1 (left, false)
+  logical.simplify_predicates.split_disjuncts_loop stack2 graph1 disjuncts
+    active
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::try_factor_or_common_conjuncts]:
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 379:4-435:5 -/

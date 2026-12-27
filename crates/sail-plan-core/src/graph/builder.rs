@@ -9,8 +9,9 @@ use crate::graph::data_type::{Attribute, DataType, Field};
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
     BinaryOperator, CallArgument, CaseExpression, CastExpression, CastNaming, ColumnReference,
-    Expression, ExpressionKind, ExpressionProperties, FunctionCall, FunctionSyntax,
-    InListExpression, LikeExpression, SortOrderExpr, UnaryOperator, UnresolvedColumn,
+    Expression, ExpressionKind, ExpressionProperties, FunctionCall, FunctionInvocationCapabilities,
+    FunctionSyntax, InListExpression, LikeExpression, SortOrderExpr, UnaryOperator,
+    UnresolvedColumn,
 };
 use crate::graph::id::{
     AttributeId, CommandId, DataTypeId, ExpressionId, FunctionId, RelationId, SiteId, SnapshotId,
@@ -454,6 +455,65 @@ impl PlanGraph {
                     order_by: order_by.clone(),
                     capabilities: Deferred::pending(),
                 }),
+                arguments,
+                is_distinct,
+                ignore_nulls,
+                filter,
+                order_by,
+            }),
+            origin,
+        ))
+    }
+
+    /// Builds an unresolved internal system-generated built-in call that bypasses user shadowing.
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_system_call(
+        &mut self,
+        name: SymbolId,
+        arguments: Vec<CallArgument>,
+        is_distinct: bool,
+        ignore_nulls: Option<bool>,
+        filter: Option<ExpressionId>,
+        order_by: Vec<SortOrderExpr>,
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        self.build_named_call(
+            alloc::vec![name],
+            arguments,
+            is_distinct,
+            false,
+            Some(true),
+            ignore_nulls,
+            filter,
+            order_by,
+            origin,
+        )
+    }
+
+    /// Builds an unresolved internal system-generated built-in call with pre-populated invocation
+    /// capabilities (for example, generated aggregate helpers emitted during desugaring).
+    #[expect(clippy::too_many_arguments)]
+    pub fn build_system_call_with_capabilities(
+        &mut self,
+        name: SymbolId,
+        arguments: Vec<CallArgument>,
+        is_distinct: bool,
+        ignore_nulls: Option<bool>,
+        filter: Option<ExpressionId>,
+        order_by: Vec<SortOrderExpr>,
+        capabilities: FunctionInvocationCapabilities,
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let site = self.allocate_site_id()?;
+        let mut syntax = FunctionSyntax::system(name, is_distinct);
+        syntax.ignore_nulls = ignore_nulls;
+        syntax.filter = filter;
+        syntax.order_by = order_by.clone();
+        syntax.capabilities = Deferred::Ready(capabilities);
+        self.add_expression(Expression::new(
+            ExpressionKind::FunctionCall(FunctionCall {
+                site,
+                function: Deferred::Pending(syntax),
                 arguments,
                 is_distinct,
                 ignore_nulls,

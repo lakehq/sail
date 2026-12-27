@@ -5,6 +5,74 @@ use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::{CommandKind, DmlCommand, Origin, PlanGraph, PlanRoot, Relation, RelationId};
+use crate::rewrite::expression::WalkControl;
+
+/// Statically dispatched pre-order visitor over relation nodes.
+pub trait RelationVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        id: RelationId,
+        relation: &Relation,
+    ) -> PlanResult<WalkControl>;
+}
+
+/// Walks relations starting from `roots` in depth-first pre-order, visiting each unique
+/// `RelationId` at most once while distinguishing active ancestors from completed shared nodes.
+///
+/// Returns `Ok(true)` if the visitor terminated early with `WalkControl::Stop`.
+pub fn walk_relations_unique<V: RelationVisitor>(
+    graph: &PlanGraph,
+    roots: &[RelationId],
+    visitor: &mut V,
+) -> PlanResult<bool> {
+    let count = graph.relations().len();
+    let mut state = vec![0u8; count];
+    let mut stack: Vec<(RelationId, bool)> = Vec::new();
+    let mut i = roots.len();
+    while i > 0 {
+        i -= 1;
+        stack.push((roots[i], false));
+    }
+    let mut inputs = Vec::new();
+    while let Some((relation_id, exiting)) = stack.pop() {
+        let index = relation_id.0 as usize;
+        if index >= state.len() {
+            return Err(PlanError::InvalidIndex {
+                origin: Origin::none(),
+            });
+        }
+        if exiting {
+            state[index] = 2;
+            continue;
+        }
+        if state[index] == 2 {
+            continue;
+        }
+        let relation = graph.require_relation(relation_id, Origin::none())?;
+        if state[index] == 1 {
+            return Err(PlanError::InvalidGraph {
+                origin: relation.origin,
+            });
+        }
+        state[index] = 1;
+        stack.push((relation_id, true));
+        match visitor.visit(graph, relation_id, relation)? {
+            WalkControl::Stop => return Ok(true),
+            WalkControl::SkipChildren => {}
+            WalkControl::Continue => {
+                inputs.clear();
+                relation.kind.push_inputs(&mut inputs);
+                let mut c = inputs.len();
+                while c > 0 {
+                    c -= 1;
+                    stack.push((inputs[c], false));
+                }
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// Bottom-up relation rewriter used with `rewrite_relations`.
 pub trait RelationRewriter {

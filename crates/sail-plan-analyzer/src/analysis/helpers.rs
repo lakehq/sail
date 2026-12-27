@@ -4,10 +4,11 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    AliasSyntax, BetweenSyntax, CaseExpression, CastExpression, Deferred, Expression, ExpressionId,
-    ExpressionKind, FunctionCall, FunctionSyntax, GetStructField, GroupingSetExpr,
-    InListExpression, LambdaExpression, LikeExpression, MultiAliasSyntax, Origin, PlanGraph,
-    SortOrderExpr, UpdateFields, WindowExpression, WindowFrame, WindowFrameBoundary, WindowSpec,
+    AliasSyntax, BetweenSyntax, CaseExpression, CastExpression, Deferred, ExprComparePolicy,
+    Expression, ExpressionId, ExpressionKind, FunctionCall, FunctionSyntax, GetStructField,
+    GroupingSetExpr, InListExpression, LambdaExpression, LikeExpression, MultiAliasSyntax, Origin,
+    PlanGraph, SortOrderExpr, UpdateFields, WindowExpression, WindowFrame, WindowFrameBoundary,
+    WindowSpec, exprs_equal,
 };
 use sail_plan_core::rewrite::{remap_call_arguments, require_mapped_expression};
 
@@ -310,4 +311,95 @@ pub(crate) fn rebuild_expression_with_mapped_children(
         }),
     };
     graph.add_expression(Expression::new(rebuilt, origin))
+}
+
+/// Flattens a list of grouping expressions, expanding `ROLLUP`, `CUBE`, and `GROUPING SETS` while
+/// preserving first occurrence, ordering, and whether each expression originated from a grouping
+/// set.
+pub(crate) fn flatten_grouping_expressions(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+    policy: ExprComparePolicy,
+) -> Vec<(ExpressionId, bool)> {
+    let mut out: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < grouping.len() {
+        let g = grouping[i];
+        match grouping_set_clone(graph, g) {
+            Some(gs) => {
+                append_grouping_set_exprs(graph, &gs, policy, &mut out);
+            }
+            None => {
+                out.push((g, false));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
+    match graph.expression(id) {
+        Some(e) => match &e.kind {
+            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn append_grouping_set_exprs(
+    graph: &PlanGraph,
+    gs: &GroupingSetExpr,
+    policy: ExprComparePolicy,
+    out: &mut Vec<(ExpressionId, bool)>,
+) {
+    match gs {
+        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+            let mut j = 0usize;
+            while j < items.len() {
+                out.push((items[j], true));
+                j += 1;
+            }
+        }
+        GroupingSetExpr::GroupingSets(sets) => {
+            let mut s = 0usize;
+            while s < sets.len() {
+                append_unique_grouping_exprs(graph, sets[s].as_slice(), policy, out);
+                s += 1;
+            }
+        }
+    }
+}
+
+fn append_unique_grouping_exprs(
+    graph: &PlanGraph,
+    set: &[ExpressionId],
+    policy: ExprComparePolicy,
+    out: &mut Vec<(ExpressionId, bool)>,
+) {
+    let mut j = 0usize;
+    while j < set.len() {
+        let candidate = set[j];
+        if !grouping_list_contains(graph, out.as_slice(), candidate, policy) {
+            out.push((candidate, true));
+        }
+        j += 1;
+    }
+}
+
+fn grouping_list_contains(
+    graph: &PlanGraph,
+    existing: &[(ExpressionId, bool)],
+    target: ExpressionId,
+    policy: ExprComparePolicy,
+) -> bool {
+    let mut i = 0usize;
+    while i < existing.len() {
+        if exprs_equal(graph, existing[i].0, target, policy) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }

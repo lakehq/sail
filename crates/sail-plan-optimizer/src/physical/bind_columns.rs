@@ -811,61 +811,54 @@ fn bind_expression_to_two_relations(
     rewrite_expression(graph, root, false, &mut rewriter)
 }
 
+struct VerifySourceBoundVisitor<'a> {
+    source_schema: &'a Schema,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for VerifySourceBoundVisitor<'_> {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expression: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        let origin = expression.origin;
+        if expression.is_surface_syntax() {
+            return Err(PlanError::ConstraintViolation { origin });
+        }
+        match &expression.kind {
+            ExpressionKind::Column(ColumnReference::Bound { slot, .. }) => {
+                if slot.input.0 != 0 {
+                    return Err(PlanError::InvalidIndex { origin });
+                }
+                let Some(source_field) = self.source_schema.fields.get(slot.position as usize)
+                else {
+                    return Err(PlanError::InvalidIndex { origin });
+                };
+                let Some(field) = expression.field.as_ready() else {
+                    return Err(PlanError::ConstraintViolation { origin });
+                };
+                if source_field.data_type != field.data_type
+                    || source_field.nullable != field.nullable
+                {
+                    return Err(PlanError::TypeMismatch { origin });
+                }
+                Ok(sail_plan_core::rewrite::WalkControl::SkipChildren)
+            }
+            ExpressionKind::Column(_) => Err(PlanError::UnresolvedColumn { origin }),
+            _ => Ok(sail_plan_core::rewrite::WalkControl::Continue),
+        }
+    }
+}
+
 fn verify_source_bound_expression(
     graph: &PlanGraph,
     root: ExpressionId,
     source_schema: &Schema,
 ) -> PlanResult<ExpressionId> {
-    let mut stack = Vec::new();
-    stack.push(root);
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(expression_id) = stack.pop() {
-        if visits >= max_visits {
-            return Err(PlanError::ResourceLimit {
-                origin: Origin::none(),
-            });
-        }
-        visits += 1;
-        verify_source_bound_node(graph, expression_id, source_schema, &mut stack)?;
-    }
+    let mut visitor = VerifySourceBoundVisitor { source_schema };
+    sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor)?;
     Ok(root)
-}
-
-fn verify_source_bound_node(
-    graph: &PlanGraph,
-    id: ExpressionId,
-    source_schema: &Schema,
-    stack: &mut Vec<ExpressionId>,
-) -> PlanResult<()> {
-    let expression = graph.require_expression(id, Origin::none())?;
-    let origin = expression.origin;
-    if expression.is_surface_syntax() {
-        return Err(PlanError::ConstraintViolation { origin });
-    }
-    match &expression.kind {
-        ExpressionKind::Column(ColumnReference::Bound { slot, .. }) => {
-            if slot.input.0 != 0 {
-                return Err(PlanError::InvalidIndex { origin });
-            }
-            let Some(source_field) = source_schema.fields.get(slot.position as usize) else {
-                return Err(PlanError::InvalidIndex { origin });
-            };
-            let Some(field) = expression.field.as_ready() else {
-                return Err(PlanError::ConstraintViolation { origin });
-            };
-            if source_field.data_type != field.data_type || source_field.nullable != field.nullable
-            {
-                return Err(PlanError::TypeMismatch { origin });
-            }
-            Ok(())
-        }
-        ExpressionKind::Column(_) => Err(PlanError::UnresolvedColumn { origin }),
-        _ => {
-            expression.push_children(stack);
-            Ok(())
-        }
-    }
 }
 
 fn build_aggregate_slot_mapping(

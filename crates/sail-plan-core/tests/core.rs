@@ -668,3 +668,119 @@ fn test_dictionary_data_type_compact_table_and_fragment_roundtrip() -> Result<()
     assert_eq!(roots, vec![col]);
     Ok(())
 }
+
+#[test]
+fn test_shared_expression_walker_diamond_dag_linear_visits_and_early_stop() -> Result<(), PlanError>
+{
+    use sail_plan_core::rewrite::{
+        ExpressionVisitor, WalkControl, collect_referenced_attributes, walk_expression_unique,
+    };
+
+    let build_diamond_with_trailing_attr = |depth: usize| -> Result<
+        (
+            PlanGraph,
+            sail_plan_core::graph::ExpressionId,
+            sail_plan_core::graph::AttributeId,
+            sail_plan_core::graph::AttributeId,
+        ),
+        PlanError,
+    > {
+        let mut graph = PlanGraph::from_empty(PlanContext::default(), true, Origin::none());
+        let int64_ty = graph.add_data_type(DataType::Int64)?;
+        let sym_a = graph.intern_symbol("a")?;
+        let sym_b = graph.intern_symbol("b")?;
+        let attr_a = graph.allocate_attribute_id()?;
+        let attr_b = graph.allocate_attribute_id()?;
+
+        let mut node = graph.build_column(
+            ColumnReference::Resolved(attr_a),
+            Deferred::Ready(Field::new(sym_a, int64_ty, false)),
+            Deferred::Ready(ExpressionProperties::pure_total()),
+            Origin::none(),
+        )?;
+        // Each level references the previous node twice, creating 2^depth paths over depth+1 nodes.
+        for _ in 0..depth {
+            node = graph.add_expression(Expression {
+                kind: ExpressionKind::Binary {
+                    operator: BinaryOperator::Add,
+                    left: node,
+                    right: node,
+                },
+                field: Deferred::Ready(Field::new(sym_a, int64_ty, false)),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin: Origin::none(),
+            })?;
+        }
+        // Attach a trailing branch after the diamond referencing `attr_b`.
+        let trailing = graph.build_column(
+            ColumnReference::Resolved(attr_b),
+            Deferred::Ready(Field::new(sym_b, int64_ty, false)),
+            Deferred::Ready(ExpressionProperties::pure_total()),
+            Origin::none(),
+        )?;
+        let root = graph.add_expression(Expression {
+            kind: ExpressionKind::Binary {
+                operator: BinaryOperator::Add,
+                left: node,
+                right: trailing,
+            },
+            field: Deferred::Ready(Field::new(sym_a, int64_ty, false)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin: Origin::none(),
+        })?;
+        Ok((graph, root, attr_a, attr_b))
+    };
+
+    struct CountAndFindAttr {
+        target: sail_plan_core::graph::AttributeId,
+        visits: usize,
+        found: bool,
+    }
+
+    impl ExpressionVisitor for CountAndFindAttr {
+        fn visit(
+            &mut self,
+            _graph: &PlanGraph,
+            _id: sail_plan_core::graph::ExpressionId,
+            expression: &Expression,
+        ) -> Result<WalkControl, PlanError> {
+            self.visits += 1;
+            if let ExpressionKind::Column(ColumnReference::Resolved(attr)) = expression.kind
+                && attr == self.target
+            {
+                self.found = true;
+                return Ok(WalkControl::Stop);
+            }
+            Ok(WalkControl::Continue)
+        }
+    }
+
+    // Even at depth 24 (16M+ tree paths), unique walking visits each node once and reaches `attr_b`.
+    let (g12, root12, attr_a12, attr_b12) = build_diamond_with_trailing_attr(12)?;
+    let (g24, root24, attr_a24, attr_b24) = build_diamond_with_trailing_attr(24)?;
+
+    let mut v12 = CountAndFindAttr {
+        target: attr_b12,
+        visits: 0,
+        found: false,
+    };
+    let stopped12 = walk_expression_unique(&g12, root12, &mut v12)?;
+    assert!(stopped12 && v12.found);
+    assert_eq!(v12.visits, 12 + 3);
+
+    let mut v24 = CountAndFindAttr {
+        target: attr_b24,
+        visits: 0,
+        found: false,
+    };
+    let stopped24 = walk_expression_unique(&g24, root24, &mut v24)?;
+    assert!(stopped24 && v24.found);
+    assert_eq!(v24.visits, 24 + 3);
+
+    // `collect_referenced_attributes` must observe both `attr_a` and the trailing `attr_b`.
+    let attrs = collect_referenced_attributes(&g24, root24)?;
+    assert_eq!(attrs, vec![attr_a24, attr_b24]);
+    let _ = attr_a12;
+
+    Ok(())
+}

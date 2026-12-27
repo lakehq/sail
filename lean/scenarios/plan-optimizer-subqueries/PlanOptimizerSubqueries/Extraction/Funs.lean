@@ -97,7 +97,7 @@ def
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_rn_range_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8075:0-8165:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8082:0-8172:1 -/
 def logical.rewrite_subqueries.build_rn_range_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -638,7 +638,7 @@ def logical.rewrite_subqueries.build_rn_range_filter
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_pending_system_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6626:0-6662:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6633:0-6669:1 -/
 def logical.rewrite_subqueries.add_pending_system_call
   (graph1 : sail_plan_core.graph.PlanGraph) («name» : Str)
   (arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -714,7 +714,7 @@ def logical.rewrite_subqueries.add_pending_system_call
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_row_number_window_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8021:0-8073:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8028:0-8080:1 -/
 def logical.rewrite_subqueries.build_row_number_window_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -858,7 +858,7 @@ def logical.rewrite_subqueries.build_row_number_window_relation
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4239:4-4251:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4241:4-4253:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expr_uses_only_schema_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1032,7 +1032,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema_loop.body
         ok (cont (stack2, saw_col))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4239:4-4251:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4241:4-4253:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expr_uses_only_schema_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -1047,7 +1047,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema_loop
     (stack, saw_col)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_uses_only_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4236:0-4251:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4238:0-4253:1 -/
 def logical.rewrite_subqueries.expr_uses_only_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -1061,7 +1061,7 @@ def logical.rewrite_subqueries.expr_uses_only_schema
   logical.rewrite_subqueries.expr_uses_only_schema_loop ret graph1 schema false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_extract_equi_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4195:0-4234:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4197:0-4236:1 -/
 def logical.rewrite_subqueries.try_extract_equi_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -1269,7 +1269,7 @@ def logical.rewrite_subqueries.try_extract_equi_pair
       sail_plan_core.graph.relation.join.JoinKeyPair residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4183:4-4189:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4185:4-4191:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.split_join_equi_keys_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -1302,7 +1302,7 @@ def logical.rewrite_subqueries.split_join_equi_keys_loop.body
       ok (cont (iter1, equi_keys1, residuals))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4183:4-4189:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4185:4-4191:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_join_equi_keys_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -1321,7 +1321,7 @@ def logical.rewrite_subqueries.split_join_equi_keys_loop
     (iter, equi_keys, residuals)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_join_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4168:0-4193:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4170:0-4195:1 -/
 def logical.rewrite_subqueries.split_join_equi_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (filter : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -1377,7 +1377,7 @@ def logical.rewrite_subqueries.split_join_equi_keys
       ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::combine_optional_filters]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4305:0-4330:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4307:0-4332:1 -/
 def logical.rewrite_subqueries.combine_optional_filters
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -1427,7 +1427,7 @@ def logical.rewrite_subqueries.combine_optional_filters
         ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1461,7 +1461,7 @@ def logical.rewrite_subqueries.build_join_schema_loop0.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1474,7 +1474,7 @@ def logical.rewrite_subqueries.build_join_schema_loop0
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop1.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1508,7 +1508,7 @@ def logical.rewrite_subqueries.build_join_schema_loop1.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop1
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1521,7 +1521,7 @@ def logical.rewrite_subqueries.build_join_schema_loop1
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop2.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1555,7 +1555,7 @@ def logical.rewrite_subqueries.build_join_schema_loop2.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop2
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1568,7 +1568,7 @@ def logical.rewrite_subqueries.build_join_schema_loop2
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop3.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1602,7 +1602,7 @@ def logical.rewrite_subqueries.build_join_schema_loop3.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop3
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1615,7 +1615,7 @@ def logical.rewrite_subqueries.build_join_schema_loop3
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop4.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1649,7 +1649,7 @@ def logical.rewrite_subqueries.build_join_schema_loop4.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 4:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop4
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1662,7 +1662,7 @@ def logical.rewrite_subqueries.build_join_schema_loop4
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop5.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1696,7 +1696,7 @@ def logical.rewrite_subqueries.build_join_schema_loop5.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 5:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop5
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1709,7 +1709,7 @@ def logical.rewrite_subqueries.build_join_schema_loop5
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop6.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1743,7 +1743,7 @@ def logical.rewrite_subqueries.build_join_schema_loop6.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 6:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop6
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1756,7 +1756,7 @@ def logical.rewrite_subqueries.build_join_schema_loop6
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop7.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1790,7 +1790,7 @@ def logical.rewrite_subqueries.build_join_schema_loop7.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 7:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop7
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1803,7 +1803,7 @@ def logical.rewrite_subqueries.build_join_schema_loop7
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop8.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1837,7 +1837,7 @@ def logical.rewrite_subqueries.build_join_schema_loop8.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 8:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop8
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1850,7 +1850,7 @@ def logical.rewrite_subqueries.build_join_schema_loop8
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop9.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1884,7 +1884,7 @@ def logical.rewrite_subqueries.build_join_schema_loop9.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 9:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop9
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1897,7 +1897,7 @@ def logical.rewrite_subqueries.build_join_schema_loop9
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop10.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1931,7 +1931,7 @@ def logical.rewrite_subqueries.build_join_schema_loop10.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 10:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop10
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1944,7 +1944,7 @@ def logical.rewrite_subqueries.build_join_schema_loop10
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop11.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1978,7 +1978,7 @@ def logical.rewrite_subqueries.build_join_schema_loop11.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 11:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop11
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -1991,7 +1991,7 @@ def logical.rewrite_subqueries.build_join_schema_loop11
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop12.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2025,7 +2025,7 @@ def logical.rewrite_subqueries.build_join_schema_loop12.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 12:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4344:12-4354:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4346:12-4356:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop12
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2038,7 +2038,7 @@ def logical.rewrite_subqueries.build_join_schema_loop12
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop body 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_join_schema_loop13.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2072,7 +2072,7 @@ def logical.rewrite_subqueries.build_join_schema_loop13.body
       ok (cont (iter1, attrs1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]: loop 13:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4355:12-4365:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4357:12-4367:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_join_schema_loop13
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -2085,7 +2085,7 @@ def logical.rewrite_subqueries.build_join_schema_loop13
     (iter, attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4332:0-4369:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4334:0-4371:1 -/
 def logical.rewrite_subqueries.build_join_schema
   (kind : sail_plan_core.graph.relation.join.JoinKind)
   (left : sail_plan_core.graph.data_type.RelationSchema)
@@ -2226,7 +2226,7 @@ def logical.rewrite_subqueries.build_join_schema
     sail_plan_core.graph.data_type.RelationSchema.new attrs2
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4144:4-4148:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4146:4-4150:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.contains_attr_id_loop.body
   (target : sail_plan_core.graph.id.AttributeId)
@@ -2248,7 +2248,7 @@ def logical.rewrite_subqueries.contains_attr_id_loop.body
     else ok (cont (iter1, seen))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4144:4-4148:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4146:4-4150:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.contains_attr_id_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -2261,7 +2261,7 @@ def logical.rewrite_subqueries.contains_attr_id_loop
     (iter, seen)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::contains_attr_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4142:0-4150:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4144:0-4152:1 -/
 def logical.rewrite_subqueries.contains_attr_id
   (list : Slice sail_plan_core.graph.id.AttributeId)
   (target : sail_plan_core.graph.id.AttributeId) :
@@ -2273,7 +2273,7 @@ def logical.rewrite_subqueries.contains_attr_id
   logical.rewrite_subqueries.contains_attr_id_loop iter target false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4155:4-4164:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4157:4-4166:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -2383,7 +2383,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_loop.body
       ok (cont (stack3, out1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4155:4-4164:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4157:4-4166:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -2398,7 +2398,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_loop
     (stack, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4152:0-4166:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4154:0-4168:1 -/
 def logical.rewrite_subqueries.collect_resolved_column_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -2412,7 +2412,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs
     out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs_in_schema]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3489:4-3494:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3491:4-3496:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema_loop.body
@@ -2440,7 +2440,7 @@ def
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs_in_schema]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3489:4-3494:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3491:4-3496:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema_loop
   (schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -2455,7 +2455,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_resolved_column_attrs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3481:0-3496:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3483:0-3498:1 -/
 def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId)
@@ -2469,7 +2469,7 @@ def logical.rewrite_subqueries.collect_resolved_column_attrs_in_schema
     schema all out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4285:4-4302:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4287:4-4304:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.OuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -2659,7 +2659,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4284:0-4303:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4286:0-4305:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.OuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -2670,7 +2670,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4277:0-4280:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4279:0-4282:1 -/
 def logical.rewrite_subqueries.convert_outer_refs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -2684,7 +2684,7 @@ def logical.rewrite_subqueries.convert_outer_refs
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4271:4-4275:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4273:4-4277:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.convert_outer_refs_list_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -2715,7 +2715,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4271:4-4275:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4273:4-4277:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.convert_outer_refs_list_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -2732,7 +2732,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list_loop
     (iter, graph1, out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_list]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4266:0-4275:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4268:0-4277:1 -/
 def logical.rewrite_subqueries.convert_outer_refs_list
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -2749,7 +2749,7 @@ def logical.rewrite_subqueries.convert_outer_refs_list
   logical.rewrite_subqueries.convert_outer_refs_list_loop iter graph1 out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::can_defer_corr_materialization_across]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3381:0-3395:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3383:0-3397:1 -/
 def logical.rewrite_subqueries.can_defer_corr_materialization_across
   (wrapper : logical.rewrite_subqueries.OuterFilterWrapper) : RustM Bool := do
   match wrapper with
@@ -2797,7 +2797,7 @@ def logical.rewrite_subqueries.can_defer_corr_materialization_across
     ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3401:4-3403:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3403:4-3405:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop0.body
@@ -2820,7 +2820,7 @@ def
   else ok (done cut)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3401:4-3403:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3403:4-3405:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop0
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -2834,7 +2834,7 @@ def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop0
     cut
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3406:4-3412:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3408:4-3414:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop1.body
@@ -2868,7 +2868,7 @@ def
       ok (cont (iter1, above, below1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3406:4-3412:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3408:4-3414:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop1
   (iter : core.iter.adapters.enumerate.Enumerate (alloc.vec.into_iter.IntoIter
@@ -2885,7 +2885,7 @@ def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window_loop1
     (iter, above, below)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_wrappers_before_first_agg_or_window]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3397:0-3414:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3399:0-3416:1 -/
 def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper) :
   RustM ((alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper) ×
@@ -2914,7 +2914,7 @@ def logical.rewrite_subqueries.split_wrappers_before_first_agg_or_window
     iter cut1 above below
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::normalize_float_to_string_cast_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3210:0-3284:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3212:0-3286:1 -/
 def logical.rewrite_subqueries.normalize_float_to_string_cast_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -3415,7 +3415,7 @@ def logical.rewrite_subqueries.normalize_float_to_string_cast_expr
       ok (core.result.Result.Ok expr_id, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4255:4-4264:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4257:4-4266:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expression_has_outer_ref_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -3510,7 +3510,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref_loop.body
         ok (cont stack2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4255:4-4264:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4257:4-4266:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expression_has_outer_ref_loop
   (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -3524,7 +3524,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref_loop
     stack
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expression_has_outer_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4253:0-4264:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4255:0-4266:1 -/
 def logical.rewrite_subqueries.expression_has_outer_ref
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
@@ -3537,7 +3537,7 @@ def logical.rewrite_subqueries.expression_has_outer_ref
   logical.rewrite_subqueries.expression_has_outer_ref_loop ret graph1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_bare_resolved_column]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3203:0-3208:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3205:0-3210:1 -/
 def logical.rewrite_subqueries.is_bare_resolved_column
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -3600,7 +3600,7 @@ def logical.rewrite_subqueries.is_bare_resolved_column
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::match_complex_inner_corr_eq]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3173:0-3201:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3175:0-3203:1 -/
 def logical.rewrite_subqueries.match_complex_inner_corr_eq
   (graph1 : sail_plan_core.graph.PlanGraph)
   (conjunct : sail_plan_core.graph.id.ExpressionId) :
@@ -3870,7 +3870,7 @@ def logical.rewrite_subqueries.append_passthrough_select_items
     origin items attrs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3358:8-3367:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3360:8-3369:9 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0.body
   (extra_exprs : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
@@ -3904,7 +3904,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0.body
   else ok (done (items, attrs))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3358:8-3367:9 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3360:8-3369:9 -/
 @[rust_loop]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0
   (extra_exprs : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
@@ -3922,7 +3922,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0_loop0
     (items, attrs, k)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3297:4-3379:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3299:4-3381:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0.body
   (base_rel : sail_plan_core.graph.id.RelationId)
@@ -4170,7 +4170,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3297:4-3379:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3299:4-3381:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -4196,7 +4196,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys_loop0
     (graph1, extra_exprs, rewritten_conjuncts, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::materialize_complex_corr_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3286:0-3379:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3288:0-3381:1 -/
 def logical.rewrite_subqueries.materialize_complex_corr_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (base_rel : sail_plan_core.graph.id.RelationId)
@@ -4220,7 +4220,7 @@ def logical.rewrite_subqueries.materialize_complex_corr_keys
     rewritten_conjuncts 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_agg_or_window]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3158:4-3168:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3160:4-3170:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop.body
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -4265,7 +4265,7 @@ def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_agg_or_window]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3158:4-3168:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3160:4-3170:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -4278,7 +4278,7 @@ def logical.rewrite_subqueries.wrappers_have_agg_or_window_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_agg_or_window]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3156:0-3168:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3158:0-3170:1 -/
 @[reducible]
 def logical.rewrite_subqueries.wrappers_have_agg_or_window
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -4287,7 +4287,7 @@ def logical.rewrite_subqueries.wrappers_have_agg_or_window
   logical.rewrite_subqueries.wrappers_have_agg_or_window_loop wrappers 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_schema_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2859:4-2862:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2861:4-2864:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_tail_schema_attrs_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4311,7 +4311,7 @@ def logical.rewrite_subqueries.append_tail_schema_attrs_loop.body
   else ok (done attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_schema_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2859:4-2862:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2861:4-2864:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_tail_schema_attrs_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4327,7 +4327,7 @@ def logical.rewrite_subqueries.append_tail_schema_attrs_loop
     (attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_schema_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2845:0-2864:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2847:0-2866:1 -/
 def logical.rewrite_subqueries.append_tail_schema_attrs
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
   (old_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4349,7 +4349,7 @@ def logical.rewrite_subqueries.append_tail_schema_attrs
   sail_plan_core.graph.data_type.RelationSchema.new attrs1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2665:4-2667:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2667:4-2669:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.prepend_window_partitions_loop0.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -4368,7 +4368,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop0.body
     ok (cont (iter1, new_part1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2665:4-2667:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2667:4-2669:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.prepend_window_partitions_loop0
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.ExpressionId)
@@ -4382,7 +4382,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop0
     (iter, new_part)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2668:4-2670:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2670:4-2672:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.prepend_window_partitions_loop1.body
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -4401,7 +4401,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop1.body
     ok (cont (iter1, new_part1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2668:4-2670:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2670:4-2672:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.prepend_window_partitions_loop1
   (iter : alloc.vec.into_iter.IntoIter sail_plan_core.graph.id.ExpressionId)
@@ -4415,7 +4415,7 @@ def logical.rewrite_subqueries.prepend_window_partitions_loop1
     (iter, new_part)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_window_partitions]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2641:0-2685:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2643:0-2687:1 -/
 def logical.rewrite_subqueries.prepend_window_partitions
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -4542,7 +4542,7 @@ def logical.rewrite_subqueries.prepend_window_partitions
         ok (core.result.Result.Ok expr_id, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2594:4-2602:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2596:4-2604:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop.body
   (extra_partition_exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -4580,7 +4580,7 @@ def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2594:4-2602:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2596:4-2604:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -4599,7 +4599,7 @@ def logical.rewrite_subqueries.rewrite_window_items_with_corr_loop
     (iter, graph1, new_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_window_items_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2588:0-2602:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2590:0-2604:1 -/
 def logical.rewrite_subqueries.rewrite_window_items_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem)
@@ -4619,7 +4619,7 @@ def logical.rewrite_subqueries.rewrite_window_items_with_corr
     extra_partition_exprs new_items
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2574:4-2586:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2576:4-2588:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.collect_window_corr_exprs_loop.body
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4678,7 +4678,7 @@ def logical.rewrite_subqueries.collect_window_corr_exprs_loop.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2574:4-2586:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2576:4-2588:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_window_corr_exprs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -4698,7 +4698,7 @@ def logical.rewrite_subqueries.collect_window_corr_exprs_loop
     (iter, graph1, extra_partition_exprs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_window_corr_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2567:0-2586:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2569:0-2588:1 -/
 def logical.rewrite_subqueries.collect_window_corr_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4717,7 +4717,7 @@ def logical.rewrite_subqueries.collect_window_corr_exprs
     current_schema w_origin extra_partition_exprs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2628:4-2631:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2630:4-2633:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4741,7 +4741,7 @@ def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop.body
   else ok (done next_attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2628:4-2631:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2630:4-2633:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop
   (v : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -4757,7 +4757,7 @@ def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr_loop
     (next_attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_window_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2604:0-2639:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2606:0-2641:1 -/
 def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (win : sail_plan_core.graph.relation.window.WindowRelation)
@@ -4837,7 +4837,7 @@ def logical.rewrite_subqueries.rebuild_window_wrapper_with_corr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2546:4-2565:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2548:4-2567:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop.body
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -4911,7 +4911,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop.body
     else ok (cont (iter1, graph1, proj, proj_schema))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2546:4-2565:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2548:4-2567:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.AttributeId)
@@ -4932,7 +4932,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj_loop
     (iter, graph1, proj, proj_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_proj]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2538:0-2565:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2540:0-2567:1 -/
 def logical.rewrite_subqueries.add_corr_attrs_to_proj
   (graph1 : sail_plan_core.graph.PlanGraph)
   (proj : sail_plan_core.graph.relation.project.Project)
@@ -4952,7 +4952,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_proj
     proj_schema current_schema w_origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_proj_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2512:0-2536:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2514:0-2538:1 -/
 def logical.rewrite_subqueries.rebuild_proj_wrapper_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (proj : sail_plan_core.graph.relation.project.Project)
@@ -5002,7 +5002,7 @@ def logical.rewrite_subqueries.rebuild_proj_wrapper_with_corr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_corr_attrs_into_agg]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2474:4-2487:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2476:4-2489:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop.body
   (to_add : Slice sail_plan_core.graph.data_type.Attribute)
@@ -5056,7 +5056,7 @@ def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop.body
   else ok (done (core.result.Result.Ok (), graph1, agg, agg_schema))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_corr_attrs_into_agg]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2474:4-2487:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2476:4-2489:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5076,7 +5076,7 @@ def logical.rewrite_subqueries.prepend_corr_attrs_into_agg_loop
     (graph1, agg, agg_schema, idx)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::prepend_corr_attrs_into_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2463:0-2487:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2465:0-2489:1 -/
 def logical.rewrite_subqueries.prepend_corr_attrs_into_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -5093,7 +5093,7 @@ def logical.rewrite_subqueries.prepend_corr_attrs_into_agg
     agg_schema to_add w_origin idx
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_attrs_to_vec]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2457:4-2460:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2459:4-2462:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_attrs_to_vec_loop.body
   (src : Slice sail_plan_core.graph.data_type.Attribute)
@@ -5114,7 +5114,7 @@ def logical.rewrite_subqueries.append_attrs_to_vec_loop.body
   else ok (done dst)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_attrs_to_vec]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2457:4-2460:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2459:4-2462:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_attrs_to_vec_loop
   (dst : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -5127,7 +5127,7 @@ def logical.rewrite_subqueries.append_attrs_to_vec_loop
     (dst, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_attrs_to_vec]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2455:0-2461:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2457:0-2463:1 -/
 @[reducible]
 def logical.rewrite_subqueries.append_attrs_to_vec
   (dst : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -5137,7 +5137,7 @@ def logical.rewrite_subqueries.append_attrs_to_vec
   logical.rewrite_subqueries.append_attrs_to_vec_loop dst src 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_existing_grouping_prefix_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2430:4-2453:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2432:4-2455:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop.body
   (existing_flat : Slice (sail_plan_core.graph.id.ExpressionId × Bool))
@@ -5230,7 +5230,7 @@ def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop.body
   else ok (done (core.result.Result.Ok prefix_attrs, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_existing_grouping_prefix_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2430:4-2453:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2432:4-2455:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5248,7 +5248,7 @@ def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs_loop
     (graph1, prefix_attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_existing_grouping_prefix_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2424:0-2453:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2426:0-2455:1 -/
 def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (existing_flat : Slice (sail_plan_core.graph.id.ExpressionId × Bool)) :
@@ -5263,7 +5263,7 @@ def logical.rewrite_subqueries.build_existing_grouping_prefix_attrs
     existing_flat prefix_attrs 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_missing_corr_attrs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2412:4-2420:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2414:4-2422:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.collect_missing_corr_attrs_loop.body
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5302,7 +5302,7 @@ def logical.rewrite_subqueries.collect_missing_corr_attrs_loop.body
   else ok (done to_add)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_missing_corr_attrs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2412:4-2420:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2414:4-2422:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.collect_missing_corr_attrs_loop
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5319,7 +5319,7 @@ def logical.rewrite_subqueries.collect_missing_corr_attrs_loop
     (to_add, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_missing_corr_attrs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2405:0-2422:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2407:0-2424:1 -/
 def logical.rewrite_subqueries.collect_missing_corr_attrs
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
   (current_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -5331,7 +5331,7 @@ def logical.rewrite_subqueries.collect_missing_corr_attrs
     current_schema inner_corr_attrs to_add 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::literal_values_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5690:0-5703:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5695:0-5708:1 -/
 def logical.rewrite_subqueries.literal_values_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : core.option.Option sail_plan_core.graph.id.ValueId)
@@ -5358,7 +5358,7 @@ def logical.rewrite_subqueries.literal_values_equal
           graph.value.Value.Insts.CoreCmpPartialEqValue.eq x y
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_agg_exprs_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2280:0-2339:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2282:0-2341:1 -/
 def logical.rewrite_subqueries.step_agg_exprs_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : sail_plan_core.graph.expression.ExpressionKind)
@@ -5496,7 +5496,7 @@ def logical.rewrite_subqueries.step_agg_exprs_equal
     ok (false, stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_exprs_equal]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2262:4-2278:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2264:4-2280:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.agg_exprs_equal_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5536,7 +5536,7 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop.body
             else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_exprs_equal]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2262:4-2278:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2264:4-2280:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.agg_exprs_equal_loop
   (stack : alloc.vec.Vec (sail_plan_core.graph.id.ExpressionId ×
@@ -5551,7 +5551,7 @@ def logical.rewrite_subqueries.agg_exprs_equal_loop
     (stack, steps)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_exprs_equal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2255:0-2278:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2257:0-2280:1 -/
 def logical.rewrite_subqueries.agg_exprs_equal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -5571,7 +5571,7 @@ def logical.rewrite_subqueries.agg_exprs_equal
     logical.rewrite_subqueries.agg_exprs_equal_loop stack1 graph1 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2347:4-2354:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2349:4-2356:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.agg_grouping_contains_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5591,7 +5591,7 @@ def logical.rewrite_subqueries.agg_grouping_contains_expr_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2347:4-2354:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2349:4-2356:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.agg_grouping_contains_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5605,7 +5605,7 @@ def logical.rewrite_subqueries.agg_grouping_contains_expr_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_contains_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2341:0-2354:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2343:0-2356:1 -/
 @[reducible]
 def logical.rewrite_subqueries.agg_grouping_contains_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5617,7 +5617,7 @@ def logical.rewrite_subqueries.agg_grouping_contains_expr
     target 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2364:12-2367:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2366:12-2369:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0.body
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -5640,7 +5640,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2364:12-2367:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2366:12-2369:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -5655,7 +5655,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop0
     (out, j)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2364:12-2367:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2366:12-2369:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1.body
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -5678,7 +5678,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2364:12-2367:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2366:12-2369:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1
   (items : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -5693,7 +5693,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop1
     (out, j)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2374:16-2380:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2376:16-2382:17 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5719,7 +5719,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 3:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2374:16-2380:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2376:16-2382:17 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5734,7 +5734,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2_loop0
     (out, j)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop body 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2371:12-2382:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2373:12-2384:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5761,7 +5761,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]: loop 2:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2371:12-2382:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2373:12-2384:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5777,7 +5777,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs_loop2
     (out, s)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_agg_grouping_set_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2356:0-2385:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2358:0-2387:1 -/
 def logical.rewrite_subqueries.append_agg_grouping_set_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (gs : sail_plan_core.graph.expression.GroupingSetExpr)
@@ -5796,7 +5796,7 @@ def logical.rewrite_subqueries.append_agg_grouping_set_exprs
       out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::agg_grouping_set_clone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2245:0-2253:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2247:0-2255:1 -/
 def logical.rewrite_subqueries.agg_grouping_set_clone
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -5878,7 +5878,7 @@ def logical.rewrite_subqueries.agg_grouping_set_clone
       ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2390:4-2401:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2392:4-2403:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.flatten_agg_grouping_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5904,7 +5904,7 @@ def logical.rewrite_subqueries.flatten_agg_grouping_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2390:4-2401:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2392:4-2403:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.flatten_agg_grouping_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -5920,7 +5920,7 @@ def logical.rewrite_subqueries.flatten_agg_grouping_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::flatten_agg_grouping]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2387:0-2403:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2389:0-2405:1 -/
 def logical.rewrite_subqueries.flatten_agg_grouping
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -5931,7 +5931,7 @@ def logical.rewrite_subqueries.flatten_agg_grouping
     0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::add_corr_attrs_to_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2489:0-2510:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2491:0-2512:1 -/
 def logical.rewrite_subqueries.add_corr_attrs_to_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -6003,7 +6003,7 @@ def logical.rewrite_subqueries.add_corr_attrs_to_agg
         ok (r1, graph2, agg, agg_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_agg_wrapper_with_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2219:0-2243:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2221:0-2245:1 -/
 def logical.rewrite_subqueries.rebuild_agg_wrapper_with_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -6053,7 +6053,7 @@ def logical.rewrite_subqueries.rebuild_agg_wrapper_with_corr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2694:4-2843:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2696:4-2845:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop.body
   (inner_corr_attrs : Slice sail_plan_core.graph.id.AttributeId)
@@ -6435,7 +6435,7 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2694:4-2843:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2696:4-2845:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -6453,7 +6453,7 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers_loop
     (wrappers, graph1, rebuilt, current_schema)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_outer_filter_wrappers]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2687:0-2843:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2689:0-2845:1 -/
 @[reducible]
 def logical.rewrite_subqueries.rebuild_outer_filter_wrappers
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6468,7 +6468,7 @@ def logical.rewrite_subqueries.rebuild_outer_filter_wrappers
     rebuilt current_schema inner_corr_attrs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_from_outer_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3416:0-3479:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3418:0-3481:1 -/
 def logical.rewrite_subqueries.rebuild_from_outer_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -6697,7 +6697,7 @@ def logical.rewrite_subqueries.rebuild_from_outer_conjuncts
       ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_inner_outer_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3104:4-3112:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3106:4-3114:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6728,7 +6728,7 @@ def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop.body
   else ok (done (inner, outer))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_inner_outer_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3104:4-3112:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3106:4-3114:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6746,7 +6746,7 @@ def logical.rewrite_subqueries.split_inner_outer_conjuncts_loop
     (inner, outer, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_inner_outer_conjuncts]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3097:0-3113:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3099:0-3115:1 -/
 @[reducible]
 def logical.rewrite_subqueries.split_inner_outer_conjuncts
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -6760,7 +6760,7 @@ def logical.rewrite_subqueries.split_inner_outer_conjuncts
     inner outer 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_found_filter_site]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3115:0-3154:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3117:0-3156:1 -/
 def logical.rewrite_subqueries.strip_found_filter_site
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -6845,7 +6845,7 @@ def logical.rewrite_subqueries.strip_found_filter_site
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_found_join_cond_site]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2940:0-2981:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2942:0-2983:1 -/
 def logical.rewrite_subqueries.strip_found_join_cond_site
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -6940,7 +6940,7 @@ def logical.rewrite_subqueries.strip_found_join_cond_site
         ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_has_outer_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3532:0-3540:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3534:0-3542:1 -/
 def logical.rewrite_subqueries.join_condition_has_outer_ref
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join) :
@@ -6954,267 +6954,4431 @@ def logical.rewrite_subqueries.join_condition_has_outer_ref
     | core.option.Option.Some f =>
       logical.rewrite_subqueries.expression_has_outer_ref graph1 f
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_contains_outer_ref]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1385:4-1409:5 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.relation_contains_outer_ref_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph) (max_visits : Std.Usize)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (visits : Std.Usize) (found : Bool) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
-    Std.Usize × Bool) Bool)
-  := do
-  if found
-  then ok (done found)
-  else
-    if visits < max_visits
-    then
-      let visits1 ← visits + 1#usize
-      let (o, stack1) ← alloc.vec.Vec.pop stack
-      match o with
-      | core.option.Option.None => ok (cont (stack1, max_visits, found))
-      | core.option.Option.Some rel_id =>
-        let o1 ← sail_plan_core.graph.access.PlanGraph.relation graph1 rel_id
-        match o1 with
-        | core.option.Option.None => ok (cont (stack1, visits1, found))
-        | core.option.Option.Some rel =>
-          match rel.kind with
-          | sail_plan_core.graph.relation.RelationKind.Scan _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Project _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Filter filter =>
-            let b ←
-              logical.rewrite_subqueries.expression_has_outer_ref graph1
-                filter.predicate
-            if b
-            then ok (cont (stack1, visits1, true))
-            else
-              let stack2 ←
-                sail_plan_core.graph.relation.RelationKind.push_inputs 
-                  rel.kind stack1
-              ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Join join =>
-            match join.condition with
-            | sail_plan_core.graph.deferred.Deferred.Pending _ =>
-              let stack2 ←
-                sail_plan_core.graph.relation.RelationKind.push_inputs 
-                  rel.kind stack1
-              ok (cont (stack2, visits1, found))
-            | sail_plan_core.graph.deferred.Deferred.Ready cond =>
-              match cond.filter with
-              | core.option.Option.None =>
-                let stack2 ←
-                  sail_plan_core.graph.relation.RelationKind.push_inputs
-                    rel.kind stack1
-                ok (cont (stack2, visits1, found))
-              | core.option.Option.Some f =>
-                let b ←
-                  logical.rewrite_subqueries.expression_has_outer_ref graph1 f
-                if b
-                then ok (cont (stack1, visits1, true))
-                else
-                  let stack2 ←
-                    sail_plan_core.graph.relation.RelationKind.push_inputs
-                      rel.kind stack1
-                  ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Window _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Sort _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Limit _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Values _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Range _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Empty _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Generate _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Sample _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Tail _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Extension _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.Hint _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-          | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
-            let stack2 ←
-              sail_plan_core.graph.relation.RelationKind.push_inputs 
-                rel.kind stack1
-            ok (cont (stack2, visits1, found))
-    else ok (done found)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_contains_outer_ref]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1385:4-1409:5 -/
-@[rust_loop]
-def logical.rewrite_subqueries.relation_contains_outer_ref_loop
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::RelationContainsOuterRefVisitor}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1385:4-1406:5
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.RelationContainsOuterRefVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
+  (self : logical.rewrite_subqueries.RelationContainsOuterRefVisitor)
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (max_visits : Std.Usize) (visits : Std.Usize) (found : Bool) :
-  RustM Bool
+  (_id : sail_plan_core.graph.id.RelationId)
+  (rel : sail_plan_core.graph.relation.Relation) :
+  RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
+    sail_plan_core.error.PlanError) ×
+    logical.rewrite_subqueries.RelationContainsOuterRefVisitor)
   := do
-  loop
-    (fun (stack1, visits1, found1) =>
-      logical.rewrite_subqueries.relation_contains_outer_ref_loop.body graph1
-      max_visits stack1 visits1 found1)
-    (stack, visits, found)
+  match rel.kind with
+  | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Project _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Filter filter =>
+    let b ←
+      logical.rewrite_subqueries.expression_has_outer_ref graph1
+        filter.predicate
+    if b
+    then
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Stop, { found := true })
+    else
+      match rel.kind with
+      | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Project _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Join join =>
+        match join.condition with
+        | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+          match cond.filter with
+          | core.option.Option.None =>
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+          | core.option.Option.Some f =>
+            let b1 ←
+              logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+            if b1
+            then
+              ok (core.result.Result.Ok
+                sail_plan_core.rewrite.expression.WalkControl.Stop,
+                { found := true })
+            else
+              ok (core.result.Result.Ok
+                sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Window _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Values _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Range _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Join _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Window _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Values _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Range _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+    match rel.kind with
+    | sail_plan_core.graph.relation.RelationKind.Scan _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Project _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Join join =>
+      match join.condition with
+      | sail_plan_core.graph.deferred.Deferred.Pending _ =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+      | sail_plan_core.graph.deferred.Deferred.Ready cond =>
+        match cond.filter with
+        | core.option.Option.None =>
+          ok (core.result.Result.Ok
+            sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+        | core.option.Option.Some f =>
+          let b ←
+            logical.rewrite_subqueries.expression_has_outer_ref graph1 f
+          if b
+          then
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Stop,
+              { found := true })
+          else
+            ok (core.result.Result.Ok
+              sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Aggregate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Window _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sort _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Limit _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Distinct _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SetOperation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Values _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Range _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LocalRelation _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Generate _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.LateralJoin _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Repartition _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Sample _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Tail _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.MonotonicId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SparkPartitionId _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SeededRandom _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SchemaPivot _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Extension _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithCtes _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithRelations _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.WithParameters _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.NamedWindows _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.PlanIdScope _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.Hint _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+    | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ =>
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::RelationContainsOuterRefVisitor}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1384:0-1407:1 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.RelationContainsOuterRefVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
+  : sail_plan_core.rewrite.relation.RelationVisitor
+  logical.rewrite_subqueries.RelationContainsOuterRefVisitor := {
+  visit :=
+    logical.rewrite_subqueries.RelationContainsOuterRefVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
+}
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_contains_outer_ref]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1380:0-1411:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1409:0-1413:1 -/
 def logical.rewrite_subqueries.relation_contains_outer_ref
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
   RustM Bool
   := do
-  let y ←
-    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
-      sail_plan_core.graph.id.RelationId 1#usize))
-  let ret ← alloc.slice.Slice.into_vec y
-  let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
-  let i ← core.slice.Slice.len s
-  let max_visits ← i + 1#usize
-  logical.rewrite_subqueries.relation_contains_outer_ref_loop graph1 ret
-    max_visits 0#usize false
+  let s ← core.array.Array.as_slice (Array.make 1#usize [ root ])
+  let (_, visitor) ←
+    sail_plan_core.rewrite.relation.walk_relations_unique
+      logical.rewrite_subqueries.RelationContainsOuterRefVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
+      graph1 s { found := false }
+  ok visitor.found
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_join_for_unwrap]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1482:0-1513:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1484:0-1515:1 -/
 def logical.rewrite_subqueries.classify_join_for_unwrap
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join) :
@@ -7303,7 +11467,7 @@ def logical.rewrite_subqueries.classify_join_for_unwrap
     ok logical.rewrite_subqueries.JoinUnwrapDir.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_unwrap_join_step]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3517:0-3530:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3519:0-3532:1 -/
 def logical.rewrite_subqueries.classify_unwrap_join_step
   (graph1 : sail_plan_core.graph.PlanGraph)
   (join : sail_plan_core.graph.relation.join.Join) :
@@ -7438,7 +11602,7 @@ def logical.rewrite_subqueries.classify_unwrap_join_step
       ok logical.rewrite_subqueries.UnwrapJoinStep.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1525:4-1627:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1527:4-1629:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7640,7 +11804,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop.body
   else ok (done (core.result.Result.Ok (wrappers, found_site)))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1525:4-1627:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1527:4-1629:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7660,7 +11824,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter_loop
     (wrappers, current, depth, found_site, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_subquery_to_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1515:0-1627:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1517:0-1629:1 -/
 def logical.rewrite_subqueries.unwrap_subquery_to_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -7675,7 +11839,7 @@ def logical.rewrite_subqueries.unwrap_subquery_to_filter
     wrappers subquery 0#usize core.option.Option.None true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_single_site]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2983:0-3018:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2985:0-3020:1 -/
 def logical.rewrite_subqueries.strip_outer_filter_single_site
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -7716,7 +11880,7 @@ def logical.rewrite_subqueries.strip_outer_filter_single_site
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_leaf]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2915:4-2937:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2917:4-2939:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_outer_filter_leaf_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -7771,7 +11935,7 @@ def logical.rewrite_subqueries.strip_outer_filter_leaf_loop.body
   else ok (done (core.result.Result.Ok (current, combined_outer), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_leaf]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2915:4-2937:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2917:4-2939:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_outer_filter_leaf_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7792,7 +11956,7 @@ def logical.rewrite_subqueries.strip_outer_filter_leaf_loop
     (graph1, current, combined_outer, pass)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_leaf]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2905:0-2937:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2907:0-2939:1 -/
 @[reducible]
 def logical.rewrite_subqueries.strip_outer_filter_leaf
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -7808,7 +11972,7 @@ def logical.rewrite_subqueries.strip_outer_filter_leaf
     and_name origin subquery core.option.Option.None 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter_once]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3020:0-3095:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3022:0-3097:1 -/
 def logical.rewrite_subqueries.strip_outer_filter_once
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -7988,7 +12152,7 @@ def logical.rewrite_subqueries.strip_outer_filter_once
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2881:4-2903:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2883:4-2905:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_outer_filter_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -8043,7 +12207,7 @@ def logical.rewrite_subqueries.strip_outer_filter_loop.body
   else ok (done (core.result.Result.Ok (current, combined_outer), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2881:4-2903:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2883:4-2905:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_outer_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8064,7 +12228,7 @@ def logical.rewrite_subqueries.strip_outer_filter_loop
     (graph1, current, combined_outer, pass)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_outer_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2871:0-2903:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2873:0-2905:1 -/
 @[reducible]
 def logical.rewrite_subqueries.strip_outer_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8080,7 +12244,7 @@ def logical.rewrite_subqueries.strip_outer_filter
     and_name origin subquery core.option.Option.None 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_correlated_limit_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7997:4-7999:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8004:4-8006:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop.body
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -8099,7 +12263,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop.body
     ok (cont (iter1, partition_by1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_correlated_limit_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7997:4-7999:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8004:4-8006:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -8113,7 +12277,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery_loop
     (iter, partition_by)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_correlated_limit_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7967:0-8019:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7974:0-8026:1 -/
 def logical.rewrite_subqueries.try_lower_correlated_limit_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (inner : sail_plan_core.graph.id.RelationId)
@@ -8233,7 +12397,7 @@ def logical.rewrite_subqueries.try_lower_correlated_limit_subquery
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_top_limit_and_sort]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7915:4-7956:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7922:4-7963:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.extract_top_limit_and_sort_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8414,7 +12578,7 @@ def logical.rewrite_subqueries.extract_top_limit_and_sort_loop.body
   else ok (done (cur, sort_order, offset, fetch, has_limit_or_sort))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_top_limit_and_sort]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7915:4-7956:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7922:4-7963:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.extract_top_limit_and_sort_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8434,7 +12598,7 @@ def logical.rewrite_subqueries.extract_top_limit_and_sort_loop
     (cur, sort_order, offset, fetch, has_limit_or_sort, depth, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_top_limit_and_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7907:0-7964:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7914:0-7971:1 -/
 def logical.rewrite_subqueries.extract_top_limit_and_sort
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId) :
@@ -8450,7 +12614,7 @@ def logical.rewrite_subqueries.extract_top_limit_and_sort
     }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_attribute_passthrough_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7805:4-7821:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7812:4-7828:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_attribute_passthrough_items_loop.body
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -8501,7 +12665,7 @@ def logical.rewrite_subqueries.build_attribute_passthrough_items_loop.body
   else ok (done (core.result.Result.Ok items, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_attribute_passthrough_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7805:4-7821:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7812:4-7828:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_attribute_passthrough_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -8520,7 +12684,7 @@ def logical.rewrite_subqueries.build_attribute_passthrough_items_loop
     (graph1, items, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_attribute_passthrough_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7798:0-7821:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7805:0-7828:1 -/
 def logical.rewrite_subqueries.build_attribute_passthrough_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -8536,7 +12700,7 @@ def logical.rewrite_subqueries.build_attribute_passthrough_items
     attrs origin items 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_lateral_join_top_limit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7693:0-7796:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7700:0-7803:1 -/
 def logical.rewrite_subqueries.try_handle_lateral_join_top_limit
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -8956,7 +13120,7 @@ def logical.rewrite_subqueries.try_handle_lateral_join_top_limit
   else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::resolve_join_out_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7385:0-7395:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7392:0-7402:1 -/
 def logical.rewrite_subqueries.resolve_join_out_schema
   (orig_schema_deferred : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.data_type.RelationSchema Unit)
@@ -9142,7 +13306,7 @@ def logical.rewrite_subqueries.expressions_contain_subquery
   logical.rewrite_subqueries.expressions_contain_subquery_loop stack graph1
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_subquery_join_equi_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7356:4-7375:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7363:4-7382:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop.body
   (boolean_type : sail_plan_core.graph.id.DataTypeId)
@@ -9219,7 +13383,7 @@ def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop.body
       ok (cont (iter1, graph1, kept_equi1, extra_filters))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_subquery_join_equi_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7356:4-7375:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7363:4-7382:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -9241,7 +13405,7 @@ def logical.rewrite_subqueries.split_subquery_join_equi_keys_loop
     (iter, graph1, kept_equi, extra_filters)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::split_subquery_join_equi_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7348:0-7375:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7355:0-7382:1 -/
 def logical.rewrite_subqueries.split_subquery_join_equi_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (equi_keys : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -9264,7 +13428,7 @@ def logical.rewrite_subqueries.split_subquery_join_equi_keys
     boolean_type origin kept_equi extra_filters
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::project_to_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7299:0-7313:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7306:0-7320:1 -/
 def logical.rewrite_subqueries.project_to_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -9301,7 +13465,7 @@ def logical.rewrite_subqueries.project_to_attributes
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_scalar_final_project]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8650:0-8693:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8657:0-8700:1 -/
 def logical.rewrite_subqueries.build_inequality_scalar_final_project
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouped : sail_plan_core.graph.id.RelationId)
@@ -9401,7 +13565,7 @@ def logical.rewrite_subqueries.build_inequality_scalar_final_project
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_scalar_val_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8581:0-8648:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8588:0-8655:1 -/
 def logical.rewrite_subqueries.build_inequality_scalar_val_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -9800,7 +13964,7 @@ def logical.rewrite_subqueries.build_inequality_scalar_val_expr
           ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_present_not_null]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8475:0-8496:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8482:0-8503:1 -/
 def logical.rewrite_subqueries.build_inequality_present_not_null
   (graph1 : sail_plan_core.graph.PlanGraph)
   (present_attr : sail_plan_core.graph.data_type.Attribute)
@@ -9848,7 +14012,7 @@ def logical.rewrite_subqueries.build_inequality_present_not_null
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_present_marker_project]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8401:0-8446:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8408:0-8453:1 -/
 def logical.rewrite_subqueries.append_present_marker_project
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -9993,7 +14157,7 @@ def logical.rewrite_subqueries.append_present_marker_project
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshExprColumnsFromSchema<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8275:4-8298:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8282:4-8305:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.RefreshExprColumnsFromSchema.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -10204,7 +14368,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshExprColumnsFromSchema<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8274:0-8299:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8281:0-8306:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RefreshExprColumnsFromSchema.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -10215,7 +14379,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_columns_from_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8301:0-8308:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8308:0-8315:1 -/
 def logical.rewrite_subqueries.refresh_expr_columns_from_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -10230,7 +14394,7 @@ def logical.rewrite_subqueries.refresh_expr_columns_from_schema
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_agg_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8310:0-8347:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8317:0-8354:1 -/
 def logical.rewrite_subqueries.attach_filter_to_agg_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_expr_id : sail_plan_core.graph.id.ExpressionId)
@@ -10405,7 +14569,7 @@ def logical.rewrite_subqueries.attach_filter_to_agg_expr
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_all_agg_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8360:4-8377:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8367:4-8384:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop.body
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -10448,7 +14612,7 @@ def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop.body
   else ok (done (core.result.Result.Ok (core.option.Option.Some out), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_all_agg_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8360:4-8377:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8367:4-8384:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -10471,7 +14635,7 @@ def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_filter_to_all_agg_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8349:0-8377:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8356:0-8384:1 -/
 def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (aggregates : Slice sail_plan_core.graph.id.ExpressionId)
@@ -10492,7 +14656,7 @@ def logical.rewrite_subqueries.attach_filter_to_all_agg_exprs
     0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_grouping_col_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3549:4-3560:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3551:4-3562:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_grouping_col_exprs_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -10544,7 +14708,7 @@ def logical.rewrite_subqueries.append_grouping_col_exprs_loop.body
       ok (done (r1, graph2, grouping, agg_attrs))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_grouping_col_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3549:4-3560:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3551:4-3562:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_grouping_col_exprs_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
@@ -10564,7 +14728,7 @@ def logical.rewrite_subqueries.append_grouping_col_exprs_loop
     (iter, graph1, grouping, agg_attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_grouping_col_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3542:0-3560:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3544:0-3562:1 -/
 def logical.rewrite_subqueries.append_grouping_col_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (attributes : Slice sail_plan_core.graph.data_type.Attribute)
@@ -10583,7 +14747,7 @@ def logical.rewrite_subqueries.append_grouping_col_exprs
     grouping agg_attrs
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_joined_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8499:0-8579:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8506:0-8586:1 -/
 def logical.rewrite_subqueries.build_inequality_joined_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer_with_rid : sail_plan_core.graph.id.RelationId)
@@ -10748,7 +14912,7 @@ def logical.rewrite_subqueries.build_inequality_joined_agg
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_inequality_outer_with_rid]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8448:0-8473:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8455:0-8480:1 -/
 def logical.rewrite_subqueries.build_inequality_outer_with_rid
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -10832,7 +14996,7 @@ def logical.rewrite_subqueries.build_inequality_outer_with_rid
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScopedOuterRefToColumnRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4648:4-4669:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4650:4-4671:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.ScopedOuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -11033,7 +15197,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::ScopedOuterRefToColumnRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4647:0-4670:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4649:0-4672:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.ScopedOuterRefToColumnRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -11044,7 +15208,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_outer_refs_in_schema]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4672:0-4682:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4674:0-4684:1 -/
 def logical.rewrite_subqueries.convert_outer_refs_in_schema
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -11063,7 +15227,7 @@ def logical.rewrite_subqueries.convert_outer_refs_in_schema
   else ok (core.result.Result.Ok root, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_optional_outer_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8379:0-8399:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8386:0-8406:1 -/
 def logical.rewrite_subqueries.convert_optional_outer_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_opt : core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -11103,7 +15267,7 @@ def logical.rewrite_subqueries.convert_optional_outer_expr
     else ok (core.result.Result.Ok (true, expr_opt), graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_struct_field_types]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1696:4-1699:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1698:4-1701:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_struct_field_types_loop.body
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -11121,7 +15285,7 @@ def logical.rewrite_subqueries.push_struct_field_types_loop.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_struct_field_types]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1696:4-1699:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1698:4-1701:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_struct_field_types_loop
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -11135,7 +15299,7 @@ def logical.rewrite_subqueries.push_struct_field_types_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_struct_field_types]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1694:0-1700:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1696:0-1702:1 -/
 @[reducible]
 def logical.rewrite_subqueries.push_struct_field_types
   (fields : Slice sail_plan_core.graph.data_type.Field)
@@ -11145,7 +15309,7 @@ def logical.rewrite_subqueries.push_struct_field_types
   logical.rewrite_subqueries.push_struct_field_types_loop fields stack 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::data_type_contains_map]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1706:4-1731:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1708:4-1733:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.data_type_contains_map_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11251,7 +15415,7 @@ def logical.rewrite_subqueries.data_type_contains_map_loop.body
     else ok (done found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::data_type_contains_map]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1706:4-1731:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1708:4-1733:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.data_type_contains_map_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11266,7 +15430,7 @@ def logical.rewrite_subqueries.data_type_contains_map_loop
     (stack, steps, found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::data_type_contains_map]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1702:0-1733:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1704:0-1735:1 -/
 def logical.rewrite_subqueries.data_type_contains_map
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) :
@@ -11280,7 +15444,7 @@ def logical.rewrite_subqueries.data_type_contains_map
     false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::schema_contains_map]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8261:4-8268:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8268:4-8275:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.schema_contains_map_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11304,7 +15468,7 @@ def logical.rewrite_subqueries.schema_contains_map_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::schema_contains_map]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8261:4-8268:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8268:4-8275:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.schema_contains_map_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11317,7 +15481,7 @@ def logical.rewrite_subqueries.schema_contains_map_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::schema_contains_map]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8259:0-8268:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8266:0-8275:1 -/
 @[reducible]
 def logical.rewrite_subqueries.schema_contains_map
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11327,7 +15491,7 @@ def logical.rewrite_subqueries.schema_contains_map
   logical.rewrite_subqueries.schema_contains_map_loop graph1 schema 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_single_project_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8202:0-8210:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8209:0-8217:1 -/
 def logical.rewrite_subqueries.extract_single_project_expr
   (items : Slice sail_plan_core.graph.expression.SelectItem) :
   RustM (core.option.Option sail_plan_core.graph.id.ExpressionId)
@@ -11346,7 +15510,7 @@ def logical.rewrite_subqueries.extract_single_project_expr
       ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::skip_subquery_alias_and_sort]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8180:4-8198:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8187:4-8205:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11439,7 +15603,7 @@ def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop.body
   else ok (done cur)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::skip_subquery_alias_and_sort]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8180:4-8198:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8187:4-8205:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11454,7 +15618,7 @@ def logical.rewrite_subqueries.skip_subquery_alias_and_sort_loop
     (cur, depth, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::skip_subquery_alias_and_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8176:0-8200:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8183:0-8207:1 -/
 @[reducible]
 def logical.rewrite_subqueries.skip_subquery_alias_and_sort
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -11465,7 +15629,7 @@ def logical.rewrite_subqueries.skip_subquery_alias_and_sort
     0#usize true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_inequality_scalar_agg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8212:0-8257:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8219:0-8264:1 -/
 def logical.rewrite_subqueries.unwrap_inequality_scalar_agg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId) :
@@ -11769,7 +15933,7 @@ def logical.rewrite_subqueries.unwrap_inequality_scalar_agg
       logical.rewrite_subqueries.InequalityScalarAggSpec residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_inequality_scalar_aggregate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8695:0-8779:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 8702:0-8786:1 -/
 def logical.rewrite_subqueries.try_lower_inequality_scalar_aggregate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -12004,7 +16168,7 @@ def logical.rewrite_subqueries.try_lower_inequality_scalar_aggregate
       else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_scalar_subquery_top_limit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7824:0-7897:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7831:0-7904:1 -/
 def logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current : sail_plan_core.graph.id.RelationId)
@@ -12293,7 +16457,7 @@ def logical.rewrite_subqueries.try_handle_scalar_subquery_top_limit
   else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::effective_subquery_after_top_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7615:0-7621:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7622:0-7628:1 -/
 def logical.rewrite_subqueries.effective_subquery_after_top_sort
   (subquery : sail_plan_core.graph.id.RelationId)
   (top : logical.rewrite_subqueries.TopLimitSortInfo) :
@@ -12310,7 +16474,7 @@ def logical.rewrite_subqueries.effective_subquery_after_top_sort
   else ok subquery
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_null_safe_domain_join_keys]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6974:4-6997:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6981:4-7004:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop.body
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -12385,7 +16549,7 @@ def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop.body
   else ok (done (core.result.Result.Ok final_equi, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_null_safe_domain_join_keys]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6974:4-6997:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6981:4-7004:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12405,7 +16569,7 @@ def logical.rewrite_subqueries.build_null_safe_domain_join_keys_loop
     (graph1, final_equi, j)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_null_safe_domain_join_keys]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6966:0-6997:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6973:0-7004:1 -/
 def logical.rewrite_subqueries.build_null_safe_domain_join_keys
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -12423,7 +16587,7 @@ def logical.rewrite_subqueries.build_null_safe_domain_join_keys
     outer_attrs domain_attrs origin final_equi 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::finish_empty_gs_scalar_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7230:0-7269:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7237:0-7276:1 -/
 def logical.rewrite_subqueries.finish_empty_gs_scalar_join
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -12535,7 +16699,7 @@ def logical.rewrite_subqueries.finish_empty_gs_scalar_join
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attach_domain_present_marker]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7087:0-7134:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7094:0-7141:1 -/
 def logical.rewrite_subqueries.attach_domain_present_marker
   (graph1 : sail_plan_core.graph.PlanGraph)
   (base_rel : sail_plan_core.graph.id.RelationId)
@@ -12680,7 +16844,7 @@ def logical.rewrite_subqueries.attach_domain_present_marker
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_domain_projection_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6941:4-6964:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6948:4-6971:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_domain_projection_items_loop.body
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -12770,7 +16934,7 @@ def logical.rewrite_subqueries.build_domain_projection_items_loop.body
       domain_attr_ids, mapping), graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_domain_projection_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6941:4-6964:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6948:4-6971:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_domain_projection_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -12797,7 +16961,7 @@ def logical.rewrite_subqueries.build_domain_projection_items_loop
     (graph1, domain_items, domain_attrs, domain_attr_ids, mapping, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_domain_projection_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6931:0-6964:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6938:0-6971:1 -/
 def logical.rewrite_subqueries.build_domain_projection_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (outer_attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -12825,7 +16989,7 @@ def logical.rewrite_subqueries.build_domain_projection_items
     0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lookup_attr_mapping]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6518:4-6523:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6525:4-6530:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lookup_attr_mapping_loop.body
   (mapping : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -12854,7 +17018,7 @@ def logical.rewrite_subqueries.lookup_attr_mapping_loop.body
   else ok (done found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lookup_attr_mapping]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6518:4-6523:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6525:4-6530:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lookup_attr_mapping_loop
   (mapping : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -12871,7 +17035,7 @@ def logical.rewrite_subqueries.lookup_attr_mapping_loop
     (target, found, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lookup_attr_mapping]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6512:0-6525:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6519:0-6532:1 -/
 @[reducible]
 def logical.rewrite_subqueries.lookup_attr_mapping
   (mapping : Slice (sail_plan_core.graph.id.AttributeId ×
@@ -12883,7 +17047,7 @@ def logical.rewrite_subqueries.lookup_attr_mapping
     core.option.Option.None 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefRemapRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6490:4-6509:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6497:4-6516:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.OuterRefRemapRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -13082,7 +17246,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::OuterRefRemapRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6489:0-6510:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6496:0-6517:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.OuterRefRemapRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -13093,7 +17257,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_seeded_empty_gs_base]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7008:0-7085:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7015:0-7092:1 -/
 def logical.rewrite_subqueries.build_seeded_empty_gs_base
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -13352,7 +17516,7 @@ def logical.rewrite_subqueries.build_seeded_empty_gs_base
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_empty_gs_rows]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6837:0-6922:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6844:0-6929:1 -/
 def logical.rewrite_subqueries.filter_empty_gs_rows
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_rel : sail_plan_core.graph.id.RelationId)
@@ -13652,7 +17816,7 @@ def logical.rewrite_subqueries.filter_empty_gs_rows
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshColumnNullabilityRewriter<'_0>}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6669:4-6691:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6676:4-6698:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.RefreshColumnNullabilityRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -13874,7 +18038,7 @@ def
     ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::RefreshColumnNullabilityRewriter<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6668:0-6692:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6675:0-6699:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.RefreshColumnNullabilityRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -13885,7 +18049,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_list_nullability]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6701:4-6707:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6708:4-6714:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.refresh_expr_list_nullability_loop.body
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -13920,7 +18084,7 @@ def logical.rewrite_subqueries.refresh_expr_list_nullability_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_list_nullability]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6701:4-6707:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6708:4-6714:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.refresh_expr_list_nullability_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -13938,7 +18102,7 @@ def logical.rewrite_subqueries.refresh_expr_list_nullability_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::refresh_expr_list_nullability]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6694:0-6707:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6701:0-6714:1 -/
 def logical.rewrite_subqueries.refresh_expr_list_nullability
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
@@ -13954,7 +18118,7 @@ def logical.rewrite_subqueries.refresh_expr_list_nullability
     schema out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_present_count_and_gid_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6585:0-6624:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6592:0-6631:1 -/
 def logical.rewrite_subqueries.build_present_count_and_gid_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (present_col : sail_plan_core.graph.id.ExpressionId)
@@ -14167,7 +18331,7 @@ def logical.rewrite_subqueries.is_count_aggregate_expr
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_count_star_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6527:0-6548:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6534:0-6555:1 -/
 def logical.rewrite_subqueries.is_count_star_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -14345,7 +18509,7 @@ def logical.rewrite_subqueries.is_count_star_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_count_star_to_present_col]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6558:4-6583:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6565:4-6590:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop.body
   (agg_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -14553,7 +18717,7 @@ def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_count_star_to_present_col]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6558:4-6583:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6565:4-6590:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14572,7 +18736,7 @@ def logical.rewrite_subqueries.rewrite_count_star_to_present_col_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rewrite_count_star_to_present_col]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6550:0-6583:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6557:0-6590:1 -/
 def logical.rewrite_subqueries.rewrite_count_star_to_present_col
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg_exprs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
@@ -14589,7 +18753,7 @@ def logical.rewrite_subqueries.rewrite_count_star_to_present_col
     agg_exprs present_col origin out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6319:16-6326:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6324:16-6331:17 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0.body
@@ -14614,7 +18778,7 @@ def
   else ok (done (any_non_empty, has_empty))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6319:16-6326:17 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6324:16-6331:17 -/
 @[rust_loop]
 def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0
   (any_non_empty : Bool)
@@ -14629,7 +18793,7 @@ def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0_loop0
     (any_non_empty, has_empty, s)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6309:4-6336:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6314:4-6341:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14675,7 +18839,7 @@ def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0.body
   else ok (done (all_have_empty, any_non_empty))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6309:4-6336:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6314:4-6341:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -14690,7 +18854,7 @@ def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty_loop0
     (all_have_empty, any_non_empty, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::grouping_set_has_empty_and_non_empty]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6299:0-6342:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6304:0-6347:1 -/
 def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty
   (graph1 : sail_plan_core.graph.PlanGraph)
   (grouping : Slice sail_plan_core.graph.id.ExpressionId) :
@@ -14712,7 +18876,7 @@ def logical.rewrite_subqueries.grouping_set_has_empty_and_non_empty
     else ok (false, false, 0#usize)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_aggregate_wrapper]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6757:0-6835:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6764:0-6842:1 -/
 def logical.rewrite_subqueries.rebuild_empty_gs_aggregate_wrapper
   (graph1 : sail_plan_core.graph.PlanGraph)
   (agg : sail_plan_core.graph.relation.aggregate.Aggregate)
@@ -14946,7 +19110,7 @@ def logical.rewrite_subqueries.rebuild_empty_gs_aggregate_wrapper
     ok (r1, graph2, handled_empty_gs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_wrappers]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6719:4-6754:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6726:4-6761:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop.body
   (domain_attr_ids : Slice sail_plan_core.graph.id.AttributeId)
@@ -15431,7 +19595,7 @@ def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop.body
         ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_wrappers]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6719:4-6754:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6726:4-6761:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop
   (wrappers : alloc.vec.Vec logical.rewrite_subqueries.OuterFilterWrapper)
@@ -15453,7 +19617,7 @@ def logical.rewrite_subqueries.rebuild_empty_gs_wrappers_loop
     (wrappers, graph1, rebuilt, current_schema, handled_empty_gs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::rebuild_empty_gs_wrappers]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6709:0-6754:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6716:0-6761:1 -/
 @[reducible]
 def logical.rewrite_subqueries.rebuild_empty_gs_wrappers
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -15470,7 +19634,7 @@ def logical.rewrite_subqueries.rebuild_empty_gs_wrappers
     rebuilt current_schema domain_attr_ids present_attr boolean_type false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attrs_contain_id]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6476:4-6481:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6483:4-6488:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.attrs_contain_id_loop.body
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -15495,7 +19659,7 @@ def logical.rewrite_subqueries.attrs_contain_id_loop.body
   else ok (done found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attrs_contain_id]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6476:4-6481:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6483:4-6488:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.attrs_contain_id_loop
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -15510,7 +19674,7 @@ def logical.rewrite_subqueries.attrs_contain_id_loop
     (target, found, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::attrs_contain_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6473:0-6483:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6480:0-6490:1 -/
 @[reducible]
 def logical.rewrite_subqueries.attrs_contain_id
   (attrs : Slice sail_plan_core.graph.data_type.Attribute)
@@ -15519,252 +19683,171 @@ def logical.rewrite_subqueries.attrs_contain_id
   := do
   logical.rewrite_subqueries.attrs_contain_id_loop attrs target false 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6448:4-6469:5 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.collect_outer_ref_attributes_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (left_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (max_visits : Std.Usize)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (visits : Std.Usize) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
-    × (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) × Std.Usize)
-    (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute))
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::CollectOuterAttrsVisitor<'_0>}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6454:8-6470:9
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+  (self :
+  logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor)
+  (_graph : sail_plan_core.graph.PlanGraph)
+  (_id : sail_plan_core.graph.id.ExpressionId)
+  (expr : sail_plan_core.graph.expression.Expression) :
+  RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
+    sail_plan_core.error.PlanError) ×
+    logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor)
   := do
-  if visits < max_visits
-  then
-    let visits1 ← visits + 1#usize
-    let (o, stack1) ← alloc.vec.Vec.pop stack
-    match o with
-    | core.option.Option.None => ok (cont (out, stack1, max_visits))
-    | core.option.Option.Some id =>
-      let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph1 id
+  match expr.kind with
+  | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.OuterReference «attribute»
+    =>
+    let s ← alloc.vec.Vec.as_slice self.out
+    let already ← logical.rewrite_subqueries.attrs_contain_id s «attribute»
+    if already
+    then
+      ok (core.result.Result.Ok
+        sail_plan_core.rewrite.expression.WalkControl.SkipChildren, self)
+    else
+      let o ←
+        sail_plan_core.graph.data_type.RelationSchema.find_attribute
+          self.left_schema «attribute»
+      let o1 ←
+        core.option.OptionShared0T.cloned
+          sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone o
       match o1 with
-      | core.option.Option.None => ok (cont (out, stack1, visits1))
-      | core.option.Option.Some expr =>
-        match expr.kind with
-        | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.OuterReference
-          «attribute» =>
-          let s ← alloc.vec.Vec.as_slice out
-          let already ←
-            logical.rewrite_subqueries.attrs_contain_id s «attribute»
-          if already
-          then ok (cont (out, stack1, visits1))
-          else
-            let o2 ←
-              sail_plan_core.graph.data_type.RelationSchema.find_attribute
-                left_schema «attribute»
-            let o3 ←
-              core.option.OptionShared0T.cloned
-                sail_plan_core.graph.data_type.Attribute.Insts.CoreCloneClone
-                o2
-            match o3 with
-            | core.option.Option.None => ok (cont (out, stack1, visits1))
-            | core.option.Option.Some attr =>
-              let out1 ← alloc.vec.Vec.push out attr
-              ok (cont (out1, stack1, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _
-          =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-        | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-          let stack2 ←
-            sail_plan_core.graph.expression.Expression.push_children expr
-              stack1
-          ok (cont (out, stack2, visits1))
-  else ok (done out)
+      | core.option.Option.None =>
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.SkipChildren, self)
+      | core.option.Option.Some attr =>
+        let v ← alloc.vec.Vec.push self.out attr
+        ok (core.result.Result.Ok
+          sail_plan_core.rewrite.expression.WalkControl.SkipChildren,
+          { self with out := v })
+  | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6448:4-6469:5 -/
-@[rust_loop]
-def logical.rewrite_subqueries.collect_outer_ref_attributes_loop
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (left_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (max_visits : Std.Usize) (visits : Std.Usize) :
-  RustM (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
-  := do
-  loop
-    (fun (out1, stack1, visits1) =>
-      logical.rewrite_subqueries.collect_outer_ref_attributes_loop.body graph1
-      left_schema max_visits out1 stack1 visits1)
-    (out, stack, visits)
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes::CollectOuterAttrsVisitor<'_0>}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6453:4-6471:5 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+  : sail_plan_core.rewrite.expression.ExpressionVisitor
+  logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor
+  := {
+  visit :=
+    logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+}
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::collect_outer_ref_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6439:0-6471:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6444:0-6478:1 -/
 def logical.rewrite_subqueries.collect_outer_ref_attributes
   (graph1 : sail_plan_core.graph.PlanGraph)
   (exprs : Slice sail_plan_core.graph.id.ExpressionId)
   (left_schema : sail_plan_core.graph.data_type.RelationSchema) :
   RustM (alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
   := do
-  let out ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Attribute
-  let stack ←
-    alloc.slice.Slice.to_vec
-      sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone exprs
-  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
-  let i ← core.slice.Slice.len s
-  let max_visits ← i + 1#usize
-  logical.rewrite_subqueries.collect_outer_ref_attributes_loop graph1
-    left_schema out stack max_visits 0#usize
+  let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Attribute
+  let (_, visitor) ←
+    sail_plan_core.rewrite.expression.walk_expressions_unique
+      logical.rewrite_subqueries.collect_outer_ref_attributes.CollectOuterAttrsVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+      graph1 exprs { left_schema, out := v }
+  ok visitor.out
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_int_or_bool_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6388:0-6399:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6393:0-6404:1 -/
 def logical.rewrite_subqueries.is_int_or_bool_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) :
@@ -15813,7 +19896,7 @@ def logical.rewrite_subqueries.is_int_or_bool_type_id
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_utf8_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6380:0-6385:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6385:0-6390:1 -/
 def logical.rewrite_subqueries.is_utf8_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt_id : sail_plan_core.graph.id.DataTypeId) :
@@ -15862,7 +19945,7 @@ def logical.rewrite_subqueries.is_utf8_type_id
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_is_direct_or_injective_cast_to_string]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6401:0-6418:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6406:0-6423:1 -/
 def logical.rewrite_subqueries.expr_is_direct_or_injective_cast_to_string
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -15932,7 +20015,7 @@ def logical.rewrite_subqueries.expr_is_direct_or_injective_cast_to_string
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::outer_conj_has_direct_or_injective_eq]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6422:4-6437:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6427:4-6442:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16144,7 +20227,7 @@ def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::outer_conj_has_direct_or_injective_eq]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6422:4-6437:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6427:4-6442:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16158,7 +20241,7 @@ def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::outer_conj_has_direct_or_injective_eq]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6420:0-6437:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6425:0-6442:1 -/
 @[reducible]
 def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16169,7 +20252,7 @@ def logical.rewrite_subqueries.outer_conj_has_direct_or_injective_eq
     outer_conj 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_generate]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6370:4-6377:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6375:4-6382:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.wrappers_have_generate_loop.body
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -16213,7 +20296,7 @@ def logical.rewrite_subqueries.wrappers_have_generate_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_generate]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6370:4-6377:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6375:4-6382:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.wrappers_have_generate_loop
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper)
@@ -16226,7 +20309,7 @@ def logical.rewrite_subqueries.wrappers_have_generate_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_generate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6368:0-6377:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6373:0-6382:1 -/
 @[reducible]
 def logical.rewrite_subqueries.wrappers_have_generate
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -16235,7 +20318,7 @@ def logical.rewrite_subqueries.wrappers_have_generate
   logical.rewrite_subqueries.wrappers_have_generate_loop wrappers 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrapper_has_empty_grouping_set]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6344:0-6353:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6349:0-6358:1 -/
 def logical.rewrite_subqueries.wrapper_has_empty_grouping_set
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrapper : logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -16266,7 +20349,7 @@ def logical.rewrite_subqueries.wrapper_has_empty_grouping_set
     ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_empty_grouping_set]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6359:4-6366:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6364:4-6371:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16314,7 +20397,7 @@ def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_empty_grouping_set]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6359:4-6366:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6364:4-6371:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -16329,7 +20412,7 @@ def logical.rewrite_subqueries.wrappers_have_empty_grouping_set_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrappers_have_empty_grouping_set]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6355:0-6366:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6360:0-6371:1 -/
 def logical.rewrite_subqueries.wrappers_have_empty_grouping_set
   (graph1 : sail_plan_core.graph.PlanGraph)
   (wrappers : Slice logical.rewrite_subqueries.OuterFilterWrapper) :
@@ -16340,7 +20423,7 @@ def logical.rewrite_subqueries.wrappers_have_empty_grouping_set
     wrappers i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_empty_grouping_set_scalar_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7136:0-7227:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7143:0-7234:1 -/
 def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current_left : sail_plan_core.graph.id.RelationId)
@@ -16781,7 +20864,7 @@ def logical.rewrite_subqueries.try_lower_empty_grouping_set_scalar_subquery
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4980:36-4980:74 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4982:36-4982:74 -/
 def
   logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure.Insts.CoreOpsFunctionFnOnceTupleExpressionIdBool.call_once
   (c : logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure)
@@ -16791,7 +20874,7 @@ def
   logical.rewrite_subqueries.expression_has_outer_ref c tupled_args
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{impl core::ops::function::FnOnce<(sail_plan_core::graph::id::ExpressionId,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery::{closure}<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4980:36-4980:74 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4982:36-4982:74 -/
 @[reducible]
 def
   logical.rewrite_subqueries.try_lower_one_row_scalar_subquery.closure.Insts.CoreOpsFunctionFnOnceTupleExpressionIdBool
@@ -16803,7 +20886,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_one_row_project_relation]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4698:4-4742:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4700:4-4744:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17011,7 +21094,7 @@ def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_one_row_project_relation]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4698:4-4742:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4700:4-4744:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17037,7 +21120,7 @@ def logical.rewrite_subqueries.unwrap_one_row_project_relation_loop
     (cur, filter_pred, proj_items, proj_schema, hops, is_one_row, done1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_one_row_project_relation]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4686:0-4742:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4688:0-4744:1 -/
 @[reducible]
 def logical.rewrite_subqueries.unwrap_one_row_project_relation
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -17053,7 +21136,7 @@ def logical.rewrite_subqueries.unwrap_one_row_project_relation
     core.option.Option.None 0#usize false false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_scalar_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4964:0-5044:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4966:0-5046:1 -/
 def logical.rewrite_subqueries.try_lower_one_row_scalar_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -17639,7 +21722,7 @@ def logical.rewrite_subqueries.try_lower_one_row_scalar_subquery
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::normalize_in_timestamp_zone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2165:0-2171:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2167:0-2173:1 -/
 def logical.rewrite_subqueries.normalize_in_timestamp_zone
   (zone : sail_plan_core.graph.data_type.TimestampZone) :
   RustM sail_plan_core.graph.data_type.TimestampZone
@@ -17652,7 +21735,7 @@ def logical.rewrite_subqueries.normalize_in_timestamp_zone
   else ok sail_plan_core.graph.data_type.TimestampZone.Local
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_string_other_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2192:0-2217:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2194:0-2219:1 -/
 def logical.rewrite_subqueries.common_in_subquery_string_other_type
   (other : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
   RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
@@ -17754,7 +21837,7 @@ def logical.rewrite_subqueries.common_in_subquery_string_other_type
     ok (core.option.Option.Some sail_plan_core.graph.data_type.DataType.Utf8)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::max_in_time_unit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2183:0-2190:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2185:0-2192:1 -/
 def logical.rewrite_subqueries.max_in_time_unit
   (a : sail_plan_core.graph.data_type.TimeUnit)
   (b : sail_plan_core.graph.data_type.TimeUnit) :
@@ -17795,7 +21878,7 @@ def logical.rewrite_subqueries.max_in_time_unit
     ok sail_plan_core.graph.data_type.TimeUnit.Nanosecond
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::combine_in_timestamp_zones]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2173:0-2181:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2175:0-2183:1 -/
 def logical.rewrite_subqueries.combine_in_timestamp_zones
   (z1 : sail_plan_core.graph.data_type.TimestampZone)
   (z2 : sail_plan_core.graph.data_type.TimestampZone) :
@@ -17827,19 +21910,19 @@ def logical.rewrite_subqueries.combine_in_timestamp_zones
     else ok sail_plan_core.graph.data_type.TimestampZone.Local
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_in_date_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2123:0-2125:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2125:0-2127:1 -/
 def logical.rewrite_subqueries.is_in_date_type
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   sail_plan_core.graph.data_type.DataType.is_date dt
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_in_string_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2119:0-2121:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2121:0-2123:1 -/
 def logical.rewrite_subqueries.is_in_string_type
   (dt : sail_plan_core.graph.data_type.DataType) : RustM Bool := do
   sail_plan_core.graph.data_type.DataType.is_string dt
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_string_temporal_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2127:0-2163:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2129:0-2165:1 -/
 def logical.rewrite_subqueries.common_in_subquery_string_temporal_type
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
@@ -17946,7 +22029,7 @@ def logical.rewrite_subqueries.common_in_subquery_string_temporal_type
               (sail_plan_core.graph.data_type.DataType.Timestamp unit zone))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::signed_int_from_rank]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2060:0-2067:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2062:0-2069:1 -/
 def logical.rewrite_subqueries.signed_int_from_rank
   (rank : Std.U8) :
   RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
@@ -17961,7 +22044,7 @@ def logical.rewrite_subqueries.signed_int_from_rank
   | _ => ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_in_scalar]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2047:0-2058:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2049:0-2060:1 -/
 def logical.rewrite_subqueries.classify_in_scalar
   (dt : sail_plan_core.graph.data_type.DataType) :
   RustM logical.rewrite_subqueries.InScalarClass
@@ -18041,7 +22124,7 @@ def logical.rewrite_subqueries.classify_in_scalar
     ok logical.rewrite_subqueries.InScalarClass.Other
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::int_decimal_precision]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1946:0-1954:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1948:0-1956:1 -/
 def logical.rewrite_subqueries.int_decimal_precision
   (dt : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option Std.U8)
@@ -18118,7 +22201,7 @@ def logical.rewrite_subqueries.int_decimal_precision
     ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_decimal_in_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1922:0-1944:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1924:0-1946:1 -/
 def logical.rewrite_subqueries.common_decimal_in_type
   (p1 : Std.U8) (s1 : Std.I8) (p2 : Std.U8) (s2 : Std.I8) :
   RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
@@ -18157,7 +22240,7 @@ def logical.rewrite_subqueries.common_decimal_in_type
       max_scale))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_scalar_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2069:0-2117:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2071:0-2119:1 -/
 def logical.rewrite_subqueries.common_in_subquery_scalar_type
   (left : sail_plan_core.graph.data_type.DataType)
   (right : sail_plan_core.graph.data_type.DataType) (ansi_mode : Bool) :
@@ -18292,7 +22375,7 @@ def logical.rewrite_subqueries.common_in_subquery_scalar_type
         right ansi_mode
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_scalar_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1735:0-1762:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1737:0-1764:1 -/
 def logical.rewrite_subqueries.common_in_subquery_scalar_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_id : sail_plan_core.graph.id.DataTypeId)
@@ -18361,7 +22444,7 @@ def logical.rewrite_subqueries.common_in_subquery_scalar_type_id
                 ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_scalar]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1776:4-1800:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1778:4-1802:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.common_struct_fields_scalar_loop.body
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -18461,7 +22544,7 @@ def logical.rewrite_subqueries.common_struct_fields_scalar_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_scalar]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1776:4-1800:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1778:4-1802:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.common_struct_fields_scalar_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18480,7 +22563,7 @@ def logical.rewrite_subqueries.common_struct_fields_scalar_loop
     (graph1, out, i, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_scalar]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1764:0-1800:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1766:0-1802:1 -/
 def logical.rewrite_subqueries.common_struct_fields_scalar
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -18501,7 +22584,7 @@ def logical.rewrite_subqueries.common_struct_fields_scalar
       left_fields right_fields ansi_mode out 0#usize true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_type_l2]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1802:0-1882:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1804:0-1884:1 -/
 def logical.rewrite_subqueries.common_in_subquery_type_l2
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_id : sail_plan_core.graph.id.DataTypeId)
@@ -18824,7 +22907,7 @@ def logical.rewrite_subqueries.common_in_subquery_type_l2
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_l2]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1896:4-1920:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1898:4-1922:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.common_struct_fields_l2_loop.body
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -18924,7 +23007,7 @@ def logical.rewrite_subqueries.common_struct_fields_l2_loop.body
     else ok (done (core.result.Result.Ok core.option.Option.None, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_l2]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1896:4-1920:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1898:4-1922:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.common_struct_fields_l2_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -18943,7 +23026,7 @@ def logical.rewrite_subqueries.common_struct_fields_l2_loop
     (graph1, out, i, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_struct_fields_l2]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1884:0-1920:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1886:0-1922:1 -/
 def logical.rewrite_subqueries.common_struct_fields_l2
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -18964,7 +23047,7 @@ def logical.rewrite_subqueries.common_struct_fields_l2
       right_fields ansi_mode out 0#usize true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::common_in_subquery_type_id]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1956:0-2036:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1958:0-2038:1 -/
 def logical.rewrite_subqueries.common_in_subquery_type_id
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left_id : sail_plan_core.graph.id.DataTypeId)
@@ -19287,7 +23370,7 @@ def logical.rewrite_subqueries.common_in_subquery_type_id
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_key_cast]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1674:0-1692:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1676:0-1694:1 -/
 def logical.rewrite_subqueries.wrap_key_cast
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId)
@@ -19315,7 +23398,7 @@ def logical.rewrite_subqueries.wrap_key_cast
     }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::coerce_in_subquery_key_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1629:0-1672:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1631:0-1674:1 -/
 def logical.rewrite_subqueries.coerce_in_subquery_key_pair
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs : sail_plan_core.graph.id.ExpressionId)
@@ -19474,7 +23557,7 @@ def logical.rewrite_subqueries.coerce_in_subquery_key_pair
                   ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs_loop]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4604:4-4622:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4606:4-4624:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop.body
   (lhs_parts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -19538,7 +23621,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop.body
   else ok (done (core.result.Result.Ok pairs, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs_loop]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4604:4-4622:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4606:4-4624:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19558,7 +23641,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop_loop
     (graph1, pairs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs_loop]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4595:0-4622:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4597:0-4624:1 -/
 def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_parts : Slice sail_plan_core.graph.id.ExpressionId)
@@ -19576,7 +23659,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs_loop
     lhs_parts sub_attrs origin n pairs 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_struct_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4483:0-4500:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4485:0-4502:1 -/
 def logical.rewrite_subqueries.is_struct_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -19650,7 +23733,7 @@ def logical.rewrite_subqueries.is_struct_function_call
     | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::struct_call_arg_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4554:4-4557:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4556:4-4559:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.struct_call_arg_exprs_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -19671,7 +23754,7 @@ def logical.rewrite_subqueries.struct_call_arg_exprs_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::struct_call_arg_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4554:4-4557:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4556:4-4559:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.struct_call_arg_exprs_loop
   (v : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument)
@@ -19684,7 +23767,7 @@ def logical.rewrite_subqueries.struct_call_arg_exprs_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::struct_call_arg_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4544:0-4559:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4546:0-4561:1 -/
 def logical.rewrite_subqueries.struct_call_arg_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) :
@@ -19778,7 +23861,7 @@ def logical.rewrite_subqueries.struct_call_arg_exprs
   else ok core.option.Option.None
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_struct_fields_as_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4512:4-4542:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4514:4-4544:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop.body
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) (lhs_nullable : Bool)
@@ -19904,7 +23987,7 @@ def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_struct_fields_as_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4512:4-4542:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4514:4-4544:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -19924,7 +24007,7 @@ def logical.rewrite_subqueries.extract_struct_fields_as_exprs_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_struct_fields_as_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4502:0-4542:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4504:0-4544:1 -/
 def logical.rewrite_subqueries.extract_struct_fields_as_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) (lhs_nullable : Bool)
@@ -19942,7 +24025,7 @@ def logical.rewrite_subqueries.extract_struct_fields_as_exprs
     lhs_expr lhs_nullable fields utf8_type origin out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_in_lhs_tuple_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4561:0-4593:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4563:0-4595:1 -/
 def logical.rewrite_subqueries.extract_in_lhs_tuple_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId) (expected_len : Std.Usize)
@@ -20344,7 +24427,7 @@ def logical.rewrite_subqueries.extract_in_lhs_tuple_exprs
                 graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_in_subquery_key_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4624:0-4641:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4626:0-4643:1 -/
 def logical.rewrite_subqueries.build_in_subquery_key_pairs
   (graph1 : sail_plan_core.graph.PlanGraph)
   (lhs_expr : sail_plan_core.graph.id.ExpressionId)
@@ -20378,7 +24461,7 @@ def logical.rewrite_subqueries.build_in_subquery_key_pairs
       ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::build_join_pair_predicate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3641:0-3707:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3643:0-3709:1 -/
 def logical.rewrite_subqueries.build_join_pair_predicate
   (graph1 : sail_plan_core.graph.PlanGraph)
   (pair : sail_plan_core.graph.relation.join.JoinKeyPair) (null_aware : Bool)
@@ -20549,7 +24632,7 @@ def logical.rewrite_subqueries.build_join_pair_predicate
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3719:4-3737:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3721:4-3739:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.conjoin_pair_exprs_loop.body
   (pairs : Slice sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -20616,7 +24699,7 @@ def logical.rewrite_subqueries.conjoin_pair_exprs_loop.body
   else ok (done (core.result.Result.Ok acc, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3719:4-3737:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3721:4-3739:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.conjoin_pair_exprs_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -20636,7 +24719,7 @@ def logical.rewrite_subqueries.conjoin_pair_exprs_loop
     (graph1, acc, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::conjoin_pair_exprs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3709:0-3737:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3711:0-3739:1 -/
 @[reducible]
 def logical.rewrite_subqueries.conjoin_pair_exprs
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -21873,7 +25956,7 @@ def logical.rewrite_subqueries.ScalarSubqueryExtractor.lower_value_in_subquery
     ok (r1, self, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_value_exists_with_offset]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3740:0-3926:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3742:0-3928:1 -/
 def logical.rewrite_subqueries.lower_value_exists_with_offset
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -22536,7 +26619,7 @@ def logical.rewrite_subqueries.lower_value_exists_with_offset
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3615:4-3637:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3617:4-3639:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -22634,7 +26717,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop.body
   else ok (done result)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3615:4-3637:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3617:4-3639:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -22649,7 +26732,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate_loop
     (cur, depth, done1, result)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_guaranteed_single_row_aggregate]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3610:0-3639:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3612:0-3641:1 -/
 @[reducible]
 def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -22660,7 +26743,7 @@ def logical.rewrite_subqueries.is_guaranteed_single_row_aggregate
     rel_id 0#usize false false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_exists_top_limit_and_sort]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3572:4-3606:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3574:4-3608:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -22772,7 +26855,7 @@ def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop.body
   else ok (done (cur, offset, zero_limit))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_exists_top_limit_and_sort]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3572:4-3606:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3574:4-3608:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -22787,7 +26870,7 @@ def logical.rewrite_subqueries.strip_exists_top_limit_and_sort_loop
     (cur, offset, zero_limit, depth, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_exists_top_limit_and_sort]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3562:0-3608:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3564:0-3610:1 -/
 def logical.rewrite_subqueries.strip_exists_top_limit_and_sort
   (graph1 : sail_plan_core.graph.PlanGraph)
   (subquery : sail_plan_core.graph.id.RelationId)
@@ -24965,7 +29048,7 @@ def
   else ok (core.result.Result.Ok (current, root), graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_boolean_data_type]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4390:0-4392:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4392:0-4394:1 -/
 def logical.rewrite_subqueries.is_boolean_data_type
   (graph1 : sail_plan_core.graph.PlanGraph)
   (dt : sail_plan_core.graph.id.DataTypeId) :
@@ -25014,7 +29097,7 @@ def logical.rewrite_subqueries.is_boolean_data_type
     | sail_plan_core.graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_boolean_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4371:0-4382:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4373:0-4384:1 -/
 def logical.rewrite_subqueries.extract_boolean_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -25165,7 +29248,7 @@ def logical.rewrite_subqueries.extract_boolean_literal
       Bool residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_unwrap_boolean_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4394:0-4453:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4396:0-4455:1 -/
 def logical.rewrite_subqueries.step_unwrap_boolean_in_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (current : sail_plan_core.graph.id.ExpressionId) (flip : Bool) :
@@ -25374,7 +29457,7 @@ def logical.rewrite_subqueries.step_unwrap_boolean_in_subquery
       ok logical.rewrite_subqueries.UnwrapInSubqueryStep.Stop
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_boolean_in_subquery_filter]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4464:4-4479:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4466:4-4481:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -25409,7 +29492,7 @@ def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop.body
   else ok (done found)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_boolean_in_subquery_filter]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4464:4-4479:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4466:4-4481:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -25427,7 +29510,7 @@ def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter_loop
     (current, flip, found, steps, keep_going)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::unwrap_boolean_in_subquery_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4455:0-4481:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4457:0-4483:1 -/
 @[reducible]
 def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -25439,7 +29522,7 @@ def logical.rewrite_subqueries.unwrap_boolean_in_subquery_filter
     expr_id false core.option.Option.None 0#usize true
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_negated_filter_conjunct]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1433:0-1450:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1435:0-1452:1 -/
 def logical.rewrite_subqueries.classify_negated_filter_conjunct
   (kind : sail_plan_core.graph.expression.ExpressionKind) :
   RustM logical.rewrite_subqueries.FilterConjunctKind
@@ -25516,7 +29599,7 @@ def logical.rewrite_subqueries.classify_negated_filter_conjunct
     ok logical.rewrite_subqueries.FilterConjunctKind.Other
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_filter_conjunct]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1452:0-1480:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1454:0-1482:1 -/
 def logical.rewrite_subqueries.classify_filter_conjunct
   (graph1 : sail_plan_core.graph.PlanGraph)
   (kind : sail_plan_core.graph.expression.ExpressionKind)
@@ -25671,7 +29754,7 @@ def logical.rewrite_subqueries.classify_filter_conjunct
       logical.rewrite_subqueries.FilterConjunctKind.Other)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_false_filter]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7271:0-7297:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7278:0-7304:1 -/
 def logical.rewrite_subqueries.wrap_false_filter
   (graph1 : sail_plan_core.graph.PlanGraph)
   (input : sail_plan_core.graph.id.RelationId)
@@ -25743,7 +29826,7 @@ def logical.rewrite_subqueries.wrap_false_filter
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7665:4-7667:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7672:4-7674:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -25763,7 +29846,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0.body
     ok (cont (iter1, equi_keys1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7665:4-7667:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7672:4-7674:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0
   (iter : alloc.vec.into_iter.IntoIter
@@ -25778,7 +29861,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop0
     (iter, equi_keys)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7665:4-7667:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7672:4-7674:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -25798,7 +29881,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1.body
     ok (cont (iter1, equi_keys1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7665:4-7667:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7672:4-7674:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1
   (iter : alloc.vec.into_iter.IntoIter
@@ -25813,7 +29896,7 @@ def logical.rewrite_subqueries.try_handle_in_subquery_top_limit_loop1
     (iter, equi_keys)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_handle_in_subquery_top_limit]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7624:0-7690:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7631:0-7697:1 -/
 def logical.rewrite_subqueries.try_handle_in_subquery_top_limit
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -26289,7 +30372,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_exists_with_offset]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3929:0-4140:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3931:0-4142:1 -/
 def logical.rewrite_subqueries.lower_exists_with_offset
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -27276,7 +31359,7 @@ def
     iter self graph1 current mapped residuals origin
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_join_with_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7476:4-7612:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7483:4-7619:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_join_with_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -28015,7 +32098,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_items_subqueries]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7407:8-7422:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7414:8-7429:5 -/
 @[rust_loop_body]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_items_subqueries_loop.body
@@ -28060,7 +32143,7 @@ def
       ok (done (r1, graph2))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_items_subqueries]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7407:8-7422:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7414:8-7429:5 -/
 @[rust_loop]
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_items_subqueries_loop
@@ -28083,7 +32166,7 @@ def
     (iter, graph1, current, new_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_items_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7398:4-7422:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7405:4-7429:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_items_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -28107,7 +32190,7 @@ def
     iter self graph1 current mapped origin new_items
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_attributes]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7379:4-7382:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7386:4-7389:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.append_tail_attributes_loop.body
   (src : Slice sail_plan_core.graph.data_type.Attribute)
@@ -28128,7 +32211,7 @@ def logical.rewrite_subqueries.append_tail_attributes_loop.body
   else ok (done out)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_attributes]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7379:4-7382:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7386:4-7389:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.append_tail_attributes_loop
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -28141,7 +32224,7 @@ def logical.rewrite_subqueries.append_tail_attributes_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::append_tail_attributes]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7377:0-7383:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7384:0-7390:1 -/
 @[reducible]
 def logical.rewrite_subqueries.append_tail_attributes
   (out : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -28151,7 +32234,7 @@ def logical.rewrite_subqueries.append_tail_attributes
   logical.rewrite_subqueries.append_tail_attributes_loop out src start
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::window_items_contain_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7339:4-7346:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7346:4-7353:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.window_items_contain_subquery_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28172,7 +32255,7 @@ def logical.rewrite_subqueries.window_items_contain_subquery_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::window_items_contain_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7339:4-7346:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7346:4-7353:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.window_items_contain_subquery_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28187,7 +32270,7 @@ def logical.rewrite_subqueries.window_items_contain_subquery_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::window_items_contain_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7337:0-7346:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7344:0-7353:1 -/
 @[reducible]
 def logical.rewrite_subqueries.window_items_contain_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28198,7 +32281,7 @@ def logical.rewrite_subqueries.window_items_contain_subquery
     0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueriesRelationRewriter}::lower_window_with_subqueries]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7424:4-7474:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7431:4-7481:5 -/
 def
   logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter.lower_window_with_subqueries
   (self : logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter)
@@ -28326,7 +32409,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7328:4-7335:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7335:4-7342:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop0.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28351,7 +32434,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop0.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7328:4-7335:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7335:4-7342:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop0
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28366,7 +32449,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop0
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7328:4-7335:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7335:4-7342:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop1.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28391,7 +32474,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop1.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7328:4-7335:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7335:4-7342:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.join_condition_contains_subquery_loop1
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -28406,7 +32489,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery_loop1
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::join_condition_contains_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7315:0-7335:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 7322:0-7342:1 -/
 def logical.rewrite_subqueries.join_condition_contains_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (condition : sail_plan_core.graph.deferred.Deferred
@@ -28432,7 +32515,7 @@ def logical.rewrite_subqueries.join_condition_contains_subquery
           graph1 cond.equi_keys 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_push_not_inner]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6133:0-6156:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6138:0-6161:1 -/
 def logical.rewrite_subqueries.classify_push_not_inner
   (kind : sail_plan_core.graph.expression.ExpressionKind) :
   RustM logical.rewrite_subqueries.PushNotInnerKind
@@ -28576,7 +32659,7 @@ def logical.rewrite_subqueries.classify_push_not_inner
     ok logical.rewrite_subqueries.PushNotInnerKind.Other
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::classify_push_not_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6110:0-6123:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6115:0-6128:1 -/
 def logical.rewrite_subqueries.classify_push_not_expr
   (kind : sail_plan_core.graph.expression.ExpressionKind) :
   RustM logical.rewrite_subqueries.PushNotExprKind
@@ -28673,7 +32756,7 @@ def logical.rewrite_subqueries.classify_push_not_expr
     ok logical.rewrite_subqueries.PushNotExprKind.Other
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0>}::call_once]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6072:59-6072:73 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6077:59-6077:73 -/
 def
   logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool.call_once
   (c : logical.rewrite_subqueries.wrap_optional_not.closure)
@@ -28683,7 +32766,7 @@ def
   ok tupled_args.nullable
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{impl core::ops::function::FnOnce<(&'_0 sail_plan_core::graph::data_type::Field,), bool> for sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not::{closure}<'_0>}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6072:59-6072:73 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6077:59-6077:73 -/
 @[reducible]
 def
   logical.rewrite_subqueries.wrap_optional_not.closure.Insts.CoreOpsFunctionFnOnceTupleShared0FieldBool
@@ -28695,7 +32778,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::wrap_optional_not]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6061:0-6082:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6066:0-6087:1 -/
 def logical.rewrite_subqueries.wrap_optional_not
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr : sail_plan_core.graph.id.ExpressionId) (negate : Bool)
@@ -28739,155 +32822,102 @@ def logical.rewrite_subqueries.wrap_optional_not
       ok (r1, graph2)
   else ok (core.result.Result.Ok expr, graph1)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5051:4-5067:5 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.expressions_contain_in_subquery_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph) (max_visits : Std.Usize)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (visits : Std.Usize) (found : Bool) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
-    Std.Usize × Bool) Bool)
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInSubqueryVisitor}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5053:4-5064:5
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+  (self : logical.rewrite_subqueries.ContainsInSubqueryVisitor)
+  (_graph : sail_plan_core.graph.PlanGraph)
+  (_id : sail_plan_core.graph.id.ExpressionId)
+  (expr : sail_plan_core.graph.expression.Expression) :
+  RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
+    sail_plan_core.error.PlanError) ×
+    logical.rewrite_subqueries.ContainsInSubqueryVisitor)
   := do
-  if found
-  then ok (done found)
+  let b ←
+    match expr.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok true
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
+  if b
+  then
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Stop, { found := true })
   else
-    if visits < max_visits
-    then
-      let visits1 ← visits + 1#usize
-      let (o, stack1) ← alloc.vec.Vec.pop stack
-      match o with
-      | core.option.Option.None => ok (cont (stack1, max_visits, found))
-      | core.option.Option.Some id =>
-        let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph1 id
-        match o1 with
-        | core.option.Option.None => ok (cont (stack1, visits1, found))
-        | core.option.Option.Some expr =>
-          let (ek, b) ←
-            match expr.kind with
-            | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-              =>
-              ok (expr.kind, true)
-            | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _
-              _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _
-              _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-              =>
-              ok
-                (sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue,
-                false)
-            | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-              _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-              ok (expr.kind, false)
-          if b
-          then ok (cont (stack1, visits1, true))
-          else
-            let stack2 ←
-              sail_plan_core.graph.expression.Expression.push_children
-                { expr with kind := ek } stack1
-            ok (cont (stack2, visits1, found))
-    else ok (done found)
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5051:4-5067:5 -/
-@[rust_loop]
-def logical.rewrite_subqueries.expressions_contain_in_subquery_loop
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (max_visits : Std.Usize) (visits : Std.Usize) (found : Bool) :
-  RustM Bool
-  := do
-  loop
-    (fun (stack1, visits1, found1) =>
-      logical.rewrite_subqueries.expressions_contain_in_subquery_loop.body
-      graph1 max_visits stack1 visits1 found1)
-    (stack, visits, found)
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInSubqueryVisitor}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5052:0-5065:1 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+  : sail_plan_core.rewrite.expression.ExpressionVisitor
+  logical.rewrite_subqueries.ContainsInSubqueryVisitor := {
+  visit :=
+    logical.rewrite_subqueries.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+}
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5046:0-5069:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5067:0-5071:1 -/
 def logical.rewrite_subqueries.expressions_contain_in_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
   (roots : Slice sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
   := do
-  let stack ←
-    alloc.slice.Slice.to_vec
-      sail_plan_core.graph.id.ExpressionId.Insts.CoreCloneClone roots
-  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
-  let i ← core.slice.Slice.len s
-  let max_visits ← i + 1#usize
-  logical.rewrite_subqueries.expressions_contain_in_subquery_loop graph1 stack
-    max_visits 0#usize false
+  let (_, visitor) ←
+    sail_plan_core.rewrite.expression.walk_expressions_unique
+      logical.rewrite_subqueries.ContainsInSubqueryVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+      graph1 roots { found := false }
+  ok visitor.found
 
 mutual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_not_in_recursive]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6158:0-6203:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6163:0-6208:1 -/
 def logical.rewrite_subqueries.push_not_in_recursive
   (graph1 : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId)
@@ -28987,7 +33017,7 @@ def logical.rewrite_subqueries.push_not_in_recursive
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_not_into_unary_not]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6206:0-6269:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6211:0-6274:1 -/
 def logical.rewrite_subqueries.push_not_into_unary_not
   (graph1 : sail_plan_core.graph.PlanGraph)
   (inner_id : sail_plan_core.graph.id.ExpressionId)
@@ -29082,7 +33112,7 @@ def logical.rewrite_subqueries.push_not_into_unary_not
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_not_demorgan]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6272:0-6297:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6277:0-6302:1 -/
 def logical.rewrite_subqueries.push_not_demorgan
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.ExpressionId)
@@ -29165,7 +33195,7 @@ partial_fixpoint
 end
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_not_into_in_subquery_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6094:0-6102:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6099:0-6107:1 -/
 def logical.rewrite_subqueries.push_not_into_in_subquery_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -29179,7 +33209,7 @@ def logical.rewrite_subqueries.push_not_into_in_subquery_expr
     and_name origin 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::extract_i64_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5084:0-5097:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5086:0-5099:1 -/
 def logical.rewrite_subqueries.extract_i64_literal
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -29333,7 +33363,7 @@ def logical.rewrite_subqueries.extract_i64_literal
       Std.I64 residual
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::fold_simple_const]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5099:0-5185:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5101:0-5187:1 -/
 def logical.rewrite_subqueries.fold_simple_const
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) (depth : Std.Usize) :
@@ -29644,7 +33674,7 @@ def logical.rewrite_subqueries.fold_simple_const
 partial_fixpoint
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::find_single_non_null_coalesce_arg]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5828:4-5838:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5833:4-5843:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29684,7 +33714,7 @@ def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop.body
   else ok (done (single, multi))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::find_single_non_null_coalesce_arg]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5828:4-5838:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5833:4-5843:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29700,7 +33730,7 @@ def logical.rewrite_subqueries.find_single_non_null_coalesce_arg_loop
     (single, multi, k)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::find_single_non_null_coalesce_arg]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5821:0-5840:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5826:0-5845:1 -/
 def logical.rewrite_subqueries.find_single_non_null_coalesce_arg
   (graph1 : sail_plan_core.graph.PlanGraph)
   (mapped_args : Slice sail_plan_core.graph.expression.CallArgument) :
@@ -29714,7 +33744,7 @@ def logical.rewrite_subqueries.find_single_non_null_coalesce_arg
   else ok single
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5806:4-5819:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5811:4-5824:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.map_call_arguments_loop.body
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -29750,7 +33780,7 @@ def logical.rewrite_subqueries.map_call_arguments_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5806:4-5819:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5811:4-5824:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.map_call_arguments_loop
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -29768,7 +33798,7 @@ def logical.rewrite_subqueries.map_call_arguments_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_call_arguments]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5799:0-5819:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5804:0-5824:1 -/
 def logical.rewrite_subqueries.map_call_arguments
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
@@ -29784,7 +33814,7 @@ def logical.rewrite_subqueries.map_call_arguments
     out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_alias_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5306:4-5321:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5311:4-5326:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.strip_alias_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29870,7 +33900,7 @@ def logical.rewrite_subqueries.strip_alias_expr_loop.body
   else ok (done expr_id)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_alias_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5306:4-5321:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5311:4-5326:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.strip_alias_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29884,7 +33914,7 @@ def logical.rewrite_subqueries.strip_alias_expr_loop
     (expr_id, hops)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::strip_alias_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5304:0-5323:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5309:0-5328:1 -/
 @[reducible]
 def logical.rewrite_subqueries.strip_alias_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -29893,154 +33923,100 @@ def logical.rewrite_subqueries.strip_alias_expr
   := do
   logical.rewrite_subqueries.strip_alias_expr_loop graph1 expr_id 0#usize
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_contains_inner_col]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5224:4-5240:5 -/
-@[rust_loop_body]
-def logical.rewrite_subqueries.expr_contains_inner_col_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph) (max_visits : Std.Usize)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (visits : Std.Usize) (found : Bool) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.ExpressionId) ×
-    Std.Usize × Bool) Bool)
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInnerColVisitor}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5226:4-5237:5
+    Visibility: public -/
+def
+  logical.rewrite_subqueries.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+  (self : logical.rewrite_subqueries.ContainsInnerColVisitor)
+  (_graph : sail_plan_core.graph.PlanGraph)
+  (_id : sail_plan_core.graph.id.ExpressionId)
+  (expr : sail_plan_core.graph.expression.Expression) :
+  RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
+    sail_plan_core.error.PlanError) ×
+    logical.rewrite_subqueries.ContainsInnerColVisitor)
   := do
-  if found
-  then ok (done found)
+  let b ←
+    match expr.kind with
+    | sail_plan_core.graph.expression.ExpressionKind.Literal _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Column _ => ok true
+    | sail_plan_core.graph.expression.ExpressionKind.OuterReference _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Cast _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Case _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InList _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Like _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GetStructField _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Window _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Lambda _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Alias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Between _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ => ok false
+    | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal _ _ =>
+      ok false
+    | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ => ok false
+  if b
+  then
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Stop, { found := true })
   else
-    if visits < max_visits
-    then
-      let visits1 ← visits + 1#usize
-      let (o, stack1) ← alloc.vec.Vec.pop stack
-      match o with
-      | core.option.Option.None => ok (cont (stack1, max_visits, found))
-      | core.option.Option.Some id =>
-        let o1 ← sail_plan_core.graph.access.PlanGraph.expression graph1 id
-        match o1 with
-        | core.option.Option.None => ok (cont (stack1, visits1, found))
-        | core.option.Option.Some expr =>
-          let (ek, b) ←
-            match expr.kind with
-            | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Column _ =>
-              ok (expr.kind, true)
-            | sail_plan_core.graph.expression.ExpressionKind.OuterReference _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Case _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.InList _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Like _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.GetStructField _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.ExtractValue _ _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.UpdateFields _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Window _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Lambda _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.LambdaVariable _ _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.GroupingSet _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.ScalarSubquery _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Exists _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.InSubquery _ _ _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Wildcard _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.TableArgument _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.ArgumentSlot _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.MultiAlias _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.SubqueryRef _ _ _
-              _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedRegex _
-              _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.Placeholder _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue
-              =>
-              ok
-                (sail_plan_core.graph.expression.ExpressionKind.DefaultColumnValue,
-                false)
-            | sail_plan_core.graph.expression.ExpressionKind.IdentifierClause _
-              =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.UnresolvedTemporal
-              _ _ =>
-              ok (expr.kind, false)
-            | sail_plan_core.graph.expression.ExpressionKind.SortOrder _ =>
-              ok (expr.kind, false)
-          if b
-          then ok (cont (stack1, visits1, true))
-          else
-            let stack2 ←
-              sail_plan_core.graph.expression.Expression.push_children
-                { expr with kind := ek } stack1
-            ok (cont (stack2, visits1, found))
-    else ok (done found)
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_contains_inner_col]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5224:4-5240:5 -/
-@[rust_loop]
-def logical.rewrite_subqueries.expr_contains_inner_col_loop
-  (graph1 : sail_plan_core.graph.PlanGraph)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId)
-  (max_visits : Std.Usize) (visits : Std.Usize) (found : Bool) :
-  RustM Bool
-  := do
-  loop
-    (fun (stack1, visits1, found1) =>
-      logical.rewrite_subqueries.expr_contains_inner_col_loop.body graph1
-      max_visits stack1 visits1 found1)
-    (stack, visits, found)
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionVisitor for sail_plan_optimizer::logical::rewrite_subqueries::ContainsInnerColVisitor}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5225:0-5238:1 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+  : sail_plan_core.rewrite.expression.ExpressionVisitor
+  logical.rewrite_subqueries.ContainsInnerColVisitor := {
+  visit :=
+    logical.rewrite_subqueries.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor.visit
+}
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_contains_inner_col]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5219:0-5242:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5240:0-5244:1 -/
 def logical.rewrite_subqueries.expr_contains_inner_col
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId) :
   RustM Bool
   := do
-  let y ←
-    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
-      sail_plan_core.graph.id.ExpressionId 1#usize))
-  let ret ← alloc.slice.Slice.into_vec y
-  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph1
-  let i ← core.slice.Slice.len s
-  let max_visits ← i + 1#usize
-  logical.rewrite_subqueries.expr_contains_inner_col_loop graph1 ret max_visits
-    0#usize false
+  let (_, visitor) ←
+    sail_plan_core.rewrite.expression.walk_expression_unique
+      logical.rewrite_subqueries.ContainsInnerColVisitor.Insts.Sail_plan_coreRewriteExpressionExpressionVisitor
+      graph1 root { found := false }
+  ok visitor.found
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_pred_has_only_outer_only_corr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5250:4-5256:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5252:4-5258:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -30074,7 +34050,7 @@ def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_pred_has_only_outer_only_corr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5250:4-5256:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5252:4-5258:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -30089,7 +34065,7 @@ def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr_loop
     (ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::filter_pred_has_only_outer_only_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5244:0-5258:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5246:0-5260:1 -/
 def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (pred : sail_plan_core.graph.id.ExpressionId) :
@@ -30103,7 +34079,7 @@ def logical.rewrite_subqueries.filter_pred_has_only_outer_only_corr
   | core.result.Result.Err _ => ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::relation_has_only_outer_only_corr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5260:0-5278:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5262:0-5280:1 -/
 def logical.rewrite_subqueries.relation_has_only_outer_only_corr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (rel : sail_plan_core.graph.relation.Relation) :
@@ -30162,77 +34138,57 @@ def logical.rewrite_subqueries.relation_has_only_outer_only_corr
   | sail_plan_core.graph.relation.RelationKind.Hint _ => ok true
   | sail_plan_core.graph.relation.RelationKind.SurfaceOp _ => ok true
 
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::subquery_has_only_outer_only_corr_filters]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5285:4-5300:5 -/
-@[rust_loop_body]
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::OnlyOuterOnlyCorrVisitor}::visit]:
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5287:4-5298:5
+    Visibility: public -/
 def
-  logical.rewrite_subqueries.subquery_has_only_outer_only_corr_filters_loop.body
-  (graph1 : sail_plan_core.graph.PlanGraph) (max_visits : Std.Usize)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (visits : Std.Usize) (ok1 : Bool) :
-  RustM (ControlFlow ((alloc.vec.Vec sail_plan_core.graph.id.RelationId) ×
-    Std.Usize × Bool) Bool)
-  := do
-  if ok1
-  then
-    if visits < max_visits
-    then
-      let visits1 ← visits + 1#usize
-      let (o, stack1) ← alloc.vec.Vec.pop stack
-      match o with
-      | core.option.Option.None => ok (cont (stack1, max_visits, ok1))
-      | core.option.Option.Some rel_id =>
-        let o1 ← sail_plan_core.graph.access.PlanGraph.relation graph1 rel_id
-        match o1 with
-        | core.option.Option.None => ok (cont (stack1, visits1, ok1))
-        | core.option.Option.Some rel =>
-          let b ←
-            logical.rewrite_subqueries.relation_has_only_outer_only_corr graph1
-              rel
-          let ok2 ← if b
-                      then ok ok1
-                      else ok false
-          let stack2 ←
-            sail_plan_core.graph.relation.RelationKind.push_inputs rel.kind
-              stack1
-          ok (cont (stack2, visits1, ok2))
-    else ok (done ok1)
-  else ok (done ok1)
-
-/-- [sail_plan_optimizer::logical::rewrite_subqueries::subquery_has_only_outer_only_corr_filters]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5285:4-5300:5 -/
-@[rust_loop]
-def logical.rewrite_subqueries.subquery_has_only_outer_only_corr_filters_loop
+  logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
+  (self : logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor)
   (graph1 : sail_plan_core.graph.PlanGraph)
-  (stack : alloc.vec.Vec sail_plan_core.graph.id.RelationId)
-  (max_visits : Std.Usize) (visits : Std.Usize) (ok1 : Bool) :
-  RustM Bool
+  (_id : sail_plan_core.graph.id.RelationId)
+  (rel : sail_plan_core.graph.relation.Relation) :
+  RustM ((core.result.Result sail_plan_core.rewrite.expression.WalkControl
+    sail_plan_core.error.PlanError) ×
+    logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor)
   := do
-  loop
-    (fun (stack1, visits1, ok2) =>
-      logical.rewrite_subqueries.subquery_has_only_outer_only_corr_filters_loop.body
-      graph1 max_visits stack1 visits1 ok2)
-    (stack, visits, ok1)
+  let b ←
+    logical.rewrite_subqueries.relation_has_only_outer_only_corr graph1 rel
+  if b
+  then
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Continue, self)
+  else
+    ok (core.result.Result.Ok
+      sail_plan_core.rewrite.expression.WalkControl.Stop,
+      { all_outer_only := false })
+
+/-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::relation::RelationVisitor for sail_plan_optimizer::logical::rewrite_subqueries::OnlyOuterOnlyCorrVisitor}]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5286:0-5299:1 -/
+@[reducible]
+def
+  logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
+  : sail_plan_core.rewrite.relation.RelationVisitor
+  logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor := {
+  visit :=
+    logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor.visit
+}
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::subquery_has_only_outer_only_corr_filters]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5280:0-5302:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5301:0-5307:1 -/
 def logical.rewrite_subqueries.subquery_has_only_outer_only_corr_filters
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.RelationId) :
   RustM Bool
   := do
-  let y ←
-    lift (Std.Array.to_slice (Array.make 1#usize [ root ] : Array
-      sail_plan_core.graph.id.RelationId 1#usize))
-  let ret ← alloc.slice.Slice.into_vec y
-  let s ← sail_plan_core.graph.access.PlanGraph.relations graph1
-  let i ← core.slice.Slice.len s
-  let max_visits ← i + 1#usize
-  logical.rewrite_subqueries.subquery_has_only_outer_only_corr_filters_loop
-    graph1 ret max_visits 0#usize true
+  let s ← core.array.Array.as_slice (Array.make 1#usize [ root ])
+  let (_, visitor) ←
+    sail_plan_core.rewrite.relation.walk_relations_unique
+      logical.rewrite_subqueries.OnlyOuterOnlyCorrVisitor.Insts.Sail_plan_coreRewriteRelationRelationVisitor
+      graph1 s { all_outer_only := true }
+  ok visitor.all_outer_only
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_expr_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5551:0-5663:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5556:0-5668:1 -/
 def logical.rewrite_subqueries.step_expr_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a_id : sail_plan_core.graph.id.ExpressionId)
@@ -30462,7 +34418,7 @@ def logical.rewrite_subqueries.step_expr_equiv
           ok (false, stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_join_cond_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5416:12-5426:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5421:12-5431:13 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_join_cond_pairs_loop.body
   (v : alloc.vec.Vec sail_plan_core.graph.relation.join.JoinKeyPair)
@@ -30505,7 +34461,7 @@ def logical.rewrite_subqueries.push_join_cond_pairs_loop.body
   else ok (done (stack, ok1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_join_cond_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5416:12-5426:13 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5421:12-5431:13 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_join_cond_pairs_loop
   (stack : alloc.vec.Vec logical.rewrite_subqueries.EquivTask)
@@ -30521,7 +34477,7 @@ def logical.rewrite_subqueries.push_join_cond_pairs_loop
     (stack, ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_join_cond_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5404:0-5441:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5409:0-5446:1 -/
 def logical.rewrite_subqueries.push_join_cond_pairs
   (a : sail_plan_core.graph.deferred.Deferred
   sail_plan_core.graph.relation.join.JoinCondition
@@ -30567,7 +34523,7 @@ def logical.rewrite_subqueries.push_join_cond_pairs
           else ok (false, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pair]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5376:0-5387:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5381:0-5392:1 -/
 def logical.rewrite_subqueries.push_select_item_pair
   (a : sail_plan_core.graph.expression.SelectItem)
   (b : sail_plan_core.graph.expression.SelectItem)
@@ -30590,7 +34546,7 @@ def logical.rewrite_subqueries.push_select_item_pair
   | sail_plan_core.graph.expression.SelectItem.Regex _ _ => ok (false, stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5395:4-5400:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5400:4-5405:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_select_item_pairs_loop.body
   (a : Slice sail_plan_core.graph.expression.SelectItem)
@@ -30619,7 +34575,7 @@ def logical.rewrite_subqueries.push_select_item_pairs_loop.body
   else ok (done (ok1, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5395:4-5400:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5400:4-5405:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_select_item_pairs_loop
   (a : Slice sail_plan_core.graph.expression.SelectItem)
@@ -30635,7 +34591,7 @@ def logical.rewrite_subqueries.push_select_item_pairs_loop
     (stack, ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_select_item_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5389:0-5402:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5394:0-5407:1 -/
 def logical.rewrite_subqueries.push_select_item_pairs
   (a : Slice sail_plan_core.graph.expression.SelectItem)
   (b : Slice sail_plan_core.graph.expression.SelectItem)
@@ -30651,7 +34607,7 @@ def logical.rewrite_subqueries.push_select_item_pairs
       0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_expr_slice_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5350:4-5353:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5355:4-5358:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_expr_slice_pairs_loop.body
   (a : Slice sail_plan_core.graph.id.ExpressionId)
@@ -30674,7 +34630,7 @@ def logical.rewrite_subqueries.push_expr_slice_pairs_loop.body
   else ok (done stack)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_expr_slice_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5350:4-5353:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5355:4-5358:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_expr_slice_pairs_loop
   (a : Slice sail_plan_core.graph.id.ExpressionId)
@@ -30690,7 +34646,7 @@ def logical.rewrite_subqueries.push_expr_slice_pairs_loop
     (stack, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_expr_slice_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5340:0-5355:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5345:0-5360:1 -/
 def logical.rewrite_subqueries.push_expr_slice_pairs
   (a : Slice sail_plan_core.graph.id.ExpressionId)
   (b : Slice sail_plan_core.graph.id.ExpressionId) (inside_subquery : Bool)
@@ -30708,7 +34664,7 @@ def logical.rewrite_subqueries.push_expr_slice_pairs
     ok (true, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_values_row_pairs]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5367:4-5372:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5372:4-5377:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.push_values_row_pairs_loop.body
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -30739,7 +34695,7 @@ def logical.rewrite_subqueries.push_values_row_pairs_loop.body
   else ok (done (ok1, stack))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_values_row_pairs]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5367:4-5372:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5372:4-5377:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.push_values_row_pairs_loop
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -30755,7 +34711,7 @@ def logical.rewrite_subqueries.push_values_row_pairs_loop
     (stack, ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::push_values_row_pairs]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5357:0-5374:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5362:0-5379:1 -/
 def logical.rewrite_subqueries.push_values_row_pairs
   (a : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
   (b : Slice (alloc.vec.Vec sail_plan_core.graph.id.ExpressionId))
@@ -30771,7 +34727,7 @@ def logical.rewrite_subqueries.push_values_row_pairs
       0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::step_rel_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5443:0-5549:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5448:0-5554:1 -/
 def logical.rewrite_subqueries.step_rel_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a : sail_plan_core.graph.id.RelationId)
@@ -31011,7 +34967,7 @@ def logical.rewrite_subqueries.step_rel_equiv
             ok (true, stack1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::exprs_membership_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5669:4-5686:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5674:4-5691:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.exprs_membership_equiv_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -31048,7 +35004,7 @@ def logical.rewrite_subqueries.exprs_membership_equiv_loop.body
   else ok (done (stack, ok1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::exprs_membership_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5669:4-5686:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5674:4-5691:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.exprs_membership_equiv_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -31063,7 +35019,7 @@ def logical.rewrite_subqueries.exprs_membership_equiv_loop
     (stack, steps, ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::exprs_membership_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5665:0-5688:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5670:0-5693:1 -/
 def logical.rewrite_subqueries.exprs_membership_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (a_id : sail_plan_core.graph.id.ExpressionId)
@@ -31084,7 +35040,7 @@ def logical.rewrite_subqueries.exprs_membership_equiv
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expr_is_non_volatile]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5325:0-5333:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5330:0-5338:1 -/
 def logical.rewrite_subqueries.expr_is_non_volatile
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -31099,7 +35055,7 @@ def logical.rewrite_subqueries.expr_is_non_volatile
     | sail_plan_core.graph.deferred.Deferred.Ready p => ok (¬ p.volatile)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::all_case_branches_equiv]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5715:4-5721:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5720:4-5726:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.all_case_branches_equiv_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -31135,7 +35091,7 @@ def logical.rewrite_subqueries.all_case_branches_equiv_loop.body
   else ok (done ok1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::all_case_branches_equiv]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5715:4-5721:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5720:4-5726:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.all_case_branches_equiv_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -31152,7 +35108,7 @@ def logical.rewrite_subqueries.all_case_branches_equiv_loop
     (ok1, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::all_case_branches_equiv]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5705:0-5723:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5710:0-5728:1 -/
 def logical.rewrite_subqueries.all_case_branches_equiv
   (graph1 : sail_plan_core.graph.PlanGraph)
   (branches : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -31169,7 +35125,7 @@ def logical.rewrite_subqueries.all_case_branches_equiv
   else ok false
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_expr_boolean]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5071:0-5076:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5073:0-5078:1 -/
 def logical.rewrite_subqueries.is_expr_boolean
   (graph1 : sail_plan_core.graph.PlanGraph)
   (expr_id : sail_plan_core.graph.id.ExpressionId) :
@@ -31183,7 +35139,7 @@ def logical.rewrite_subqueries.is_expr_boolean
     logical.rewrite_subqueries.is_boolean_data_type graph1 field.data_type
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_case_in_expr]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5737:4-5755:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5742:4-5760:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.simplify_case_in_expr_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -31238,7 +35194,7 @@ def logical.rewrite_subqueries.simplify_case_in_expr_loop.body
   else ok (done (branches, fallback))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_case_in_expr]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5737:4-5755:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5742:4-5760:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.simplify_case_in_expr_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -31259,7 +35215,7 @@ def logical.rewrite_subqueries.simplify_case_in_expr_loop
     (branches, fallback, i, stopped)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_case_in_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5725:0-5776:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5730:0-5781:1 -/
 def logical.rewrite_subqueries.simplify_case_in_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -31336,7 +35292,7 @@ def logical.rewrite_subqueries.simplify_case_in_expr
         }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_if_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5203:0-5217:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5205:0-5219:1 -/
 def logical.rewrite_subqueries.is_if_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_ref : sail_plan_core.graph.deferred.Deferred
@@ -31361,7 +35317,7 @@ def logical.rewrite_subqueries.is_if_function_call
         core.str.Str.eq_ignore_ascii_case «name» (toStr "if")
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::is_coalesce_function_call]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5187:0-5201:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5189:0-5203:1 -/
 def logical.rewrite_subqueries.is_coalesce_function_call
   (graph1 : sail_plan_core.graph.PlanGraph)
   (fn_ref : sail_plan_core.graph.deferred.Deferred
@@ -31386,7 +35342,7 @@ def logical.rewrite_subqueries.is_coalesce_function_call
         core.str.Str.eq_ignore_ascii_case «name» (toStr "coalesce")
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_in_function_call_arm]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5880:0-5925:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5885:0-5930:1 -/
 def logical.rewrite_subqueries.simplify_in_function_call_arm
   (graph1 : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
@@ -31630,7 +35586,7 @@ def logical.rewrite_subqueries.simplify_in_function_call_arm
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery_case]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6051:4-6054:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6056:4-6059:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop.body
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -31650,7 +35606,7 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop.body
   else ok (done roots)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery_case]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6051:4-6054:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6056:4-6059:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -31666,7 +35622,7 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery_case_loop
     (roots, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::expressions_contain_in_subquery_case]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6044:0-6059:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6049:0-6064:1 -/
 def logical.rewrite_subqueries.expressions_contain_in_subquery_case
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -31689,7 +35645,7 @@ def logical.rewrite_subqueries.expressions_contain_in_subquery_case
   logical.rewrite_subqueries.expressions_contain_in_subquery graph1 s
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_case_when_then]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5789:4-5797:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5794:4-5802:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.map_case_when_then_loop.body
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -31741,7 +35697,7 @@ def logical.rewrite_subqueries.map_case_when_then_loop.body
   else ok (done (core.result.Result.Ok out))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_case_when_then]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5789:4-5797:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5794:4-5802:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.map_case_when_then_loop
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
@@ -31760,7 +35716,7 @@ def logical.rewrite_subqueries.map_case_when_then_loop
     (out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::map_case_when_then]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5782:0-5797:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5787:0-5802:1 -/
 def logical.rewrite_subqueries.map_case_when_then
   (when_then : Slice (sail_plan_core.graph.id.ExpressionId ×
   sail_plan_core.graph.id.ExpressionId))
@@ -31778,7 +35734,7 @@ def logical.rewrite_subqueries.map_case_when_then
     out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_in_case_arm]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5842:0-5878:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5847:0-5883:1 -/
 def logical.rewrite_subqueries.simplify_in_case_arm
   (graph1 : sail_plan_core.graph.PlanGraph)
   (case : sail_plan_core.graph.expression.CaseExpression)
@@ -31862,7 +35818,7 @@ def logical.rewrite_subqueries.simplify_in_case_arm
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::SimplifyInPredicateRewriter}::rewrite]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5928:4-6041:5
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5933:4-6046:5
     Visibility: public -/
 def
   logical.rewrite_subqueries.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite
@@ -32592,7 +36548,7 @@ def
       ok (r, self, graph2)
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_optimizer::logical::rewrite_subqueries::SimplifyInPredicateRewriter}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5927:0-6042:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 5932:0-6047:1 -/
 @[reducible]
 def
   logical.rewrite_subqueries.SimplifyInPredicateRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
@@ -32603,7 +36559,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::simplify_in_predicate_expr]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6084:0-6092:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 6089:0-6097:1 -/
 def logical.rewrite_subqueries.simplify_in_predicate_expr
   (graph1 : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
@@ -32619,7 +36575,7 @@ def logical.rewrite_subqueries.simplify_in_predicate_expr
   ok (r, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_single_one_row_select_item]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4767:0-4814:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4769:0-4816:1 -/
 def logical.rewrite_subqueries.convert_single_one_row_select_item
   (graph1 : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
@@ -32754,7 +36710,7 @@ def logical.rewrite_subqueries.convert_single_one_row_select_item
     ok (core.result.Result.Ok si, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_one_row_select_items]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4753:4-4765:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4755:4-4767:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.convert_one_row_select_items_loop.body
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -32793,7 +36749,7 @@ def logical.rewrite_subqueries.convert_one_row_select_items_loop.body
   else ok (done (core.result.Result.Ok out, graph1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_one_row_select_items]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4753:4-4765:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4755:4-4767:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.convert_one_row_select_items_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -32815,7 +36771,7 @@ def logical.rewrite_subqueries.convert_one_row_select_items_loop
     (graph1, out, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::convert_one_row_select_items]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4744:0-4765:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4746:0-4767:1 -/
 def logical.rewrite_subqueries.convert_one_row_select_items
   (graph1 : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
@@ -32834,7 +36790,7 @@ def logical.rewrite_subqueries.convert_one_row_select_items
     left_schema nullable_wrap_pred origin out 0#usize
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_inner]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4937:4-4939:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4939:4-4941:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -32854,7 +36810,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop.body
     ok (cont (iter1, proj_items1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_inner]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4937:4-4939:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4939:4-4941:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -32869,7 +36825,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_inner_loop
     (iter, proj_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_inner]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4918:0-4962:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4920:0-4964:1 -/
 def logical.rewrite_subqueries.lower_one_row_lateral_inner
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -32974,7 +36930,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_inner
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4897:4-4899:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4899:4-4901:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0.body
   (iter : alloc.vec.into_iter.IntoIter
@@ -32994,7 +36950,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0.body
     ok (cont (iter1, proj_items1))
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4897:4-4899:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4899:4-4901:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0
   (iter : alloc.vec.into_iter.IntoIter
@@ -33009,7 +36965,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop0
     (iter, proj_items)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop body 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4901:4-4906:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4903:4-4908:5 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1.body
   (right_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -33035,7 +36991,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1.body
   else ok (done out_attrs)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]: loop 1:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4901:4-4906:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4903:4-4908:5 -/
 @[rust_loop]
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1
   (right_schema : sail_plan_core.graph.data_type.RelationSchema)
@@ -33050,7 +37006,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer_loop1
     (out_attrs, i)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::lower_one_row_lateral_left_outer]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4877:0-4916:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4879:0-4918:1 -/
 def logical.rewrite_subqueries.lower_one_row_lateral_left_outer
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -33127,7 +37083,7 @@ def logical.rewrite_subqueries.lower_one_row_lateral_left_outer
     ok (r1, graph2)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::try_lower_one_row_lateral_join]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4817:0-4875:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 4819:0-4877:1 -/
 def logical.rewrite_subqueries.try_lower_one_row_lateral_join
   (graph1 : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.RelationId)
@@ -33415,7 +37371,7 @@ def logical.rewrite_subqueries.try_lower_one_row_lateral_join
   else ok (core.result.Result.Ok core.option.Option.None, graph1)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::sort_orders_contain_subquery]: loop body 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3500:4-3507:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3502:4-3509:1 -/
 @[rust_loop_body]
 def logical.rewrite_subqueries.sort_orders_contain_subquery_loop.body
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -33436,7 +37392,7 @@ def logical.rewrite_subqueries.sort_orders_contain_subquery_loop.body
   else ok (done false)
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::sort_orders_contain_subquery]: loop 0:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3500:4-3507:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3502:4-3509:1 -/
 @[rust_loop]
 def logical.rewrite_subqueries.sort_orders_contain_subquery_loop
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -33451,7 +37407,7 @@ def logical.rewrite_subqueries.sort_orders_contain_subquery_loop
     i
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::sort_orders_contain_subquery]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3498:0-3507:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 3500:0-3509:1 -/
 @[reducible]
 def logical.rewrite_subqueries.sort_orders_contain_subquery
   (graph1 : sail_plan_core.graph.PlanGraph)
@@ -34936,7 +38892,7 @@ def
 }
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::InScalarClass}::clone]:
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2038:9-2038:14
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2040:9-2040:14
     Visibility: public -/
 def logical.rewrite_subqueries.InScalarClass.Insts.CoreCloneClone.clone
   (self : logical.rewrite_subqueries.InScalarClass) :
@@ -34945,7 +38901,7 @@ def logical.rewrite_subqueries.InScalarClass.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_optimizer::logical::rewrite_subqueries::{impl core::clone::Clone for sail_plan_optimizer::logical::rewrite_subqueries::InScalarClass}]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2038:9-2038:14 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2040:9-2040:14 -/
 @[reducible]
 impl_def logical.rewrite_subqueries.InScalarClass.Insts.CoreCloneClone :
   core.clone.Clone logical.rewrite_subqueries.InScalarClass := {

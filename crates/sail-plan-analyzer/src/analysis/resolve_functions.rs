@@ -12,6 +12,7 @@ use sail_plan_core::graph::{
     FunctionPrimitiveKey, FunctionSyntax, Metadata, Origin, PlanGraph, PlanRoot, SiteId, SymbolId,
     SymbolTable, TypedValue, ValueStore,
 };
+use sail_plan_core::rewrite::{ExpressionVisitor, WalkControl, walk_expressions_unique};
 use sail_plan_macro::rule;
 
 use crate::analysis::source::{
@@ -301,22 +302,19 @@ fn any_subquery_expression_blocked(
     any_expr_stack_subquery_blocked(graph, stack, rel_has_pending, rel_blocked)
 }
 
-fn any_expr_stack_subquery_blocked(
-    graph: &PlanGraph,
-    mut stack: Vec<ExpressionId>,
-    rel_has_pending: &[bool],
-    rel_blocked: &[bool],
-) -> bool {
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
+struct SubqueryBlockedVisitor<'a> {
+    rel_has_pending: &'a [bool],
+    rel_blocked: &'a [bool],
+    blocked: bool,
+}
+
+impl ExpressionVisitor for SubqueryBlockedVisitor<'_> {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<WalkControl> {
         let sub_opt = match &expr.kind {
             ExpressionKind::ScalarSubquery { subquery } => Some(*subquery),
             ExpressionKind::Exists { subquery, .. } => Some(*subquery),
@@ -325,40 +323,62 @@ fn any_expr_stack_subquery_blocked(
         };
         if let Some(sub) = sub_opt {
             let sub_idx = sub.0 as usize;
-            if sub_idx < rel_has_pending.len() && (rel_has_pending[sub_idx] || rel_blocked[sub_idx])
+            if sub_idx < self.rel_has_pending.len()
+                && (self.rel_has_pending[sub_idx] || self.rel_blocked[sub_idx])
             {
-                return true;
+                self.blocked = true;
+                return Ok(WalkControl::Stop);
             }
         }
-        expr.push_children(&mut stack);
+        Ok(WalkControl::Continue)
     }
-    false
+}
+
+fn any_expr_stack_subquery_blocked(
+    graph: &PlanGraph,
+    roots: Vec<ExpressionId>,
+    rel_has_pending: &[bool],
+    rel_blocked: &[bool],
+) -> bool {
+    let mut visitor = SubqueryBlockedVisitor {
+        rel_has_pending,
+        rel_blocked,
+        blocked: false,
+    };
+    let _ = walk_expressions_unique(graph, roots.as_slice(), &mut visitor);
+    visitor.blocked
+}
+
+struct HasPendingFunctionVisitor {
+    found: bool,
+}
+
+impl ExpressionVisitor for HasPendingFunctionVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<WalkControl> {
+        if let ExpressionKind::FunctionCall(call) = &expr.kind
+            && call.function.is_pending()
+        {
+            self.found = true;
+            return Ok(WalkControl::Stop);
+        }
+        Ok(WalkControl::Continue)
+    }
 }
 
 fn relation_has_pending_function(
     graph: &PlanGraph,
     kind: &sail_plan_core::graph::RelationKind,
 ) -> bool {
-    let mut stack = Vec::new();
-    kind.push_root_expressions(&mut stack);
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
-        if let ExpressionKind::FunctionCall(call) = &expr.kind
-            && call.function.is_pending()
-        {
-            return true;
-        }
-        expr.push_children(&mut stack);
-    }
-    false
+    let mut roots = Vec::new();
+    kind.push_root_expressions(&mut roots);
+    let mut visitor = HasPendingFunctionVisitor { found: false };
+    let _ = walk_expressions_unique(graph, roots.as_slice(), &mut visitor);
+    visitor.found
 }
 
 fn collect_relation_pending_functions(
@@ -388,19 +408,10 @@ fn collect_expr_stack_pending_functions(
             continue;
         };
         if let Some(item) = pending_function_from_expression(graph, id, expr) {
-            push_unique_pending_function(pending, item);
+            pending.push(item);
         }
         expr.push_children(&mut stack);
     }
-}
-
-fn push_unique_pending_function(pending: &mut Vec<PendingFunctionItem>, item: PendingFunctionItem) {
-    for existing in pending.iter() {
-        if existing.expression == item.expression {
-            return;
-        }
-    }
-    pending.push(item);
 }
 
 fn pending_function_from_expression(

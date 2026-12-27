@@ -2720,31 +2720,24 @@ impl DesugarPlanRelationRewriter {
         let expr = match fill_val {
             Some(val_expr) => {
                 let val_desugared = self.desugar_expression(graph, val_expr, input_scope)?;
-                let site = graph.allocate_site_id()?;
-                graph.add_expression(Expression::new(
-                    ExpressionKind::FunctionCall(FunctionCall {
-                        site,
-                        function: Deferred::Pending(FunctionSyntax::simple(
-                            vec![coalesce_sym],
-                            false,
-                        )),
-                        arguments: vec![
-                            CallArgument {
-                                name: None,
-                                expression: col_expr,
-                            },
-                            CallArgument {
-                                name: None,
-                                expression: val_desugared,
-                            },
-                        ],
-                        is_distinct: false,
-                        ignore_nulls: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    }),
+                graph.build_system_call(
+                    coalesce_sym,
+                    vec![
+                        CallArgument {
+                            name: None,
+                            expression: col_expr,
+                        },
+                        CallArgument {
+                            name: None,
+                            expression: val_desugared,
+                        },
+                    ],
+                    false,
+                    None,
+                    None,
+                    Vec::new(),
                     origin,
-                ))?
+                )?
             }
             None => col_expr,
         };
@@ -3041,19 +3034,7 @@ impl DesugarPlanRelationRewriter {
             &mut stack_args,
         )?;
         let stack_sym = graph.intern_symbol("stack")?;
-        let site = graph.allocate_site_id()?;
-        graph.add_expression(Expression::new(
-            ExpressionKind::FunctionCall(FunctionCall {
-                site,
-                function: Deferred::Pending(FunctionSyntax::simple(vec![stack_sym], false)),
-                arguments: stack_args,
-                is_distinct: false,
-                ignore_nulls: None,
-                filter: None,
-                order_by: Vec::new(),
-            }),
-            origin,
-        ))
+        graph.build_system_call(stack_sym, stack_args, false, None, None, Vec::new(), origin)
     }
 
     fn append_unpivot_stack_args(
@@ -4858,24 +4839,18 @@ fn apply_pivot_filter_to_agg(
         }
         ExpressionKind::Literal(_) => {
             let first_sym = graph.intern_symbol("first")?;
-            let site = graph.allocate_site_id()?;
-            let mut syntax = FunctionSyntax::simple(vec![first_sym], false);
-            syntax.filter = Some(cond);
-            graph.add_expression(Expression::new(
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site,
-                    function: Deferred::Pending(syntax),
-                    arguments: vec![CallArgument {
-                        name: None,
-                        expression: agg_expr,
-                    }],
-                    is_distinct: false,
-                    ignore_nulls: None,
-                    filter: Some(cond),
-                    order_by: Vec::new(),
-                }),
+            graph.build_system_call(
+                first_sym,
+                vec![CallArgument {
+                    name: None,
+                    expression: agg_expr,
+                }],
+                false,
+                None,
+                Some(cond),
+                Vec::new(),
                 origin,
-            ))
+            )
         }
         _ => Ok(agg_expr),
     }
@@ -5229,35 +5204,28 @@ fn build_pivot_row_present_expr(
         origin,
     ))?;
     let count_sym = graph.intern_symbol("count")?;
-    let site = graph.allocate_site_id()?;
-    let mut syntax = FunctionSyntax::simple(vec![count_sym], false);
-    syntax.is_internal = Some(true);
-    syntax.filter = Some(cond);
-    syntax.capabilities = Deferred::Ready(FunctionInvocationCapabilities {
-        is_scalar: false,
-        is_aggregate: true,
-        is_window: true,
-        aggregate_as_window: true,
-        is_generator: false,
-        is_outer_generator: false,
-        generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
-        is_volatile: false,
-    });
-    let count_call = graph.add_expression(Expression::new(
-        ExpressionKind::FunctionCall(FunctionCall {
-            site,
-            function: Deferred::Pending(syntax),
-            arguments: vec![CallArgument {
-                name: None,
-                expression: one_expr,
-            }],
-            is_distinct: false,
-            ignore_nulls: None,
-            filter: Some(cond),
-            order_by: Vec::new(),
-        }),
+    let count_call = graph.build_system_call_with_capabilities(
+        count_sym,
+        vec![CallArgument {
+            name: None,
+            expression: one_expr,
+        }],
+        false,
+        None,
+        Some(cond),
+        Vec::new(),
+        FunctionInvocationCapabilities {
+            is_scalar: false,
+            is_aggregate: true,
+            is_window: true,
+            aggregate_as_window: true,
+            is_generator: false,
+            is_outer_generator: false,
+            generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+            is_volatile: false,
+        },
         origin,
-    ))?;
+    )?;
     graph.add_expression(Expression::new(
         ExpressionKind::Binary {
             operator: BinaryOperator::GreaterThan,
@@ -5446,36 +5414,28 @@ fn inject_pivot_filter_expr(
 ) -> PlanResult<ExpressionId> {
     if is_literal_expr(graph, agg_expr) {
         let first_sym = graph.intern_symbol("first")?;
-        let site = graph.allocate_site_id()?;
-        let mut syntax = FunctionSyntax::simple(vec![first_sym], false);
-        syntax.is_internal = Some(true);
-        syntax.filter = Some(cond);
-        syntax.ignore_nulls = if force_ignore_nulls { Some(true) } else { None };
-        syntax.capabilities = Deferred::Ready(FunctionInvocationCapabilities {
-            is_scalar: false,
-            is_aggregate: true,
-            is_window: true,
-            aggregate_as_window: true,
-            is_generator: false,
-            is_outer_generator: false,
-            generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
-            is_volatile: false,
-        });
-        return graph.add_expression(Expression::new(
-            ExpressionKind::FunctionCall(FunctionCall {
-                site,
-                function: Deferred::Pending(syntax),
-                arguments: vec![CallArgument {
-                    name: None,
-                    expression: agg_expr,
-                }],
-                is_distinct: false,
-                ignore_nulls: if force_ignore_nulls { Some(true) } else { None },
-                filter: Some(cond),
-                order_by: Vec::new(),
-            }),
+        return graph.build_system_call_with_capabilities(
+            first_sym,
+            vec![CallArgument {
+                name: None,
+                expression: agg_expr,
+            }],
+            false,
+            if force_ignore_nulls { Some(true) } else { None },
+            Some(cond),
+            Vec::new(),
+            FunctionInvocationCapabilities {
+                is_scalar: false,
+                is_aggregate: true,
+                is_window: true,
+                aggregate_as_window: true,
+                is_generator: false,
+                is_outer_generator: false,
+                generator_shape: sail_plan_core::graph::GeneratorOutputShape::None,
+                is_volatile: false,
+            },
             origin,
-        ));
+        );
     }
     let mut rewriter = PivotFilterRewriter {
         cond,
@@ -5840,24 +5800,29 @@ fn extract_item_multi_alias(graph: &PlanGraph, item: &SelectItem) -> Option<Vec<
     }
 }
 
-fn expression_contains_generator(graph: &PlanGraph, root: ExpressionId) -> bool {
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
+struct ContainsGeneratorVisitor {
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for ContainsGeneratorVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        id: ExpressionId,
+        _expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
         if is_generator_call(graph, id) {
-            return true;
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
         }
-        expr.push_children(&mut stack);
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    false
+}
+
+fn expression_contains_generator(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut visitor = ContainsGeneratorVisitor { found: false };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    visitor.found
 }
 
 #[expect(clippy::single_char_add_str)]
@@ -6494,6 +6459,31 @@ fn classify_select_item_window_dep(
     (has_win, *alias)
 }
 
+struct ReferencesAnySymbolVisitor<'a> {
+    targets: &'a [SymbolId],
+    case_sensitive: bool,
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for ReferencesAnySymbolVisitor<'_> {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        if let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind
+            && u.qualifier.is_empty()
+            && u.resolved_index.is_none()
+            && symbol_in_slice(graph, self.targets, u.name, self.case_sensitive)
+        {
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
+        }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
+    }
+}
+
 fn expression_references_any_symbol(
     graph: &PlanGraph,
     root: ExpressionId,
@@ -6503,27 +6493,13 @@ fn expression_references_any_symbol(
     if targets.is_empty() {
         return false;
     }
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
-        if let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind
-            && u.qualifier.is_empty()
-            && u.resolved_index.is_none()
-            && symbol_in_slice(graph, targets, u.name, case_sensitive)
-        {
-            return true;
-        }
-        expr.push_children(&mut stack);
-    }
-    false
+    let mut visitor = ReferencesAnySymbolVisitor {
+        targets,
+        case_sensitive,
+        found: false,
+    };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    visitor.found
 }
 
 fn symbol_in_slice(
@@ -6584,23 +6560,29 @@ fn is_zero_arg_input_file_call(graph: &PlanGraph, expr_id: ExpressionId) -> bool
         || name.eq_ignore_ascii_case("input_file_block_length")
 }
 
-fn expression_contains_input_file_call(graph: &PlanGraph, root: ExpressionId) -> bool {
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
+struct ContainsInputFileVisitor {
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for ContainsInputFileVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        id: ExpressionId,
+        _expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
         if is_zero_arg_input_file_call(graph, id) {
-            return true;
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
         }
-        if let Some(expr) = graph.expression(id) {
-            expr.push_children(&mut stack);
-        }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    false
+}
+
+fn expression_contains_input_file_call(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut visitor = ContainsInputFileVisitor { found: false };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    visitor.found
 }
 
 struct StageInputFileRewriter {
@@ -7061,24 +7043,29 @@ fn wrap_extract_value_symbol(
     ))
 }
 
-fn expression_contains_window(graph: &PlanGraph, root: ExpressionId) -> bool {
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
+struct ContainsWindowVisitor {
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for ContainsWindowVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
         if matches!(expr.kind, ExpressionKind::Window(_)) {
-            return true;
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
         }
-        expr.push_children(&mut stack);
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    false
+}
+
+fn expression_contains_window(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut visitor = ContainsWindowVisitor { found: false };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    visitor.found
 }
 
 struct ExtractWindowRewriter {
@@ -7742,25 +7729,28 @@ fn collect_non_aggregate_grouping_exprs(
     out
 }
 
-fn collect_window_function_ids(graph: &PlanGraph, root: ExpressionId) -> Vec<ExpressionId> {
-    let mut result = Vec::new();
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return result;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
+struct CollectWindowFunctionIdsVisitor {
+    result: Vec<ExpressionId>,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for CollectWindowFunctionIdsVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
         if let ExpressionKind::Window(win) = &expr.kind {
-            result.push(win.function);
+            self.result.push(win.function);
         }
-        expr.push_children(&mut stack);
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    result
+}
+
+fn collect_window_function_ids(graph: &PlanGraph, root: ExpressionId) -> Vec<ExpressionId> {
+    let mut visitor = CollectWindowFunctionIdsVisitor { result: Vec::new() };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    visitor.result
 }
 
 fn contains_expression_id(ids: &[ExpressionId], target: ExpressionId) -> bool {
@@ -7774,25 +7764,34 @@ fn contains_expression_id(ids: &[ExpressionId], target: ExpressionId) -> bool {
     false
 }
 
+struct ContainsAggregateVisitor<'a> {
+    window_fns: &'a [ExpressionId],
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for ContainsAggregateVisitor<'_> {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        id: ExpressionId,
+        _expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        if !contains_expression_id(self.window_fns, id) && is_aggregate_call(graph, id) {
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
+        }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
+    }
+}
+
 fn expression_contains_aggregate(graph: &PlanGraph, root: ExpressionId) -> bool {
     let window_fns = collect_window_function_ids(graph, root);
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            return false;
-        }
-        visits += 1;
-        let Some(expr) = graph.expression(id) else {
-            continue;
-        };
-        if !contains_expression_id(window_fns.as_slice(), id) && is_aggregate_call(graph, id) {
-            return true;
-        }
-        expr.push_children(&mut stack);
-    }
-    false
+    let mut visitor = ContainsAggregateVisitor {
+        window_fns: window_fns.as_slice(),
+        found: false,
+    };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    visitor.found
 }
 
 fn intern_agg_column_name(graph: &mut PlanGraph, index: usize) -> PlanResult<SymbolId> {
@@ -7980,28 +7979,24 @@ fn desugar_stat_binary_agg(
     let left = make_unresolved_col(graph, left_column, origin)?;
     let right = make_unresolved_col(graph, right_column, origin)?;
     let fn_sym = graph.intern_symbol(fn_name)?;
-    let site = graph.allocate_site_id()?;
-    let call = graph.add_expression(Expression::new(
-        ExpressionKind::FunctionCall(FunctionCall {
-            site,
-            function: Deferred::Pending(FunctionSyntax::simple(vec![fn_sym], false)),
-            arguments: vec![
-                CallArgument {
-                    name: None,
-                    expression: left,
-                },
-                CallArgument {
-                    name: None,
-                    expression: right,
-                },
-            ],
-            is_distinct: false,
-            ignore_nulls: None,
-            filter: None,
-            order_by: Vec::new(),
-        }),
+    let call = graph.build_system_call(
+        fn_sym,
+        vec![
+            CallArgument {
+                name: None,
+                expression: left,
+            },
+            CallArgument {
+                name: None,
+                expression: right,
+            },
+        ],
+        false,
+        None,
+        None,
+        Vec::new(),
         origin,
-    ))?;
+    )?;
     let agg = graph.add_relation_detached(Relation::new(
         RelationKind::Aggregate(Aggregate {
             input: mapped_input,
@@ -9325,37 +9320,41 @@ fn unwrap_extract_path_chain(
     None
 }
 
+struct CollectExtractFieldPathsVisitor {
+    out: Vec<(UnresolvedColumn, Vec<SymbolId>)>,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for CollectExtractFieldPathsVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        match &expr.kind {
+            ExpressionKind::ExtractValue { .. } => {
+                if let Some((u, path)) = unwrap_extract_path_chain(graph, id) {
+                    self.out.push((u, path));
+                    Ok(sail_plan_core::rewrite::WalkControl::SkipChildren)
+                } else {
+                    Ok(sail_plan_core::rewrite::WalkControl::Continue)
+                }
+            }
+            ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {
+                Ok(sail_plan_core::rewrite::WalkControl::SkipChildren)
+            }
+            _ => Ok(sail_plan_core::rewrite::WalkControl::Continue),
+        }
+    }
+}
+
 fn collect_extract_field_paths(
     graph: &PlanGraph,
     roots: &[ExpressionId],
 ) -> Vec<(UnresolvedColumn, Vec<SymbolId>)> {
-    let mut out = Vec::new();
-    let mut stack = roots.to_vec();
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            break;
-        }
-        visits += 1;
-        if let Some(expr) = graph.expression(id) {
-            match &expr.kind {
-                ExpressionKind::ExtractValue { .. } => {
-                    if let Some((u, path)) = unwrap_extract_path_chain(graph, id) {
-                        out.push((u, path));
-                    } else {
-                        expr.push_children(&mut stack);
-                    }
-                }
-                ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {}
-                ExpressionKind::InSubquery { expression, .. } => {
-                    stack.push(*expression);
-                }
-                _ => expr.push_children(&mut stack),
-            }
-        }
-    }
-    out
+    let mut visitor = CollectExtractFieldPathsVisitor { out: Vec::new() };
+    let _ = sail_plan_core::rewrite::walk_expressions_unique(graph, roots, &mut visitor);
+    visitor.out
 }
 
 fn has_extract_path_for_column(
@@ -9394,46 +9393,48 @@ fn extract_qualified_root_and_field(u: &UnresolvedColumn) -> Option<(UnresolvedC
     Some((root_col, field_sym))
 }
 
+struct CollectExtractFieldRefsVisitor {
+    out: Vec<(UnresolvedColumn, SymbolId)>,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for CollectExtractFieldRefsVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        match &expr.kind {
+            ExpressionKind::ExtractValue { child, extraction } => {
+                if let Some(field_sym) = extract_utf8_literal_symbol(graph, *extraction)
+                    && let Some(child_expr) = graph.expression(*child)
+                    && let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &child_expr.kind
+                {
+                    self.out.push((u.clone(), field_sym));
+                }
+                Ok(sail_plan_core::rewrite::WalkControl::Continue)
+            }
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                if let Some(pair) = extract_qualified_root_and_field(u) {
+                    self.out.push(pair);
+                }
+                Ok(sail_plan_core::rewrite::WalkControl::SkipChildren)
+            }
+            ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {
+                Ok(sail_plan_core::rewrite::WalkControl::SkipChildren)
+            }
+            _ => Ok(sail_plan_core::rewrite::WalkControl::Continue),
+        }
+    }
+}
+
 fn collect_extract_field_refs(
     graph: &PlanGraph,
     roots: &[ExpressionId],
 ) -> Vec<(UnresolvedColumn, SymbolId)> {
-    let mut out = Vec::new();
-    let mut stack = roots.to_vec();
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            break;
-        }
-        visits += 1;
-        if let Some(expr) = graph.expression(id) {
-            match &expr.kind {
-                ExpressionKind::ExtractValue { child, extraction } => {
-                    if let Some(field_sym) = extract_utf8_literal_symbol(graph, *extraction)
-                        && let Some(child_expr) = graph.expression(*child)
-                        && let ExpressionKind::Column(ColumnReference::Unresolved(u)) =
-                            &child_expr.kind
-                    {
-                        out.push((u.clone(), field_sym));
-                    }
-                    stack.push(*child);
-                    stack.push(*extraction);
-                }
-                ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
-                    if let Some(pair) = extract_qualified_root_and_field(u) {
-                        out.push(pair);
-                    }
-                }
-                ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {}
-                ExpressionKind::InSubquery { expression, .. } => {
-                    stack.push(*expression);
-                }
-                _ => expr.push_children(&mut stack),
-            }
-        }
-    }
-    out
+    let mut visitor = CollectExtractFieldRefsVisitor { out: Vec::new() };
+    let _ = sail_plan_core::rewrite::walk_expressions_unique(graph, roots, &mut visitor);
+    visitor.out
 }
 
 fn find_recovered_extract_column(
@@ -9602,33 +9603,37 @@ fn has_recovery(recoveries: &[RecoveredColumn], depth: usize, source_index: usiz
     false
 }
 
+struct CollectRawUnresolvedColumnsVisitor {
+    out: Vec<UnresolvedColumn>,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for CollectRawUnresolvedColumnsVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                self.out.push(u.clone());
+                Ok(sail_plan_core::rewrite::WalkControl::SkipChildren)
+            }
+            ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {
+                Ok(sail_plan_core::rewrite::WalkControl::SkipChildren)
+            }
+            _ => Ok(sail_plan_core::rewrite::WalkControl::Continue),
+        }
+    }
+}
+
 fn collect_raw_unresolved_columns(
     graph: &PlanGraph,
     roots: &[ExpressionId],
 ) -> Vec<UnresolvedColumn> {
-    let mut out = Vec::new();
-    let mut stack = roots.to_vec();
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while let Some(id) = stack.pop() {
-        if visits >= max_visits {
-            break;
-        }
-        visits += 1;
-        if let Some(expr) = graph.expression(id) {
-            match &expr.kind {
-                ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
-                    out.push(u.clone());
-                }
-                ExpressionKind::ScalarSubquery { .. } | ExpressionKind::Exists { .. } => {}
-                ExpressionKind::InSubquery { expression, .. } => {
-                    stack.push(*expression);
-                }
-                _ => expr.push_children(&mut stack),
-            }
-        }
-    }
-    out
+    let mut visitor = CollectRawUnresolvedColumnsVisitor { out: Vec::new() };
+    let _ = sail_plan_core::rewrite::walk_expressions_unique(graph, roots, &mut visitor);
+    visitor.out
 }
 
 fn unary_transparent_input(graph: &PlanGraph, rel_id: RelationId) -> Option<RelationId> {
@@ -10936,7 +10941,7 @@ fn expand_single_grouping_entry(
     opts: GroupingExpandOptions,
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
-    match grouping_set_clone(graph, g) {
+    match crate::analysis::helpers::grouping_set_clone(graph, g) {
         Some(GroupingSetExpr::Rollup(items)) => {
             let new_items = expand_grouping_atom_list(
                 graph,
@@ -11264,77 +11269,23 @@ fn intern_sort_grp_column_name(graph: &mut PlanGraph, index: usize) -> PlanResul
     graph.intern_symbol_owned(name)
 }
 
-fn grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
-    match graph.expression(id) {
-        Some(e) => match &e.kind {
-            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
-            _ => None,
-        },
-        None => None,
-    }
-}
-
 fn flatten_desugar_grouping(
     graph: &PlanGraph,
     grouping: &[ExpressionId],
     case_sensitive: bool,
 ) -> Vec<ExpressionId> {
-    let mut out: Vec<ExpressionId> = Vec::new();
+    let pairs = crate::analysis::helpers::flatten_grouping_expressions(
+        graph,
+        grouping,
+        sail_plan_core::graph::ExprComparePolicy::UnresolvedSyntax { case_sensitive },
+    );
+    let mut out = Vec::with_capacity(pairs.len());
     let mut i = 0usize;
-    while i < grouping.len() {
-        let g = grouping[i];
-        match grouping_set_clone(graph, g) {
-            Some(gs) => {
-                append_desugar_grouping_set_exprs(graph, &gs, case_sensitive, &mut out);
-            }
-            None => {
-                out.push(g);
-            }
-        }
+    while i < pairs.len() {
+        out.push(pairs[i].0);
         i += 1;
     }
     out
-}
-
-fn append_desugar_grouping_set_exprs(
-    graph: &PlanGraph,
-    gs: &GroupingSetExpr,
-    case_sensitive: bool,
-    out: &mut Vec<ExpressionId>,
-) {
-    match gs {
-        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
-            let mut j = 0usize;
-            while j < items.len() {
-                out.push(items[j]);
-                j += 1;
-            }
-        }
-        GroupingSetExpr::GroupingSets(sets) => {
-            let mut s = 0usize;
-            while s < sets.len() {
-                append_unique_desugar_exprs(graph, sets[s].as_slice(), case_sensitive, out);
-                s += 1;
-            }
-        }
-    }
-}
-
-fn append_unique_desugar_exprs(
-    graph: &PlanGraph,
-    set: &[ExpressionId],
-    case_sensitive: bool,
-    out: &mut Vec<ExpressionId>,
-) {
-    let mut j = 0usize;
-    while j < set.len() {
-        let candidate = set[j];
-        if find_matching_grouping_index(graph, out.as_slice(), candidate, case_sensitive).is_none()
-        {
-            out.push(candidate);
-        }
-        j += 1;
-    }
 }
 
 fn find_matching_grouping_index(
@@ -12962,28 +12913,24 @@ fn build_single_using_merged_key(
             let l_expr = make_indexed_unresolved_col(graph, left_col.name, l_idx, origin)?;
             let r_expr =
                 make_indexed_unresolved_col(graph, right_col.name, left_len + r_idx, origin)?;
-            let site = graph.allocate_site_id()?;
-            let coal = graph.add_expression(Expression::new(
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site,
-                    function: Deferred::Pending(FunctionSyntax::simple(vec![coalesce_sym], false)),
-                    arguments: vec![
-                        CallArgument {
-                            name: None,
-                            expression: l_expr,
-                        },
-                        CallArgument {
-                            name: None,
-                            expression: r_expr,
-                        },
-                    ],
-                    is_distinct: false,
-                    ignore_nulls: None,
-                    filter: None,
-                    order_by: Vec::new(),
-                }),
+            let coal = graph.build_system_call(
+                coalesce_sym,
+                vec![
+                    CallArgument {
+                        name: None,
+                        expression: l_expr,
+                    },
+                    CallArgument {
+                        name: None,
+                        expression: r_expr,
+                    },
+                ],
+                false,
+                None,
+                None,
+                Vec::new(),
                 origin,
-            ))?;
+            )?;
             let mut col = ScopedColumn::plain(name);
             col.data_type = left_col.data_type;
             Ok((

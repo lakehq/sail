@@ -60,8 +60,39 @@ structure analysis.type_check.TypeCheckRelationRewriter where
   known_lambda_params : alloc.vec.Vec (sail_plan_core.graph.id.LambdaId ×
     sail_plan_core.graph.data_type.Field)
 
+/-- [sail_plan_analyzer::analysis::type_check::FieldTemplate]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4292:0-4296:1 -/
+structure analysis.type_check.FieldTemplate where
+  «name» : sail_plan_core.graph.id.SymbolId
+  nullable : Bool
+  metadata : sail_plan_core.graph.metadata.Metadata
+
+/-- [sail_plan_analyzer::analysis::type_check::WidenTask]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4298:0-4318:1 -/
+@[discriminant isize]
+inductive analysis.type_check.WidenTask where
+| TypePair :
+  sail_plan_core.graph.id.DataTypeId →
+  sail_plan_core.graph.id.DataTypeId →
+  analysis.type_check.WidenTask
+| FinishList :
+  analysis.type_check.FieldTemplate →
+  analysis.type_check.WidenTask
+| FinishLargeList :
+  analysis.type_check.FieldTemplate →
+  analysis.type_check.WidenTask
+| FinishMap :
+  sail_plan_core.graph.id.SymbolId →
+  analysis.type_check.FieldTemplate →
+  analysis.type_check.FieldTemplate →
+  Bool →
+  analysis.type_check.WidenTask
+| FinishStruct :
+  alloc.vec.Vec analysis.type_check.FieldTemplate →
+  analysis.type_check.WidenTask
+
 /-- [sail_plan_analyzer::analysis::type_check::StringBinaryKind]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4835:0-4843:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 4533:0-4541:1 -/
 @[discriminant isize]
 inductive analysis.type_check.StringBinaryKind where
 | Utf8 : analysis.type_check.StringBinaryKind

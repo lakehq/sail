@@ -282,6 +282,23 @@ impl FunctionSyntax {
             capabilities: Deferred::pending(),
         }
     }
+
+    /// Constructs syntax for an internal system-generated built-in call that bypasses user
+    /// function shadowing.
+    pub fn system(name: SymbolId, is_distinct: bool) -> Self {
+        Self {
+            name: alloc::vec![name],
+            inline_id: None,
+            inline_is_aggregate: false,
+            is_distinct,
+            is_user_defined: false,
+            is_internal: Some(true),
+            ignore_nulls: None,
+            filter: None,
+            order_by: Vec::new(),
+            capabilities: Deferred::pending(),
+        }
+    }
 }
 
 /// Argument slot in a function call.

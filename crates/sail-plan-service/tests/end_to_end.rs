@@ -1782,3 +1782,279 @@ async fn test_single_operation_explain_metrics_codegen_and_steps()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn generated_coalesce_ignores_user_registration() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use sail_catalog::manager::CatalogManager;
+    use sail_common_datafusion::extension::SessionExtensionAccessor;
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct SentinelCoalesceUdf {
+        signature: Signature,
+    }
+
+    impl SentinelCoalesceUdf {
+        fn new() -> Self {
+            Self {
+                signature: Signature::any(2, Volatility::Immutable),
+            }
+        }
+    }
+
+    impl ScalarUDFImpl for SentinelCoalesceUdf {
+        fn name(&self) -> &str {
+            "coalesce"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(
+            &self,
+            _arg_types: &[arrow_schema::DataType],
+        ) -> datafusion_common::Result<arrow_schema::DataType> {
+            Ok(arrow_schema::DataType::Int32)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion::logical_expr::ScalarFunctionArgs,
+        ) -> datafusion_common::Result<ColumnarValue> {
+            let arr: ArrayRef = Arc::new(Int32Array::from(vec![999; args.number_rows]));
+            Ok(ColumnarValue::Array(arr))
+        }
+    }
+
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    let catalog = session.extension::<CatalogManager>()?;
+    catalog.register_function(ScalarUDF::from(SentinelCoalesceUdf::new()))?;
+
+    // 1. Control: a direct user call to `coalesce` must invoke the registered sentinel UDF.
+    let direct_plan = parse_sql("SELECT coalesce(1, 2) AS v")?;
+    let direct_batches = execute_plan(&session, &config, Arc::clone(&kernels), &direct_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let direct_vals: Vec<i32> = direct_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("int32")
+                .iter()
+                .map(|v| v.expect("non-null"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(direct_vals, vec![999]);
+
+    // 2. Full outer USING join generates internal `coalesce` and must return keys 1 and 2.
+    let join_plan = parse_sql(
+        "SELECT k FROM (VALUES (1) AS l(k)) FULL OUTER JOIN (VALUES (2) AS r(k)) USING (k) ORDER BY k",
+    )?;
+    let join_batches = execute_plan(&session, &config, Arc::clone(&kernels), &join_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let join_keys: Vec<i32> = join_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("int32")
+                .iter()
+                .map(|v| v.expect("non-null"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(join_keys, vec![1, 2]);
+
+    // 3. `FillNa` generates internal `coalesce` and must fill NULL with 7, not 999.
+    let input_query = spec::QueryPlan::new(spec::QueryNode::Values(vec![
+        vec![spec::Expr::Literal(spec::Literal::Int32 { value: Some(1) })],
+        vec![spec::Expr::Literal(spec::Literal::Int32 { value: None })],
+    ]));
+    let aliased_input = spec::QueryPlan::new(spec::QueryNode::ToDf {
+        input: Box::new(input_query),
+        column_names: vec![spec::Identifier::from("k")],
+    });
+    let fill_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::FillNa {
+        input: Box::new(aliased_input),
+        columns: vec![spec::Identifier::from("k")],
+        values: vec![spec::Expr::Literal(spec::Literal::Int32 { value: Some(7) })],
+    }));
+    let fill_batches = execute_plan(&session, &config, Arc::clone(&kernels), &fill_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let filled_vals: Vec<i32> = fill_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("int32")
+                .iter()
+                .map(|v| v.expect("non-null"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(filled_vals, vec![1, 7]);
+
+    // 4. Qualified built-in generator and `range` honor namespace policy, and unknown qualifiers fail.
+    let explode_plan = parse_sql("SELECT * FROM system.builtin.explode(array(10, 20))")?;
+    let explode_batches = execute_plan(&session, &config, Arc::clone(&kernels), &explode_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let exploded: Vec<i32> = explode_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("int32")
+                .iter()
+                .map(|v| v.expect("non-null"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(exploded, vec![10, 20]);
+
+    let unknown_qual = parse_sql("SELECT * FROM unknown_ns.explode(array(10, 20))")?;
+    assert!(
+        execute_plan(&session, &config, Arc::clone(&kernels), &unknown_qual)
+            .await
+            .is_err(),
+        "unknown qualifier must not resolve to built-in generator or bare session UDTF"
+    );
+
+    let range_plan = parse_sql("SELECT * FROM system.builtin.range(3)")?;
+    let range_batches = execute_plan(&session, &config, Arc::clone(&kernels), &range_plan)
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let ranged: Vec<i64> = range_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .expect("int64")
+                .iter()
+                .map(|v| v.expect("non-null"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(ranged, vec![0, 1, 2]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn deep_nested_container_type_widening_and_incompatibility()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sail_plan_service::compile::analyze_spec;
+    let session = create_test_context()?;
+    let config = ServicePlanConfig::default();
+    let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
+
+    // 5-level nested containers with distinct numeric leaves (INT vs BIGINT) inside CASE.
+    let five_level_sql = "SELECT CASE WHEN true THEN \
+        array(named_struct('a', map('k', array(named_struct('v', 1))))) \
+        ELSE \
+        array(named_struct('a', map('k', array(named_struct('v', 2L))))) \
+        END AS deep5";
+    let plan5 = parse_sql(five_level_sql)?;
+    let (analyzed5, _) = analyze_spec(&session, &config, Arc::clone(&kernels), &plan5).await?;
+    let graph5 = analyzed5.graph();
+    let sail_plan_core::graph::PlanRoot::Relation(root5) = graph5.root() else {
+        panic!("expected relation root");
+    };
+    let schema5 = graph5.relation_schema(root5).expect("ready schema");
+    let mut dt = graph5
+        .data_type(schema5.attributes[0].field.data_type)
+        .expect("list");
+    // Unwrap List -> Struct('a') -> Map -> List -> Struct('v') -> Int64.
+    let list1 = dt.as_list_item().expect("level 1 list");
+    dt = graph5.data_type(list1.data_type).expect("level 2 struct");
+    let struct1 = dt.as_struct_fields().expect("level 2 struct");
+    dt = graph5.data_type(struct1[0].data_type).expect("level 3 map");
+    let (_, _, map_val, _) = dt.as_map().expect("level 3 map");
+    dt = graph5.data_type(map_val.data_type).expect("level 4 list");
+    let list2 = dt.as_list_item().expect("level 4 list");
+    dt = graph5.data_type(list2.data_type).expect("level 5 struct");
+    let struct2 = dt.as_struct_fields().expect("level 5 struct");
+    assert_eq!(
+        graph5.data_type(struct2[0].data_type),
+        Some(&sail_plan_core::graph::DataType::Int64),
+        "leaf inside 5 nested containers must widen Int32 + Int64 to Int64"
+    );
+
+    // 8-level nested arrays with distinct leaf types (INT vs DOUBLE).
+    let eight_level_sql = "SELECT CASE WHEN true THEN \
+        array(array(array(array(array(array(array(array(1)))))))) \
+        ELSE \
+        array(array(array(array(array(array(array(array(1.5D)))))))) \
+        END AS deep8";
+    let plan8 = parse_sql(eight_level_sql)?;
+    let (analyzed8, _) = analyze_spec(&session, &config, Arc::clone(&kernels), &plan8).await?;
+    let graph8 = analyzed8.graph();
+    let sail_plan_core::graph::PlanRoot::Relation(root8) = graph8.root() else {
+        panic!("expected relation root");
+    };
+    let mut cur_dt_id = graph8.relation_schema(root8).expect("schema").attributes[0]
+        .field
+        .data_type;
+    for _ in 0..8 {
+        let item = graph8
+            .data_type(cur_dt_id)
+            .expect("dt")
+            .as_list_item()
+            .expect("list");
+        cur_dt_id = item.data_type;
+    }
+    assert_eq!(
+        graph8.data_type(cur_dt_id),
+        Some(&sail_plan_core::graph::DataType::Float64),
+        "leaf inside 8 nested lists must widen Int32 + Float64 to Float64"
+    );
+
+    // Mismatched struct widths must fail cleanly.
+    let mismatch_struct = parse_sql(
+        "SELECT CASE WHEN true THEN named_struct('a', 1) ELSE named_struct('a', 1, 'b', 2) END",
+    )?;
+    assert!(
+        analyze_spec(&session, &config, Arc::clone(&kernels), &mismatch_struct)
+            .await
+            .is_err(),
+        "mismatched struct widths must be rejected"
+    );
+
+    // Incompatible nested leaves (Struct vs List at depth 5) must fail cleanly.
+    let incompat = parse_sql(
+        "SELECT CASE WHEN true THEN \
+         array(array(array(array(named_struct('a', 1))))) \
+         ELSE \
+         array(array(array(array(array(1))))) \
+         END",
+    )?;
+    assert!(
+        analyze_spec(&session, &config, Arc::clone(&kernels), &incompat)
+            .await
+            .is_err(),
+        "incompatible nested container leaves must be rejected"
+    );
+
+    Ok(())
+}

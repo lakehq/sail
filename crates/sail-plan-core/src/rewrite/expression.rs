@@ -84,24 +84,107 @@ pub fn rewrite_expression<R: ExpressionRewriter>(
     require_mapped_expression(mapped.as_slice(), root, Origin::none())
 }
 
-/// Collects all `AttributeId` values referenced by an expression tree (iterative, bounded).
-pub fn collect_referenced_attributes(
+/// Control flow returned by graph visitors to continue, prune children, or stop early.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(lean), derive(Debug))]
+pub enum WalkControl {
+    /// Continue descending into the current node's children.
+    Continue,
+    /// Skip descending into the current node's children, but continue walking siblings.
+    SkipChildren,
+    /// Stop the walk immediately.
+    Stop,
+}
+
+/// Statically dispatched pre-order visitor over expression nodes.
+pub trait ExpressionVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        id: ExpressionId,
+        expression: &Expression,
+    ) -> PlanResult<WalkControl>;
+}
+
+/// Walks expressions starting from `roots` in depth-first pre-order, visiting each unique
+/// `ExpressionId` at most once. Distinguishes active ancestors (`state == 1`) from previously
+/// completed shared subtrees (`state == 2`) so diamond-shaped DAGs never hit a visit cap and
+/// genuine cycles report `PlanError::InvalidGraph`.
+///
+/// Returns `Ok(true)` if the visitor terminated early with `WalkControl::Stop`.
+pub fn walk_expressions_unique<V: ExpressionVisitor>(
     graph: &PlanGraph,
-    root: ExpressionId,
-) -> PlanResult<Vec<AttributeId>> {
-    let mut attributes = Vec::new();
-    let mut stack = Vec::new();
-    stack.push(root);
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0;
-    while let Some(expression_id) = stack.pop() {
-        if visits >= max_visits {
-            return Err(PlanError::ResourceLimit {
+    roots: &[ExpressionId],
+    visitor: &mut V,
+) -> PlanResult<bool> {
+    let count = graph.expressions().len();
+    let mut state = vec![0u8; count];
+    let mut stack: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut i = roots.len();
+    while i > 0 {
+        i -= 1;
+        stack.push((roots[i], false));
+    }
+    let mut children = Vec::new();
+    while let Some((expression_id, exiting)) = stack.pop() {
+        let index = expression_id.0 as usize;
+        if index >= state.len() {
+            return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
-        visits += 1;
+        if exiting {
+            state[index] = 2;
+            continue;
+        }
+        if state[index] == 2 {
+            continue;
+        }
         let expression = graph.require_expression(expression_id, Origin::none())?;
+        if state[index] == 1 {
+            return Err(PlanError::InvalidGraph {
+                origin: expression.origin,
+            });
+        }
+        state[index] = 1;
+        stack.push((expression_id, true));
+        match visitor.visit(graph, expression_id, expression)? {
+            WalkControl::Stop => return Ok(true),
+            WalkControl::SkipChildren => {}
+            WalkControl::Continue => {
+                children.clear();
+                expression.push_children(&mut children);
+                let mut c = children.len();
+                while c > 0 {
+                    c -= 1;
+                    stack.push((children[c], false));
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Convenience wrapper for walking a single root expression with `walk_expressions_unique`.
+pub fn walk_expression_unique<V: ExpressionVisitor>(
+    graph: &PlanGraph,
+    root: ExpressionId,
+    visitor: &mut V,
+) -> PlanResult<bool> {
+    walk_expressions_unique(graph, &[root], visitor)
+}
+
+struct CollectReferencedAttributesVisitor {
+    attributes: Vec<AttributeId>,
+}
+
+impl ExpressionVisitor for CollectReferencedAttributesVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expression: &Expression,
+    ) -> PlanResult<WalkControl> {
         match &expression.kind {
             ExpressionKind::Column(column) => match column {
                 ColumnReference::Resolved(attribute_id)
@@ -109,18 +192,28 @@ pub fn collect_referenced_attributes(
                     attribute: attribute_id,
                     ..
                 } => {
-                    push_unique_attribute(&mut attributes, *attribute_id);
+                    push_unique_attribute(&mut self.attributes, *attribute_id);
+                    Ok(WalkControl::SkipChildren)
                 }
-                ColumnReference::Unresolved(_) => {
-                    return Err(PlanError::UnresolvedColumn {
-                        origin: expression.origin,
-                    });
-                }
+                ColumnReference::Unresolved(_) => Err(PlanError::UnresolvedColumn {
+                    origin: expression.origin,
+                }),
             },
-            _ => expression.push_children(&mut stack),
+            _ => Ok(WalkControl::Continue),
         }
     }
-    Ok(attributes)
+}
+
+/// Collects all unique `AttributeId` values referenced by an expression DAG.
+pub fn collect_referenced_attributes(
+    graph: &PlanGraph,
+    root: ExpressionId,
+) -> PlanResult<Vec<AttributeId>> {
+    let mut visitor = CollectReferencedAttributesVisitor {
+        attributes: Vec::new(),
+    };
+    walk_expression_unique(graph, root, &mut visitor)?;
+    Ok(visitor.attributes)
 }
 
 /// Appends `id` to `attributes` if it is not already present.

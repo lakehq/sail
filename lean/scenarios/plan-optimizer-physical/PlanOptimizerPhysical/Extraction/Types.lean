@@ -40,6 +40,11 @@ structure physical.bind_columns.BindColumnsExpressionRewriter where
   right_schema : core.option.Option
     sail_plan_core.graph.data_type.RelationSchema
 
+/-- [sail_plan_optimizer::physical::bind_columns::VerifySourceBoundVisitor]
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 814:0-816:1 -/
+structure physical.bind_columns.VerifySourceBoundVisitor where
+  source_schema : sail_plan_core.graph.data_type.Schema
+
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter]
     Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 323:0-323:35 -/
 @[reducible]

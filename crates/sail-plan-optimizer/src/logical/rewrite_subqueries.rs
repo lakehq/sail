@@ -1377,37 +1377,39 @@ enum FoundCorrSite {
 
 type UnwrappedSubqueryFilter = (Vec<OuterFilterWrapper>, Option<FoundCorrSite>);
 
-fn relation_contains_outer_ref(graph: &PlanGraph, root: RelationId) -> bool {
-    let mut stack = vec![root];
-    let max_visits = graph.relations().len() + 1;
-    let mut visits = 0usize;
-    let mut found = false;
-    while !found && visits < max_visits {
-        visits += 1;
-        match stack.pop() {
-            Some(rel_id) => {
-                if let Some(rel) = graph.relation(rel_id) {
-                    if let RelationKind::Filter(filter) = &rel.kind
-                        && expression_has_outer_ref(graph, filter.predicate)
-                    {
-                        found = true;
-                    } else if let RelationKind::Join(join) = &rel.kind
-                        && let Deferred::Ready(cond) = &join.condition
-                        && let Some(f) = cond.filter
-                        && expression_has_outer_ref(graph, f)
-                    {
-                        found = true;
-                    } else {
-                        rel.kind.push_inputs(&mut stack);
-                    }
-                }
-            }
-            None => {
-                visits = max_visits;
-            }
+struct RelationContainsOuterRefVisitor {
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::RelationVisitor for RelationContainsOuterRefVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        _id: RelationId,
+        rel: &Relation,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        if let RelationKind::Filter(filter) = &rel.kind
+            && expression_has_outer_ref(graph, filter.predicate)
+        {
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
         }
+        if let RelationKind::Join(join) = &rel.kind
+            && let Deferred::Ready(cond) = &join.condition
+            && let Some(f) = cond.filter
+            && expression_has_outer_ref(graph, f)
+        {
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
+        }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    found
+}
+
+fn relation_contains_outer_ref(graph: &PlanGraph, root: RelationId) -> bool {
+    let mut visitor = RelationContainsOuterRefVisitor { found: false };
+    let _ = sail_plan_core::rewrite::walk_relations_unique(graph, &[root], &mut visitor);
+    visitor.found
 }
 
 enum JoinUnwrapDir {
@@ -5043,29 +5045,29 @@ fn try_lower_one_row_scalar_subquery(
     Ok(Some(converted_expr))
 }
 
-fn expressions_contain_in_subquery(graph: &PlanGraph, roots: &[ExpressionId]) -> bool {
-    let mut stack = roots.to_vec();
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    let mut found = false;
-    while !found && visits < max_visits {
-        visits += 1;
-        match stack.pop() {
-            Some(id) => {
-                if let Some(expr) = graph.expression(id) {
-                    if matches!(expr.kind, ExpressionKind::InSubquery { .. }) {
-                        found = true;
-                    } else {
-                        expr.push_children(&mut stack);
-                    }
-                }
-            }
-            None => {
-                visits = max_visits;
-            }
+struct ContainsInSubqueryVisitor {
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for ContainsInSubqueryVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        if matches!(expr.kind, ExpressionKind::InSubquery { .. }) {
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
         }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    found
+}
+
+fn expressions_contain_in_subquery(graph: &PlanGraph, roots: &[ExpressionId]) -> bool {
+    let mut visitor = ContainsInSubqueryVisitor { found: false };
+    let _ = sail_plan_core::rewrite::walk_expressions_unique(graph, roots, &mut visitor);
+    visitor.found
 }
 
 fn is_expr_boolean(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
@@ -5216,29 +5218,29 @@ fn is_if_function_call(
     }
 }
 
-fn expr_contains_inner_col(graph: &PlanGraph, root: ExpressionId) -> bool {
-    let mut stack = vec![root];
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    let mut found = false;
-    while !found && visits < max_visits {
-        visits += 1;
-        match stack.pop() {
-            Some(id) => {
-                if let Some(expr) = graph.expression(id) {
-                    if matches!(expr.kind, ExpressionKind::Column(_)) {
-                        found = true;
-                    } else {
-                        expr.push_children(&mut stack);
-                    }
-                }
-            }
-            None => {
-                visits = max_visits;
-            }
+struct ContainsInnerColVisitor {
+    found: bool,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for ContainsInnerColVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        if matches!(expr.kind, ExpressionKind::Column(_)) {
+            self.found = true;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
         }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    found
+}
+
+fn expr_contains_inner_col(graph: &PlanGraph, root: ExpressionId) -> bool {
+    let mut visitor = ContainsInnerColVisitor { found: false };
+    let _ = sail_plan_core::rewrite::walk_expression_unique(graph, root, &mut visitor);
+    visitor.found
 }
 
 fn filter_pred_has_only_outer_only_corr(graph: &PlanGraph, pred: ExpressionId) -> bool {
@@ -5277,28 +5279,31 @@ fn relation_has_only_outer_only_corr(graph: &PlanGraph, rel: &Relation) -> bool 
     }
 }
 
-fn subquery_has_only_outer_only_corr_filters(graph: &PlanGraph, root: RelationId) -> bool {
-    let mut stack = vec![root];
-    let max_visits = graph.relations().len() + 1;
-    let mut visits = 0usize;
-    let mut ok = true;
-    while ok && visits < max_visits {
-        visits += 1;
-        match stack.pop() {
-            Some(rel_id) => {
-                if let Some(rel) = graph.relation(rel_id) {
-                    if !relation_has_only_outer_only_corr(graph, rel) {
-                        ok = false;
-                    }
-                    rel.kind.push_inputs(&mut stack);
-                }
-            }
-            None => {
-                visits = max_visits;
-            }
+struct OnlyOuterOnlyCorrVisitor {
+    all_outer_only: bool,
+}
+
+impl sail_plan_core::rewrite::RelationVisitor for OnlyOuterOnlyCorrVisitor {
+    fn visit(
+        &mut self,
+        graph: &PlanGraph,
+        _id: RelationId,
+        rel: &Relation,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        if !relation_has_only_outer_only_corr(graph, rel) {
+            self.all_outer_only = false;
+            return Ok(sail_plan_core::rewrite::WalkControl::Stop);
         }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
     }
-    ok
+}
+
+fn subquery_has_only_outer_only_corr_filters(graph: &PlanGraph, root: RelationId) -> bool {
+    let mut visitor = OnlyOuterOnlyCorrVisitor {
+        all_outer_only: true,
+    };
+    let _ = sail_plan_core::rewrite::walk_relations_unique(graph, &[root], &mut visitor);
+    visitor.all_outer_only
 }
 
 fn strip_alias_expr(graph: &PlanGraph, mut expr_id: ExpressionId) -> ExpressionId {
@@ -6441,33 +6446,34 @@ fn collect_outer_ref_attributes(
     exprs: &[ExpressionId],
     left_schema: &RelationSchema,
 ) -> Vec<Attribute> {
-    let mut out: Vec<Attribute> = Vec::new();
-    let mut stack = exprs.to_vec();
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while visits < max_visits {
-        visits += 1;
-        match stack.pop() {
-            Some(id) => {
-                if let Some(expr) = graph.expression(id) {
-                    if let ExpressionKind::OuterReference { attribute } = expr.kind {
-                        let already = attrs_contain_id(out.as_slice(), attribute);
-                        if !already
-                            && let Some(attr) = left_schema.find_attribute(attribute).cloned()
-                        {
-                            out.push(attr);
-                        }
-                    } else {
-                        expr.push_children(&mut stack);
-                    }
+    struct CollectOuterAttrsVisitor<'a> {
+        left_schema: &'a RelationSchema,
+        out: Vec<Attribute>,
+    }
+    impl sail_plan_core::rewrite::ExpressionVisitor for CollectOuterAttrsVisitor<'_> {
+        fn visit(
+            &mut self,
+            _graph: &PlanGraph,
+            _id: ExpressionId,
+            expr: &Expression,
+        ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+            if let ExpressionKind::OuterReference { attribute } = expr.kind {
+                let already = attrs_contain_id(self.out.as_slice(), attribute);
+                if !already && let Some(attr) = self.left_schema.find_attribute(attribute).cloned()
+                {
+                    self.out.push(attr);
                 }
+                return Ok(sail_plan_core::rewrite::WalkControl::SkipChildren);
             }
-            None => {
-                visits = max_visits;
-            }
+            Ok(sail_plan_core::rewrite::WalkControl::Continue)
         }
     }
-    out
+    let mut visitor = CollectOuterAttrsVisitor {
+        left_schema,
+        out: Vec::new(),
+    };
+    let _ = sail_plan_core::rewrite::walk_expressions_unique(graph, exprs, &mut visitor);
+    visitor.out
 }
 
 fn attrs_contain_id(attrs: &[Attribute], target: AttributeId) -> bool {

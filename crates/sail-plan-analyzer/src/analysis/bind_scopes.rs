@@ -6,14 +6,14 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CallArgument, CommandId, CommandKind, Deferred, DmlCommand, Expression, ExpressionId,
-    ExpressionKind, Filter, FunctionCall, FunctionSyntax, Generate, Hint, Join, JoinCondition,
-    JoinCriteriaSyntax, JoinKeyPair, LateralJoin, Limit, MonotonicId, Origin, PivotSyntax,
-    PivotValueSyntax, PlanGraph, PlanIdScope, PlanRoot, Project, Relation, RelationExtension,
-    RelationId, RelationKind, Repartition, RepartitionKind, Sample, Scan, SchemaPivot,
-    SeededRandom, SelectItem, SetOperation, SnapshotSelector, Sort, SortOrderExpr, SourceSyntax,
-    SparkPartitionId, SubqueryAlias, SubqueryRefKind, SurfaceRelationOp, SymbolId, Tail,
-    UnpivotSyntax, UnpivotValueSyntax, Values, WildcardOptions, WildcardReplaceColumn,
-    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
+    ExpressionKind, Filter, Generate, Hint, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair,
+    LateralJoin, Limit, MonotonicId, Origin, PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope,
+    PlanRoot, Project, Relation, RelationExtension, RelationId, RelationKind, Repartition,
+    RepartitionKind, Sample, Scan, SchemaPivot, SeededRandom, SelectItem, SetOperation,
+    SnapshotSelector, Sort, SortOrderExpr, SourceSyntax, SparkPartitionId, SubqueryAlias,
+    SubqueryRefKind, SurfaceRelationOp, SymbolId, Tail, UnpivotSyntax, UnpivotValueSyntax, Values,
+    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
+    WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{ExpressionRewriter, require_mapped_expression, rewrite_expression};
 use sail_plan_macro::rule;
@@ -669,37 +669,43 @@ fn schedule_general_relation(
     }
 }
 
+struct CollectSubqueryRelationsVisitor {
+    subqueries: Vec<RelationId>,
+}
+
+impl sail_plan_core::rewrite::ExpressionVisitor for CollectSubqueryRelationsVisitor {
+    fn visit(
+        &mut self,
+        _graph: &PlanGraph,
+        _id: ExpressionId,
+        expr: &Expression,
+    ) -> PlanResult<sail_plan_core::rewrite::WalkControl> {
+        match expr.kind {
+            ExpressionKind::ScalarSubquery { subquery }
+            | ExpressionKind::Exists { subquery, .. }
+            | ExpressionKind::InSubquery { subquery, .. } => {
+                push_unique_rel(&mut self.subqueries, subquery);
+            }
+            ExpressionKind::TableArgument { relation: sub } => {
+                push_unique_rel(&mut self.subqueries, sub);
+            }
+            _ => {}
+        }
+        Ok(sail_plan_core::rewrite::WalkControl::Continue)
+    }
+}
+
 fn collect_subquery_relations_for_relation(
     graph: &PlanGraph,
     relation: &Relation,
 ) -> Vec<RelationId> {
     let mut exprs = Vec::new();
     relation.kind.push_root_expressions(&mut exprs);
-    let mut subqueries = Vec::new();
-    let mut stack = exprs;
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits = 0usize;
-    while let Some(expr_id) = stack.pop() {
-        if visits >= max_visits {
-            break;
-        }
-        visits += 1;
-        if let Some(expr) = graph.expression(expr_id) {
-            match expr.kind {
-                ExpressionKind::ScalarSubquery { subquery }
-                | ExpressionKind::Exists { subquery, .. }
-                | ExpressionKind::InSubquery { subquery, .. } => {
-                    push_unique_rel(&mut subqueries, subquery);
-                }
-                ExpressionKind::TableArgument { relation: sub } => {
-                    push_unique_rel(&mut subqueries, sub);
-                }
-                _ => {}
-            }
-            expr.push_children(&mut stack);
-        }
-    }
-    subqueries
+    let mut visitor = CollectSubqueryRelationsVisitor {
+        subqueries: Vec::new(),
+    };
+    let _ = sail_plan_core::rewrite::walk_expressions_unique(graph, exprs.as_slice(), &mut visitor);
+    visitor.subqueries
 }
 
 fn push_unique_rel(list: &mut Vec<RelationId>, id: RelationId) {
@@ -1735,23 +1741,16 @@ impl ExpressionRewriter for BindScopesExpressionRewriter<'_> {
                             values[0]
                         } else {
                             let struct_sym = graph.intern_symbol("struct")?;
-                            let site = graph.allocate_site_id()?;
                             let args = wrap_unnamed_args(values.as_slice());
-                            graph.add_expression(Expression::new(
-                                ExpressionKind::FunctionCall(FunctionCall {
-                                    site,
-                                    function: Deferred::Pending(FunctionSyntax::simple(
-                                        vec![struct_sym],
-                                        false,
-                                    )),
-                                    arguments: args,
-                                    is_distinct: false,
-                                    ignore_nulls: None,
-                                    filter: None,
-                                    order_by: Vec::new(),
-                                }),
+                            graph.build_system_call(
+                                struct_sym,
+                                args,
+                                false,
+                                None,
+                                None,
+                                Vec::new(),
                                 origin,
-                            ))?
+                            )?
                         };
                         graph.add_expression(Expression::new(
                             ExpressionKind::InSubquery {
