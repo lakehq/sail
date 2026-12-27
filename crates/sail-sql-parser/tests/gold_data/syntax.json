@@ -2546,6 +2546,9 @@
                       },
                       {
                         "nonTerminal": "Option(Tuple(Operator(LeftParenthesis), IntegerLiteral, Operator(RightParenthesis)))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Without), Keyword(Time), Keyword(Zone)))"
                       }
                     ]
                   },
@@ -8615,6 +8618,14 @@
               }
             },
             {
+              "name": "Option(TimeZoneValue)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "TimeZoneValue"
+                }
+              }
+            },
+            {
               "name": "Option(TimezoneType)",
               "node": {
                 "optional": {
@@ -8851,6 +8862,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(With), Keyword(Snapshot), Keyword(Retention), ReferenceSnapshotRetention)"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(Without), Keyword(Time), Keyword(Zone)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Without), Keyword(Time), Keyword(Zone))"
                 }
               }
             },
@@ -11594,7 +11613,10 @@
                         "nonTerminal": "Tuple(Keyword(Set), Keyword(Time), Keyword(Zone))"
                       },
                       {
-                        "nonTerminal": "TimeZoneValue"
+                        "nonTerminal": "Option(TimeZoneValue)"
+                      },
+                      {
+                        "nonTerminal": "Option(ConfigValue)"
                       }
                     ]
                   },
@@ -12267,6 +12289,9 @@
                     "sequence": [
                       {
                         "nonTerminal": "StringLiteral"
+                      },
+                      {
+                        "nonTerminal": "Vector(StringLiteral)"
                       }
                     ]
                   },
@@ -13227,6 +13252,22 @@
                   },
                   {
                     "nonTerminal": "Keyword(Group)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Without), Keyword(Time), Keyword(Zone))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Without)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Time)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Zone)"
                   }
                 ]
               }

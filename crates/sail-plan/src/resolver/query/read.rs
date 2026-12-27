@@ -28,7 +28,6 @@ use sail_common_datafusion::lakerelation::{
     LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
     LakeRelationTimeTravel,
 };
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::rename::logical_plan::{
     rename_logical_plan, rename_logical_plan_reusing_projection, rename_logical_plan_with_qualifier,
 };
@@ -636,7 +635,7 @@ impl PlanResolver<'_> {
         let sources = match lake_relation {
             Some((relation_provider, relation)) => vec![
                 relation_provider
-                    .create_relation(&self.ctx.state(), info, relation)
+                    .create_relation(self.session_state()?.as_ref(), info, relation)
                     .await?,
             ],
             None => {
@@ -767,8 +766,8 @@ impl PlanResolver<'_> {
     }
 
     /// Evaluate a sample expression to get a float value.
-    /// Resolves the spec expression using an empty schema and uses [LiteralEvaluator]
-    /// to support constant expressions beyond just literals.
+    /// Resolves the spec expression using an empty schema and evaluates constant
+    /// expressions under the session timezone and UDF registry.
     async fn evaluate_sample_expr_to_f64(
         &self,
         expr: spec::Expr,
@@ -780,9 +779,8 @@ impl PlanResolver<'_> {
             Box::new(resolved),
             DataType::Float64,
         ));
-        let evaluator = LiteralEvaluator::new();
-        let scalar = evaluator
-            .evaluate(&cast_expr)
+        let scalar = self
+            .evaluate_constant_expr(cast_expr, &schema)
             .map_err(|e| PlanError::invalid(e.to_string()))?;
         match scalar {
             ScalarValue::Float64(Some(v)) => Ok(v),
@@ -914,7 +912,17 @@ impl PlanResolver<'_> {
                     .await
             } else {
                 let schema = Arc::new(DFSchema::empty());
-                let arguments = self.resolve_expressions(arguments, &schema, state).await?;
+                let raw_arguments = self.resolve_expressions(arguments, &schema, state).await?;
+                let options = self.query_config_options()?;
+                let mut arguments = Vec::with_capacity(raw_arguments.len());
+                for arg in raw_arguments {
+                    let folded = match Self::try_fold_constant_expr(&arg, &schema, &options, true)?
+                    {
+                        Some(scalar) => Expr::Literal(scalar, None),
+                        None => arg,
+                    };
+                    arguments.push(folded);
+                }
                 let table_function = match self.ctx.table_function(&canonical_function_name) {
                     Ok(f) => f,
                     _ => match get_built_in_table_function(&canonical_function_name) {
@@ -926,9 +934,9 @@ impl PlanResolver<'_> {
                         }
                     },
                 };
-                let session_state = self.ctx.state();
+                let session_state = self.session_state()?;
                 let table_provider = table_function.create_table_provider_with_args(
-                    TableFunctionArgs::new(&arguments, &session_state),
+                    TableFunctionArgs::new(&arguments, session_state.as_ref()),
                 )?;
                 self.resolve_table_provider_with_rename(
                     table_provider,
@@ -1108,7 +1116,7 @@ impl PlanResolver<'_> {
         };
         let source = registry
             .get_data_source(&origin.format)?
-            .create_source(&self.ctx.state(), info)
+            .create_source(self.session_state()?.as_ref(), info)
             .await?;
         if let Some(key) = source_key
             && is_reusable_source(&source)

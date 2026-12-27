@@ -2,11 +2,20 @@
 
 use std::sync::Arc;
 
+use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use datafusion::optimizer::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::push_down_filter::PushDownFilter as DataFusionPushDownFilter;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
-use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
+use datafusion::optimizer::{
+    Analyzer, AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule,
+};
+use datafusion_common::Result;
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::Transformed;
+use datafusion_expr::LogicalPlan;
 
 mod correlated_limit;
 mod deduplicate;
@@ -23,9 +32,10 @@ mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
 mod scalar_subquery_domain;
 mod scalar_subquery_keys;
-mod session_timestamp;
+mod short_circuit;
 mod simplify_expressions;
 mod subquery_aliases;
+mod temporal_range_window;
 pub mod type_coercion;
 
 pub use correlated_limit::exists_by_count;
@@ -41,6 +51,7 @@ use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
+pub use simplify_expressions::sync_explicit_cast_fields_in_expr;
 
 use crate::type_coercion::TypeCoercion;
 
@@ -65,6 +76,73 @@ pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     // Iterator UDFs need partition streams and must be extracted before scalar folding.
     rules.push(Arc::new(ExtractScalarIteratorUDF));
     rules
+}
+
+/// Runs view/out-of-band analysis rules (all [`default_analyzer_rules`] except
+/// `ExtractScalarIteratorUDF`, so full query analysis extracts iterator UDFs once),
+/// pinning temporal `RANGE` window frames to the view's creation timezone.
+pub fn analyze_view_plan(mut plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+    let skip = ExtractScalarIteratorUDF.name();
+    let pinned_tc = TypeCoercion::with_pin_timezone(true);
+    let tc_name = pinned_tc.name();
+    for rule in default_analyzer_rules() {
+        if rule.name() == skip {
+            continue;
+        }
+        if rule.name() == tc_name {
+            plan = pinned_tc.analyze(plan, config)?;
+        } else {
+            plan = rule.analyze(plan, config)?;
+        }
+    }
+    Ok(plan)
+}
+
+#[derive(Debug)]
+struct RuleWithCorrelationCasts(Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for RuleWithCorrelationCasts {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.0.apply_order()
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        self.0.rewrite(plan, config)?.transform_data(|plan| {
+            type_coercion::lower_post_decorrelation_casts(plan, &config.options())
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct ResolveLambdaVariablesWithShortCircuit(ResolveLambdaVariables);
+
+impl OptimizerRule for ResolveLambdaVariablesWithShortCircuit {
+    fn name(&self) -> &str {
+        OptimizerRule::name(&self.0)
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.0.apply_order()
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let ansi_mode =
+            sail_common_datafusion::session::time_zone::session_ansi_mode(&config.options());
+        short_circuit::lower_post_optimizer_value_short_circuits(plan, ansi_mode)?
+            .transform_data(|plan| self.0.rewrite(plan, config))
+    }
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
@@ -111,7 +189,23 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 scalar_subquery_domain::NormalizeScalarSubqueryDomain,
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
-            custom.push(rule);
+            custom.push(Arc::new(RuleWithCorrelationCasts(rule)));
+            continue;
+        }
+        if rule.name() == DecorrelateLateralJoin::new().name() {
+            custom.push(Arc::new(RuleWithCorrelationCasts(rule)));
+            continue;
+        }
+        if rule.name() == ExtractEquijoinPredicate::new().name() {
+            custom.push(Arc::new(
+                short_circuit::ExtractEquijoinPredicateWithShortCircuit::default(),
+            ));
+            continue;
+        }
+        if rule.name() == DataFusionPushDownFilter::new().name() {
+            custom.push(Arc::new(
+                short_circuit::PushDownFilterWithShortCircuit::default(),
+            ));
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {
@@ -135,7 +229,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // `ResolveLambdaVariables` must run after the built-in rules: constant
     // folding can change the type or nullability of higher-order function
     // arguments, and the lambda variable fields must be refreshed to match.
-    custom.push(Arc::new(ResolveLambdaVariables));
+    custom.push(Arc::new(ResolveLambdaVariablesWithShortCircuit::default()));
     custom
 }
 

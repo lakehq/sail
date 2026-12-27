@@ -333,6 +333,51 @@ Feature: Variant type functions (parse_json, is_variant_null, variant_get)
         | variant_to_json ignores options for Variant input     | '{"a":1}' | 'timestampFormat', 'yyyy-MM-dd' | {"a":1} |
         | variant_to_json ignores options with different format | '[1,2,3]' | 'pretty', 'true'                | [1,2,3] |
 
+    Scenario: to_json on VARIANT honors timeZone option override
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        WITH v AS (
+          SELECT to_variant_object(named_struct('ts', timestamp_micros(0))) AS val
+        )
+        SELECT
+          to_json(val) AS default_utc,
+          to_json(val, map('timeZone', 'America/Los_Angeles')) AS la_override,
+          to_json(val, map('timeZone', '+05:30:45')) AS submin_override,
+          to_json(CAST(NULL AS VARIANT), map('timeZone', 'Not/AZone')) AS null_lazy
+        FROM v
+        """
+      Then query result
+        | default_utc                        | la_override                        | submin_override                       | null_lazy |
+        | {"ts":"1970-01-01 00:00:00+00:00"} | {"ts":"1969-12-31 16:00:00-08:00"} | {"ts":"1970-01-01 05:30:45+05:30:45"} | NULL      |
+
+    @sail-only
+    Scenario: variant_to_json honors timeZone option override and skips invalid timeZone on NULL input
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        WITH v AS (
+          SELECT to_variant_object(named_struct('ts', timestamp_micros(0))) AS val
+        )
+        SELECT
+          variant_to_json(val) AS default_utc,
+          variant_to_json(val, map('timeZone', 'America/Los_Angeles')) AS la_override,
+          variant_to_json(val, map('timeZone', '+05:30:45')) AS submin_override,
+          variant_to_json(CAST(NULL AS VARIANT), map('timeZone', 'Not/AZone')) AS null_lazy
+        FROM v
+        """
+      Then query result
+        | default_utc                        | la_override                        | submin_override                       | null_lazy |
+        | {"ts":"1970-01-01 00:00:00+00:00"} | {"ts":"1969-12-31 16:00:00-08:00"} | {"ts":"1970-01-01 05:30:45+05:30:45"} | NULL      |
+
+    @sail-only
+    Scenario: variant_to_json rejects non-string options map
+      When query
+        """
+        SELECT variant_to_json(parse_json('{"a":1}'), map('timeZone', 1))
+        """
+      Then query error NON_STRING_TYPE
+
   Rule: Additional type extractions
 
     Scenario Outline: Additional type: <case>
@@ -598,3 +643,38 @@ Feature: Variant type functions (parse_json, is_variant_null, variant_get)
         | America/Los_Angeles | 1561939200120000 | 2019-06-30 17:00:00.12 | -07:00 |
         | UTC                 | 0                | 1970-01-01 00:00:00    | +00:00 |
         | +05:30              | 0                | 1970-01-01 05:30:00    | +05:30 |
+
+  Rule: Variant casts preserve declared TIME(p) precision
+
+    @spark-4.1
+    Scenario: CAST, TRY_CAST, and variant_get from VARIANT to TIME(p) preserve declared precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(7)') AS vg7,
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(8)') AS vg8,
+          try_variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(4)') AS vg4,
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(1)') AS vg1,
+          CAST(parse_json('"12:34:56.123456789"') AS TIME(3)) AS t3,
+          TRY_CAST(parse_json('"12:34:56.123456789"') AS TIME(6)) AS t6,
+          CAST(parse_json('"12:34:56.123456789"') AS TIME(9)) AS t9,
+          typeof(CAST(parse_json('"12:34:56.123456789"') AS TIME(3))) AS ty3,
+          typeof(CAST(named_struct('x', parse_json('"12:34:56.123456789"')) AS STRUCT<x: TIME(3)>)) AS st_ty3
+        """
+      Then query schema
+        """
+        root
+         |-- vg7: time(7) (nullable = true)
+         |-- vg8: time(8) (nullable = true)
+         |-- vg4: time(4) (nullable = true)
+         |-- vg1: time(1) (nullable = true)
+         |-- t3: time(3) (nullable = true)
+         |-- t6: time(6) (nullable = true)
+         |-- t9: time(9) (nullable = true)
+         |-- ty3: string (nullable = false)
+         |-- st_ty3: string (nullable = false)
+        """
+      And query result
+        | vg7              | vg8               | vg4           | vg1        | t3           | t6              | t9                 | ty3     | st_ty3            |
+        | 12:34:56.1234567 | 12:34:56.12345678 | 12:34:56.1234 | 12:34:56.1 | 12:34:56.123 | 12:34:56.123456 | 12:34:56.123456789 | time(3) | struct<x:time(3)> |

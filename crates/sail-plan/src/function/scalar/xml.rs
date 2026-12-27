@@ -44,21 +44,20 @@ fn from_xml(
         function_context,
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
-    let tz = function_context.plan_config.session_timezone.clone();
-    if arguments.len() >= 2 && !matches!(&arguments[1], expr::Expr::Literal(_, _)) {
-        let evaluator = LiteralEvaluator::new();
-        if let Ok(scalar) = evaluator.evaluate(&arguments[1]) {
-            let scalar = match scalar {
-                datafusion_common::ScalarValue::Utf8View(v)
-                | datafusion_common::ScalarValue::LargeUtf8(v) => {
-                    datafusion_common::ScalarValue::Utf8(v)
-                }
-                other => other,
-            };
-            arguments[1] = expr::Expr::Literal(scalar, None);
+    let config = &function_context.plan_config;
+    if let Some(schema_arg) = arguments.get_mut(1)
+        && !matches!(schema_arg, expr::Expr::Literal(_, _))
+    {
+        let evaluator = LiteralEvaluator::with_config_options(std::sync::Arc::clone(
+            function_context.session_context.copied_config().options(),
+        ));
+        if let Ok(scalar) = evaluator.evaluate(schema_arg) {
+            *schema_arg = expr::Expr::Literal(scalar, None);
         }
     }
-    let udf = ScalarUDF::from(FromXml::new(tz));
+    let udf = ScalarUDF::from(
+        FromXml::new(config.session_timezone.clone()).with_timestamp_ntz(config.is_timestamp_ntz()),
+    );
     Ok(udf.call(arguments))
 }
 
@@ -73,10 +72,7 @@ pub(super) fn list_built_in_xml_functions() -> Vec<(&'static str, ScalarFunction
                 let config = &input.function_context.plan_config;
                 let udf = ScalarUDF::from(SchemaOfXml::new(
                     config.case_sensitive,
-                    matches!(
-                        config.default_timestamp_type,
-                        crate::config::DefaultTimestampType::TimestampNtz
-                    ),
+                    config.is_timestamp_ntz(),
                 ));
                 Ok(udf.call(input.arguments))
             }),

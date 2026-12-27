@@ -53,7 +53,9 @@ impl LakeProcedureDataType {
             ),
             Self::StringArray => DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
             Self::Int64Array => DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
-            Self::TimestampMicros => DataType::Timestamp(TimeUnit::Microsecond, None),
+            Self::TimestampMicros => {
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
+            }
         }
     }
 

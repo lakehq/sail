@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::expr_fn::{character_length, concat, isnan, lpad, right, to_hex, trunc};
 use datafusion::functions::regex::expr_fn::regexp_replace;
@@ -19,29 +19,27 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common::spec::{self, SPARK_METADATA_JSON_KEY};
-use sail_common::utils::datetime::MICROS_PER_SECOND;
 use sail_common::utils::string::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 use sail_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
 use sail_common_datafusion::column_features::ColumnFeatures;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options, find_write_option,
 };
 use sail_common_datafusion::error::WriteValidationError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
+use sail_common_datafusion::metadata::{
+    cast_expr_to_field, cast_with_type_metadata, field_has_type_metadata,
+    fields_have_same_logical_type,
+};
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
-use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::to_string::ToUtf8;
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::timestamp::Timestamp;
-use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
-};
+use sail_function::scalar::conversion::spark_cast::SparkCast;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
@@ -49,11 +47,11 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
-use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::check_constraints::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, apply_delta_check_constraint_filter,
 };
+use sail_logical_plan::row_level::{StructFieldAlignment, align_row_level_value};
 
 use super::merge::merge_disambiguate_unqualified_plan_ids;
 use super::row_level::is_missing_lake_path_error;
@@ -398,12 +396,23 @@ impl PlanResolver<'_> {
                 let rename = &normalized != field.data_type();
                 let align = alignment == DeltaColumnAlignment::Assignment
                     && super::write::needs_delta_nested_cast(&normalized, target);
-                if rename {
-                    value = ScalarUDF::from(StructRename::new(normalized)).call(vec![value]);
-                }
+                let current_field = if rename {
+                    value =
+                        ScalarUDF::from(StructRename::new(normalized.clone())).call(vec![value]);
+                    field.as_ref().clone().with_data_type(normalized)
+                } else {
+                    field.as_ref().clone()
+                };
                 if align {
-                    // An explicit by-name cast fills missing nullable fields inside lists and maps.
-                    value = cast(value, target.data_type().clone());
+                    // Align by-name structs inside lists and maps explicitly so missing nullable
+                    // fields are filled with NULL rather than rejected by positional `SparkCast`.
+                    value = align_row_level_value(
+                        value,
+                        &current_field,
+                        target.as_ref(),
+                        false,
+                        StructFieldAlignment::Evolve,
+                    )?;
                 }
                 if rename || align || name != field.name() {
                     value = value.alias(name);
@@ -705,6 +714,24 @@ impl PlanResolver<'_> {
             && !has_column_expressions
             && !Self::plan_has_default_column_value(&input)?
         {
+            if merge_schema && self.config.store_assignment_policy != StoreAssignmentPolicy::Legacy
+            {
+                for field in input.schema().fields() {
+                    if let Some(target_col) = table_info
+                        .columns
+                        .iter()
+                        .find(|c| spark_case_insensitive_name_eq(&c.name, field.name()))
+                    {
+                        let target_field = target_col.field();
+                        super::merge::validate_temporal_store_assignment_narrowing(
+                            field.as_ref(),
+                            &target_field,
+                            &target_col.name,
+                            self.config.case_sensitive,
+                        )?;
+                    }
+                }
+            }
             return self
                 .apply_delta_check_constraints_with_table_columns(
                     input,
@@ -1565,19 +1592,24 @@ impl PlanResolver<'_> {
         from_field: &Field,
         to_field: &Field,
     ) -> PlanResult<Option<Expr>> {
-        let (from, to) = (from_field.data_type(), to_field.data_type());
+        let (from_outer, to_outer) = (from_field.data_type(), to_field.data_type());
+        let (from, to) = (
+            unwrap_dictionary_and_ree(from_outer),
+            unwrap_dictionary_and_ree(to_outer),
+        );
         let from_variant = is_variant_storage_field(from_field);
         let to_variant = is_variant_storage_field(to_field);
         if from_variant && to_variant {
             // Variant storage fields (`value`, `metadata`) must not be cast positionally.
             return Ok(None);
         }
-        if from.is_null() || (!from_variant && !to_variant && from == to) {
+        if from.is_null()
+            || (!from_variant && !to_variant && fields_have_same_logical_type(from_field, to_field))
+        {
             return Ok(None);
         }
         let policy = self.config.store_assignment_policy;
         let legacy = policy == StoreAssignmentPolicy::Legacy;
-        let zone = &self.config.session_timezone;
         let invalid = |kind: &str| {
             PlanError::analysis(format!(
                 "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to} for REPLACE USING or REPLACE ON"
@@ -1605,16 +1637,7 @@ impl PlanResolver<'_> {
                     "[CANNOT_UP_CAST_DATATYPE] Cannot up cast VARIANT to {to}"
                 )));
             }
-            let service = self.ctx.extension::<PlanService>()?;
-            let data_type_string = service.plan_formatter().data_type_to_simple_string(to)?;
-            let session_timezone = self.config.session_timezone_label();
-            return Ok(Some(
-                ScalarUDF::new_from_impl(VariantGet::new(legacy, session_timezone)).call(vec![
-                    value,
-                    lit("$"),
-                    lit(data_type_string),
-                ]),
-            ));
+            return Ok(Some(self.build_variant_get_cast(value, to_field, legacy)?));
         }
         let result = match (from, to) {
             (DataType::Struct(src), DataType::Struct(dst)) => {
@@ -1652,7 +1675,11 @@ impl PlanResolver<'_> {
                     let child = match self.replace_matching_cast(child.clone(), &child_source, t)? {
                         Some(converted) => {
                             changed = true;
-                            cast(converted, t.data_type().clone())
+                            if field_has_type_metadata(t) {
+                                cast_with_type_metadata(converted, t)
+                            } else {
+                                cast(converted, t.data_type().clone())
+                            }
                         }
                         None if is_variant_storage_field(s) && is_variant_storage_field(t) => {
                             if s.data_type() == t.data_type() {
@@ -1672,8 +1699,12 @@ impl PlanResolver<'_> {
                 }
                 let names = dst.iter().map(|f| f.name().clone()).collect();
                 let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(fields);
-                when(value.is_null(), lit(ScalarValue::try_new_null(to)?))
-                    .otherwise(cast(rebuilt, to.clone()))?
+                let rebuilt = if field_has_type_metadata(to_field) {
+                    cast_with_type_metadata(rebuilt, to_field)
+                } else {
+                    cast(rebuilt, to.clone())
+                };
+                when(value.is_null(), lit(ScalarValue::try_new_null(to)?)).otherwise(rebuilt)?
             }
             (
                 DataType::List(s) | DataType::LargeList(s),
@@ -1712,10 +1743,24 @@ impl PlanResolver<'_> {
                 ScalarUDF::from(MapFromEntries::new(last_win)).call(vec![converted])
             }
             _ if policy == StoreAssignmentPolicy::Strict
-                && !super::merge::strict_store_assignment_compatible(from, to) =>
+                && !super::merge::strict_store_assignment_compatible(from_field, to_field) =>
             {
                 return Err(PlanError::analysis(format!(
                     "[CANNOT_UP_CAST_DATATYPE] Cannot up cast {from} to {to}"
+                )));
+            }
+            _ if policy == StoreAssignmentPolicy::Ansi
+                && super::merge::validate_temporal_store_assignment_narrowing(
+                    from_field,
+                    to_field,
+                    to_field.name(),
+                    self.config.case_sensitive,
+                )
+                .is_err() =>
+            {
+                return Err(PlanError::analysis(format!(
+                    "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{}` \"{from}\" to \"{to}\".",
+                    to_field.name()
                 )));
             }
             // Arrow can wrap a scalar in a singleton list. Spark rejects that assignment.
@@ -1752,11 +1797,25 @@ impl PlanResolver<'_> {
                     cast(integer, to.clone())
                 }
             }
-            (DataType::Timestamp(_, Some(_)), DataType::Boolean) if legacy => {
-                cast(value, DataType::Int64).not_eq(lit(0_i64))
-            }
-            (DataType::Boolean, DataType::Timestamp(_, Some(_))) if legacy => {
-                cast(cast(value, DataType::Int64), to.clone())
+            (DataType::Timestamp(_, Some(_)), DataType::Boolean)
+            | (DataType::Boolean, DataType::Timestamp(_, Some(_)))
+                if legacy =>
+            {
+                let target_field = Arc::new(
+                    to_field
+                        .clone()
+                        .with_data_type(to.clone())
+                        .with_nullable(true),
+                );
+                ScalarUDF::from(SparkCast::for_cast(
+                    from_field,
+                    target_field,
+                    Some(&value),
+                    None,
+                    false,
+                    false,
+                ))
+                .call(vec![value])
             }
             _ if from.is_signed_integer() && to.is_binary() => {
                 if !legacy {
@@ -1769,43 +1828,35 @@ impl PlanResolver<'_> {
             }
             _ if from.is_numeric() && to.is_binary() => return Err(invalid("WITHOUT_SUGGESTION")),
             (_, DataType::Date32) if from.is_string() => {
-                ScalarUDF::from(Date::new(legacy)).call(vec![value])
-            }
-            (_, DataType::Timestamp(TimeUnit::Microsecond, tz))
-                if from.is_numeric() || from.is_string() =>
-            {
-                ScalarUDF::from(Timestamp::try_new(
-                    tz.as_ref().map(|_| Arc::clone(zone)),
-                    !legacy,
-                    false,
-                )?)
-                .call(vec![value])
-            }
-            (DataType::Date32 | DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_))) => {
-                cast_timestamp_ntz_to_ltz(value, zone, legacy)
-            }
-            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                cast_timestamp_ltz_to_ntz(value, zone, legacy)
-            }
-            (DataType::Timestamp(TimeUnit::Microsecond, Some(_)), _) if to.is_numeric() => {
-                // Spark casts the instant to epoch seconds, rounding down for integer targets.
-                let micros = cast(value, DataType::Int64);
-                let seconds = if to.is_integer() {
-                    let negative_remainder =
-                        (micros.clone() % lit(MICROS_PER_SECOND)).lt(lit(0_i64));
-                    micros / lit(MICROS_PER_SECOND) - cast(negative_remainder, DataType::Int64)
-                } else if to.is_decimal() {
-                    cast(micros, DataType::Decimal128(19, 0))
-                        * lit(ScalarValue::Decimal128(Some(1), 6, 6))
-                } else {
-                    cast(micros, DataType::Float64) / lit(MICROS_PER_SECOND as f64)
-                };
                 if legacy {
-                    try_cast(seconds, to.clone())
+                    try_cast(value, to.clone())
                 } else {
-                    cast(seconds, to.clone())
+                    cast(value, to.clone())
                 }
             }
+            (_, DataType::Timestamp(_, _))
+                if from.is_numeric()
+                    || from.is_string()
+                    || matches!(from, DataType::Date32 | DataType::Date64) =>
+            {
+                if legacy {
+                    try_cast(value, to.clone())
+                } else {
+                    cast(value, to.clone())
+                }
+            }
+            (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => cast(value, to.clone()),
+            (DataType::Timestamp(_, Some(_)), _) if to.is_numeric() => {
+                if legacy {
+                    try_cast(value, to.clone())
+                } else {
+                    cast(value, to.clone())
+                }
+            }
+            (
+                DataType::Time32(_) | DataType::Time64(_),
+                DataType::Time32(_) | DataType::Time64(_),
+            ) => cast_expr_to_field(value, from_field, to_field),
             (DataType::Float32 | DataType::Float64, DataType::Decimal128(p, s)) => {
                 ScalarUDF::from(FloatToDecimal::new(*p, *s, legacy)).call(vec![value])
             }
@@ -1815,10 +1866,18 @@ impl PlanResolver<'_> {
             _ if to.is_string()
                 && (from.is_nested()
                     || from.is_floating()
-                    || matches!(from, DataType::Timestamp(_, _))) =>
+                    || matches!(
+                        from,
+                        DataType::Timestamp(_, _)
+                            | DataType::Date32
+                            | DataType::Date64
+                            | DataType::Time32(_)
+                            | DataType::Time64(_)
+                            | DataType::Duration(_)
+                            | DataType::Interval(_)
+                    )) =>
             {
-                ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(zone))))
-                    .call(vec![value])
+                cast(value, to.clone())
             }
             _ if from.is_string() && to.is_floating() => {
                 // Java accepts an optional float or double suffix on numeric literals.
@@ -1856,6 +1915,11 @@ impl PlanResolver<'_> {
                 legacy_integer_assignment(value, from, to)?
             }
             _ => return Ok(None),
+        };
+        let result = if to_outer != to {
+            cast(result, to_outer.clone())
+        } else {
+            result
         };
         Ok(Some(result))
     }

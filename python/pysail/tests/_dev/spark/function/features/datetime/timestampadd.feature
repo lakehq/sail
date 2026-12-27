@@ -53,3 +53,20 @@ Feature: timestampadd function
         root
          |-- result: timestamp (nullable = true)
         """
+
+  Rule: Physical hours vs calendar days across DST and TIMESTAMP_NTZ preservation
+
+    Scenario: timestampadd distinguishes physical 24 HOURS from 1 calendar DAY across DST and preserves NTZ
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      Given config spark.sql.timestampType = TIMESTAMP_NTZ
+      When query
+        """
+        SELECT
+          unix_seconds(timestampadd(HOUR, 24, TIMESTAMP_LTZ '2024-03-09 12:00:00')) - unix_seconds(TIMESTAMP_LTZ '2024-03-09 12:00:00') AS elapsed_24h_s,
+          unix_seconds(timestampadd(DAY, 1, TIMESTAMP_LTZ '2024-03-09 12:00:00')) - unix_seconds(TIMESTAMP_LTZ '2024-03-09 12:00:00') AS cal_1d_s,
+          typeof(timestampadd(HOUR, 2, TIMESTAMP_NTZ '2024-03-10 01:00:00')) AS ntz_type,
+          typeof(timestampadd(HOUR, 2, DATE '2024-03-10')) AS date_to_ltz_type
+        """
+      Then query result
+        | elapsed_24h_s | cal_1d_s | ntz_type      | date_to_ltz_type |
+        | 86400         | 82800    | timestamp_ntz | timestamp        |

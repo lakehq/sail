@@ -41,6 +41,22 @@ Feature: TIME functions (make_time, time_diff, time_trunc, time_from_*, time_to_
         | make_time invalid minute errors | 0, 60, 0 | MinuteOfHour   |
         | make_time invalid second errors | 0, 0, 60 | SecondOfMinute |
 
+    @spark-4.1
+    Scenario: 59.9999999 seconds rounds to 60.000000 and raises DATETIME_FIELD_OUT_OF_BOUNDS in make_time
+      When query
+        """
+        SELECT make_time(10, 59, 59.9999999BD)
+        """
+      Then query error (?i)(DATETIME_FIELD_OUT_OF_BOUNDS|SecondOfMinute|60)
+
+    @spark-4.1
+    Scenario: make_time validates SecondOfMinute before HourOfDay and MinuteOfHour with standard error class
+      When query
+        """
+        SELECT make_time(25, 99, 61)
+        """
+      Then query error \[DATETIME_FIELD_OUT_OF_BOUNDS\.WITHOUT_SUGGESTION\].*SecondOfMinute
+
   Rule: time_diff
 
     Scenario Outline: time_diff: <case>
@@ -71,6 +87,14 @@ Feature: TIME functions (make_time, time_diff, time_trunc, time_from_*, time_to_
         SELECT time_diff('MS', TIME '10:00:00', TIME '11:00:00')
         """
       Then query error expects one of the units
+
+    @spark-4.1
+    Scenario: time_diff rejects invalid non-ASCII unit with INVALID_PARAMETER_VALUE.TIME_UNIT
+      When query
+        """
+        SELECT time_diff('MİLLİSECOND', TIME '00:00:00', TIME '00:00:01')
+        """
+      Then query error (?i)INVALID_PARAMETER_VALUE\.TIME_UNIT
 
     Scenario: time_diff with unit from column
       When query
@@ -122,6 +146,30 @@ Feature: TIME functions (make_time, time_diff, time_trunc, time_from_*, time_to_
         | 09:00:00 |
         | 09:32:00 |
         | 09:32:05 |
+
+    @spark-4.1
+    Scenario: time_trunc preserves input TIME precision including TIME(7) and TIME(8) and time_diff handles mixed precisions
+      When query
+        """
+        SELECT
+          time_trunc('MILLISECOND', CAST(TIME '14:30:45' AS TIME(0))) AS tt_finer_t0,
+          time_trunc('SECOND', TIME '12:34:56.1234567') AS tt_t7,
+          time_trunc('MILLISECOND', TIME '12:34:56.12345678') AS tt_t8,
+          time_trunc('MINUTE', TIME '14:30:45.123456789') AS tt_t9,
+          time_diff('MILLISECOND', CAST(TIME '10:00:00' AS TIME(0)), TIME '10:00:01.234567891') AS td_mixed
+        """
+      Then query schema
+        """
+        root
+         |-- tt_finer_t0: time(0) (nullable = true)
+         |-- tt_t7: time(7) (nullable = true)
+         |-- tt_t8: time(8) (nullable = true)
+         |-- tt_t9: time(9) (nullable = true)
+         |-- td_mixed: long (nullable = true)
+        """
+      And query result
+        | tt_finer_t0 | tt_t7    | tt_t8        | tt_t9    | td_mixed |
+        | 14:30:45    | 12:34:56 | 12:34:56.123 | 14:30:00 | 1234     |
 
   Rule: time_to_micros / time_to_millis / time_to_seconds
 

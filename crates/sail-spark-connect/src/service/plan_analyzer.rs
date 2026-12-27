@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use datafusion::logical_expr::InvariantLevel;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
@@ -8,6 +10,7 @@ use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::schema::rename_schema;
+use sail_plan::build_query_session_state;
 use sail_plan::explain::{ExplainOptions, explain_string};
 use sail_plan::resolver::PlanResolver;
 use sail_plan::resolver::plan::NamedPlan;
@@ -50,13 +53,15 @@ async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc:
         return to_spark_schema(schema);
     }
     let spark = ctx.extension::<SparkSession>()?;
+    let (session_state, plan_config) = build_query_session_state(ctx, spark.plan_config()?)?;
     // The schema of a CTE reference is the schema of its definition, so a CTE that is
     // referenced more than once is analyzed once.
-    let resolver = PlanResolver::new(ctx, spark.plan_config()?).with_shared_ctes();
+    let resolver = PlanResolver::new(ctx, plan_config)
+        .with_session_state(Arc::clone(&session_state))
+        .with_shared_ctes();
     let NamedPlan { plan, fields } = resolver
         .resolve_named_plan(spec::Plan::Query(plan.try_into()?))
         .await?;
-    let session_state = ctx.state();
     let analyzer = session_state.analyzer();
     let config = session_state.config_options();
     // Apply the same analysis rules as execution so coercion and UDF resolution

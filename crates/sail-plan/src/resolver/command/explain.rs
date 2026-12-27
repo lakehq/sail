@@ -31,7 +31,15 @@ impl PlanResolver<'_> {
         };
         let plan = Self::scan_shared_cte_definitions(plan, state, false)?;
         let options = ExplainOptions::from_mode(mode);
-        let explain = explain_string_from_logical_plan(self.ctx, plan, fields, options).await?;
+        let session_state = self.session_state()?;
+        let explain = explain_string_from_logical_plan(
+            self.ctx,
+            session_state.as_ref(),
+            plan,
+            fields,
+            options,
+        )
+        .await?;
         let plan =
             LogicalPlanBuilder::values(vec![vec![lit(ScalarValue::Utf8(Some(explain.output)))]])?
                 .project(vec![col("column1").alias("plan")])?

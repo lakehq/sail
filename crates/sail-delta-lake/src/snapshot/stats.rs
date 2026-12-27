@@ -477,7 +477,7 @@ impl<'a> SnapshotPruningStats<'a> {
             // TODO this is a hack, we should not be casting here but rather when we read the checkpoint data.
             // it seems sometimes the min/max values are stored as nanoseconds and sometimes as microseconds?
             Precision::Exact(ScalarValue::TimestampNanosecond(a, b)) => Precision::Exact(
-                ScalarValue::TimestampMicrosecond(a.map(|v| v / 1000), b.clone()),
+                ScalarValue::TimestampMicrosecond(a.map(|v| v.div_euclid(1_000)), b.clone()),
             ),
             _ => min_value,
         };
@@ -489,9 +489,15 @@ impl<'a> SnapshotPruningStats<'a> {
         };
         let mut max_value = match &max_value {
             Precision::Exact(value) if value.is_null() => Precision::Absent,
-            Precision::Exact(ScalarValue::TimestampNanosecond(a, b)) => Precision::Exact(
-                ScalarValue::TimestampMicrosecond(a.map(|v| v / 1000), b.clone()),
-            ),
+            Precision::Exact(ScalarValue::TimestampNanosecond(a, b)) => {
+                Precision::Exact(ScalarValue::TimestampMicrosecond(
+                    a.map(|v| {
+                        v.div_euclid(1_000)
+                            .saturating_add(i64::from(v.rem_euclid(1_000) != 0))
+                    }),
+                    b.clone(),
+                ))
+            }
             _ => max_value,
         };
 

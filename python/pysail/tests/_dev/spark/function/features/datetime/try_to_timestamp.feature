@@ -137,9 +137,6 @@ Feature: try_to_timestamp
 
   Rule: Output schema (migrated from test_try_to_timestamp.txt printSchema doctests)
 
-    # A TIMESTAMP input cannot fail to convert, so Spark keeps the result non-nullable even for
-    # the `try_` variant. Sail widens it.
-    @sail-bug
     @function(nullability)
     Scenario: try_to_timestamp doctest #3 (schema) — timestampType TIMESTAMP_LTZ
       Given config spark.sql.session.timeZone = Europe/Amsterdam
@@ -154,7 +151,6 @@ Feature: try_to_timestamp
          |-- r: timestamp (nullable = false)
         """
 
-    @sail-bug
     @function(nullability)
     Scenario: try_to_timestamp doctest #5 (schema) — timestampType TIMESTAMP_NTZ
       Given config spark.sql.session.timeZone = Europe/Amsterdam
@@ -168,3 +164,52 @@ Feature: try_to_timestamp
         root
          |-- r: timestamp_ntz (nullable = false)
         """
+
+  Rule: FixedDateTimePattern fast path (yyyy/MM/dd HH:mm:ss and yyyy-MM-dd HH:mm:ss)
+
+    Scenario: Fixed pattern batch handles leap day, non-leap Feb 29, month 13, year 0000, NULL, fixed offset, and DST
+      Given config spark.sql.session.timeZone = +10:00
+      When query
+        """
+        SELECT
+          id,
+          CAST(try_to_timestamp(s_slash, 'yyyy/MM/dd HH:mm:ss') AS STRING) AS slash_s,
+          unix_seconds(try_to_timestamp(s_slash, 'yyyy/MM/dd HH:mm:ss')) AS slash_ep,
+          CAST(try_to_timestamp(s_dash, 'yyyy-MM-dd HH:mm:ss') AS STRING) AS dash_s
+        FROM VALUES
+          (1, '2024/02/29 12:34:56', '2024-02-29 12:34:56'),
+          (2, '2023/02/29 12:34:56', '2023-02-29 12:34:56'),
+          (3, '2024/13/01 00:00:00', '2024-13-01 00:00:00'),
+          (4, '0000/01/01 00:00:00', '0000-01-01 00:00:00'),
+          (5, CAST(NULL AS STRING), CAST(NULL AS STRING))
+        AS t(id, s_slash, s_dash)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | slash_s             | slash_ep     | dash_s              |
+        | 1  | 2024-02-29 12:34:56 | 1709174096   | 2024-02-29 12:34:56 |
+        | 2  | NULL                | NULL         | NULL                |
+        | 3  | NULL                | NULL         | NULL                |
+        | 4  | 0000-01-01 00:00:00 | -62167255200 | 0000-01-01 00:00:00 |
+        | 5  | NULL                | NULL         | NULL                |
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          id,
+          CAST(try_to_timestamp(s, 'yyyy-MM-dd HH:mm:ss') AS STRING) AS wall,
+          unix_seconds(try_to_timestamp(s, 'yyyy-MM-dd HH:mm:ss')) AS ep
+        FROM VALUES
+          (1, '2024-03-10 01:30:00'),
+          (2, '2024-03-10 02:30:00'),
+          (3, '2024-11-03 01:30:00'),
+          (4, '0000-01-01 00:00:00')
+        AS t(id, s)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | wall                | ep           |
+        | 1  | 2024-03-10 01:30:00 | 1710063000   |
+        | 2  | 2024-03-10 03:30:00 | 1710066600   |
+        | 3  | 2024-11-03 01:30:00 | 1730622600   |
+        | 4  | 0000-01-01 00:00:00 | -62167190822 |

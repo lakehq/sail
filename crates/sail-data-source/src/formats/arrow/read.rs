@@ -72,6 +72,10 @@ impl ReadFormat for ArrowReadFormat {
         self.matching
     }
 
+    fn nanosecond_timestamps(&self) -> NanosecondTimestamps {
+        NanosecondTimestamps::PreserveAllUnits
+    }
+
     async fn infer_compression(
         &self,
         _ctx: &dyn Session,
@@ -120,7 +124,7 @@ impl ReadFormat for ArrowReadFormat {
         }
         Ok(Arc::new(try_merge_normalized_with_matching(
             schemas,
-            NanosecondTimestamps::Report,
+            NanosecondTimestamps::PreserveAllUnits,
             self.matching,
         )?))
     }

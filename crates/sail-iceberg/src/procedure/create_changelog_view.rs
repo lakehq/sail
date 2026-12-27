@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::NaiveDate;
 use datafusion::arrow::array::{RecordBatch, StringArray};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion::functions::core::expr_fn::get_field;
@@ -19,8 +18,11 @@ use datafusion_expr::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CreateTemporaryViewOptions;
+use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use url::Url;
@@ -36,7 +38,7 @@ use crate::datasource::changelog::{
     CHANGE_TYPE_UPDATE_AFTER, CHANGE_TYPE_UPDATE_BEFORE, ChangelogSnapshot, IcebergChangelogScan,
 };
 use crate::logical::IcebergChangelogTableSource;
-use crate::options::{parse_timestamp_millis, snapshot_selector};
+use crate::options::snapshot_selector;
 use crate::spec::types::{NestedFieldRef, Type};
 use crate::spec::{Operation, Schema, TableMetadata};
 
@@ -49,7 +51,10 @@ struct ChangelogOptions {
 }
 
 impl ChangelogOptions {
-    fn parse(options: Option<BTreeMap<String, String>>) -> Result<Self> {
+    fn parse(
+        options: Option<BTreeMap<String, String>>,
+        session_tz: &SparkTimeZone,
+    ) -> Result<Self> {
         let mut parsed = Self::default();
         if let Some(options) = options {
             for (key, value) in options {
@@ -61,10 +66,12 @@ impl ChangelogOptions {
                         parsed.end_snapshot_id = Some(parse_snapshot_id(&key, &value)?);
                     }
                     "start-timestamp" => {
-                        parsed.start_timestamp = Some(parse_changelog_timestamp(&key, &value)?);
+                        parsed.start_timestamp =
+                            Some(parse_changelog_timestamp(&key, &value, session_tz)?);
                     }
                     "end-timestamp" => {
-                        parsed.end_timestamp = Some(parse_changelog_timestamp(&key, &value)?);
+                        parsed.end_timestamp =
+                            Some(parse_changelog_timestamp(&key, &value, session_tz)?);
                     }
                     name if snapshot_selector(name).is_some() => {
                         return plan_err!(
@@ -102,18 +109,23 @@ fn parse_snapshot_id(key: &str, value: &str) -> Result<i64> {
     })
 }
 
-fn parse_changelog_timestamp(key: &str, value: &str) -> Result<i64> {
+fn parse_changelog_timestamp(key: &str, value: &str, session_tz: &SparkTimeZone) -> Result<i64> {
     let trimmed = value.trim();
     if let Ok(millis) = trimmed.parse::<i64>() {
         return Ok(millis);
     }
-    if let Some(millis) = parse_timestamp_millis(trimmed) {
+    if let Ok(millis) = parse_iso_timestamp_ticks(
+        trimmed,
+        TimeUnit::Millisecond,
+        true,
+        session_tz,
+        TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            allow_just_time: false,
+            ..Default::default()
+        },
+    ) {
         return Ok(millis);
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-        && let Some(dt) = date.and_hms_opt(0, 0, 0)
-    {
-        return Ok(dt.and_utc().timestamp_millis());
     }
     plan_err!("Invalid '{key}' timestamp option value '{value}'")
 }
@@ -148,7 +160,9 @@ pub(super) async fn execute(
         None => format!("{short_table_name}_changes"),
     };
 
-    let options = ChangelogOptions::parse(optional_string_map(invocation, "options")?)?;
+    let session_tz = session_spark_time_zone(ctx.session_config().options());
+    let options =
+        ChangelogOptions::parse(optional_string_map(invocation, "options")?, &session_tz)?;
     let compute_updates_arg = optional_bool(invocation, "compute_updates")?;
     let remove_carryovers = optional_bool(invocation, "remove_carryovers")?.unwrap_or(true);
     let explicit_identifier_columns = optional_string_array(invocation, "identifier_columns")?;

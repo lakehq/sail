@@ -137,9 +137,11 @@ impl ScalarUDFImpl for ConcatWs {
                 DataType::LargeUtf8 => Ok(DataType::LargeUtf8),
                 DataType::List(field)
                 | DataType::ListView(field)
-                | DataType::FixedSizeList(field, _) => Ok(DataType::List(Arc::clone(field))),
+                | DataType::FixedSizeList(field, _) => {
+                    Ok(DataType::List(coerce_list_element_field(field)))
+                }
                 DataType::LargeList(field) | DataType::LargeListView(field) => {
-                    Ok(DataType::LargeList(Arc::clone(field)))
+                    Ok(DataType::LargeList(coerce_list_element_field(field)))
                 }
                 // Spark casts any other scalar (numbers, booleans, dates, binary, …) to STRING.
                 other => {
@@ -152,6 +154,21 @@ impl ScalarUDFImpl for ConcatWs {
             })
             .collect()
     }
+}
+
+fn coerce_list_element_field(field: &FieldRef) -> FieldRef {
+    let target_elem_dt = match field.data_type() {
+        DataType::Null => DataType::Null,
+        DataType::Utf8 | DataType::Utf8View => DataType::Utf8,
+        DataType::LargeUtf8 => DataType::LargeUtf8,
+        other if other.is_nested() => other.clone(),
+        _ => DataType::Utf8,
+    };
+    Arc::new(Field::new(
+        field.name(),
+        target_elem_dt,
+        field.is_nullable(),
+    ))
 }
 
 /// Join each row's parts with the separator. `args[0]` is the separator; the rest

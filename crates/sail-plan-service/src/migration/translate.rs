@@ -935,7 +935,7 @@ impl SpecTranslator {
             spec::DataType::Time32 { time_unit } => DataType::Time32 {
                 unit: time_unit_from_spec(*time_unit),
             },
-            spec::DataType::Time64 { time_unit } => DataType::Time64 {
+            spec::DataType::Time64 { time_unit, .. } => DataType::Time64 {
                 unit: time_unit_from_spec(*time_unit),
             },
             spec::DataType::Timestamp {

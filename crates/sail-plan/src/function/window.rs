@@ -10,7 +10,6 @@ use datafusion::functions_aggregate::{
 use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
-use datafusion::functions_window::nth_value::nth_value_udwf;
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
@@ -23,6 +22,7 @@ use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lazy_static::lazy_static;
 use sail_common::spec::SAIL_LIST_FIELD_NAME;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
+use sail_common_datafusion::udf::maybe_preserve_top_level_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
@@ -45,15 +45,17 @@ use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
+use sail_function::window::{
+    spark_first_value_udwf, spark_last_value_udwf, spark_nth_value_udwf, spark_ntile_udwf,
+};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
 use crate::function::common::{
     WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
-    theta_args_with_default_lg,
+    expr_contains_cast, get_arguments_and_null_treatment, get_null_treatment,
+    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -70,8 +72,14 @@ fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
+    if filter.is_some() {
+        return Err(PlanError::analysis(
+            "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `nth_value` does not support FILTER clause.",
+        ));
+    }
     let mut args = arguments;
     let null_treatment = get_null_treatment(if args.len() == 3 {
         args.pop()
@@ -86,8 +94,17 @@ fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         ignore_nulls
     });
+    if args
+        .get(1)
+        .is_some_and(|offset| offset.is_volatile() || !offset.column_refs().is_empty())
+    {
+        return Err(PlanError::AnalysisError(
+            "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Cannot resolve \"nth_value\" due to data type mismatch: the input `offset` should be a foldable expression.".to_string(),
+        ));
+    }
+    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::WindowUDF(nth_value_udwf()),
+        fun: WindowFunctionDefinition::WindowUDF(spark_nth_value_udwf(ignore_nulls)),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -108,6 +125,7 @@ fn avg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
@@ -117,7 +135,10 @@ fn avg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         .transpose()?
         == Some(DataType::Null)
     {
-        return Ok(lit(ScalarValue::Null));
+        return match filter {
+            Some(f) => Ok(when(*f, lit(ScalarValue::Null)).end()?),
+            None => Ok(lit(ScalarValue::Null)),
+        };
     }
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(average::avg_udaf()),
@@ -126,7 +147,7 @@ fn avg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment,
             distinct,
         },
@@ -141,11 +162,12 @@ fn spark_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context,
     } = input;
     let arguments = coerce_string_sum_arguments(
         arguments,
-        None,
+        filter.as_deref(),
         function_context.schema.as_ref(),
         function_context.plan_config.ansi_mode,
     )?;
@@ -156,7 +178,7 @@ fn spark_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment: get_null_treatment(ignore_nulls),
             distinct,
         },
@@ -177,10 +199,11 @@ fn vector_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         input.window_frame,
         input.ignore_nulls,
         false,
+        input.filter,
     ))
 }
 
-fn first_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
+fn first_or_last_value(input: WinFunctionInput, first: bool) -> PlanResult<expr::Expr> {
     let WinFunctionInput {
         arguments,
         partition_by,
@@ -188,15 +211,36 @@ fn first_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
-        function_context: _,
+        filter,
+        function_context,
     } = input;
-    let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
+    let (mut args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
+    if let Some(filter_box) = filter {
+        let filter_expr = *filter_box;
+        if let Some(val_arg) = args.first().cloned() {
+            let (_, val_field) = val_arg.to_field(function_context.schema.as_ref())?;
+            let guarded = when(filter_expr.clone(), val_arg).end()?;
+            let preserved = maybe_preserve_top_level_type_metadata(
+                guarded,
+                std::slice::from_ref(&val_field),
+                val_field.data_type(),
+            )?;
+            if let Some(slot) = args.first_mut() {
+                *slot = preserved;
+            }
+        }
+        args.push(filter_expr);
+    }
     // Always use Sail's UDWF so IGNORE NULLS survives physical proto encoding
     // and output field derivation strips column metadata while keeping type metadata.
     let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
-    let fun = WindowFunctionDefinition::WindowUDF(spark_first_value_udwf(ignore_nulls));
+    let udwf = if first {
+        spark_first_value_udwf(ignore_nulls)
+    } else {
+        spark_last_value_udwf(ignore_nulls)
+    };
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun,
+        fun: WindowFunctionDefinition::WindowUDF(udwf),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -209,31 +253,12 @@ fn first_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     })))
 }
 
+fn first_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
+    first_or_last_value(input, true)
+}
+
 fn last_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
-    let WinFunctionInput {
-        arguments,
-        partition_by,
-        order_by,
-        window_frame,
-        ignore_nulls,
-        distinct,
-        function_context: _,
-    } = input;
-    let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
-    let fun = WindowFunctionDefinition::WindowUDF(spark_last_value_udwf(ignore_nulls));
-    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun,
-        params: WindowFunctionParams {
-            args,
-            partition_by,
-            order_by,
-            window_frame,
-            filter: None,
-            null_treatment,
-            distinct,
-        },
-    })))
+    first_or_last_value(input, false)
 }
 
 fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
@@ -244,6 +269,7 @@ fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = arguments
@@ -257,7 +283,7 @@ fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment: get_null_treatment(ignore_nulls),
             distinct,
         },
@@ -272,6 +298,7 @@ fn aggregate_udf_window_expr(
     window_frame: WindowFrame,
     ignore_nulls: Option<bool>,
     distinct: bool,
+    filter: Option<Box<expr::Expr>>,
 ) -> expr::Expr {
     expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(func),
@@ -280,7 +307,7 @@ fn aggregate_udf_window_expr(
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment: get_null_treatment(ignore_nulls),
             distinct,
         },
@@ -295,6 +322,7 @@ fn product(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = arguments
@@ -309,6 +337,7 @@ fn product(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
     ))
 }
 
@@ -320,6 +349,7 @@ fn skewness(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = arguments
@@ -335,7 +365,7 @@ fn skewness(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment: get_null_treatment(ignore_nulls),
             distinct,
         },
@@ -350,6 +380,7 @@ fn hll_sketch_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = hll_args_with_default_lg(arguments, "hll_sketch_agg")?;
@@ -361,6 +392,7 @@ fn hll_sketch_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
     ))
 }
 
@@ -372,6 +404,7 @@ fn hll_union_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = hll_union_args_with_default_allow_different_lg(arguments)?;
@@ -383,6 +416,7 @@ fn hll_union_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
     ))
 }
 
@@ -394,6 +428,7 @@ fn count_min_sketch(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = count_min_sketch_args(arguments)?;
@@ -405,6 +440,7 @@ fn count_min_sketch(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
     ))
 }
 
@@ -416,6 +452,7 @@ fn theta_sketch_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = theta_args_with_default_lg(arguments, "theta_sketch_agg")?;
@@ -427,6 +464,7 @@ fn theta_sketch_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
     ))
 }
 
@@ -438,6 +476,7 @@ fn theta_union_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     let args = theta_args_with_default_lg(arguments, "theta_union_agg")?;
@@ -449,6 +488,7 @@ fn theta_union_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
     ))
 }
 
@@ -460,9 +500,24 @@ fn count(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
-        function_context: _,
+        filter,
+        function_context,
     } = input;
-    let args = transform_count_star_wildcard_expr(arguments);
+    let mut args = transform_count_star_wildcard_expr(arguments);
+    if args.is_empty() {
+        if function_context
+            .plan_config
+            .legacy_allow_parameterless_count
+        {
+            args.push(lit(ScalarValue::Null));
+        } else {
+            return Err(PlanError::invalid(
+                "The `count` function requires at least one parameter; set \
+                 `spark.sql.legacy.allowParameterlessCount` to true to restore the legacy \
+                 COUNT() result of zero",
+            ));
+        }
+    }
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(count::count_udaf()),
         params: WindowFunctionParams {
@@ -470,7 +525,7 @@ fn count(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment: get_null_treatment(ignore_nulls),
             distinct,
         },
@@ -485,6 +540,7 @@ fn count_if(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     match arguments.len() {
@@ -501,7 +557,7 @@ fn count_if(input: WinFunctionInput) -> PlanResult<expr::Expr> {
                     partition_by,
                     order_by,
                     window_frame,
-                    filter: None,
+                    filter,
                     null_treatment: get_null_treatment(ignore_nulls),
                     distinct,
                 },
@@ -521,6 +577,7 @@ fn collect_set(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct: _,
+        filter,
         function_context,
     } = input;
     let arg = arguments.one()?;
@@ -536,7 +593,7 @@ fn collect_set(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment,
             distinct: true,
         },
@@ -552,6 +609,7 @@ fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context,
     } = input;
     let arg = arguments.one()?;
@@ -572,7 +630,7 @@ fn array_agg_compacted(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment,
             distinct,
         },
@@ -588,12 +646,16 @@ fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls: _,
         distinct,
+        filter,
         function_context,
     } = input;
     let schema = function_context.schema;
     let (agg_col, other_args) = arguments.at_least_one()?;
     if agg_col.get_type(schema)? == DataType::Null {
-        return Ok(lit(ScalarValue::Null));
+        return match filter {
+            Some(f) => Ok(when(*f, lit(ScalarValue::Null)).end()?),
+            None => Ok(lit(ScalarValue::Null)),
+        };
     }
     let delim = other_args.first().cloned().unwrap_or_else(|| lit(""));
 
@@ -611,7 +673,7 @@ fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             //     input.order_by
             // },
             window_frame,
-            filter: None,
+            filter,
             null_treatment: get_null_treatment(Some(true)),
             distinct,
         },
@@ -620,7 +682,7 @@ fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     // Spark joins the values without a delimiter when the delimiter is NULL.
     // <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/collect.scala#L586-L600>
     let delim = delim.cast_to(&DataType::Utf8, schema)?;
-    let delim = if delim.nullable(schema)? {
+    let delim = if delim.nullable(schema)? || expr_contains_cast(&delim)? {
         ScalarUDF::from(CoalesceFunc::new()).call(vec![delim, lit("")])
     } else {
         delim
@@ -656,6 +718,7 @@ fn median(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     Ok(cast(
@@ -666,7 +729,7 @@ fn median(input: WinFunctionInput) -> PlanResult<expr::Expr> {
                 partition_by,
                 order_by,
                 window_frame,
-                filter: None,
+                filter,
                 null_treatment: get_null_treatment(ignore_nulls),
                 distinct,
             },
@@ -683,6 +746,7 @@ fn percentile_exact_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
@@ -694,7 +758,7 @@ fn percentile_exact_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
             partition_by,
             order_by,
             window_frame,
-            filter: None,
+            filter,
             null_treatment: get_null_treatment(ignore_nulls),
             distinct,
         },
@@ -709,6 +773,7 @@ fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
+        filter,
         function_context: _,
     } = input;
     Ok(cast(
@@ -719,7 +784,7 @@ fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
                 partition_by,
                 order_by,
                 window_frame,
-                filter: None,
+                filter,
                 null_treatment: get_null_treatment(ignore_nulls),
                 distinct,
             },
@@ -952,6 +1017,7 @@ mod tests {
                 window_frame: window_frame.clone(),
                 ignore_nulls: None,
                 distinct: false,
+                filter: None,
                 function_context: FunctionContextInput {
                     argument_display_names: &argument_display_names,
                     plan_config: &plan_config,

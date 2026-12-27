@@ -18,10 +18,15 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
-from pyarrow import ipc
 from pyspark.sql import Row
 
+from pysail.testing.spark.utils.common import write_arrow_file
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
+from pysail.tests._dev.spark.dataframe.test_arrow_temporal_types import (
+    arrow_temp_views,
+    extreme_ts_ns_table,
+    spark_conf,
+)
 from pysail.tests._dev.spark.delta.test_delta_clustering import (
     _inject_clustering_commit,
     _read_checkpoint_adds_stats_parsed,
@@ -35,11 +40,7 @@ _VARIANT_EXT_NAME = b"arrow.parquet.variant"
 
 
 def _write_arrow_file(directory: Path, table: pa.Table, filename: str = "part0.arrow") -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / filename
-    with pa.OSFile(str(target), "wb") as sink, ipc.new_file(sink, table.schema) as writer:
-        writer.write_table(table)
-    return directory
+    return write_arrow_file(directory, table, filename)
 
 
 def _field_json(name: str, data_type: Any, *, nullable: bool = True) -> dict[str, Any]:
@@ -797,3 +798,58 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
         ).save(str(ntz_path))
     assert list(_commits(ltz_path)) == ltz_commits_before
     assert list(_commits(ntz_path)) == ntz_commits_before
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader for nanosecond timestamps into Delta writes")
+@pytest.mark.parametrize("session_timezone", ["UTC"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+def test_delta_write_extreme_nanosecond_timestamps_downscale_before_shift(spark, tmp_path: Path) -> None:
+    """Extreme Timestamp(ns) values downscale to microseconds before timezone shift during Delta
+    INSERT store assignment (zero i64 overflow in +-14h zones), and STRICT REPLACE USING rejects
+    Timestamp(ns) -> Timestamp(us) narrowing."""
+    ntz_tbl = _table_name("ext_ns_to_ntz")
+    ltz_tbl = _table_name("ext_ns_to_ltz")
+    ntz_path = tmp_path / "delta_ext_ns_to_ntz"
+    ltz_path = tmp_path / "delta_ext_ns_to_ltz"
+    with (
+        arrow_temp_views(spark, tmp_path, delta_ext_ts_ns_src=extreme_ts_ns_table()),
+        spark_conf(spark, **{"spark.sql.storeAssignmentPolicy": "ANSI"}),
+    ):
+        try:
+            spark.sql(
+                f"CREATE TABLE {ntz_tbl} (id INT, v TIMESTAMP_NTZ) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(ntz_path))}'"
+            )
+            spark.sql(
+                f"CREATE TABLE {ltz_tbl} (id INT, v TIMESTAMP) USING delta "
+                f"LOCATION '{escape_sql_string_literal(str(ltz_path))}'"
+            )
+
+            # Default ANSI store assignment rejects lossy Timestamp(ns) -> Timestamp(us) narrowing (SPARK-57303).
+            with pytest.raises(Exception, match=r"(?i)cannot.*cast|DATATYPE_MISMATCH|INCOMPATIBLE"):
+                spark.sql(f"INSERT INTO {ntz_tbl} SELECT 1, ts_ns_max FROM delta_ext_ts_ns_src").collect()  # noqa: S608
+
+            # Under LEGACY store assignment, extreme Timestamp(ns) values downscale to microseconds
+            # before timezone shift (zero i64 overflow in +-14h zones).
+            spark.conf.set("spark.sql.storeAssignmentPolicy", "LEGACY")
+
+            for tz, tbl, row_id, col_expr, expected in [
+                ("Pacific/Apia", ntz_tbl, 1, "ts_ns_max", "2262-04-12 12:47:16.854774"),
+                ("America/New_York", ntz_tbl, 2, "ts_ns_min", "1677-09-20 19:16:41.145225"),
+                ("America/New_York", ltz_tbl, 1, "ntz_ns_max", "2262-04-11 23:47:16.854774"),
+                ("Pacific/Apia", ltz_tbl, 2, "ntz_ns_min", "1677-09-21 00:12:43.145225"),
+            ]:
+                spark.conf.set("spark.sql.session.timeZone", tz)
+                spark.sql(f"INSERT INTO {tbl} SELECT {row_id}, {col_expr} FROM delta_ext_ts_ns_src")  # noqa: S608
+                got = spark.sql(f"SELECT CAST(v AS STRING) AS s FROM {tbl} WHERE id = {row_id}").first().s  # noqa: S608
+                assert got == expected
+
+            # STRICT store assignment rejects Timestamp(ns) -> Timestamp(us) narrowing on REPLACE USING.
+            spark.conf.set("spark.sql.storeAssignmentPolicy", "STRICT")
+            with pytest.raises(Exception, match=r"(?i)cannot.*cast|DATATYPE_MISMATCH|INCOMPATIBLE"):
+                spark.sql(
+                    f"INSERT INTO {ltz_tbl} REPLACE USING (id) SELECT id, ts_ns_max AS v FROM delta_ext_ts_ns_src"  # noqa: S608
+                ).collect()
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {ntz_tbl}")
+            spark.sql(f"DROP TABLE IF EXISTS {ltz_tbl}")

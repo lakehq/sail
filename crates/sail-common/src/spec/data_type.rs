@@ -21,6 +21,11 @@ pub const ARROW_DECIMAL256_MAX_SCALE: i8 = arrow_schema::DECIMAL256_MAX_SCALE;
 /// (e.g. extension type keys).
 pub const SPARK_METADATA_JSON_KEY: &str = "SPARK::metadata::json";
 
+/// Spark fractional-second precision metadata key for `TIME(p)` fields in Arrow schemas.
+///
+/// Reference: `org.apache.spark.sql.util.ArrowUtils.timePrecisionKey`
+pub const SPARK_TIME_PRECISION_METADATA_KEY: &str = "SPARK::time::precision";
+
 /// Sail metadata key for Spark UDT information stored in Arrow field metadata.
 ///
 /// This is internal to Sail and should not be exposed as Spark column metadata.
@@ -167,6 +172,8 @@ pub enum DataType {
     /// Corresponds to [`arrow_schema::DataType::Time64`].
     Time64 {
         time_unit: TimeUnit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        precision: Option<u8>,
     },
     /// Measure of elapsed time in either seconds, milliseconds, microseconds or nanoseconds.
     /// Corresponds to [`arrow_schema::DataType::Duration`].

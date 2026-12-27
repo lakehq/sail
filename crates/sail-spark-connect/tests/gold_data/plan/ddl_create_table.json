@@ -4578,8 +4578,9 @@
                 {
                   "name": "c",
                   "dataType": {
-                    "time32": {
-                      "timeUnit": "second"
+                    "time64": {
+                      "timeUnit": "microsecond",
+                      "precision": 0
                     }
                   },
                   "nullable": true,
@@ -4625,8 +4626,9 @@
                 {
                   "name": "c",
                   "dataType": {
-                    "time32": {
-                      "timeUnit": "millisecond"
+                    "time64": {
+                      "timeUnit": "microsecond",
+                      "precision": 3
                     }
                   },
                   "nullable": true,

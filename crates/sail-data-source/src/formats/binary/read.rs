@@ -33,20 +33,11 @@ impl ReadFormat for BinaryReadFormat {
 
     async fn infer_schema(
         &self,
-        ctx: &dyn Session,
+        _ctx: &dyn Session,
         _files: &[ListingFileSample<'_>],
         _compression: CompressionTypeVariant,
     ) -> Result<SchemaRef> {
-        let tz = Arc::from(
-            ctx.config()
-                .options()
-                .execution
-                .time_zone
-                .as_ref()
-                .map(|tz| tz.as_str())
-                .unwrap_or("UTC"),
-        );
-        Ok(super::read_schema(tz))
+        Ok(super::read_schema(Arc::from("UTC")))
     }
 
     async fn scan(&self, _ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {

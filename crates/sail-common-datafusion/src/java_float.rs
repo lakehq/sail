@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Ordering;
+use std::fmt::Write;
 
 use num_bigint::BigUint;
 
@@ -30,95 +31,168 @@ enum PrimitiveWidth {
     Bits64,
 }
 
+#[derive(Clone, Copy)]
+struct DigitBuf {
+    buf: [u8; 24],
+    len: u8,
+}
+
+impl DigitBuf {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0; 24],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, digit: u8) {
+        let idx = usize::from(self.len);
+        if let Some(slot) = self.buf.get_mut(idx) {
+            *slot = digit;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.buf.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        let len = usize::from(self.len);
+        self.buf.get_mut(..len).unwrap_or(&mut [])
+    }
+}
+
 struct DecimalDigits {
     negative: bool,
     decimal_exponent: i32,
-    digits: Vec<u8>,
+    digits: DigitBuf,
 }
 
 impl DecimalDigits {
     fn round_up(&mut self) {
-        let Some(mut index) = self.digits.len().checked_sub(1) else {
+        let slice = self.digits.as_mut_slice();
+        let Some(mut index) = slice.len().checked_sub(1) else {
             return;
         };
-        while index > 0 && self.digits[index] == 9 {
-            self.digits[index] = 0;
+        while index > 0 && slice.get(index).copied() == Some(9) {
+            if let Some(slot) = slice.get_mut(index) {
+                *slot = 0;
+            }
             index -= 1;
         }
-        if self.digits[index] == 9 {
-            self.digits[index] = 1;
+        if slice.get(index).copied() == Some(9) {
+            if let Some(slot) = slice.get_mut(index) {
+                *slot = 1;
+            }
             self.decimal_exponent += 1;
-        } else {
-            self.digits[index] += 1;
+        } else if let Some(slot) = slice.get_mut(index) {
+            *slot += 1;
         }
     }
 
-    fn render(&self) -> String {
-        let mut result = String::with_capacity(26);
+    fn write_to(&self, out: &mut (impl Write + ?Sized)) -> std::fmt::Result {
+        let mut ascii = [0u8; 48];
+        let mut pos = 0usize;
+        let push_byte = |buf: &mut [u8; 48], pos: &mut usize, b: u8| {
+            if let Some(slot) = buf.get_mut(*pos) {
+                *slot = b;
+                *pos += 1;
+            }
+        };
+        let push_digits = |buf: &mut [u8; 48], pos: &mut usize, digits: &[u8]| {
+            for &d in digits {
+                push_byte(buf, pos, b'0'.wrapping_add(d));
+            }
+        };
+
         if self.negative {
-            result.push('-');
+            push_byte(&mut ascii, &mut pos, b'-');
         }
 
-        let digit_count = self.digits.len();
+        let digits = self.digits.as_slice();
+        let digit_count = digits.len();
         if self.decimal_exponent > 0 && self.decimal_exponent < 8 {
-            let integer_count = digit_count.min(self.decimal_exponent as usize);
-            push_digits(&mut result, &self.digits[..integer_count]);
-            if integer_count < self.decimal_exponent as usize {
-                result.extend(std::iter::repeat_n(
-                    '0',
-                    self.decimal_exponent as usize - integer_count,
-                ));
-                result.push_str(".0");
+            let exp_usize = usize::try_from(self.decimal_exponent).unwrap_or(0);
+            let integer_count = digit_count.min(exp_usize);
+            push_digits(
+                &mut ascii,
+                &mut pos,
+                digits.get(..integer_count).unwrap_or(&[]),
+            );
+            if integer_count < exp_usize {
+                for _ in 0..(exp_usize - integer_count) {
+                    push_byte(&mut ascii, &mut pos, b'0');
+                }
+                push_byte(&mut ascii, &mut pos, b'.');
+                push_byte(&mut ascii, &mut pos, b'0');
             } else {
-                result.push('.');
+                push_byte(&mut ascii, &mut pos, b'.');
                 if integer_count < digit_count {
-                    push_digits(&mut result, &self.digits[integer_count..]);
+                    push_digits(
+                        &mut ascii,
+                        &mut pos,
+                        digits.get(integer_count..).unwrap_or(&[]),
+                    );
                 } else {
-                    result.push('0');
+                    push_byte(&mut ascii, &mut pos, b'0');
                 }
             }
         } else if self.decimal_exponent <= 0 && self.decimal_exponent > -3 {
-            result.push_str("0.");
-            result.extend(std::iter::repeat_n('0', (-self.decimal_exponent) as usize));
-            push_digits(&mut result, &self.digits);
+            push_byte(&mut ascii, &mut pos, b'0');
+            push_byte(&mut ascii, &mut pos, b'.');
+            let zeros = usize::try_from(-self.decimal_exponent).unwrap_or(0);
+            for _ in 0..zeros {
+                push_byte(&mut ascii, &mut pos, b'0');
+            }
+            push_digits(&mut ascii, &mut pos, digits);
         } else {
-            if let Some(first) = self.digits.first() {
-                result.push(char::from(b'0' + first));
+            if let Some(&first) = digits.first() {
+                push_byte(&mut ascii, &mut pos, b'0'.wrapping_add(first));
             }
-            result.push('.');
+            push_byte(&mut ascii, &mut pos, b'.');
             if digit_count > 1 {
-                push_digits(&mut result, &self.digits[1..]);
+                push_digits(&mut ascii, &mut pos, digits.get(1..).unwrap_or(&[]));
             } else {
-                result.push('0');
+                push_byte(&mut ascii, &mut pos, b'0');
             }
-            result.push('E');
-            result.push_str(&(self.decimal_exponent - 1).to_string());
+            push_byte(&mut ascii, &mut pos, b'E');
+            let mut exp_buf = core::fmt::NumBuffer::new();
+            for &b in (self.decimal_exponent - 1)
+                .format_into(&mut exp_buf)
+                .as_bytes()
+            {
+                push_byte(&mut ascii, &mut pos, b);
+            }
         }
-        result
+
+        let rendered =
+            std::str::from_utf8(ascii.get(..pos).unwrap_or(&[])).map_err(|_| std::fmt::Error)?;
+        out.write_str(rendered)
     }
 }
 
-fn push_digits(result: &mut String, digits: &[u8]) {
-    result.extend(digits.iter().map(|digit| char::from(b'0' + digit)));
-}
-
-pub(crate) fn format_f64(value: f64) -> String {
+pub(crate) fn write_f64(value: f64, out: &mut (impl Write + ?Sized)) -> std::fmt::Result {
     let bits = value.to_bits();
     let negative = bits >> 63 != 0;
     let mut exponent = ((bits >> 52) & DOUBLE_EXPONENT_MASK) as i32;
     let mut fraction = bits & DOUBLE_SIGNIFICAND_MASK;
 
     if exponent == DOUBLE_EXPONENT_MASK as i32 {
-        return if fraction != 0 {
-            "NaN".to_string()
+        return out.write_str(if fraction != 0 {
+            "NaN"
         } else if negative {
-            "-Infinity".to_string()
+            "-Infinity"
         } else {
-            "Infinity".to_string()
-        };
+            "Infinity"
+        });
     }
     if exponent == 0 && fraction == 0 {
-        return if negative { "-0.0" } else { "0.0" }.to_string();
+        return out.write_str(if negative { "-0.0" } else { "0.0" });
     }
 
     let significant_bits;
@@ -139,26 +213,26 @@ pub(crate) fn format_f64(value: f64) -> String {
         fraction,
         significant_bits,
     )
-    .render()
+    .write_to(out)
 }
 
-pub(crate) fn format_f32(value: f32) -> String {
+pub(crate) fn write_f32(value: f32, out: &mut (impl Write + ?Sized)) -> std::fmt::Result {
     let bits = value.to_bits();
     let negative = bits >> 31 != 0;
     let mut exponent = ((bits >> 23) & FLOAT_EXPONENT_MASK) as i32;
     let mut fraction = bits & FLOAT_SIGNIFICAND_MASK;
 
     if exponent == FLOAT_EXPONENT_MASK as i32 {
-        return if fraction != 0 {
-            "NaN".to_string()
+        return out.write_str(if fraction != 0 {
+            "NaN"
         } else if negative {
-            "-Infinity".to_string()
+            "-Infinity"
         } else {
-            "Infinity".to_string()
-        };
+            "Infinity"
+        });
     }
     if exponent == 0 && fraction == 0 {
-        return if negative { "-0.0" } else { "0.0" }.to_string();
+        return out.write_str(if negative { "-0.0" } else { "0.0" });
     }
 
     let significant_bits;
@@ -179,7 +253,19 @@ pub(crate) fn format_f32(value: f32) -> String {
         u64::from(fraction) << 29,
         significant_bits,
     )
-    .render()
+    .write_to(out)
+}
+
+pub(crate) fn format_f64(value: f64) -> String {
+    let mut out = String::with_capacity(24);
+    let _ = write_f64(value, &mut out);
+    out
+}
+
+pub(crate) fn format_f32(value: f32) -> String {
+    let mut out = String::with_capacity(16);
+    let _ = write_f32(value, &mut out);
+    out
 }
 
 fn binary_to_decimal(
@@ -268,7 +354,7 @@ fn integer_decimal_digits(
     significant_bits: i32,
 ) -> DecimalDigits {
     let insignificant_digits = if binary_exponent > significant_bits {
-        let power = (binary_exponent - significant_bits - 1) as usize;
+        let power = usize::try_from(binary_exponent - significant_bits - 1).unwrap_or(usize::MAX);
         INSIGNIFICANT_DIGITS_FOR_POWER_OF_TWO
             .get(power)
             .copied()
@@ -291,12 +377,12 @@ fn integer_decimal_digits(
         }
     }
 
-    let decimal = value.to_string();
-    let digits = decimal
-        .trim_end_matches('0')
-        .bytes()
-        .map(|digit| digit - b'0')
-        .collect();
+    let mut num_buf = core::fmt::NumBuffer::new();
+    let decimal = value.format_into(&mut num_buf);
+    let mut digits = DigitBuf::new();
+    for b in decimal.trim_end_matches('0').bytes() {
+        digits.push(b.saturating_sub(b'0'));
+    }
     DecimalDigits {
         negative,
         decimal_exponent: insignificant_digits as i32 + decimal.len() as i32,
@@ -328,7 +414,7 @@ fn primitive_decimal_digits(
     let mut low = numerator < margin;
     let mut high =
         wrap_primitive(i128::from(numerator) + i128::from(margin), width) > ten_denominator;
-    let mut digits = Vec::with_capacity(20);
+    let mut digits = DigitBuf::new();
 
     if quotient == 0 && !high {
         *decimal_exponent -= 1;
@@ -364,7 +450,12 @@ fn primitive_decimal_digits(
         decimal_exponent: *decimal_exponent + 1,
         digits,
     };
-    if should_round_up(&result.digits, low, high, low_digit_difference.cmp(&0)) {
+    if should_round_up(
+        result.digits.as_slice(),
+        low,
+        high,
+        low_digit_difference.cmp(&0),
+    ) {
         result.round_up();
     }
     result
@@ -391,7 +482,7 @@ fn big_decimal_digits(
     numerator = (&numerator % &denominator) * 10_u8;
     let mut low = numerator < margin;
     let mut high = &numerator + &margin >= ten_denominator;
-    let mut digits = Vec::with_capacity(20);
+    let mut digits = DigitBuf::new();
 
     if quotient == 0 && !high {
         *decimal_exponent -= 1;
@@ -422,7 +513,7 @@ fn big_decimal_digits(
         decimal_exponent: *decimal_exponent + 1,
         digits,
     };
-    if should_round_up(&result.digits, low, high, low_digit_difference) {
+    if should_round_up(result.digits.as_slice(), low, high, low_digit_difference) {
         result.round_up();
     }
     result
@@ -443,9 +534,9 @@ fn should_round_up(digits: &[u8], low: bool, high: bool, low_digit_difference: O
 }
 
 fn approximate_five_power_bits(power: i32) -> i32 {
-    FIVE_POWER_BITS
-        .get(power as usize)
-        .copied()
+    usize::try_from(power)
+        .ok()
+        .and_then(|idx| FIVE_POWER_BITS.get(idx).copied())
         .unwrap_or(power * 3)
 }
 

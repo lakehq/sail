@@ -8,7 +8,6 @@ use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, is_not_null, is_null};
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
-use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::conditional_expressions::CaseBuilder;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -21,6 +20,8 @@ use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerced_type_field, widest_interval_metadata,
 };
+use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
+use sail_common_datafusion::udf::relabel_columnar_to_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
@@ -63,13 +64,26 @@ impl ScalarUDFImpl for CoalesceFunc {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         // If any of the arguments in coalesce is non-null, the result is non-null
         let nullable = args.arg_fields.iter().all(|f| f.is_nullable());
-        let Some(return_type) = args
+        let non_null_types = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .filter(|d| !d.is_null())
+            .collect::<Vec<_>>();
+        let return_type = if non_null_types.len() > 1
+            && let Ok(resolved) = try_type_union_resolution(&non_null_types)
+            && let Some(common) = resolved.into_iter().next()
+        {
+            common
+        } else if let Some(dt) = args
             .arg_fields
             .iter()
             .map(|f| f.data_type())
             .find_or_first(|d| !d.is_null())
             .cloned()
-        else {
+        {
+            dt
+        } else {
             return plan_err!("coalesce must have at least one argument");
         };
         let sources = args
@@ -169,13 +183,13 @@ impl ScalarUDFImpl for CoalesceFunc {
                     break;
                 }
             }
-            Ok(ColumnarValue::Array(current_value))
+            relabel_columnar_to_type(ColumnarValue::Array(current_value), &return_type)
         } else {
             match args
                 .iter()
                 .find(|x| matches!(x, ColumnarValue::Scalar(s) if !s.is_null()))
             {
-                Some(value) => Ok(value.clone()),
+                Some(value) => relabel_columnar_to_type(value.clone(), &return_type),
                 None => Ok(ColumnarValue::Scalar(ScalarValue::try_from(&return_type)?)),
             }
         }
@@ -247,6 +261,16 @@ impl ScalarUDFImpl for CoalesceFunc {
             }
         }
 
+        if arg_fields.iter().any(|f| f.data_type().is_null()) {
+            if args
+                .get(1..)
+                .is_some_and(|rest| rest.iter().all(is_column_or_literal))
+            {
+                return Ok(ExprSimplifyResult::Original(args));
+            }
+            return Ok(ExprSimplifyResult::Simplified(CoalesceLazy::call(args)?));
+        }
+
         // `coalesce(a, b)` is rewritten to the (lazy, fast)
         // `CASE WHEN a IS NOT NULL THEN a ELSE b END`, which names every argument
         // but the last one twice. A volatile argument named twice is evaluated
@@ -304,7 +328,8 @@ impl ScalarUDFImpl for CoalesceFunc {
         }
 
         // DataFusion inserts casts before deriving the return field. Preserve
-        // untyped NULL here so it cannot become a typed fixed[16] UUID veto.
+        // untyped NULL here so it cannot become a typed fixed[16] UUID veto or
+        // widen narrow Spark `TIME(p)` precision to default `TIME(6)` / `TIME(9)`.
         if arg_types.contains(&DataType::FixedSizeBinary(16))
             && arg_types
                 .iter()
@@ -313,6 +338,22 @@ impl ScalarUDFImpl for CoalesceFunc {
             return Ok(arg_types.to_vec());
         }
         let mut coerced = try_type_union_resolution(arg_types)?;
+        if matches!(
+            coerced.first(),
+            Some(DataType::Time32(_) | DataType::Time64(_))
+        ) {
+            return Ok(arg_types
+                .iter()
+                .zip(coerced)
+                .map(|(orig, target)| {
+                    if orig.is_null() {
+                        DataType::Null
+                    } else {
+                        target
+                    }
+                })
+                .collect());
+        }
         if let Some(common) = coerced.first()
             && common.is_nested()
         {

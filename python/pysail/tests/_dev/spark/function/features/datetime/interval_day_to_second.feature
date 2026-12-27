@@ -40,8 +40,6 @@ Feature: INTERVAL DAY TO SECOND literal parsing and operations
 
     # Spark validates each field of a DAY TO SECOND literal and rejects an out-of-range hour
     # instead of carrying it into days: "requirement failed: hour 25 outside range [0, 23]".
-    # Sail normalizes it to `INTERVAL '1 01:00:00' DAY TO SECOND`.
-    @sail-bug
     Scenario: overflow hours into days
       When query
         """
@@ -187,8 +185,7 @@ Feature: INTERVAL DAY TO SECOND literal parsing and operations
         | interval first | INTERVAL 1 SECOND + '2026-06-15 23:59:60'           |
 
     # Same field validation as above: Spark will not even parse `INTERVAL '1 24:00:00'`, so the
-    # normalized-equality comparison never runs. Sail normalizes and answers `true`.
-    @sail-bug
+    # normalized-equality comparison never runs.
     Scenario: equality with normalized form
       When query
         """

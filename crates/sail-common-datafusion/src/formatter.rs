@@ -5,12 +5,18 @@ use std::fmt::{Display, Formatter, Write};
 use chrono::format::{Item, Numeric, Pad};
 use chrono::{DateTime, TimeZone, Timelike, Utc};
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::datatypes::{
+    DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, IntervalDayTime, IntervalDayTimeType, IntervalMonthDayNano,
+    IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, TimeUnit,
+};
 use datafusion::arrow::temporal_conversions::{
     time32ms_to_time, time32s_to_time, time64ns_to_time, time64us_to_time,
 };
 use datafusion_common::arrow::temporal_conversions::{date32_to_datetime, date64_to_datetime};
-use sail_common::spec::{DayTimeIntervalField, YearMonthIntervalField};
+use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
+use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
 
 pub struct BinaryFormatter<'a>(pub &'a [u8]);
 
@@ -376,6 +382,117 @@ impl Display for DurationMillisecondFormatter {
             "INTERVAL '{prepend}{days} {hours:02}:{minutes:02}:{seconds:02}{fraction}' DAY TO SECOND"
         )
     }
+}
+
+/// Writes bytes in Spark's bracketed space-separated uppercase hex format
+/// (e.g., `[48 65 6C 6C 6F]`, or `[]` for empty input) without unchecked indexing.
+pub fn write_hex_bytes(bytes: &[u8], out: &mut String) {
+    out.reserve(bytes.len().saturating_mul(3).saturating_add(2));
+    out.push('[');
+    for (i, &byte) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{byte:02X}");
+    }
+    out.push(']');
+}
+
+/// Formats a single non-null `Duration` or `Interval` cell directly into `out`.
+///
+/// Checks `array.data_type()` FIRST so non-interval columns return `Ok(false)` immediately
+/// with zero metadata or allocation overhead.
+pub fn write_interval_cell(
+    array: &dyn Array,
+    index: usize,
+    qualifier: Option<SparkIntervalMetadata>,
+    out: &mut String,
+) -> Result<bool> {
+    if !matches!(
+        array.data_type(),
+        DataType::Duration(_) | DataType::Interval(_)
+    ) {
+        return Ok(false);
+    }
+    macro_rules! read_val {
+        ($ty:ty) => {{
+            let a = array
+                .as_primitive_opt::<$ty>()
+                .ok_or_else(|| exec_datafusion_err!("expected {} array", stringify!($ty)))?;
+            *a.values()
+                .get(index)
+                .ok_or_else(|| exec_datafusion_err!("interval index {index} out of bounds"))?
+        }};
+    }
+    let fmt_result = match array.data_type() {
+        DataType::Duration(TimeUnit::Second) => {
+            write!(
+                out,
+                "{}",
+                DurationSecondFormatter(read_val!(DurationSecondType))
+            )
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            write!(
+                out,
+                "{}",
+                DurationMillisecondFormatter(read_val!(DurationMillisecondType))
+            )
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            let val = read_val!(DurationMicrosecondType);
+            match qualifier {
+                Some(SparkIntervalMetadata::DayTime {
+                    start_field,
+                    end_field,
+                }) => write!(
+                    out,
+                    "{}",
+                    SparkDayTimeIntervalFormatter(val, start_field, end_field)
+                ),
+                _ => write!(out, "{}", DurationMicrosecondFormatter(val)),
+            }
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            write!(
+                out,
+                "{}",
+                DurationNanosecondFormatter(read_val!(DurationNanosecondType))
+            )
+        }
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            let val = read_val!(IntervalYearMonthType);
+            match qualifier {
+                Some(SparkIntervalMetadata::YearMonth {
+                    start_field,
+                    end_field,
+                }) => write!(
+                    out,
+                    "{}",
+                    SparkYearMonthIntervalFormatter(val, start_field, end_field)
+                ),
+                _ => write!(out, "{}", IntervalYearMonthFormatter(val)),
+            }
+        }
+        DataType::Interval(IntervalUnit::DayTime) => {
+            write!(
+                out,
+                "{}",
+                IntervalDayTimeFormatter(read_val!(IntervalDayTimeType))
+            )
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            write!(
+                out,
+                "{}",
+                IntervalMonthDayNanoFormatter(read_val!(IntervalMonthDayNanoType))
+            )
+        }
+        _ => return Ok(false),
+    };
+    fmt_result
+        .map_err(|e| DataFusionError::Execution(format!("failed to format interval: {e}")))?;
+    Ok(true)
 }
 
 pub struct DurationMicrosecondFormatter(pub i64);

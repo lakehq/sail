@@ -920,7 +920,6 @@ fn parse_simple_type_from_string(raw: &str) -> CatalogResult<ParsedType> {
     };
 
     let resolved = sail_common_datafusion::data_type::DataTypeResolver {
-        session_timezone: Arc::from("UTC"),
         default_timestamp_ltz: true,
         use_large_var_types: false,
     }

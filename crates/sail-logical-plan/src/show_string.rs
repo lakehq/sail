@@ -82,7 +82,10 @@ impl ShowStringFormat {
         Ok(batch
             .columns()
             .iter()
-            .map(|c| ArrayFormatter::try_new(c.as_ref(), &options))
+            .zip(batch.schema_ref().fields().iter())
+            .map(|(c, f)| {
+                ArrayFormatter::try_new(c.as_ref(), &options.clone().with_field(Some(f.as_ref())))
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 

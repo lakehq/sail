@@ -15,9 +15,7 @@ use fastrace::Span;
 use fastrace::future::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
 use sail_common::runtime::{HandleExt, RuntimeHandle};
-use sail_common_datafusion::schema::{
-    normalize_record_batch, record_batch_has_views, spark_arrow_schema,
-};
+use sail_common_datafusion::schema::{PySparkWireOptions, pyspark_wire_record_batch};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -214,6 +212,7 @@ impl Executor {
         stream: SendableRecordBatchStream,
         heartbeat_interval: Duration,
         mode: ExecutorMode,
+        wire_options: PySparkWireOptions,
         runtime: RuntimeHandle,
     ) -> Self {
         let context = Self::build_context(
@@ -221,6 +220,7 @@ impl Executor {
             stream,
             heartbeat_interval,
             mode,
+            wire_options,
             runtime,
         );
         Self {
@@ -246,13 +246,16 @@ impl Executor {
         stream: SendableRecordBatchStream,
         heartbeat_interval: Duration,
         mode: ExecutorMode,
+        wire_options: PySparkWireOptions,
         runtime: RuntimeHandle,
     ) -> ExecutorTaskContext {
+        // Capture `initial_schema` before wire batch normalization so `Time32`/`Time64` precisions
+        // (`TIME(0..=9)`) are preserved.
         let initial_schema = matches!(mode, ExecutorMode::Query)
             .then(|| to_spark_schema(stream.schema()).map(Box::new));
         // Keep the batch stream and command completion on the compute runtime across reattachments.
         let output_stream = runtime.compute().spawn_stream(
-            Self::output_stream(stream, mode, reattachable),
+            Self::output_stream(stream, mode, reattachable, wire_options),
             SparkError::from,
         );
         let buffer = if reattachable {
@@ -286,6 +289,7 @@ impl Executor {
         mut stream: SendableRecordBatchStream,
         mode: ExecutorMode,
         reattachable: bool,
+        wire_options: PySparkWireOptions,
     ) -> BoxStream<'static, SparkResult<Option<ExecutorOutput>>> {
         async_stream::try_stream! {
             let schema = stream.schema();
@@ -293,12 +297,12 @@ impl Executor {
                 ExecutorMode::Query => {
                     let mut empty = true;
                     while let Some(batch) = stream.next().await {
-                        let batch = to_arrow_batch(&batch?)?;
+                        let batch = to_arrow_batch(&batch?, &wire_options)?;
                         yield Some(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)));
                         empty = false;
                     }
                     if empty {
-                        let batch = to_arrow_batch(&RecordBatch::new_empty(schema))?;
+                        let batch = to_arrow_batch(&RecordBatch::new_empty(schema), &wire_options)?;
                         yield Some(ExecutorOutput::new(ExecutorBatch::ArrowBatch(batch)));
                     }
                 }
@@ -404,6 +408,7 @@ impl Executor {
         stream: SendableRecordBatchStream,
         heartbeat_interval: Duration,
         mode: ExecutorMode,
+        wire_options: PySparkWireOptions,
         runtime: RuntimeHandle,
     ) -> SparkResult<BoxStream<'static, SparkResult<ExecutorOutput>>> {
         let mut state = self.state.lock()?;
@@ -414,6 +419,7 @@ impl Executor {
                     stream,
                     heartbeat_interval,
                     mode,
+                    wire_options,
                     runtime,
                 );
                 let span = Span::enter_with_local_parent("Executor::new");
@@ -587,22 +593,18 @@ impl Executor {
     }
 }
 
-pub(crate) fn to_arrow_batch(batch: &RecordBatch) -> SparkResult<ArrowBatch> {
+pub(crate) fn to_arrow_batch(
+    batch: &RecordBatch,
+    wire_options: &PySparkWireOptions,
+) -> SparkResult<ArrowBatch> {
     let mut output = ArrowBatch::default();
     {
-        // Fallback incase view types weren't handled in planning/execution.
-        let batch = if record_batch_has_views(batch) {
-            // TODO: Look into passing the session's `spark.sql.execution.arrow.useLargeVarTypes` value.
-            // TODO: Look into making `large_to_utf8_and_binary` configurable for Spark Connect clients that may not support `LargeUtf8` or `LargeBinary`.
-            &normalize_record_batch(batch, false, false)?
-        } else {
-            batch
-        };
+        let wire_batch = pyspark_wire_record_batch(batch, wire_options)?;
         let cursor = Cursor::new(&mut output.data);
-        let schema = spark_arrow_schema(batch.schema().as_ref());
-        let mut writer = StreamWriter::try_new(cursor, &schema)?;
-        writer.write(batch)?;
-        output.row_count += batch.num_rows() as i64;
+        let schema = wire_batch.schema();
+        let mut writer = StreamWriter::try_new(cursor, schema.as_ref())?;
+        writer.write(wire_batch.as_ref())?;
+        output.row_count += wire_batch.num_rows() as i64;
         writer.finish()?;
     }
     Ok(output)
@@ -640,6 +642,7 @@ mod tests {
             Box::pin(input),
             Duration::from_millis(50),
             ExecutorMode::Query,
+            PySparkWireOptions::spark_connect("UTC", false),
             RuntimeHandle::new(primary.handle().clone(), compute.handle().clone()),
         );
         let mut responses = executor.start()?;
@@ -684,6 +687,7 @@ mod tests {
                 Box::pin(input),
                 Duration::from_secs(5),
                 ExecutorMode::Query,
+                PySparkWireOptions::spark_connect("UTC", false),
                 runtime.clone(),
             );
             let mut responses = executor.start()?;
@@ -756,6 +760,7 @@ mod tests {
                         Box::pin(input),
                         Duration::from_secs(5),
                         ExecutorMode::Query,
+                        PySparkWireOptions::spark_connect("UTC", false),
                         runtime,
                     )
                     .is_err()
@@ -798,6 +803,7 @@ mod tests {
                 Box::pin(input),
                 Duration::from_secs(5),
                 ExecutorMode::Query,
+                PySparkWireOptions::spark_connect("UTC", false),
                 runtime.clone(),
             )?;
             primary.block_on(async {
@@ -860,6 +866,7 @@ mod tests {
             Box::pin(input),
             Duration::from_secs(5),
             ExecutorMode::Query,
+            PySparkWireOptions::spark_connect("UTC", false),
             runtime,
         )?;
         primary.block_on(async {

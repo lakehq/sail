@@ -26,6 +26,6 @@ pub mod to_binary;
 pub mod to_char;
 pub mod to_number;
 pub mod upper;
-mod utils;
+pub(crate) mod utils;
 
 pub use utils::decimal_format;

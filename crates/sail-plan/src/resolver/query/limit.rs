@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion_common::ScalarValue;
+use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{EmptyRelation, Expr, Extension, Limit, LogicalPlan};
 use sail_common::spec;
 use sail_logical_plan::tail::TailNode;
@@ -22,16 +22,26 @@ impl PlanResolver<'_> {
         let input = self
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
+        let in_view = state.view_definition_mut().is_some();
+        let empty_schema = DFSchema::empty();
+        let options = self.query_config_options()?;
+        let fold_bound = |expr: Expr| -> PlanResult<Expr> {
+            match PlanResolver::try_fold_constant_expr(&expr, &empty_schema, &options, !in_view)? {
+                Some(scalar) => Ok(Expr::Literal(scalar, None)),
+                None => Ok(expr),
+            }
+        };
         let skip = if let Some(skip) = skip {
-            Some(self.resolve_expression(skip, input.schema(), state).await?)
+            let expr = self.resolve_expression(skip, input.schema(), state).await?;
+            Some(fold_bound(expr)?)
         } else {
             None
         };
         let limit = if let Some(limit) = limit {
-            Some(
-                self.resolve_expression(limit, input.schema(), state)
-                    .await?,
-            )
+            let expr = self
+                .resolve_expression(limit, input.schema(), state)
+                .await?;
+            Some(fold_bound(expr)?)
         } else {
             None
         };

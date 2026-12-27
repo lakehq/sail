@@ -90,6 +90,7 @@ pub enum DataType {
     Time(
         Time,
         Option<(LeftParenthesis, IntegerLiteral, RightParenthesis)>,
+        Option<(Without, Time, Zone)>,
     ),
     Interval(IntervalType),
     Array(

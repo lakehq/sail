@@ -221,3 +221,104 @@ Feature: make_timestamp_ntz and try_make_timestamp_ntz functions
         root
          |-- result: timestamp (nullable = true)
         """
+
+  Rule: ImplicitCastInputTypes coercion, fractional rollover, invalid TZ, and timestampType = TIMESTAMP_NTZ
+
+    @spark-4.1
+    Scenario: Constructors coerce String, Float, and Decimal inputs and roll over 59.9999999 seconds in make_timestamp
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT
+          make_date('2024', 2.0, 29BD) AS md_leap,
+          CAST(make_timestamp(2024, 1, 15, 10, 59, 59.9999999BD) AS STRING) AS mts_rollover,
+          unix_seconds(make_timestamp(2024, 7, 15, 12, 0, 0, '+05:30:45')) AS mts_submin_tz,
+          unix_seconds(make_timestamp_ltz(2024, 7, 15, 12, 0, 0, 'SystemV/PST8PDT')) AS mltz_sysv,
+          CAST(make_timestamp_ntz(DATE '2024-07-15', TIME '14:30:00.123456') AS STRING) AS mntz_dt,
+          make_time('14', 30, 45.1234564BD) AS mtime_half_up,
+          CAST(make_interval(1, 2, 3, 4, 5, 6, 7.5) AS STRING) AS miv,
+          make_dt_interval(1, 2, 3, 4.5) AS mdt,
+          make_ym_interval(2, 3) AS mym
+        """
+      Then query result
+        | md_leap    | mts_rollover        | mts_submin_tz | mltz_sysv  | mntz_dt                    | mtime_half_up   | miv                                                    | mdt                                   | mym                          |
+        | 2024-02-29 | 2024-01-15 11:00:00 | 1721024955    | 1721070000 | 2024-07-15 14:30:00.123456 | 14:30:45.123456 | 1 years 2 months 25 days 5 hours 6 minutes 7.5 seconds | INTERVAL '1 02:03:04.5' DAY TO SECOND | INTERVAL '2-3' YEAR TO MONTH |
+
+    Scenario: Invalid timezone always raises INVALID_TIMEZONE even in try_make_timestamp and try_make_timestamp_ltz
+      When query
+        """
+        SELECT try_make_timestamp(2024, 1, 15, 10, 0, 0, 'Not/AZone')
+        """
+      Then query error (?i)INVALID_TIMEZONE
+
+    Scenario: ANSI argument coercion in try_make_timestamp raises CAST_INVALID_INPUT on non-numeric string under ANSI = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT try_make_timestamp('not-an-int', 1, 15, 10, 0, 0)
+        """
+      Then query error (?i)(CAST_INVALID_INPUT|Cannot cast string)
+
+    Scenario: Out-of-range calendar fields return NULL in try_make_timestamp* under ANSI = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          try_make_timestamp(2023, 2, 29, 10, 0, 0) AS non_leap_feb29,
+          try_make_timestamp_ntz(2024, 13, 1, 0, 0, 0) AS month_13
+        """
+      Then query result
+        | non_leap_feb29 | month_13 |
+        | NULL           | NULL     |
+
+    @spark-4.1
+    Scenario: Under timestampType = TIMESTAMP_NTZ, 2/3-arg make_timestamp returns LTZ while 6/7-arg returns NTZ
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.timestampType = TIMESTAMP_NTZ
+      When query
+        """
+        SELECT
+          make_timestamp(DATE '2024-01-15', TIME '10:00:00') AS m2_ltz,
+          make_timestamp(DATE '2024-01-15', TIME '10:00:00', 'UTC') AS m3_ltz,
+          make_timestamp(2024, 1, 15, 10, 0, 0) AS m6_ntz,
+          make_timestamp_ntz(DATE '2024-01-15', TIME '10:00:00') AS m2_ntz,
+          make_time(10, 0, 0) AS mt
+        """
+      Then query schema
+        """
+        root
+         |-- m2_ltz: timestamp (nullable = false)
+         |-- m3_ltz: timestamp (nullable = false)
+         |-- m6_ntz: timestamp_ntz (nullable = false)
+         |-- m2_ntz: timestamp_ntz (nullable = true)
+         |-- mt: time(6) (nullable = true)
+        """
+
+    Scenario: make_date, make_timestamp, make_timestamp_ltz, make_timestamp_ntz, and try_make_timestamp* support BCE, year 0000, and 5/6-digit years
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          CAST(make_date(0, 1, 1) AS STRING) AS md_y0,
+          CAST(make_date(-44, 3, 15) AS STRING) AS md_bce,
+          CAST(make_date(10000, 7, 4) AS STRING) AS md_10k,
+          CAST(make_date(200000, 12, 31) AS STRING) AS md_200k,
+          CAST(make_timestamp(0, 2, 29, 12, 30, 45.5) AS STRING) AS mts_y0,
+          CAST(make_timestamp(-44, 3, 15, 9, 0, 0) AS STRING) AS mts_bce,
+          CAST(make_timestamp(20000, 1, 1, 0, 0, 0) AS STRING) AS mts_20k,
+          CAST(make_timestamp_ltz(-44, 3, 15, 9, 0, 0) AS STRING) AS mltz_bce,
+          CAST(make_timestamp_ntz(20000, 1, 1, 0, 0, 0) AS STRING) AS mntz_20k,
+          CAST(try_make_timestamp(-100, 6, 15, 12, 0, 0) AS STRING) AS tmts_bce,
+          CAST(try_make_timestamp_ntz(-100, 6, 15, 12, 0, 0) AS STRING) AS tmntz_bce
+        """
+      Then query result
+        | md_y0      | md_bce      | md_10k       | md_200k        | mts_y0                | mts_bce              | mts_20k               | mltz_bce             | mntz_20k              | tmts_bce             | tmntz_bce            |
+        | 0000-01-01 | -0044-03-15 | +10000-07-04 | +200000-12-31  | 0000-02-29 12:30:45.5 | -0044-03-15 09:00:00 | +20000-01-01 00:00:00 | -0044-03-15 09:00:00 | +20000-01-01 00:00:00 | -0100-06-15 12:00:00 | -0100-06-15 12:00:00 |
+
+    Scenario: make_timestamp validates SecondOfMinute before Year through MinuteOfHour
+      When query
+        """
+        SELECT make_timestamp(2024, 13, 40, 25, 99, 61)
+        """
+      Then query error SecondOfMinute

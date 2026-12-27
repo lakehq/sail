@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use datafusion::arrow::array::{ArrayRef, StructArray};
 use datafusion::arrow::datatypes::{
-    Field, FieldRef, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    DataType as ArrowDataType, Field, FieldRef, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
@@ -18,6 +18,8 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::ObjectStoreExt;
 use once_cell::sync::OnceCell;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use url::Url;
 
 use crate::checkpoint::{
@@ -76,7 +78,9 @@ pub struct DeltaSnapshot {
     app_txns: Arc<HashMap<String, Transaction>>,
     domain_metadata: Arc<HashMap<String, DomainMetadata>>,
     commit_timestamps: Arc<BTreeMap<i64, i64>>,
-    files_batch: OnceCell<RecordBatch>,
+    /// Lazily materialized scan rows batch paired with whether materialization depended on
+    /// `config.session_tz` (legacy zoneless `TIMESTAMP` partitions or zoneless `TIMESTAMP` stats).
+    files_batch: OnceCell<(RecordBatch, bool)>,
     version_checksum: OnceCell<Option<Arc<VersionChecksum>>>,
     /// Whether `adds` and `removes` were materialized from a full log replay.
     files_loaded: bool,
@@ -375,6 +379,48 @@ impl DeltaSnapshot {
             files_loaded: true,
             authoritative_header: true,
         })
+    }
+
+    pub(crate) fn session_tz(&self) -> SparkTimeZone {
+        self.config.session_tz
+    }
+
+    pub(crate) fn has_ltz_partition_column(&self) -> bool {
+        self.metadata().partition_columns().iter().any(|col| {
+            self.arrow_schema
+                .field_with_name(col)
+                .ok()
+                .or_else(|| {
+                    self.arrow_schema
+                        .fields()
+                        .iter()
+                        .find(|f| spark_case_insensitive_name_eq(f.name(), col))
+                        .map(Arc::as_ref)
+                })
+                .is_some_and(|field| {
+                    matches!(field.data_type(), ArrowDataType::Timestamp(_, Some(_)))
+                })
+        })
+    }
+
+    /// Returns a view of this snapshot bound to `session_tz` for parsing legacy zoneless Delta
+    /// `TIMESTAMP` partition values and zoneless JSON statistics, resetting the lazily
+    /// materialized `files_batch` only when it depends on the session time zone.
+    pub(crate) fn with_session_tz(self: &Arc<Self>, session_tz: SparkTimeZone) -> Arc<Self> {
+        if self.config.session_tz == session_tz {
+            return Arc::clone(self);
+        }
+        let mut snapshot = (**self).clone();
+        snapshot.config.session_tz = session_tz;
+        if snapshot.has_ltz_partition_column()
+            || snapshot
+                .files_batch
+                .get()
+                .is_some_and(|(_, used_tz)| *used_tz)
+        {
+            snapshot.files_batch = OnceCell::new();
+        }
+        Arc::new(snapshot)
     }
 
     pub(crate) fn replay_hint(&self) -> ReplayedTableHeader {
@@ -881,13 +927,15 @@ impl DeltaSnapshot {
     }
 
     pub fn files_batch(&self) -> DeltaResult<&RecordBatch> {
-        self.files_batch.get_or_try_init(|| {
-            if self.config.require_files {
-                self.build_active_files_batch()
-            } else {
-                self.build_empty_files_batch()
-            }
-        })
+        self.files_batch
+            .get_or_try_init(|| {
+                if self.config.require_files {
+                    self.build_active_files_batch()
+                } else {
+                    self.build_empty_files_batch()
+                }
+            })
+            .map(|(batch, _)| batch)
     }
 
     pub fn pruning_stats(&self) -> DeltaResult<SnapshotPruningStats<'_>> {

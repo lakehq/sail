@@ -73,10 +73,10 @@ impl PlanResolver<'_> {
             Literal::Time32Millisecond { milliseconds } => {
                 Ok(ScalarValue::Time32Millisecond(milliseconds))
             }
-            Literal::Time64Microsecond { microseconds } => {
+            Literal::Time64Microsecond { microseconds, .. } => {
                 Ok(ScalarValue::Time64Microsecond(microseconds))
             }
-            Literal::Time64Nanosecond { nanoseconds } => {
+            Literal::Time64Nanosecond { nanoseconds, .. } => {
                 Ok(ScalarValue::Time64Nanosecond(nanoseconds))
             }
             Literal::DurationSecond { seconds } => Ok(ScalarValue::DurationSecond(seconds)),

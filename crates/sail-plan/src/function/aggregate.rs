@@ -55,9 +55,9 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
     AggFunction, AggFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
-    theta_args_with_default_lg,
+    expr_contains_cast, get_arguments_and_null_treatment, get_null_treatment,
+    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -610,7 +610,7 @@ fn count(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     if !distinct && !preserve_count_argument_columns {
         let mut nullable_args = Vec::with_capacity(args.len());
         for argument in args {
-            if argument.nullable(function_context.schema)?
+            if (argument.nullable(function_context.schema)? || expr_contains_cast(&argument)?)
                 && !matches!(&argument, expr::Expr::Column(column) if nullable_args.iter().any(
                     |existing| matches!(existing, expr::Expr::Column(other) if other == column)
                 ))
@@ -852,7 +852,7 @@ fn listagg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     // Spark joins the values without a delimiter when the delimiter is NULL.
     // <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/collect.scala#L586-L600>
     let delim = delim.cast_to(&DataType::Utf8, schema)?;
-    let delim = if delim.nullable(schema)? {
+    let delim = if delim.nullable(schema)? || expr_contains_cast(&delim)? {
         ScalarUDF::from(CoalesceFunc::new()).call(vec![delim, lit("")])
     } else {
         delim
