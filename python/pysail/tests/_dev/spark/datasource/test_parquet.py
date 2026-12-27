@@ -2639,6 +2639,22 @@ def test_parquet_spark60315_nullable_guard_does_not_swallow_null_and_error(spark
         if not is_jvm_spark() or pyspark_version() >= (4, 4):
             with pytest.raises(Exception, match=r"(?i)(CAST_INVALID_INPUT|cannot cast)"):
                 spark.sql("SELECT id FROM pq_spark60315_3vl WHERE nl_ok AND CAST(s_nl AS INT) > 0").collect()
+
+        pushed_df = (
+            spark.read.option("pushdown_filters", "true")
+            .parquet(str(path))
+            .where("id != 1 OR CAST(s_nn AS INT) = 10")
+            .select("id")
+            .orderBy("id")
+        )
+        assert [r.id for r in pushed_df.collect()] == [1, 2, 3, 4, 5]
+        pushed_and_df = (
+            spark.read.option("pushdown_filters", "true")
+            .parquet(str(path))
+            .where("nn_ok AND CAST(s_nn AS INT) = 10")
+            .select("id")
+        )
+        assert [r.id for r in pushed_and_df.collect()] == [1]
     finally:
         spark.conf.set("spark.sql.ansi.enabled", old_ansi)
         spark.catalog.dropTempView("pq_spark60315_3vl")

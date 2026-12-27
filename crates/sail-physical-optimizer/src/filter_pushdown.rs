@@ -6,9 +6,13 @@ use datafusion::arrow::datatypes::Schema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, Literal, NotExpr};
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, CaseExpr, CastExpr, IsNotNullExpr, IsNullExpr, Literal, NegativeExpr, NotExpr,
+};
 use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
@@ -23,10 +27,12 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use sail_common_datafusion::fallibility::{
     PhysicalColumnResolver, physical_expr_can_fail_with, physical_expr_is_volatile,
 };
+use sail_common_datafusion::input_file::InputFileMetadataSource;
 use sail_common_datafusion::session::time_zone::session_ansi_mode;
 use sail_common_datafusion::udf::{sail_barrier_order_physical, strip_sail_barriers_physical};
-use sail_function::scalar::fallibility::udf_can_fail_override;
 use sail_physical_plan::streaming::filter::StreamFilterExec;
+
+use crate::projection_pushdown::physical_fallibility_overrides;
 
 #[derive(Debug)]
 pub struct PostFilterPushdown;
@@ -116,9 +122,47 @@ fn matches_phys_negated_guard_3vl(
     if let Some(not_e) = when_expr.downcast_ref::<NotExpr>() {
         return not_e.arg().eq(guard);
     }
+    if let Some(is_null) = when_expr.downcast_ref::<IsNullExpr>() {
+        return guard
+            .downcast_ref::<IsNotNullExpr>()
+            .is_some_and(|g| g.arg().eq(is_null.arg()));
+    }
+    if let Some(is_not_null) = when_expr.downcast_ref::<IsNotNullExpr>() {
+        return guard
+            .downcast_ref::<IsNullExpr>()
+            .is_some_and(|g| g.arg().eq(is_not_null.arg()));
+    }
+    if let Some(case_e) = when_expr.downcast_ref::<CaseExpr>()
+        && case_e.expr().is_none()
+        && case_e.when_then_expr().len() == 1
+        && let Some((w, t)) = case_e.when_then_expr().first()
+        && let Some(else_e) = case_e.else_expr()
+    {
+        if t.downcast_ref::<Literal>()
+            .is_some_and(|l| matches!(l.value(), ScalarValue::Boolean(Some(true))))
+        {
+            return matches_phys_negated_guard_3vl(w, guard)
+                || matches_phys_negated_guard_3vl(else_e, guard);
+        }
+        if let Some(bin) = t.downcast_ref::<BinaryExpr>()
+            && *bin.op() == Operator::Or
+            && else_e
+                .downcast_ref::<Literal>()
+                .is_some_and(|l| matches!(l.value(), ScalarValue::Boolean(Some(true))))
+            && is_phys_is_not_true_of(w, bin.left())
+        {
+            return matches_phys_negated_guard_3vl(bin.left(), guard)
+                || matches_phys_negated_guard_3vl(bin.right(), guard);
+        }
+        return false;
+    }
     let Some(bin) = when_expr.downcast_ref::<BinaryExpr>() else {
         return false;
     };
+    if *bin.op() == Operator::Or {
+        return matches_phys_negated_guard_3vl(bin.left(), guard)
+            || matches_phys_negated_guard_3vl(bin.right(), guard);
+    }
     *bin.op() == Operator::IsNotDistinctFrom
         && ((bin.left().eq(guard)
             && bin
@@ -130,6 +174,20 @@ fn matches_phys_negated_guard_3vl(
                     .left()
                     .downcast_ref::<Literal>()
                     .is_some_and(|l| matches!(l.value(), ScalarValue::Boolean(Some(false))))))
+}
+
+fn unwrap_phys_certainly_null_expr(mut expr: &Arc<dyn PhysicalExpr>) -> &Arc<dyn PhysicalExpr> {
+    loop {
+        if let Some(e) = expr.downcast_ref::<NotExpr>() {
+            expr = e.arg();
+        } else if let Some(e) = expr.downcast_ref::<NegativeExpr>() {
+            expr = e.arg();
+        } else if let Some(e) = expr.downcast_ref::<CastExpr>() {
+            expr = e.expr();
+        } else {
+            return expr;
+        }
+    }
 }
 
 fn negate_phys_guard_for_and_3vl(
@@ -157,7 +215,7 @@ fn phys_can_fail(
         expr,
         schema,
         ansi_mode,
-        Some(udf_can_fail_override),
+        physical_fallibility_overrides(),
         col_resolver,
     )
 }
@@ -183,17 +241,40 @@ fn build_phys_3vl_short_circuit(
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let g_nullable = left.nullable(schema).unwrap_or(true);
     if !g_nullable {
+        let rhs_nullable = right.nullable(schema).unwrap_or(true);
         return Ok(match op {
-            Operator::Or => Arc::new(CaseExpr::try_new(
-                None,
-                vec![(left, phys_lit_bool(Some(true)))],
-                Some(right),
-            )?),
-            _ => Arc::new(CaseExpr::try_new(
-                None,
-                vec![(left, right)],
-                Some(phys_lit_bool(Some(false))),
-            )?),
+            Operator::Or => {
+                let fast: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+                    None,
+                    vec![(Arc::clone(&left), phys_lit_bool(Some(true)))],
+                    Some(Arc::clone(&right)),
+                )?);
+                if rhs_nullable && !fast.nullable(schema).unwrap_or(true) {
+                    Arc::new(CaseExpr::try_new(
+                        Some(left),
+                        vec![(phys_lit_bool(Some(true)), phys_lit_bool(Some(true)))],
+                        Some(right),
+                    )?)
+                } else {
+                    fast
+                }
+            }
+            _ => {
+                let fast: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+                    None,
+                    vec![(Arc::clone(&left), Arc::clone(&right))],
+                    Some(phys_lit_bool(Some(false))),
+                )?);
+                if rhs_nullable && !fast.nullable(schema).unwrap_or(true) {
+                    Arc::new(CaseExpr::try_new(
+                        Some(left),
+                        vec![(phys_lit_bool(Some(true)), right)],
+                        Some(phys_lit_bool(Some(false))),
+                    )?)
+                } else {
+                    fast
+                }
+            }
         });
     }
 
@@ -479,13 +560,20 @@ fn lower_phys_case_preserving_non_nullable(
                     .collect();
                 if let Some(flat_and) = combine_phys_conjunction(lowered_parts) {
                     acc_branches.push((flat_and, lt.data));
-                    if !missing_guards.is_empty() {
-                        for guard in missing_guards.into_iter().rev() {
-                            acc_branches.push((
-                                negate_phys_guard_for_and_3vl(&guard, schema),
-                                Arc::clone(&rest_expr),
-                            ));
-                        }
+                    if let Some(neg_disj) = missing_guards
+                        .into_iter()
+                        .rev()
+                        .map(|guard| negate_phys_guard_for_and_3vl(&guard, schema))
+                        .reduce(|right, left| Arc::new(BinaryExpr::new(left, Operator::Or, right)))
+                    {
+                        let lowered_guard = lower_phys_expr_3vl(
+                            neg_disj,
+                            schema,
+                            ansi_mode,
+                            include_volatile,
+                            col_resolver,
+                        )?;
+                        acc_branches.push((lowered_guard.data, rest_expr));
                         changed = true;
                     }
                     continue;
@@ -496,7 +584,7 @@ fn lower_phys_case_preserving_non_nullable(
             }
         }
 
-        let lw = lower_phys_expr_3vl(
+        let mut lw = lower_phys_expr_3vl(
             Arc::clone(w_ref),
             schema,
             ansi_mode,
@@ -504,6 +592,26 @@ fn lower_phys_case_preserving_non_nullable(
             col_resolver,
         )?;
         changed |= lw.transformed;
+        if t_nullable
+            && lw.transformed
+            && let Some(else_arc) = cur_else.as_ref()
+        {
+            let probe = CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&lw.data), Arc::clone(&lt.data))],
+                Some(Arc::clone(else_arc)),
+            )?;
+            if probe.nullable(schema).unwrap_or(true) {
+                let c_null = unwrap_phys_certainly_null_expr(&lt.data);
+                if !phys_can_fail(c_null, schema, ansi_mode, col_resolver)
+                    && !physical_expr_is_volatile(c_null)
+                {
+                    let not_null: Arc<dyn PhysicalExpr> =
+                        Arc::new(IsNotNullExpr::new(Arc::clone(c_null)));
+                    lw.data = Arc::new(BinaryExpr::new(lw.data, Operator::And, not_null));
+                }
+            }
+        }
         acc_branches.push((lw.data, lt.data));
     }
 
@@ -846,6 +954,50 @@ fn unwrap_barriers_and_lower_short_circuits(
                 shj.partition_mode(),
             )?;
             return Ok(Transformed::yes(Arc::new(rebuilt)));
+        }
+
+        if let Some(ds) = node.downcast_ref::<DataSourceExec>()
+            && let Some(scan) = ds.data_source().downcast_ref::<FileScanConfig>()
+        {
+            if let Some(pq) = scan.file_source.downcast_ref::<ParquetSource>()
+                && let Some(pred) = pq.filter()
+            {
+                let res = unwrap_and_lower_conjunction(
+                    pred,
+                    pq.table_schema().table_schema().as_ref(),
+                    ansi_mode,
+                    false,
+                    None,
+                )?;
+                if res.transformed {
+                    let mut new_scan = scan.clone();
+                    new_scan.file_source =
+                        Arc::new(pq.clone().with_predicate(res.data)) as Arc<dyn FileSource>;
+                    return Ok(Transformed::yes(DataSourceExec::from_data_source(new_scan)));
+                }
+            } else if let Some(meta) = scan.file_source.downcast_ref::<InputFileMetadataSource>()
+                && let Some(pq) = meta.file_source().downcast_ref::<ParquetSource>()
+                && let Some(pred) = pq.filter()
+            {
+                let res = unwrap_and_lower_conjunction(
+                    pred,
+                    pq.table_schema().table_schema().as_ref(),
+                    ansi_mode,
+                    false,
+                    None,
+                )?;
+                if res.transformed {
+                    let updated_pq =
+                        Arc::new(pq.clone().with_predicate(res.data)) as Arc<dyn FileSource>;
+                    let updated_meta = InputFileMetadataSource::try_new_with_projection(
+                        updated_pq,
+                        meta.metadata_projection().clone(),
+                    )?;
+                    let mut new_scan = scan.clone();
+                    new_scan.file_source = Arc::new(updated_meta);
+                    return Ok(Transformed::yes(DataSourceExec::from_data_source(new_scan)));
+                }
+            }
         }
 
         Ok(Transformed::no(node))

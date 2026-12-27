@@ -76,7 +76,7 @@ macro_rules! with_duration_array {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExtractPart {
+pub(crate) enum ExtractPart {
     Year,
     YearOfWeek,
     Quarter,
@@ -94,7 +94,7 @@ enum ExtractPart {
 }
 
 impl ExtractPart {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw.to_ascii_lowercase().as_str() {
             "year" | "years" | "y" | "yr" | "yrs" => Some(Self::Year),
             "yearofweek" | "isoyear" => Some(Self::YearOfWeek),

@@ -44,3 +44,36 @@ def test_sliding_window_bool_bit_mode(local_cluster_spark):
         (3, True, True, 2, 3, 1, "a"),
         (4, True, True, 0, 7, 7, "b"),
     ]
+
+
+def test_window_filter_local_cluster(local_cluster_spark):
+    actual = local_cluster_spark.sql(
+        """
+        SELECT
+          id,
+          sum(CAST(s AS INT)) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+          ) AS s_slide,
+          mode(v) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+          ) AS md,
+          first_value(CAST(s AS INT)) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+          ) AS fv
+        FROM VALUES
+          (1, 1, '10', 'a', true),
+          (2, 1, 'bad', 'b', false),
+          (3, 1, '20', CAST(NULL AS STRING), true),
+          (4, 1, '30', 'a', true),
+          (5, 1, 'bad2', 'b', false)
+        AS t(id, p, s, v, ok)
+        ORDER BY id
+        """
+    )
+    assert [tuple(row) for row in actual.collect()] == [
+        (1, 10, "a", 10),
+        (2, 30, "a", 10),
+        (3, 50, "a", 20),
+        (4, 50, "a", 20),
+        (5, 30, "a", 30),
+    ]

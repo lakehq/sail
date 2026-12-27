@@ -24,11 +24,12 @@ Feature: SPARK-60315 3-valued logic ANSI short-circuiting and guarded filter/joi
           (SELECT count(*) FROM l JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(r.s AS DATE) = l.d) AS inner_date_cnt,
           (SELECT count(*) FROM l LEFT JOIN r ON l.id = r.id AND l.a + r.b > 0 WHERE CAST(r.s AS DATE) = l.d) AS left_date_cnt,
           (SELECT count(*) FROM l JOIN m ON l.id = m.id AND m.ok JOIN r ON l.id = r.id WHERE CAST(l.s AS INT) = r.x) AS multi_join_cnt,
-          (SELECT count(*) FROM l JOIN r ON l.id = r.id WHERE (r.ok AND CAST(l.s AS INT) = 100) OR (r.ok2 AND l.id = 2)) AS or_join_cnt
+          (SELECT count(*) FROM l JOIN r ON l.id = r.id WHERE (r.ok AND CAST(l.s AS INT) = 100) OR (r.ok2 AND l.id = 2)) AS or_join_cnt,
+          (SELECT count(*) FROM VALUES (1, '100'), (2, 'bad_false'), (3, 'bad_unmatched') AS lj_l(id, s) LEFT JOIN VALUES (1, true), (2, false) AS lj_r(id, ok) ON lj_l.id = lj_r.id WHERE lj_r.ok AND CAST(lj_l.s AS INT) = 100) AS left_guard_cnt
         """
       Then query result
-        | inner_int_cnt | inner_date_cnt | left_date_cnt | multi_join_cnt | or_join_cnt |
-        | 1             | 1              | 1             | 1              | 2           |
+        | inner_int_cnt | inner_date_cnt | left_date_cnt | multi_join_cnt | or_join_cnt | left_guard_cnt |
+        | 1             | 1              | 1             | 1              | 2           | 1              |
 
     Scenario: Projection, Aggregate HAVING, Window, Unnest, Extension, Subquery, and simplify_predicates respect fallibility barrier
       Given config spark.sql.ansi.enabled = true
@@ -218,3 +219,37 @@ Feature: SPARK-60315 3-valued logic ANSI short-circuiting and guarded filter/joi
         AS t(g1, g2, s)
         """
       Then query error (?i)(CAST_INVALID_INPUT|cannot cast)
+      When query
+        """
+        SELECT id
+        FROM VALUES
+          (1, true, '10', true, 2),
+          (2, CAST(NULL AS BOOLEAN), 'bad_before_false_conjunct', false, 0)
+        AS t(id, g1_nullable, s, g2_false, x)
+        WHERE g1_nullable AND CAST(s AS INT) > 0 AND g2_false AND 1 / x > 0
+        """
+      Then query error (?i)(CAST_INVALID_INPUT|cannot cast)
+
+    Scenario: Decimal overflow and partial scalar functions short-circuit on FALSE guards under ANSI mode
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT
+          id,
+          flag AND (d * d > 0) AS dec_ok,
+          flag AND (length(bin(dbl)) > 0) AS bin_ok,
+          flag AND (elt(idx, 'a', 'b') = 'a') AS elt_ok,
+          flag AND (round(tiny_v, -1) >= 0) AS round_ok,
+          flag AND (url_decode(enc) = 'a') AS url_dec_ok,
+          flag AND (make_ym_interval(yrs) IS NOT NULL) AS ym_ok,
+          flag AND (date_trunc(unit_s, TIMESTAMP '2024-01-01 00:00:00') IS NOT NULL) AS dtrunc_ok
+        FROM VALUES
+          (1, false, CAST('100000000000000000000' AS DECIMAL(38, 0)), CAST(1e100 AS DOUBLE), 0, 127Y, '%ZZ', 2147483647, 'bad_unit'),
+          (2, true, CAST('2' AS DECIMAL(38, 0)), CAST(5.0 AS DOUBLE), 1, 12Y, 'a', 1, 'YEAR')
+        AS t(id, flag, d, dbl, idx, tiny_v, enc, yrs, unit_s)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | dec_ok | bin_ok | elt_ok | round_ok | url_dec_ok | ym_ok | dtrunc_ok |
+        | 1  | false  | false  | false  | false    | false      | false | false     |
+        | 2  | true   | true   | true   | true     | true       | true  | true      |

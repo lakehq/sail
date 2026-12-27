@@ -4,9 +4,10 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions};
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::common::cast::as_boolean_array;
 use datafusion::error::Result;
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::{
@@ -80,7 +81,11 @@ impl FirstLastValue {
     fn new(kind: FirstLastValueKind, ignore_nulls: bool) -> Self {
         let signature = match kind {
             FirstLastValueKind::First | FirstLastValueKind::Last => Signature::one_of(
-                vec![TypeSignature::Nullary, TypeSignature::Any(1)],
+                vec![
+                    TypeSignature::Nullary,
+                    TypeSignature::Any(1),
+                    TypeSignature::Any(2),
+                ],
                 Volatility::Immutable,
             ),
             FirstLastValueKind::Nth | FirstLastValueKind::NthReversed => {
@@ -190,10 +195,15 @@ impl WindowUDFImpl for FirstLastValue {
                 evaluate_nth_offset_expr(offset_expr)?
             }
         };
+        let has_filter = matches!(
+            self.kind,
+            FirstLastValueKind::First | FirstLastValueKind::Last
+        ) && partition_evaluator_args.input_exprs().len() == 2;
         Ok(Box::new(FirstLastValueEvaluator {
             kind: self.kind,
             ignore_nulls: self.ignore_nulls,
             nth,
+            has_filter,
         }))
     }
 
@@ -235,6 +245,7 @@ struct FirstLastValueEvaluator {
     kind: FirstLastValueKind,
     ignore_nulls: bool,
     nth: usize,
+    has_filter: bool,
 }
 
 impl PartitionEvaluator for FirstLastValueEvaluator {
@@ -245,7 +256,12 @@ impl PartitionEvaluator for FirstLastValueEvaluator {
         if range.start >= range.end {
             return ScalarValue::try_from(array.data_type());
         }
-        match self.valid_index(array, range) {
+        let filter_mask = if self.has_filter {
+            values.get(1).map(|arr| as_boolean_array(arr)).transpose()?
+        } else {
+            None
+        };
+        match self.valid_index(array, filter_mask, range) {
             Some(index) => ScalarValue::try_from_array(array, index),
             None => ScalarValue::try_from(array.data_type()),
         }
@@ -261,7 +277,26 @@ impl PartitionEvaluator for FirstLastValueEvaluator {
 }
 
 impl FirstLastValueEvaluator {
-    fn valid_index(&self, array: &ArrayRef, range: &Range<usize>) -> Option<usize> {
+    fn valid_index(
+        &self,
+        array: &ArrayRef,
+        filter_mask: Option<&BooleanArray>,
+        range: &Range<usize>,
+    ) -> Option<usize> {
+        if let Some(filter) = filter_mask {
+            let is_eligible = |idx: usize| -> bool {
+                filter.is_valid(idx)
+                    && filter.value(idx)
+                    && (!self.ignore_nulls || array.is_valid(idx))
+            };
+            return match self.kind {
+                FirstLastValueKind::First => (range.start..range.end).find(|&idx| is_eligible(idx)),
+                FirstLastValueKind::Last => {
+                    (range.start..range.end).rev().find(|&idx| is_eligible(idx))
+                }
+                FirstLastValueKind::Nth | FirstLastValueKind::NthReversed => None,
+            };
+        }
         let len = range.end.saturating_sub(range.start);
         if self.ignore_nulls {
             let slice = array.slice(range.start, len);

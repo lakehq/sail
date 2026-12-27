@@ -150,6 +150,52 @@ Feature: Short-circuit evaluation in window functions and filtered aggregates
         | 2  | 10      | 40      | 40           | 2       |
         | 3  | 40      | 30      | 30           | 1       |
 
+    Scenario: Window FILTER preserves filter-only columns, fallible argument masking, unfiltered NULLs in mode, and first/last_value
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH t(id, p, x, s, ok) AS (
+          VALUES
+            (1, 1, 10, '10', true),
+            (2, 1, 99, 'bad', false),
+            (3, 1, CAST(NULL AS INT), '20', true),
+            (4, 1, 10, '30', true),
+            (5, 1, 99, 'bad2', false)
+        )
+        SELECT
+          id,
+          sum(CAST(s AS INT)) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+          ) AS s_plain,
+          sum(CAST(s AS INT)) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+          ) AS s_slide,
+          count(*) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+          ) AS cnt_star,
+          collect_list(x) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+          ) AS clist,
+          mode(x) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+          ) AS md,
+          first_value(CAST(s AS INT)) FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+          ) AS fv,
+          last_value(x) IGNORE NULLS FILTER (WHERE ok) OVER (
+            PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+          ) AS lv
+        FROM t
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | s_plain | s_slide | cnt_star | clist    | md | fv | lv |
+        | 1  | 10      | 10      | 1        | [10]     | 10 | 10 | 10 |
+        | 2  | 10      | 30      | 1        | [10]     | 10 | 10 | 10 |
+        | 3  | 30      | 50      | 2        | [10]     | 10 | 20 | 10 |
+        | 4  | 60      | 50      | 3        | [10, 10] | 10 | 20 | 10 |
+        | 5  | 60      | 30      | 3        | [10, 10] | 10 | 30 | 10 |
+
     Scenario: Co-located lag and nth_value with volatile short-circuit arguments are evaluated independently
       Given config spark.sql.ansi.enabled = true
       When query
@@ -194,7 +240,8 @@ Feature: Short-circuit evaluation in window functions and filtered aggregates
           id,
           CASE WHEN ok AND CAST(s AS INT) > 0 THEN CAST(s AS INT) ELSE -1 END AS r_cast,
           IF(ok AND y IS NOT NULL AND 1 / x > 0, y, -1) AS r_if,
-          CASE WHEN ok AND y IS NOT NULL AND rand() >= 0.0 THEN y ELSE -1 END AS r_rand
+          CASE WHEN ok AND y IS NOT NULL AND rand() >= 0.0 THEN y ELSE -1 END AS r_rand,
+          CASE WHEN (coalesce(y, 0) > 0 AND CAST(s AS INT) > 0) IS TRUE THEN coalesce(y, 0) ELSE -1 END AS r_nn_wrap
         FROM VALUES
           (1, true, '10', 2, 10),
           (2, false, 'bad', 0, CAST(NULL AS INT)),
@@ -204,11 +251,11 @@ Feature: Short-circuit evaluation in window functions and filtered aggregates
         ORDER BY id
         """
       Then query result ordered
-        | id | r_cast | r_if | r_rand |
-        | 1  | 10     | 10   | 10     |
-        | 2  | -1     | -1   | -1     |
-        | 3  | -1     | 20   | 20     |
-        | 4  | -1     | -1   | -1     |
+        | id | r_cast | r_if | r_rand | r_nn_wrap |
+        | 1  | 10     | 10   | 10     | 10        |
+        | 2  | -1     | -1   | -1     | -1        |
+        | 3  | -1     | 20   | 20     | -1        |
+        | 4  | -1     | -1   | -1     | 30        |
 
       Examples:
         | ansi  |

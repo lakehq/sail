@@ -6291,12 +6291,29 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 Ok(Arc::new(AggregateUDF::from(udaf)))
             }
+            Some(UdafKind::Filtered(r#gen::FilteredUdaf {
+                inner_name,
+                inner_definition,
+            })) => {
+                let inner = self.try_decode_udaf(&inner_name, &inner_definition)?;
+                Ok(sail_common_datafusion::filtered_udaf::FilteredAggregateUDF::wrap(inner))
+            }
             None => plan_err!("ExtendedAggregateUdf: no UDF found for {name}"),
         }
     }
 
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
-        let udaf_kind = if node.inner().is::<Max>()
+        let udaf_kind = if let Some(filtered) =
+            node.inner()
+                .downcast_ref::<sail_common_datafusion::filtered_udaf::FilteredAggregateUDF>()
+        {
+            let mut inner_definition = Vec::new();
+            self.try_encode_udaf(filtered.inner(), &mut inner_definition)?;
+            UdafKind::Filtered(r#gen::FilteredUdaf {
+                inner_name: filtered.inner().name().to_string(),
+                inner_definition,
+            })
+        } else if node.inner().is::<Max>()
             || node.inner().is::<Min>()
             || node.inner().is::<Avg>()
             || node.inner().is::<BitwiseOperation>()

@@ -4,13 +4,15 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, IntervalMonthDayNano};
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::{
-    AggregateUDF, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameUnits, expr,
+    AggregateUDF, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameUnits, cast, expr,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec::{self};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::metadata::field_spark_interval_metadata_raw;
 use sail_common_datafusion::session::plan::PlanService;
@@ -97,10 +99,6 @@ impl PlanResolver<'_> {
                 if !named_arguments.is_empty() {
                     return Err(PlanError::todo("named window function arguments"));
                 }
-                let filter = match filter {
-                    Some(x) => Some(Box::new(self.resolve_expression(*x, schema, state).await?)),
-                    None => None,
-                };
                 let canonical_function_name = function_name.to_ascii_lowercase();
                 // `is_user_defined_function` is always false on the wire, so a registered
                 // Python UDAF arrives here as `UnresolvedFunction`. Look it up in the
@@ -125,6 +123,11 @@ impl PlanResolver<'_> {
                         })
                 });
                 if let Some(udaf) = registered_udaf {
+                    if filter.is_some() {
+                        return Err(PlanError::analysis(format!(
+                            "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{function_name}` does not support FILTER clause."
+                        )));
+                    }
                     let (udaf, arguments, argument_display_names) = self
                         .resolve_registered_pyspark_udaf(
                             udaf,
@@ -141,13 +144,20 @@ impl PlanResolver<'_> {
                             partition_by,
                             order_by: sorts,
                             window_frame,
-                            filter,
+                            filter: None,
                             null_treatment: get_null_treatment(None),
                             distinct: is_distinct,
                         },
                     }));
                     (window, function_name, argument_display_names, is_distinct)
                 } else {
+                    let filter = match filter {
+                        Some(x) => Some(Box::new(validate_window_filter_expr(
+                            self.resolve_expression(*x, schema, state).await?,
+                            schema,
+                        )?)),
+                        None => None,
+                    };
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
                         .await?;
@@ -159,6 +169,7 @@ impl PlanResolver<'_> {
                         window_frame,
                         ignore_nulls,
                         distinct: is_distinct,
+                        filter,
                         function_context: FunctionContextInput {
                             argument_display_names: &argument_display_names,
                             plan_config: &self.config,
@@ -166,24 +177,7 @@ impl PlanResolver<'_> {
                             schema,
                         },
                     };
-                    let mut resolved_window = function(input)?;
-                    if let Some(filter) = filter {
-                        match &mut resolved_window {
-                            expr::Expr::WindowFunction(wf)
-                                if matches!(
-                                    wf.fun,
-                                    expr::WindowFunctionDefinition::AggregateUDF(_)
-                                ) =>
-                            {
-                                wf.params.filter = Some(filter);
-                            }
-                            _ => {
-                                return Err(PlanError::analysis(format!(
-                                    "FILTER predicate specified, but {function_name} is not an aggregate function"
-                                )));
-                            }
-                        }
-                    }
+                    let resolved_window = function(input)?;
                     (
                         resolved_window,
                         function_name,
@@ -554,6 +548,35 @@ impl PlanResolver<'_> {
                 }
             }
         }
+    }
+}
+
+fn validate_window_filter_expr(
+    filter_expr: expr::Expr,
+    schema: &DFSchemaRef,
+) -> PlanResult<expr::Expr> {
+    if filter_expr.is_volatile() {
+        return Err(PlanError::analysis(
+            "[INVALID_AGGREGATE_FILTER.NON_DETERMINISTIC] FILTER expression must be deterministic.",
+        ));
+    }
+    if filter_expr.exists(|e| Ok(matches!(e, expr::Expr::AggregateFunction(_))))? {
+        return Err(PlanError::analysis(
+            "[INVALID_AGGREGATE_FILTER.CONTAINS_AGGREGATE] FILTER expression cannot contain an aggregate function.",
+        ));
+    }
+    if filter_expr.exists(|e| Ok(matches!(e, expr::Expr::WindowFunction(_))))? {
+        return Err(PlanError::analysis(
+            "[INVALID_AGGREGATE_FILTER.CONTAINS_WINDOW_FUNCTION] FILTER expression cannot contain a window function.",
+        ));
+    }
+    let filter_dt = filter_expr.get_type(schema)?;
+    match unwrap_dictionary_and_ree(&filter_dt) {
+        DataType::Boolean => Ok(filter_expr),
+        DataType::Null => Ok(cast(filter_expr, DataType::Boolean)),
+        _ => Err(PlanError::analysis(format!(
+            "[INVALID_AGGREGATE_FILTER.NOT_BOOLEAN] FILTER expression must be of boolean type, got {filter_dt}."
+        ))),
     }
 }
 
